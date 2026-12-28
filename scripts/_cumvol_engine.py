@@ -17,6 +17,11 @@ The study keys a print on its OCC root (the chain id less its last 15
 characters), never on `underlying_symbol`: the tape's `underlying_symbol` is a
 label that can differ from the contract's root.
 
+`walk_windowed` replays the live cron over a frame for the three versions that read only its
+7-minute slice (`WINDOWED`): at each cron minute it hands each chain's slice to the Python port of
+the detector, seeds the cooldown the way the cron's seed query does, and stores what the cron would
+have stored.
+
 Counters on `DayFrame`:
 
   rows_read     rows the source gave after its own cut (the query's WHERE, or
@@ -38,8 +43,12 @@ from __future__ import annotations
 
 import gzip
 import importlib.util
+import itertools
 import json
+import math
+import operator
 from array import array
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -49,7 +58,15 @@ from zoneinfo import ZoneInfo
 import duckdb
 import numpy as np
 import pandas as pd
-from lottery_detector_py import LOTTERY_EXTENDED_TICKERS, LOTTERY_V3_TICKERS, SideLit
+from lottery_detector_py import (
+    LOTTERY_EXTENDED_TICKERS,
+    LOTTERY_V3_TICKERS,
+    VOL_TO_OI_WINDOW_MIN,
+    OptionTradeTick,
+    SideLit,
+    classify_mode,
+    detect_chain_fires,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 # The session's open and close live in uw-stream's calendar, which is standard library only and
@@ -63,6 +80,12 @@ EXCLUDED_ROOTS = frozenset({'RUTW'})
 SCAN_WINDOW_MS = 420_000
 # A run's `now` sits this long after its minute (the offset Vercel was seen to start at).
 SCAN_OFFSET_MS = 16_000
+# The versions that run on the cron's 7-minute slices (`walk_windowed`). They differ only in the
+# `cum_volume` handed to the detector: none (the slice's own sizes), UW's counter, the day's sum.
+WINDOWED = ('window7', 'uw-volume', 'day-sum')
+# detect-lottery-fires.ts's PER_CHAIN_MIN_PRINTS and the 10 minutes of PRIOR_FIRE_LOOKBACK_MIN.
+PER_CHAIN_MIN_PRINTS = 5
+PRIOR_FIRE_LOOKBACK_MS = 600_000
 
 OCC_SUFFIX_LEN = 15  # YYMMDD + C|P + 8 digits of strike x 1000
 _MODE_B_EXCLUDED = frozenset({'SPY', 'IWM'})  # Mode A only (classify_mode)
@@ -135,6 +158,35 @@ class DayFrame:
     off_date_rows: int
     bad_size_rows: int
     dup_id_rows: int
+
+
+@dataclass
+class Fire:
+    """One fire a version stored, as the live cron would have written it.
+
+    `trigger_idx` and `entry_idx` index the chain's day arrays. `scan_end_ms` is the cron run that
+    stored the fire (None for a version that runs on no slice) and `cron_scan_end_ms` the first run
+    that could have seen it (None for a windowed version, whose run is `scan_end_ms`). `lag_ms` is
+    the wait from the trigger to that run. `cum_used` is the cumulative volume the version handed
+    the detector at the trigger tick; `recheck` is filled in by the full-window re-check.
+    """
+
+    version: str
+    chain: str
+    trigger_idx: int
+    entry_idx: int
+    trigger_ms: int
+    entry_ms: int
+    entry_price: float
+    oi: int
+    dte: int
+    mode: str
+    cum_used: float
+    vol_to_oi_cum: float
+    scan_end_ms: int | None
+    cron_scan_end_ms: int | None
+    lag_ms: int
+    recheck: bool | None = None
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -620,3 +672,174 @@ def load_ws_jsonl_day(path: Path, day: date) -> DayFrame:
         bad_size_rows=bad_size_rows,
         dup_id_rows=0,
     )
+
+
+# ── the cron walk of the windowed versions ───────────────────────────────────
+
+
+def _nullable(value: float) -> float | None:
+    """`value`, or None for NaN (the frame's null)."""
+    return None if value != value else value
+
+
+def ticks_for(chain: ChainDay, lo: int, hi: int) -> list[OptionTradeTick]:
+    """The chain's prints `lo` up to `hi` as the detector's ticks, `cum_volume` unset.
+
+    `executed_at` is the UTC instant of `t_ms`, `expiry` the chain's expiry at UTC midnight (as the
+    cron builds it), and a NaN spot, IV, delta or open interest becomes None.
+    """
+    expiry = datetime.combine(chain.expiry, time(0), tzinfo=UTC)
+    rows = zip(
+        chain.t_ms[lo:hi].tolist(),
+        chain.price[lo:hi].tolist(),
+        chain.size[lo:hi].tolist(),
+        chain.spot[lo:hi].tolist(),
+        chain.side[lo:hi].tolist(),
+        chain.iv[lo:hi].tolist(),
+        chain.delta[lo:hi].tolist(),
+        chain.oi[lo:hi].tolist(),
+        strict=True,
+    )
+    return [
+        OptionTradeTick(
+            executed_at=_EPOCH + timedelta(milliseconds=t),
+            option_chain=chain.chain,
+            option_type=chain.option_type,
+            strike=chain.strike,
+            expiry=expiry,
+            price=price,
+            size=size,
+            underlying_price=_nullable(spot),
+            side=side,
+            implied_volatility=_nullable(iv),
+            delta=_nullable(delta),
+            open_interest=None if oi != oi else int(oi),
+        )
+        for t, price, size, spot, side, iv, delta, oi in rows
+    ]
+
+
+def _slice_open_interest(chain: ChainDay, lo: int, hi: int) -> int:
+    """The slice's open interest as the cron reads it: the largest value on any print of the slice
+    (a print after the trigger included), a null ignored. 0 when no print gives a positive one.
+
+    The detector would let a NaN through `oi <= 0` and then both volume gates.
+    """
+    top = float(np.fmax.reduce(chain.oi[lo:hi]))  # fmax skips NaN; an all-NaN slice gives NaN, no warning
+    return int(top) if math.isfinite(top) and top > 0 else 0
+
+
+def _can_pass_window_gate(chain: ChainDay, lo: int, hi: int, oi: int) -> bool:
+    """False when no 5-minute window inside the slice can reach the detector's window gate.
+
+    A window holds part of the slice's volume, so when the whole slice is under the gate no window
+    passes it, and the detector would find nothing. Exact, so skipping changes no fire.
+    """
+    return bool(chain.size[lo:hi].sum() / oi >= VOL_TO_OI_WINDOW_MIN)
+
+
+# The `ChainDay` array each version reads its `cum_volume` from (None: the detector's own sum).
+_COUNTER_FIELD = {'window7': 'day_cum', 'uw-volume': 'uw_cum', 'day-sum': 'day_cum'}
+
+
+def _counter_values(chain: ChainDay, version: str, lo: int, hi: int) -> list[int] | None:
+    """The `cum_volume` of each print `lo` up to `hi` for `version`, whole numbers; None for window7."""
+    if version == 'window7':
+        return None
+    return [int(v) for v in getattr(chain, _COUNTER_FIELD[version])[lo:hi].tolist()]
+
+
+def walk_windowed(
+    day: DayFrame, scan_ends: list[int], versions: Sequence[str] = WINDOWED
+) -> dict[str, list[Fire]]:
+    """Replay the cron over `day` for the windowed `versions`: the fires each would have stored.
+
+    At each `scan_end` (ascending), each chain's slice is its prints with
+    `scan_end - SCAN_WINDOW_MS <= t_ms <= scan_end` (both ends closed: zero ingest lag). A slice is
+    skipped when it holds fewer than `PER_CHAIN_MIN_PRINTS` prints or no usable open interest, or when
+    its volume cannot reach the window gate. Otherwise each version runs the detector on the slice
+    with its own `cum_volume` (window7: none, so the slice's sizes; uw-volume: UW's counter; day-sum:
+    the day's count) and the cron's seed: that version's last stored trigger on the chain, if no
+    older than `PRIOR_FIRE_LOOKBACK_MS`. A fire that `classify_mode` puts out of the universe is
+    dropped, as live drops it before the INSERT, and seeds nothing. A (chain, trigger) not stored
+    yet is stored with this `scan_end`; one already stored is not stored again (live's ON CONFLICT).
+
+    A version's state is per chain, so the loop goes chain by chain over every scan; the fires come
+    back in the cron's order (by scan, then in chain order). Raises ValueError for a version that is
+    not windowed, `scan_ends` that do not ascend, and a counter that holds NaN or an infinity.
+    """
+    for version in versions:
+        if version not in WINDOWED:
+            raise ValueError(f'not a windowed version: {version!r}')
+    if any(later <= earlier for earlier, later in itertools.pairwise(scan_ends)):
+        raise ValueError('scan_ends must ascend')
+    fields = sorted({_COUNTER_FIELD[version] for version in versions})
+    for chain in day.chains.values():
+        for field in fields:
+            if not np.isfinite(getattr(chain, field)).all():
+                raise ValueError(f'{field} holds a non-finite value')
+
+    ends = np.asarray(scan_ends, dtype=np.int64)
+    found: dict[str, list[tuple[int, Fire]]] = {version: [] for version in versions}
+    for chain in day.chains.values():
+        # Every scan's slice at once: prints [lo, hi) of the chain.
+        los = np.searchsorted(chain.t_ms, ends - SCAN_WINDOW_MS, side='left')
+        his = np.searchsorted(chain.t_ms, ends, side='right')
+        last_trigger: dict[str, int | None] = dict.fromkeys(versions)
+        stored: dict[str, set[int]] = {version: set() for version in versions}
+        for scan in np.flatnonzero(his - los >= PER_CHAIN_MIN_PRINTS).tolist():
+            scan_end = int(scan_ends[scan])
+            lo, hi = int(los[scan]), int(his[scan])
+            oi = _slice_open_interest(chain, lo, hi)
+            if oi <= 0 or not _can_pass_window_gate(chain, lo, hi, oi):
+                continue
+            ticks = ticks_for(chain, lo, hi)
+            for version in versions:
+                last = last_trigger[version]
+                seed = last if last is not None and last >= scan_end - PRIOR_FIRE_LOOKBACK_MS else None
+                counter = _counter_values(chain, version, lo, hi)
+                for k, tick in enumerate(ticks):
+                    tick.cum_volume = None if counter is None else counter[k]
+                for f in detect_chain_fires(ticks, oi, chain.dte, seed):
+                    mode = classify_mode(chain.root, chain.dte, f.trigger_ask_pct, chain.strike, f.spot_at_first)
+                    if mode == 'OUT_OF_UNIVERSE':
+                        continue
+                    trigger_idx, entry_idx = lo + f.trigger_index, lo + f.entry_index
+                    trigger_ms = int(chain.t_ms[trigger_idx])
+                    last_trigger[version] = trigger_ms if last is None else max(last, trigger_ms)
+                    last = last_trigger[version]
+                    if trigger_ms in stored[version]:
+                        continue
+                    stored[version].add(trigger_ms)
+                    if counter is None:  # window7: the slice's own sizes up to the trigger
+                        before = int(chain.day_cum[lo - 1]) if lo > 0 else 0
+                        cum_used = float(chain.day_cum[trigger_idx] - before)
+                    else:
+                        cum_used = float(counter[f.trigger_index])
+                    found[version].append(
+                        (
+                            scan_end,
+                            Fire(
+                                version=version,
+                                chain=chain.chain,
+                                trigger_idx=trigger_idx,
+                                entry_idx=entry_idx,
+                                trigger_ms=trigger_ms,
+                                entry_ms=int(chain.t_ms[entry_idx]),
+                                entry_price=f.entry_price,
+                                oi=f.open_interest,
+                                dte=chain.dte,
+                                mode=mode,
+                                cum_used=cum_used,
+                                vol_to_oi_cum=f.trigger_vol_to_oi_cum,
+                                scan_end_ms=scan_end,
+                                cron_scan_end_ms=None,
+                                lag_ms=scan_end - trigger_ms,
+                            ),
+                        )
+                    )
+    # Stable by scan: the chains were walked in chain order, so a scan's fires keep it.
+    return {
+        version: [fire for _, fire in sorted(fires, key=operator.itemgetter(0))]
+        for version, fires in found.items()
+    }

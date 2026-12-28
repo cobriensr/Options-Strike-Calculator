@@ -1,20 +1,25 @@
-"""Tests for _cumvol_engine, part 1: the day frame and the cron's scan minutes.
+"""Tests for _cumvol_engine, parts 1 and 2: the day frame and the cron's scan minutes,
+then the cron walk of the windowed versions.
 
 Every Parquet day is built here with pyarrow, in tmp_path, with the S1+ tape's
 column types (TIMESTAMPTZ in microseconds, DOUBLE prices, INTEGER sizes, brace
 tags, a DATE expiry). Every websocket tape is a few synthetic lines, gzipped.
-No row is a real print and nothing leaves the machine. Run:
+The walk's tests (the last section) build their `DayFrame`s by hand: no Parquet,
+no DuckDB. No row is a real print and nothing leaves the machine. Run:
 
     ml/.venv/Scripts/pytest scripts/test_cumvol_engine.py -q
 """
 
 from __future__ import annotations
 
+import dataclasses
 import gzip
 import itertools
 import json
 import math
+import re
 import sys
+import warnings
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -27,13 +32,18 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import _cumvol_engine as engine  # noqa: E402
 from _cumvol_engine import (  # noqa: E402
     EXCLUDED_ROOTS,
     INDEX_ROOTS,
+    PER_CHAIN_MIN_PRINTS,
+    PRIOR_FIRE_LOOKBACK_MS,
     SCAN_OFFSET_MS,
     SCAN_WINDOW_MS,
+    WINDOWED,
     ChainDay,
     DayFrame,
+    Fire,
     _tape_connection,
     cron_scan_ends,
     in_cut,
@@ -42,7 +52,11 @@ from _cumvol_engine import (  # noqa: E402
     ms_time,
     occ_root,
     side_from_tags,
+    ticks_for,
+    walk_windowed,
 )
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 ET = ZoneInfo('America/New_York')
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -705,3 +719,519 @@ def test_ws_jsonl_rejects_a_malformed_line_by_number(tmp_path):
     path = _write_ws(tmp_path, [_ws_line(), '{not json'], name='bad.jsonl.gz')
     with pytest.raises(ValueError, match='line 2'):
         load_ws_jsonl_day(path, DAY)
+
+
+# ── the cron walk of the windowed versions ───────────────────────────────────
+# Hand-built frames: a SPY 0DTE chain (Mode A) unless a test says otherwise, OI 1,000, prints
+# 10-30 s apart. At OI 1,000 the window gate (0.05) wants 50 contracts inside 5 minutes and the
+# cumulative gate (0.10) wants 100.
+
+
+def _t(h: int, m: int = 0, s: int = 0) -> int:
+    """Epoch ms of an America/New_York wall-clock time on DAY."""
+    return _us(_et(h, m, s)) // 1000
+
+
+def _burst(start_ms: int, count: int, gap_ms: int = 30_000) -> list[int]:
+    return [start_ms + k * gap_ms for k in range(count)]
+
+
+def _column(value, n: int, dtype) -> np.ndarray:
+    """A length-n column from a scalar (repeated) or a sequence (taken as it is)."""
+    if np.ndim(value) == 0:
+        return np.full(n, value, dtype=dtype)
+    column = np.asarray(value, dtype=dtype)
+    assert len(column) == n
+    return column
+
+
+def _chain_day(
+    times: list[int],
+    *,
+    root: str = 'SPY',
+    dte: int = 0,
+    strike: float = 600.0,
+    cp: str = 'C',
+    size=10,
+    side='ask',
+    spot=601.0,
+    oi=1000.0,
+    iv=0.4,
+    delta=0.3,
+    price=1.5,
+    day_cum=None,
+    uw_cum=None,
+) -> ChainDay:
+    """One chain's prints, ascending, built by hand. `day_cum` is the running sum of `size` and
+    `uw_cum` its float copy (UW's counter equal to the day's count) unless given."""
+    n = len(times)
+    sizes = _column(size, n, np.int64)
+    running = np.cumsum(sizes, dtype=np.int64)
+    expiry = DAY + timedelta(days=dte)
+    return ChainDay(
+        chain=_occ(root, expiry, cp, strike),
+        root=root,
+        option_type=cp,  # type: ignore[arg-type]
+        strike=strike,
+        expiry=expiry,
+        dte=dte,
+        group='index' if root in INDEX_ROOTS else 'main',
+        t_ms=np.asarray(times, dtype=np.int64),
+        price=_column(price, n, np.float64),
+        size=sizes,
+        spot=_column(spot, n, np.float64),
+        iv=_column(iv, n, np.float64),
+        delta=_column(delta, n, np.float64),
+        oi=_column(oi, n, np.float64),
+        side=_column(side, n, object),
+        ask=np.full(n, NAN),
+        day_cum=running if day_cum is None else day_cum,
+        uw_cum=running.astype(np.float64) if uw_cum is None else uw_cum,
+    )
+
+
+def _frame(*chains: ChainDay) -> DayFrame:
+    kept = sum(len(c.t_ms) for c in chains)
+    return DayFrame(
+        day=DAY,
+        chains={c.chain: c for c in chains},
+        rows_read=kept,
+        rows_kept=kept,
+        null_volume=0,
+        off_date_rows=0,
+        bad_size_rows=0,
+        dup_id_rows=0,
+    )
+
+
+# The morning example: 300 contracts at 09:00 ET, then six 10-lot ask prints from 11:00 ET. The
+# 5th burst print is the trigger (print index 5 of 7), and the cron has seen five prints by 11:02:16.
+MORNING_PRICES = [2.0, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5]
+MORNING_SCANS = [_t(11, m, 16) for m in range(8)]
+
+
+def _morning_chain(**over) -> ChainDay:
+    return _chain_day([_t(9, 0), *_burst(_t(11, 0), 6)], size=[300, *[10] * 6], price=MORNING_PRICES, **over)
+
+
+def _ts_const(source: str, name: str) -> int:
+    match = re.search(rf'const {name} = (\d+);', source)
+    assert match, name
+    return int(match.group(1))
+
+
+def test_walk_constants_are_lives():
+    source = (REPO_ROOT / 'api' / 'cron' / 'detect-lottery-fires.ts').read_text(encoding='utf-8')
+    assert WINDOWED == ('window7', 'uw-volume', 'day-sum')
+    assert PER_CHAIN_MIN_PRINTS == _ts_const(source, 'PER_CHAIN_MIN_PRINTS') == 5
+    assert PRIOR_FIRE_LOOKBACK_MS == _ts_const(source, 'PRIOR_FIRE_LOOKBACK_MIN') * 60_000 == 600_000
+
+
+def test_ticks_for_builds_one_slice_of_detector_ticks():
+    chain = _chain_day(
+        [_t(10, 0), _t(10, 0, 1), _t(10, 0, 2)],
+        root='META',
+        dte=2,
+        strike=45.0,
+        cp='P',
+        size=[3, 4, 5],
+        side=['bid', 'mid', 'no_side'],
+        spot=[40.5, NAN, 41.0],
+        iv=[0.5, NAN, 0.6],
+        delta=[-0.3, NAN, -0.2],
+        oi=[700.0, NAN, 900.0],
+        price=[1.25, 1.5, 1.75],
+    )
+    first, second = ticks_for(chain, 0, 2)
+    assert first.executed_at == datetime(2026, 10, 30, 14, 0, tzinfo=UTC)  # 10:00 EDT
+    assert first.executed_at.utcoffset() == timedelta(0)
+    assert first.expiry == datetime(2026, 11, 1, tzinfo=UTC)  # the chain's expiry at UTC midnight
+    assert (first.option_chain, first.option_type, first.strike) == (chain.chain, 'P', 45.0)
+    assert (first.price, first.size, first.side) == (1.25, 3, 'bid')
+    assert (first.underlying_price, first.implied_volatility, first.delta) == (40.5, 0.5, -0.3)
+    assert first.open_interest == 700
+    assert type(first.size) is int
+    assert type(first.open_interest) is int
+    assert first.cum_volume is None
+    # NaN becomes None, in every nullable field.
+    assert second.executed_at == first.executed_at + timedelta(seconds=1)
+    assert second.underlying_price is None
+    assert second.implied_volatility is None
+    assert second.delta is None
+    assert second.open_interest is None
+    # The slice is [lo, hi).
+    assert [t.size for t in ticks_for(chain, 1, 3)] == [4, 5]
+    assert ticks_for(chain, 2, 2) == []
+
+
+def test_window7_misses_and_day_sum_catches_the_morning_example():
+    fires = walk_windowed(_frame(_morning_chain()), MORNING_SCANS)
+    assert list(fires) == list(WINDOWED)
+    assert fires['window7'] == []
+    for version in ('uw-volume', 'day-sum'):
+        (fire,) = fires[version]
+        assert fire.trigger_ms == _t(11, 2)
+        assert fire.scan_end_ms == _t(11, 2, 16)  # the first scan that holds five burst prints
+        assert fire.cum_used == 350  # the 300 and the first five burst prints
+
+
+def test_a_fire_carries_the_fields_live_would_store():
+    chain = _morning_chain()
+    (fire,) = walk_windowed(_frame(chain), MORNING_SCANS, ('day-sum',))['day-sum']
+    assert fire == Fire(
+        version='day-sum',
+        chain=chain.chain,
+        trigger_idx=5,
+        entry_idx=5,  # the scan holds no print after the trigger, so the entry is the trigger itself
+        trigger_ms=_t(11, 2),
+        entry_ms=_t(11, 2),
+        entry_price=1.4,
+        oi=1000,
+        dte=0,
+        mode='A_intraday_0DTE',
+        cum_used=350.0,
+        vol_to_oi_cum=pytest.approx(0.35),
+        scan_end_ms=_t(11, 2, 16),
+        cron_scan_end_ms=None,
+        lag_ms=16_000,
+        recheck=None,
+    )
+    assert type(fire.trigger_ms) is int
+    assert type(fire.trigger_idx) is int
+    assert type(fire.oi) is int
+
+
+def test_the_entry_is_the_next_print_when_the_scan_holds_one():
+    chain = _morning_chain()
+    (fire,) = walk_windowed(_frame(chain), [_t(11, 3, 16)], ('day-sum',))['day-sum']
+    assert (fire.trigger_idx, fire.entry_idx) == (5, 6)
+    assert (fire.entry_ms, fire.entry_price) == (_t(11, 2, 30), 1.5)
+    assert fire.scan_end_ms == _t(11, 3, 16)
+
+
+@pytest.mark.parametrize('earlier_print', [True, False])
+def test_window7_cum_used_is_the_slice_sum_up_to_the_trigger(earlier_print):
+    # Six 25-lots; with an earlier 300-lot outside the slice the day's count at the trigger is 425.
+    # Without it the slice starts at index 0 (no `lo - 1` to subtract).
+    times = _burst(_t(11, 0), 6)
+    sizes = [25] * 6
+    if earlier_print:
+        times, sizes = [_t(9, 0), *times], [300, *sizes]
+    day = _frame(_chain_day(times, size=sizes))
+    (fire,) = walk_windowed(day, [_t(11, 2, 16)], ('window7',))['window7']
+    assert fire.cum_used == 125
+    assert fire.vol_to_oi_cum == 0.125
+    assert fire.trigger_idx == (5 if earlier_print else 4)
+
+
+def _spying_detector(monkeypatch) -> list[tuple[float | None, int]]:
+    """Wrap the engine's `detect_chain_fires`; each call logs (the seed it got, fires it returned)."""
+    calls: list[tuple[float | None, int]] = []
+    real = engine.detect_chain_fires
+
+    def spy(ticks, oi, dte, prior_last_fire_ms=None):
+        fires = real(ticks, oi, dte, prior_last_fire_ms)
+        calls.append((prior_last_fire_ms, len(fires)))
+        return fires
+
+    monkeypatch.setattr(engine, 'detect_chain_fires', spy)
+    return calls
+
+
+def test_next_scan_adds_nothing_for_a_stored_trigger(monkeypatch):
+    calls = _spying_detector(monkeypatch)
+    scans = [_t(11, 2, 16), _t(11, 3, 16)]
+    (fire,) = walk_windowed(_frame(_morning_chain()), scans, ('day-sum',))['day-sum']
+    assert fire.scan_end_ms == scans[0]  # the earlier scan stored it
+    # The second scan was seeded with the stored trigger, and the detector emitted nothing.
+    assert calls == [(None, 1), (_t(11, 2), 0)]
+
+
+def test_a_trigger_seen_again_is_stored_once_with_its_first_scan(monkeypatch):
+    # The dedupe is a guard behind the seed. With no lookback the seed is off, so the detector
+    # emits the trigger a second time and only the guard keeps the list at one.
+    monkeypatch.setattr(engine, 'PRIOR_FIRE_LOOKBACK_MS', 0)
+    calls = _spying_detector(monkeypatch)
+    scans = [_t(11, 2, 16), _t(11, 3, 16)]
+    (fire,) = walk_windowed(_frame(_morning_chain()), scans, ('day-sum',))['day-sum']
+    assert calls == [(None, 1), (None, 1)]
+    assert fire.scan_end_ms == scans[0]
+    assert fire.lag_ms == 16_000
+
+
+# Two bursts of five 20-lots, 10 s apart. The first triggers at FIRST_TRIGGER, the second 240 s
+# later (inside the 300 s cooldown).
+FIRST_TRIGGER = _t(11, 0)
+FIRST_BURST = [FIRST_TRIGGER - 40_000 + k * 10_000 for k in range(5)]
+SECOND_BURST = [FIRST_TRIGGER + 200_000 + k * 10_000 for k in range(5)]
+
+
+@pytest.mark.parametrize(
+    ('second_scan_offset', 'second_fires'),
+    [(600_000, False), (600_001, True)],
+)
+def test_seed_exactly_ten_minutes_old_still_seeds(second_scan_offset, second_fires):
+    # Two scans: one stores the first trigger; the second reads only the second burst (the first is
+    # older than its 7 minutes). The seed is the first trigger when it is at most 10 minutes old.
+    day = _frame(_chain_day([*FIRST_BURST, *SECOND_BURST], size=20))
+    scans = [FIRST_TRIGGER + 1_000, FIRST_TRIGGER + second_scan_offset]
+    walked = walk_windowed(day, scans)
+    for version in WINDOWED:
+        fires = walked[version]
+        assert [f.trigger_ms for f in fires] == [FIRST_TRIGGER, *([FIRST_TRIGGER + 240_000] if second_fires else [])]
+        assert [f.scan_end_ms for f in fires] == scans[: len(fires)]
+
+
+def test_the_seed_is_the_latest_stored_trigger():
+    # Triggers at T1, T2 = T1 + 6 min (stored by a scan right after it) and T3 = T2 + 4 min, which only a
+    # late scan reads: its slice no longer holds T2's print. T3 is inside T2's cooldown and outside
+    # T1's, so it is blocked only if the seed has moved on to T2.
+    t2 = FIRST_TRIGGER + 360_000
+    t3 = t2 + 240_000
+    times = [
+        *FIRST_BURST,
+        *(t2 - 40_000 + k * 10_000 for k in range(5)),
+        *(t3 - 40_000 + k * 10_000 for k in range(5)),
+    ]
+    day = _frame(_chain_day(times, size=20))
+    scans = [FIRST_TRIGGER + 1_000, t2 + 1_000, t2 + 600_000]
+    walked = walk_windowed(day, scans)
+    for version in WINDOWED:
+        assert [(f.trigger_ms, f.scan_end_ms) for f in walked[version]] == [
+            (FIRST_TRIGGER, scans[0]),
+            (t2, scans[1]),
+        ]
+
+
+@pytest.mark.parametrize(('leading_print', 'fires'), [(True, 0), (False, 1)])
+def test_mode_is_classified_against_the_slices_first_spot(leading_print, fires):
+    # A Mode B call struck at 45. The burst trades with a spot of 45, where it is in play. A 1-lot print
+    # at a spot of 40 before it opens the slice, and live classifies against that first tick (12.5% out).
+    burst = _burst(_t(10, 1), 5)
+    times, size, spot = burst, 25, 45.0
+    if leading_print:
+        times, size, spot = [_t(10, 0), *burst], [1, *[25] * 5], [40.0, *[45.0] * 5]
+    day = _frame(_chain_day(times, root='META', dte=2, strike=45.0, size=size, spot=spot))
+    walked = walk_windowed(day, [burst[-1] + 1_000])
+    assert {version: len(found) for version, found in walked.items()} == dict.fromkeys(WINDOWED, fires)
+
+
+def test_out_of_universe_fire_is_not_stored_and_does_not_seed():
+    # A Mode B call struck 12.5% above a spot of 40 is out of the universe, so its fire is dropped. The
+    # second scan opens on a spot of 45, where it is in play; the dropped fire must not block it.
+    day = _frame(
+        _chain_day(
+            [*FIRST_BURST, *SECOND_BURST],
+            root='META',
+            dte=2,
+            strike=45.0,
+            spot=[40.0] * 5 + [45.0] * 5,
+            size=20,
+        )
+    )
+    scans = [FIRST_TRIGGER + 1_000, FIRST_TRIGGER + 600_000]
+    for version, fires in walk_windowed(day, scans).items():
+        (fire,) = fires
+        assert (fire.trigger_ms, fire.mode, fire.scan_end_ms) == (FIRST_TRIGGER + 240_000, 'B_multi_day_DTE1_3', scans[1]), version
+        assert fire.dte == 2
+
+
+def test_null_first_tick_spot_blocks_the_slice():
+    # One 1-lot print with no spot, then five 25-lots from 10:01. While that print is the slice's first
+    # tick the detector refuses the slice; once it has aged out of the 7 minutes the burst fires.
+    times = [_t(10, 0), *_burst(_t(10, 1), 6)]
+    day = _frame(_chain_day(times, size=[1, *[25] * 6], spot=[NAN, *[601.0] * 6]))
+    blocked = walk_windowed(day, [_t(10, 3, 40), _t(10, 5), _t(10, 7)])  # 10:07:00 still holds 10:00:00
+    assert blocked == {version: [] for version in WINDOWED}
+    freed = walk_windowed(day, [_t(10, 7, 16)])
+    for version in WINDOWED:
+        (fire,) = freed[version]
+        assert fire.trigger_idx == 5  # the 5th burst print
+
+
+def test_lag_is_scan_end_minus_trigger():
+    burst = _burst(_t(11, 0), 5)
+    day = _frame(_chain_day(burst, size=25))
+    scans = [burst[-1] - 1_000, burst[-1] + 37_000]  # the first scan holds four prints
+    fires = walk_windowed(day, scans)
+    for version in WINDOWED:
+        (fire,) = fires[version]
+        assert fire.scan_end_ms == scans[1]
+        assert fire.lag_ms == 37_000 == fire.scan_end_ms - fire.trigger_ms
+
+
+@pytest.mark.parametrize(('late_by_ms', 'fires'), [(0, 1), (1, 0)])
+def test_the_slice_keeps_a_print_at_scan_end_and_drops_one_after(late_by_ms, fires):
+    scan = _t(10, 5, 16)
+    # Five 20-lots 10 s apart; the last one is at the scan's `now` or 1 ms after it.
+    times = [scan - 40_000 + late_by_ms + k * 10_000 for k in range(5)]
+    walked = walk_windowed(_frame(_chain_day(times, size=20)), [scan])
+    assert {version: len(found) for version, found in walked.items()} == dict.fromkeys(WINDOWED, fires)
+
+
+@pytest.mark.parametrize(('early_by_ms', 'fires'), [(0, 0), (1, 1)])
+def test_the_slice_keeps_a_print_exactly_seven_minutes_back_and_drops_one_before(early_by_ms, fires):
+    scan = _t(10, 5, 16)
+    # A print with no spot opens the slice when it is in it; five 25-lots follow inside the slice.
+    times = [scan - SCAN_WINDOW_MS - early_by_ms, *_burst(scan - 100_000, 5, 10_000)]
+    day = _frame(_chain_day(times, size=[1, *[25] * 5], spot=[NAN, *[601.0] * 5]))
+    walked = walk_windowed(day, [scan])
+    assert {version: len(found) for version, found in walked.items()} == dict.fromkeys(WINDOWED, fires)
+
+
+@pytest.mark.parametrize('prefilter', ['on', 'off'])  # the prefilter also drops a NaN OI: show the guard alone
+@pytest.mark.parametrize('oi', [NAN, 0.0, -5.0])
+def test_a_slice_with_no_usable_open_interest_gives_no_fire(oi, prefilter, monkeypatch):
+    # With a NaN OI the detector alone would fire: NaN passes `oi <= 0` and both volume gates.
+    if prefilter == 'off':
+        monkeypatch.setattr(engine, '_can_pass_window_gate', lambda *_: True)
+    times = _burst(_t(11, 0), 5)
+    day = _frame(_chain_day(times, size=25, oi=oi))
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')  # an all-NaN max must not warn either
+        walked = walk_windowed(day, [times[-1] + 1_000])
+    assert walked == {version: [] for version in WINDOWED}
+
+
+@pytest.mark.parametrize(
+    'oi',
+    [
+        [NAN, 1000.0, NAN, 500.0, NAN, 800.0],  # the max is early, and the last print is not it
+        [NAN, 500.0, NAN, 800.0, NAN, 1000.0],  # the max is on the print after the trigger
+    ],
+)
+def test_open_interest_is_the_slice_max_and_a_null_print_is_ignored(oi):
+    times = _burst(_t(11, 0), 6)
+    day = _frame(_chain_day(times, size=25, oi=oi))
+    walked = walk_windowed(day, [times[-1] + 1_000])
+    for version in WINDOWED:
+        (fire,) = walked[version]
+        # The max is over the whole slice, a print after the trigger included, as live's group is.
+        assert (fire.oi, fire.trigger_idx, fire.entry_idx) == (1000, 4, 5)
+
+
+@pytest.mark.parametrize('bad', [NAN, math.inf])
+@pytest.mark.parametrize(
+    ('version', 'field'),
+    [('uw-volume', 'uw_cum'), ('day-sum', 'day_cum'), ('window7', 'day_cum')],
+)
+def test_a_non_finite_cumulative_volume_fails_loudly(version, field, bad):
+    # NaN passes the detector's `is not None` check and then the 0.10 gate, so it must never get there.
+    chain = _morning_chain()
+    column = getattr(chain, field).astype(np.float64)
+    column[3] = bad
+    chain = dataclasses.replace(chain, **{field: column})
+    with pytest.raises(ValueError, match=f'{field} holds a non-finite value') as raised:
+        walk_windowed(_frame(chain), MORNING_SCANS, (version,))
+    assert chain.chain not in str(raised.value)
+
+
+def test_a_version_reads_only_the_counter_it_uses():
+    uw_cum = _morning_chain().uw_cum.copy()
+    uw_cum[3] = NAN
+    chain = _morning_chain(uw_cum=uw_cum)
+    walked = walk_windowed(_frame(chain), MORNING_SCANS, ('window7', 'day-sum'))
+    assert list(walked) == ['window7', 'day-sum']
+    assert len(walked['day-sum']) == 1
+
+
+def test_each_version_reads_its_own_counter():
+    # Five 10-lots: 50 contracts in the slice, 50 in the day, but UW's counter says 500. Only
+    # uw-volume (500 / 1,000 >= 0.10) clears the cumulative gate.
+    times = _burst(_t(11, 0), 5)
+    chain = _chain_day(times, size=10, uw_cum=np.array([100.0, 200.0, 300.0, 400.0, 500.0]))
+    walked = walk_windowed(_frame(chain), [times[-1] + 1_000])
+    assert walked['window7'] == []
+    assert walked['day-sum'] == []
+    (fire,) = walked['uw-volume']
+    assert (fire.cum_used, fire.vol_to_oi_cum) == (500.0, 0.5)
+
+
+def test_a_version_does_not_inherit_a_counter_another_version_set():
+    # The ticks are built once per slice and shared. window7 walked after day-sum must still run on
+    # the slice's own sizes (50 here), not on the day count the previous version left on the ticks.
+    chain = _morning_chain()
+    after = walk_windowed(_frame(chain), MORNING_SCANS, ('day-sum', 'window7'))
+    assert len(after['day-sum']) == 1
+    assert after['window7'] == []
+
+
+def test_walk_refuses_a_version_it_does_not_walk():
+    with pytest.raises(ValueError, match='streaming'):
+        walk_windowed(_frame(_morning_chain()), MORNING_SCANS, ('streaming',))
+
+
+@pytest.mark.parametrize('scans', [[_t(11, 3), _t(11, 2)], [_t(11, 2), _t(11, 2)]])
+def test_walk_refuses_scan_ends_that_do_not_ascend(scans):
+    with pytest.raises(ValueError, match='ascend'):
+        walk_windowed(_frame(_morning_chain()), scans)
+
+
+def test_walk_of_no_scans_gives_an_empty_list_per_version():
+    assert walk_windowed(_frame(_morning_chain()), []) == {version: [] for version in WINDOWED}
+
+
+RANDOM_SCANS = [_t(10, m, 16) for m in range(41)]
+
+
+def _random_day(seed: int = 20261227, n_chains: int = 30) -> DayFrame:
+    """Thirty chains (SPY 0DTE and META 1-3 DTE, some out of the money) with 3-89 random prints in the
+    half hour from 10:00 ET: random sizes and sides, null spots, IVs, deltas and OIs now and then."""
+    rng = np.random.default_rng(seed)
+    chains = []
+    for k in range(n_chains):
+        meta = k % 5 == 4
+        n = int(rng.integers(3, 90))
+        oi = np.where(rng.random(n) < 0.2, NAN, float(rng.integers(150, 2500)))
+        if k == 3:
+            oi[:] = NAN  # a chain with no open interest at all
+        chains.append(
+            _chain_day(
+                np.sort(rng.integers(_t(10, 0), _t(10, 30), n)).tolist(),
+                root='META' if meta else 'SPY',
+                dte=int(rng.integers(1, 4)) if meta else 0,
+                strike=100.0 + k if meta else 600.0 + k,
+                cp='P' if k % 2 else 'C',
+                size=rng.integers(1, 60, n),
+                side=rng.choice(['ask', 'bid', 'mid'], n, p=[0.7, 0.2, 0.1]).astype(object),
+                spot=np.where(rng.random(n) < 0.03, NAN, 100.0 if meta else 601.0),
+                oi=oi,
+                iv=np.where(rng.random(n) < 0.05, NAN, rng.uniform(0.3, 0.6, n)),
+                delta=np.where(rng.random(n) < 0.05, NAN, rng.uniform(0.05, 0.5, n)),
+                price=rng.uniform(0.2, 3.0, n),
+            )
+        )
+    return _frame(*chains)
+
+
+def test_prefilter_skip_matches_no_prefilter(monkeypatch):
+    day = _random_day()
+    skipped = 0
+    real = engine._can_pass_window_gate
+
+    def counting(*args):
+        nonlocal skipped
+        allowed = real(*args)
+        skipped += not allowed
+        return allowed
+
+    monkeypatch.setattr(engine, '_can_pass_window_gate', counting)
+    with_prefilter = walk_windowed(day, RANDOM_SCANS)
+    assert skipped > 0  # the day does exercise the skip
+    assert sum(len(fires) for fires in with_prefilter.values()) > 0
+
+    monkeypatch.setattr(engine, '_can_pass_window_gate', lambda *_: True)
+    assert walk_windowed(day, RANDOM_SCANS) == with_prefilter
+
+
+def test_versions_share_all_but_cum_volume():
+    day = _random_day()  # uw_cum is a float copy of day_cum on every chain
+    walked = walk_windowed(day, RANDOM_SCANS)
+    assert len(walked['day-sum']) > 0
+    assert [dataclasses.replace(f, version='x') for f in walked['uw-volume']] == [
+        dataclasses.replace(f, version='x') for f in walked['day-sum']
+    ]
+    # The cron's order: by scan, and a scan's fires in chain order.
+    for fires in walked.values():
+        assert [f.scan_end_ms for f in fires] == sorted(f.scan_end_ms for f in fires)
+        assert all(f.cron_scan_end_ms is None and f.recheck is None for f in fires)
