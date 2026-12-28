@@ -51,7 +51,7 @@ node .claude/hooks/tests/spec-review-reminder.test.mjs
 node .claude/hooks/tests/no-verify-guard.test.mjs
 ```
 
-When everything passes, a `node --test` command prints a summary with `fail 0` and exits 0. A plain script prints `all <N> passed` and exits 0; on a failure it prints a `FAIL` line per case, then `<n> of <N> failed`, and exits 1. On a quiet machine the combined hook command takes a couple of minutes, `spec-review-gate.test.mjs` about half a minute and `no-verify-guard.test.mjs` about a minute under Git Bash.
+When everything passes, a `node --test` command prints a summary with `fail 0` and exits 0. A plain script prints `all <N> passed` and exits 0; on a failure it prints a `FAIL` line per case, then `<n> of <N> failed`, and exits 1. On a quiet machine the combined hook command takes a couple of minutes and `spec-review-gate.test.mjs` about half a minute. `no-verify-guard.test.mjs` takes a minute and a half to two and a half minutes under Git Bash, the longer when the machine is busy.
 
 In a worktree the weekly-review run has one failure and a set of skips, and both are expected:
 
@@ -60,7 +60,7 @@ In a worktree the weekly-review run has one failure and a set of skips, and both
 
 Run these two alone, on a quiet machine, because both missed a timing budget under load and passed when run alone:
 
-- `hooks/tests/no-verify-guard.test.mjs`: its 1 MB heredoc case has a 5 s budget.
+- `hooks/tests/no-verify-guard.test.mjs`: its per-case 5 s budget and the same-size comparison of a run of tab escapes (and of U+2003) against spaces, which times the hook.
 - `hooks/tests/main-ff-after-push.test.mjs`: it has 8 s budgets. That is why the `node:test` hook files above leave it out of the combined command.
 
 ## What isn't published, and why

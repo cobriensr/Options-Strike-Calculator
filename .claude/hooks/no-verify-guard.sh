@@ -62,8 +62,10 @@
 #         newline, CR, form feed or vertical tab, which JSON never leaves raw), a
 #         comma (a PowerShell or Node argument list), a backtick (PowerShell
 #         line continuation), two backslashes (a bash backslash-newline as JSON
-#         writes it), and the escapes above; quotes may sit round the key
-#         (backslash + quote, ', and the dollar sign of $'...' or $"...").
+#         writes it), the escapes above, and the Unicode whitespace that PowerShell
+#         splits arguments on (owner decision 2026-12-27; list and probe at UNI_SP
+#         below); quotes may sit round the key (backslash + quote, ', and the
+#         dollar sign of $'...' or $"...").
 #   - the environment form: any command that names GIT_CONFIG_PARAMETERS,
 #     GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n> or GIT_CONFIG_VALUE_<n>, in either
 #     case (Windows environment names ignore case), in bash (`VAR=... git push`,
@@ -77,8 +79,10 @@
 # overrides of other keys (`-c color.ui=never`, `-c user.name=x`), and commands
 # that only name things (`ls .claude/hooks`, `grep -rn hooksPath scripts/`).
 # False positives, accepted like rule 1's: `-c` or `--config-env` followed by
-# such a key but not git's (`node -c hook.js`, `grep -c hook.x`), and a
-# commit message or a description that holds the option text.
+# such a key but not git's (`node -c hook.js`, `grep -c hook.x`), a
+# commit message or a description that holds the option text, and a Bash command
+# that holds one of the Unicode spaces between the option and the key (Bash does not
+# split there, PowerShell does, and the hook reads the text of either).
 #
 # Rule 3, a command that sets a push-window override asks the owner (owner
 # decision, 2026-12-22; spec: docs/superpowers/specs/2026-12-22-uw-stream-push-guard-design.md,
@@ -109,7 +113,10 @@
 # REG_ICASE, and glibc's search is then quadratic on rule 3's LEAD and SP pieces
 # over a long run of tab escapes (ubuntu:26.04 container: a payload that names one
 # variable and sets the other after 256K tab escapes took 1.0 s, against 0.13 s for
-# the same bytes in spaces; on the CI runner 250 KB of tab escapes took 8.9 s).
+# the same bytes in spaces). A figure from the CI runner, 8.9 s for 250 KB of tab
+# escapes, is another shape and an older hook: `echo hi;<tabs>VAR=1`, measured before
+# the skip check below (fa790c230) existed, where the other variable's patterns did
+# the scan. It does not compare with the container numbers.
 # What counts as setting the variable:
 #   - an assignment `VAR=` at the start of the command, or right after `;`, `&`
 #     (so `&&` and a background `&`), `|` (so `||`) or a newline, with any
@@ -121,6 +128,8 @@
 #   - `export VAR` with no `=`: it exports a value set earlier.
 #   - PowerShell `$env:VAR =` or `${env:VAR} =`, anywhere, with any whitespace
 #     round the `=`.
+# "Whitespace" in these forms includes the Unicode spaces that PowerShell takes as
+# whitespace (UNI_SP below): `$env:VAR<U+2003>= 1` sets the variable there.
 # Stays silent: a command that only NAMES the variable, such as a grep, a cat of a
 # file, or a `git commit -m "..."` whose text holds it mid-line or opens with it
 # (`-m "VAR=1 skips ..."`). A payload that holds no `_PUSH_WINDOW_OK` at all
@@ -129,7 +138,9 @@
 # Accepted false prompts, like rule 1's: the hook reads the whole payload and does
 # not parse the shell, so a multi-line message with a line that starts with the
 # assignment (a heredoc commit body) asks, and so does a message or a description
-# with `;`, `&` or `|` right before the assignment.
+# with `;`, `&` or `|` right before the assignment, and a Bash command that holds one
+# of the Unicode spaces where the patterns take whitespace (Bash does not split
+# there, PowerShell does).
 #
 # Known limits: a deliberate skip of a rule is possible, and the guard can't
 # close every route; it catches forgetting, not circumvention. The owner keeps
@@ -184,7 +195,8 @@ spell() {
 #   Q       quotes around a word: a double quote is backslash + quote in JSON,
 #           and ANSI-C or locale quoting adds a dollar sign ($'...' or $"...")
 #   S       what separates an option from its value: whitespace, a comma, a
-#           PowerShell backtick, two backslashes, or those escapes (see the header)
+#           PowerShell backtick, two backslashes, those escapes (see the header), or
+#           one of the Unicode spaces of UNI_SP
 #   KEY     core.hooksPath or hook.<...>; key names ignore case but -c does not, so
 #           KEY spells its letters as bracket pairs and the pattern as a whole is
 #           left case-sensitive
@@ -193,9 +205,45 @@ override_denied() {
   exit 0
 }
 
+# UNI_SP: the UTF-8 bytes of the Unicode whitespace that Windows PowerShell 5.1 splits
+# arguments on (owner decision 2026-12-27: `git -c<U+2003>core.hooksPath=/x push` passes
+# the override there, and `$env:VAR<U+2003>= 1` sets the variable). Probed on 2026-12-27
+# with git 2.55 and an environment read-back, for `-c<char>key`, `--config-env<char>key`,
+# `$env:NAME<char>= 7`, `${env:NAME}<char>= 7` and `;<char>$env:NAME= 7`: all five agreed
+# on each of these 19 characters and on none of U+180E, U+200B and U+FEFF, which are not
+# whitespace there (PowerShell 7 was not installed to probe). JSON leaves all of them raw.
+# The patterns run in the C locale, where [[:space:]] knows only ASCII, so the sequences are
+# written as bytes: `$'\xHH'` gives a byte whatever the locale. A UTF-8 reader's [[:space:]]
+# took only some of them (U+2003 and U+3000, not U+00A0), which is why the list is explicit
+# and not left to the caller's locale. The bytes after a shared prefix sit in a bracket set
+# that names each byte (no ranges, so it reads the same under glibc and under Git Bash's
+# regex library).
+# Under Git Bash, the regex library slows down as a pattern grows, and it is quadratic on
+# a match that ends a long run of whitespace after `export` (`export`, 8 KB of spaces and
+# the name took about 15 s before this change; the hook's timeout is 30 s; the figures are
+# below).
+# With the sequences written as 19 alternatives in every pattern, the same payloads took
+# about twice as long; with the bracket sets, 1.2 to 1.5 times as long. So a payload
+# without any of the four lead bytes below (0xc2, 0xe1, 0xe2, 0xe3: every sequence starts
+# with one, so a payload with none cannot hold one) gets the patterns exactly as they were
+# before: UNI_ALT is empty for it. Only a payload with a lead byte pays for the longer
+# patterns. The test is four literal-byte globs, like rule 1's: a literal glob is exact (it
+# matches that byte and no other) and costs next to nothing. The gate earns its place by
+# what it avoids: with the Unicode alternatives forced on for ASCII payloads, a reviewer
+# measured 1.32 to 1.39 times the run time under Git Bash 5.3.15.
+UNI_SP=$'\xc2[\x85\xa0]'                                                 # U+0085 next line, U+00A0 no-break space
+UNI_SP+=$'|\xe1\x9a\x80'                                                 # U+1680 ogham space mark
+UNI_SP+=$'|\xe2\x80[\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\xa8\xa9\xaf]' # U+2000 to U+200A, U+2028, U+2029, U+202F
+UNI_SP+=$'|\xe2\x81\x9f'                                                 # U+205F medium mathematical space
+UNI_SP+=$'|\xe3\x80\x80'                                                 # U+3000 ideographic space
+UNI_ALT=''
+if [[ "$INPUT" == *$'\xc2'* || "$INPUT" == *$'\xe1'* || "$INPUT" == *$'\xe2'* || "$INPUT" == *$'\xe3'* ]]; then
+  UNI_ALT="|${UNI_SP}"
+fi
+
 BEFORE='(^|[^[:alnum:]_-]|\\[nrtf]|\\u000[bB])'
 Q="[\\\"'\$]*"
-S='([[:space:],`]|\\\\|\\[nrtf]|\\u000[bB])+'
+S='([[:space:],`]|\\\\|\\[nrtf]|\\u000[bB]'"${UNI_ALT}"')+'
 spell KEY '(core\.hooksPath|hook\.)'
 RE_C="${BEFORE}-c${Q}${S}${Q}${KEY}"
 RE_CONFIG_ENV="${BEFORE}--config-env${Q}(=|${S})${Q}${KEY}"
@@ -228,8 +276,9 @@ spell PUSH_OK '_PUSH_WINDOW_OK'
 # tests pin both.
 #   LEAD  where a command starts: right after `"command":"`, after `;`, `&` or `|`,
 #         or after the JSON escape of a newline or CR (backslash + n or r)
-#   SP    whitespace: a space or raw tab, or the JSON escapes of a tab, form feed
-#         or vertical tab (a newline escape is not here: it starts a new command)
+#   SP    whitespace: a space or raw tab, the JSON escapes of a tab, form feed
+#         or vertical tab (a newline escape is not here: it starts a new command),
+#         or one of the Unicode spaces of UNI_SP
 #   WORD  an assignment `NAME=value`; the value runs to whitespace, and may hold
 #         a quote or a backslash as JSON writes them (backslash + quote, two
 #         backslashes). The escape of a tab, form feed or vertical tab ends it, as
@@ -237,12 +286,26 @@ spell PUSH_OK '_PUSH_WINDOW_OK'
 #   PRE   what may stand between the command start and the variable: any number of
 #         assignment words, `env` and `export`, each followed by whitespace
 #   END   the end of a name: not a name character, or the end of the text
-# The matcher is linear in the payload, whatever the shape. Measured in an
+# The matcher is linear in the payload on glibc, whatever the shape. Measured in an
 # ubuntu:26.04 container (bash 5.3.9, glibc 2.43, one CPU), under the C locale: a
 # payload that names one variable and sets the other after 256K tab escapes (512 KB)
-# takes 0.12 s, as long as the same bytes in spaces take (0.13 s); 128K tab escapes
-# take 0.07 s under C.UTF-8 too, and 1.5 MB of `-c` junk 0.14 s under either. Under
-# Git Bash on a development machine the 512 KB payloads take 2.4 s, tabs or spaces.
+# takes 0.12 s, as long as the same bytes in spaces take (0.13 s), and the same bytes
+# as 170K U+2003 take 0.1 s; 128K tab escapes take 0.07 s under C.UTF-8 too, and 1.5 MB
+# of `-c` junk 0.14 s under either. Under Git Bash on a development machine the 512 KB
+# payloads take 2.4 s, tabs, spaces or U+2003 (3 s on a busy one). One shape is not
+# linear under Git Bash's library, and was not before the Unicode spaces were added: the
+# word `export`, a long run of whitespace, and then the name of the variable. This comment
+# holds the one set of figures for it; the tests point here. Under Git Bash on Windows, for
+# the hook at 035010b31 (before the Unicode spaces), 1, 2, 4 and 8 KB of spaces took 0.3,
+# 0.9, 3.6 and 15.2 s, and on a busier machine 12 KB passed the hook's 30 s timeout; tab
+# escapes took 2 s at 4 KB and 31 s at 16 KB. glibc is linear: about 0.1 to 0.3 s for
+# 512 KB of it. A payload with no non-ASCII byte gets the patterns it had before, so
+# this change made no payload of that kind slower: the old and the new hook took the same
+# time on the same bytes of spaces and of tab escapes. A run of U+2003 there is new work:
+# the hook before this change did not see U+2003 as whitespace and answered 128 KB of it in
+# 0.3 s, and now it pays the same quadratic: about three times as much per character as a
+# space costs, and less per byte (8 KB of U+2003 took 6.6 s, 12 KB 13 s, and 16 KB 20 to
+# 25 s).
 # Probed with long runs of assignment, env and export words, of lines that are
 # assignments, of separators and of whitespace. Only a payload that holds one of the
 # names pays for it, and only for the patterns of the names it holds: sets_override
@@ -253,7 +316,7 @@ spell COMMAND command
 spell ENV env
 spell EXPORT export
 LEAD='("'"${COMMAND}"'"[[:space:]]*:[[:space:]]*"|[;&|]|\\[nNrR])'
-SP='([[:space:]]|\\[tTfF]|\\[uU]000[bB])'
+SP='([[:space:]]|\\[tTfF]|\\[uU]000[bB]'"${UNI_ALT}"')'
 WORD='[[:alnum:]_]+=([^[:space:]\\]|\\["\\])*'
 PRE="((${WORD}|${ENV}|${EXPORT})${SP}+)*"
 END='([^[:alnum:]_]|$)'

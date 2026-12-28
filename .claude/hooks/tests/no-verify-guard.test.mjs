@@ -43,14 +43,43 @@ const spawnEnv = { ...process.env, LC_ALL: 'C' };
 const utf8Env = { ...process.env, LC_ALL: 'C.UTF-8' };
 // The command of the 1 MB `-c` case (rule 2, a long run of spaces and backslashes where the key would be).
 const dashCCommand = `git -c ${' \\'.repeat(512 * 1024)}x push`;
-// Commands whose answer depends on how the hook reads a non-ASCII character. It reads bytes (the C locale), so every
-// byte of one is a non-word character and the option after it is an option. A UTF-8 reader would call the letter é a
-// word character and stay silent on the second.
+// Two commands with a non-ASCII character right before `-c`. The hook reads bytes (the C locale), so every byte of one
+// is a non-word character and the option after it is an option: both are denied. The first holds a no-break space, which
+// every reader takes as a non-word character (the hook before the C pin denied it in C and in C.UTF-8 alike). The second
+// is the one that depends on the reader: a UTF-8 reader would call the letter é a word character and stay silent.
 const nbspBeforeC = 'echo a -c core.hooksPath';
 const nonAsciiLetterBeforeC = 'echo café-c core.hooksPath';
-// The command that took 8.9 s on the CI runner: the payload names NIGHTLY, so that variable's patterns run and find
-// nothing, and it sets UW_STREAM after a long run of separators. `between` is the run: tab escapes, or the same number
-// of bytes of spaces.
+// The Unicode whitespace that Windows PowerShell 5.1 splits arguments on, and allows between `$env:NAME` and `=`. Probed
+// on 2026-12-27, end to end: git 2.55 read back `-c<char>key` and `--config-env<char>key`, and an environment variable
+// read back `$env:NAME<char>= 7`, `${env:NAME}<char>= 7` and `;<char>$env:NAME= 7`. Each form agreed on every character
+// below, and none of them worked for U+180E, U+200B and U+FEFF (git: unknown option; the assignment: a parse error).
+// PowerShell 7 was not installed on the machine, so it is not part of the probe. JSON.stringify writes these characters
+// raw, so the hook sees their UTF-8 bytes (2 or 3 each), whatever the caller's locale. Bash does not split on them, so
+// a Bash command that holds one now gets the same answer as a PowerShell command (an accepted false positive, like
+// rule 1's; the hook does not parse the shell).
+const range = (from, to) =>
+  Array.from({ length: to - from + 1 }, (_, i) => from + i);
+const PS_SPACES = [
+  0x85,
+  0xa0,
+  0x1680,
+  ...range(0x2000, 0x200a),
+  0x2028,
+  0x2029,
+  0x202f,
+  0x205f,
+  0x3000,
+];
+const NOT_PS_SPACES = [0x180e, 0x200b, 0xfeff];
+const ch = (cp) => String.fromCodePoint(cp);
+const uplus = (cp) => `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`;
+// A run of U+2003 of about 250 KB (3 bytes each in UTF-8).
+const emRun = ch(0x2003).repeat(85 * 1024);
+// The command of the same-size comparison and of a few size cases: the payload names NIGHTLY, so that variable's
+// patterns run and find nothing, and it sets UW_STREAM after a long run of separators. `between` is the run: tab
+// escapes, spaces, or a Unicode space. (The CI runner's 8.9 s for 250 KB of tab escapes was another shape, `echo
+// hi;<tabs>VAR=1`, measured before the skip check of fa790c230, with the other variable's patterns doing the scan. It
+// does not compare with the container numbers in these comments.)
 const namesOneSetsOther = (between) =>
   `echo ${NIGHTLY};${between}${UW_STREAM}=1 git push`;
 // JSON.stringify writes a vertical tab as backslash + u000b (lower-case hex). Another serializer may write upper case.
@@ -463,12 +492,112 @@ function pushWindowCases(v) {
   ];
 }
 
+// Rule 3 and Unicode whitespace, for one variable `v`. The four places where the hook's SP piece stands: before the
+// `=` of PowerShell's `$env:NAME =` (plain and braced), after the `;` that starts a command, and between `export` and
+// the name. The last two are Bash shapes, which PowerShell never reads that way; they hold the same SP, so the same
+// characters must work there. Every PowerShell space asks; a character that PowerShell does not split on gets the answer
+// it got before (silent: PowerShell reads `$env:NAME` plus that character as one name, or fails to parse it).
+function pushWindowUnicodeCases(v) {
+  const who = v === NIGHTLY ? 'NIGHTLY' : 'UW_STREAM';
+  const ask = asks(v);
+  const tag = (text) => `${text} [${who}]`;
+  const shapes = (cp) => {
+    const u = ch(cp);
+    return [
+      [
+        `PowerShell $env: with ${uplus(cp)} before =`,
+        'PowerShell',
+        `$env:${v}${u}=1`,
+      ],
+      [
+        `PowerShell braced \${env:...} with ${uplus(cp)} before =`,
+        'PowerShell',
+        `\${env:${v}}${u}=1`,
+      ],
+      [
+        `${uplus(cp)} after ; before the assignment`,
+        'Bash',
+        `a;${u}${v}=1 git push`,
+      ],
+      [`${uplus(cp)} between export and the name`, 'Bash', `export${u}${v}`],
+    ];
+  };
+  const u = ch(0x2003);
+  return [
+    ...PS_SPACES.flatMap((cp) =>
+      shapes(cp).map(([name, tool, command]) => [
+        tag(`ask: ${name}`),
+        tool,
+        command,
+        ask,
+      ]),
+    ),
+    // With and without a real Unicode space later in the payload (see the rule 2 cases: the gate on the patterns).
+    ...NOT_PS_SPACES.flatMap((cp) =>
+      shapes(cp).flatMap(([name, tool, command]) => [
+        [
+          tag(`silent: ${name} (not whitespace in PowerShell)`),
+          tool,
+          command,
+          'silent',
+        ],
+        [
+          tag(
+            `silent: ${name} (not whitespace in PowerShell), a Unicode space later in the payload`,
+          ),
+          tool,
+          `${command} ${ch(0x3000)}`,
+          'silent',
+        ],
+      ]),
+    ),
+    // The same piece sits after `env`, after another assignment, and in a run that mixes spaces.
+    [tag('ask: U+2003 after env'), 'PowerShell', `env${u}${v}=1 git push`, ask],
+    [
+      tag('ask: U+2003 after another assignment'),
+      'PowerShell',
+      `A=1${u}${v}=1 git push`,
+      ask,
+    ],
+    [
+      tag('ask: a run that mixes a space, U+2003 and U+3000 before ='),
+      'PowerShell',
+      `$env:${v} ${u}　 = 1`,
+      ask,
+    ],
+    [
+      tag('ask: U+2003 before = with a quoted value'),
+      'PowerShell',
+      `$env:${v}${u}= '1'; git push`,
+      ask,
+    ],
+    // A command that only names the variable stays silent, with these characters round it.
+    [
+      tag('silent: U+2003 round a name that only appears mid-line'),
+      'Bash',
+      `echo${u}${v}${u}=1`,
+      'silent',
+    ],
+    [
+      tag('silent: U+2003 after a name that is not whole'),
+      'PowerShell',
+      `$env:${v}_X${u}=1`,
+      'silent',
+    ],
+  ];
+}
+
 // Rule 3 on a large payload, for one variable (the patterns are the same for both, so one is enough). The hook
 // must stay fast whatever shape the payload has: it is linear in the payload, so each case is about 250 KB and
 // takes about 1 s on a development machine under Git Bash, and about 0.1 s on Linux. A CI runner is several times
-// slower than the first (one case took 8.9 s on it while the hook was quadratic on tab escapes: see the same-size
-// comparison further down), which the 5 s limit has to cover. The name in each case makes the hook run that
-// variable's patterns, and only those; a payload without a name leaves at once.
+// slower than the first, which the 5 s limit has to cover. (One case took 8.9 s on the CI runner before the skip check
+// and while the hook was quadratic on tab escapes; the note at namesOneSetsOther says what that figure measured. The
+// same-size comparison further down is what pins the quadratic now.) The name in each case makes the hook run that
+// variable's patterns, and only those; a payload without a name leaves at once. Three cases hold a 250 KB run of
+// U+2003 (three bytes each) instead.
+// The cases for `export`, a run of whitespace and then the name are small (1 to 2 KB) on purpose. Git Bash's regex
+// library is quadratic on that shape, and was before the Unicode spaces were added; glibc is linear on it. The
+// figures are in one place, the comment above the matcher in no-verify-guard.sh.
 function pushWindowSizeCases(v) {
   const ask = asks(v);
   return [
@@ -536,6 +665,46 @@ function pushWindowSizeCases(v) {
       '250 KB of tabs after ;, then it',
       'Bash',
       `echo hi;${'\t'.repeat(128 * 1024)}${v}=1 git push`,
+      ask,
+    ],
+    // The same shapes with a run of U+2003, three bytes each.
+    [
+      '250 KB of U+2003 after ;, then it',
+      'Bash',
+      `echo hi;${emRun}${v}=1 git push`,
+      ask,
+    ],
+    [
+      '250 KB of U+2003 after ;, then only the name',
+      'Bash',
+      `echo hi;${emRun}${v}`,
+      'silent',
+    ],
+    [
+      '250 KB of U+2003 after $env:NAME, then =',
+      'PowerShell',
+      `$env:${v}${emRun}=1`,
+      ask,
+    ],
+    // `export`, a run of whitespace and the name: sized to pass, because Git Bash's regex library is quadratic here (see
+    // the note above). These keep the answer and a loose time budget; the trace check near the end of this file keeps
+    // an ASCII payload on the patterns it had before the Unicode spaces were added.
+    [
+      'export, 1 KB of spaces, then the name',
+      'Bash',
+      `export${' '.repeat(1024)}${v}`,
+      ask,
+    ],
+    [
+      'export, 512 tab escapes (1 KB), then the name',
+      'Bash',
+      `export${'\t'.repeat(512)}${v}`,
+      ask,
+    ],
+    [
+      'export, 700 U+2003 (2 KB), then the name',
+      'Bash',
+      `export${ch(0x2003).repeat(700)}${v}`,
       ask,
     ],
     [
@@ -1280,8 +1449,130 @@ const cases = [
     'silent',
   ],
 
+  // ---- rule 2: Unicode whitespace between the option and the key ----
+  // PowerShell splits on these characters, so `-c<char>core.hooksPath=/x` reaches git as two arguments. They arrive as
+  // raw UTF-8 and the hook reads bytes, so it lists their byte sequences. (Bash does not split there: a Bash command
+  // that holds one is an accepted false positive, like rule 1's.)
+  ...PS_SPACES.flatMap((cp) => [
+    [
+      `-c core.hooksPath, ${uplus(cp)} between option and key`,
+      'PowerShell',
+      `git -c${ch(cp)}core.hooksPath=/x push`,
+      'override',
+    ],
+    [
+      `--config-env, ${uplus(cp)} between option and key`,
+      'PowerShell',
+      `git --config-env${ch(cp)}core.hooksPath=V push`,
+      'override',
+    ],
+  ]),
+  // The same three characters again with a real Unicode space later in the payload. The hook adds the Unicode
+  // alternatives to its patterns only for a payload that holds the first byte of one of them (U+FEFF holds none), so
+  // without a sibling space a pattern that wrongly took the character would never run.
+  ...NOT_PS_SPACES.flatMap((cp) =>
+    [
+      ['', ''],
+      [' with a Unicode space later in the payload', ` ${ch(0x3000)}`],
+    ].flatMap(([note, tail]) => [
+      [
+        `-c core.hooksPath, ${uplus(cp)} is not whitespace in PowerShell, so silent${note}`,
+        'PowerShell',
+        `git -c${ch(cp)}core.hooksPath=/x push${tail}`,
+        'silent',
+      ],
+      [
+        `--config-env, ${uplus(cp)} is not whitespace in PowerShell, so silent${note}`,
+        'PowerShell',
+        `git --config-env${ch(cp)}core.hooksPath=V push${tail}`,
+        'silent',
+      ],
+    ]),
+  ),
+  // Other shapes of the same separator, for U+2003 and U+3000.
+  [
+    '-c hook.<name>.command, U+2003 between option and key',
+    'PowerShell',
+    `git -c${ch(0x2003)}hook.x.command=true push`,
+    'override',
+  ],
+  [
+    '-c core.hooksPath, a run of U+2003 and U+3000 mixed with spaces',
+    'PowerShell',
+    `git -c ${ch(0x2003)}${ch(0x3000)} ${ch(0x2003)}core.hooksPath=/x push`,
+    'override',
+  ],
+  [
+    '-c core.hooksPath, U+2003 between option and a quoted key',
+    'PowerShell',
+    `git -c${ch(0x2003)}"core.hooksPath=/x" push`,
+    'override',
+  ],
+  [
+    '-c core.hooksPath, U+3000 after a backtick',
+    'PowerShell',
+    `git -c \`${ch(0x3000)}core.hooksPath=/x push`,
+    'override',
+  ],
+  [
+    '--config-env=, U+2003 after the = (git rejects an empty --config-env, so silent)',
+    'PowerShell',
+    `git --config-env=${ch(0x2003)}core.hooksPath=V push`,
+    'silent',
+  ],
+  [
+    '-c core.hooksPath, U+2003 in a Bash command (accepted false positive: Bash does not split there)',
+    'Bash',
+    `git -c${ch(0x2003)}core.hooksPath=/x push`,
+    'override',
+  ],
+  [
+    '-c harmless key, U+2003 between option and key',
+    'PowerShell',
+    `git -c${ch(0x2003)}color.ui=never log`,
+    'silent',
+  ],
+  [
+    'a word that ends in -c, then U+2003 and a key',
+    'PowerShell',
+    `echo build-c${ch(0x2003)}hook.x`,
+    'silent',
+  ],
+  [
+    'a bare Unicode space and no option',
+    'PowerShell',
+    `git${ch(0x2003)}status${ch(0x3000)}core.hooksPath`,
+    'silent',
+  ],
+  // A run of 250 KB in the `-c` shape of the 1 MB case, for the characters of two and three bytes.
+  [
+    '250 KB of U+2003 after -c, no key',
+    'PowerShell',
+    `git -c ${emRun}x push`,
+    'silent',
+  ],
+  [
+    '250 KB of U+2003 after -c, then the key',
+    'PowerShell',
+    `git -c ${emRun}core.hooksPath=/x push`,
+    'override',
+  ],
+  [
+    '250 KB of U+00A0 after --config-env, no key',
+    'PowerShell',
+    `git --config-env${ch(0xa0).repeat(125 * 1024)}x push`,
+    'silent',
+  ],
+  [
+    '250 KB of U+2003 and backslashes after -c, no key',
+    'PowerShell',
+    `git -c ${`${ch(0x2003)}\\`.repeat(64 * 1024)}x push`,
+    'silent',
+  ],
+
   // ---- rule 3: a command that sets a push-window override asks the owner ----
   ...OVERRIDE_VARS.flatMap(pushWindowCases),
+  ...OVERRIDE_VARS.flatMap(pushWindowUnicodeCases),
   ...pushWindowSizeCases(UW_STREAM),
   // Both variables in one command: one static reason, naming the first one the hook looks for (NIGHTLY).
   [
@@ -1451,16 +1742,55 @@ function runCase(
 
 for (const c of cases) runCase(c);
 
-// The cases that depend on the locale, again, from a caller that exports a UTF-8 one: two small ones whose answer a
-// UTF-8 reader would change, and the big ones. The hook sets the C locale itself before it reads anything, so it must
+// The cases that depend on the locale, again, from a caller that exports a UTF-8 one: small ones that a UTF-8 reader
+// would answer differently, and the big ones. The hook sets the C locale itself before it reads anything, so it must
 // give the same answer in the same time. glibc's regex search is slow at every start position in a UTF-8 locale (the
 // 1 MB `-c` case took 59 s in the ubuntu:26.04 container before the hook pinned its locale, which is past the hook's
 // 30 s timeout, and the 250 KB tab case 1.4 s against 0.3 s in the C locale), and bash reads the locale from the
 // variable the moment the script assigns it.
+// Small: the non-ASCII letter is the one answer a UTF-8 reader would change (it would call é a word character and stay
+// silent); the no-break space before -c is denied in every locale, and rides along as the baseline. The Unicode spaces
+// are listed as bytes, so a UTF-8 caller gets the answers of a C caller there too: a UTF-8 reader's [[:space:]] took
+// U+2003 and U+3000 but not U+00A0 (glibc never classed it as space), and the hook takes all of them.
 const utf8Cases = [
-  // Small: the answers a UTF-8 reader would change.
   ['a no-break space before -c', 'Bash', nbspBeforeC, 'override'],
   ['a non-ASCII letter before -c', 'Bash', nonAsciiLetterBeforeC, 'override'],
+  [
+    'U+2003 between -c and the key',
+    'PowerShell',
+    `git -c${ch(0x2003)}core.hooksPath=/x push`,
+    'override',
+  ],
+  [
+    'U+00A0 between -c and the key',
+    'PowerShell',
+    `git -c${ch(0xa0)}core.hooksPath=/x push`,
+    'override',
+  ],
+  [
+    'U+2003 before = in $env:NAME',
+    'PowerShell',
+    `$env:${UW_STREAM}${ch(0x2003)}=1`,
+    asks(UW_STREAM),
+  ],
+  [
+    '250 KB of U+2003 after -c, then the key',
+    'PowerShell',
+    `git -c ${emRun}core.hooksPath=/x push`,
+    'override',
+  ],
+  [
+    '250 KB of U+2003 after ;, then it',
+    'Bash',
+    `echo hi;${emRun}${UW_STREAM}=1 git push`,
+    asks(UW_STREAM),
+  ],
+  [
+    '250 KB of U+2003, names one variable and sets the other',
+    'Bash',
+    namesOneSetsOther(emRun),
+    asks(UW_STREAM),
+  ],
   ['1 MB of spaces and backslashes after -c', 'Bash', dashCCommand, 'silent'],
   [
     '1 MB heredoc that ends in an override',
@@ -1484,50 +1814,57 @@ const utf8Cases = [
 for (const c of utf8Cases) runCase(c, ' [UTF-8 caller]', utf8Env);
 
 // The same-size comparison. Both payloads name one variable (NIGHTLY, whose patterns find nothing) and set the other
-// after a long run of separators: JSON tab escapes in one, spaces of the same size in the other. A linear matcher does
-// the same work on both. glibc's regex search made the tabs quadratic whenever the patterns ran under nocasematch (in
-// the ubuntu:26.04 container 1.0 s against 0.13 s at 512 KB, and the CI runner needed 8.9 s for 250 KB), and a
-// time limit can't pin that on a quick machine, so this compares the two: the tabs may take at most twice as long as
-// the spaces, plus 100 ms. Each is timed up to three times and the fastest counts, since noise only adds time; the
-// spaces run all three, the tabs stop once one is within the limit.
-const tabRun = 256 * 1024;
-const tabsInput = payload('Bash', namesOneSetsOther('\t'.repeat(tabRun)));
-const spacesInput = payload('Bash', namesOneSetsOther(' '.repeat(2 * tabRun)));
-check(
-  'the tabs and spaces payloads are the same size',
-  spacesInput.length,
-  tabsInput.length,
-);
+// after a long run of separators: a run of one kind in one, spaces of the same size in bytes in the other. A linear
+// matcher does the same work on both. Two kinds of run: JSON tab escapes, and U+2003 (three bytes). glibc's regex
+// search made the tabs quadratic whenever the patterns ran under nocasematch (in the ubuntu:26.04 container 1.0 s
+// against 0.13 s at 512 KB; the CI runner needed 8.9 s for 250 KB of tab escapes, a figure measured before the skip
+// check of fa790c230 and on a shape that left the other variable's patterns to do the scan, so it does not compare
+// with these numbers), and a time limit can't pin that on a quick machine, so this compares the two: the run may take
+// at most twice as long as the spaces, plus 100 ms. The two are timed in turn (spaces, run, spaces, run, spaces, run)
+// and the fastest of each counts, since noise only adds time and a shift in the machine's load then lands on both
+// sides. All three rounds always run, so a slow first round cannot loosen the limit.
 const timed = (input) => {
   const started = performance.now();
   const got = decide(hook, input);
   return { ms: performance.now() - started, got };
 };
-const answers = [];
-let spacesMs = Infinity;
-for (let i = 0; i < 3; i++) {
-  const run = timed(spacesInput);
-  spacesMs = Math.min(spacesMs, run.ms);
-  answers.push(run.got);
+function compareSameSize(label, run) {
+  const runInput = payload('Bash', namesOneSetsOther(run));
+  const runBytes =
+    Buffer.byteLength(runInput) -
+    Buffer.byteLength(payload('Bash', namesOneSetsOther('')));
+  const spacesInput = payload('Bash', namesOneSetsOther(' '.repeat(runBytes)));
+  check(
+    `the ${label} and spaces payloads are the same size`,
+    Buffer.byteLength(spacesInput),
+    Buffer.byteLength(runInput),
+  );
+  const answers = [];
+  let spacesMs = Infinity;
+  let runMs = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const spaces = timed(spacesInput);
+    spacesMs = Math.min(spacesMs, spaces.ms);
+    answers.push(spaces.got);
+    const other = timed(runInput);
+    runMs = Math.min(runMs, other.ms);
+    answers.push(other.got);
+  }
+  const limitMs = 2 * spacesMs + 100;
+  check(
+    `same-size comparison, ${label}: every run asks about the variable it sets`,
+    true,
+    answers.every((got) => got === asks(UW_STREAM)),
+  );
+  checks++;
+  const inTime = runMs <= limitMs;
+  if (!inTime) failed++;
+  console.log(
+    `${inTime ? 'ok  ' : 'FAIL'} same-size comparison: ${label} took ${Math.round(runMs)} ms, the same size in spaces ${Math.round(spacesMs)} ms, limit ${Math.round(limitMs)} ms (twice the spaces plus 100)`,
+  );
 }
-const tabsLimitMs = 2 * spacesMs + 100;
-let tabsMs = Infinity;
-for (let i = 0; i < 3 && tabsMs > tabsLimitMs; i++) {
-  const run = timed(tabsInput);
-  tabsMs = Math.min(tabsMs, run.ms);
-  answers.push(run.got);
-}
-check(
-  'same-size comparison: every run asks about the variable it sets',
-  true,
-  answers.every((got) => got === asks(UW_STREAM)),
-);
-checks++;
-const tabsInTime = tabsMs <= tabsLimitMs;
-if (!tabsInTime) failed++;
-console.log(
-  `${tabsInTime ? 'ok  ' : 'FAIL'} same-size comparison: ${tabRun / 1024}K tab escapes took ${Math.round(tabsMs)} ms, the same size in spaces ${Math.round(spacesMs)} ms, limit ${Math.round(tabsLimitMs)} ms (twice the spaces plus 100)`,
-);
+compareSameSize('256K tab escapes', '\t'.repeat(256 * 1024));
+compareSameSize('170K U+2003 characters', ch(0x2003).repeat(170 * 1024));
 
 // Rule 1's reason text is kept byte for byte: the guard's callers and the owner's habits read it.
 const r1 = spawnSync('bash', [hook], {
@@ -1565,10 +1902,10 @@ for (const v of OVERRIDE_VARS) {
   );
 }
 // Rule 3 runs a variable's patterns only on a payload that holds its name, so a payload that sets one variable and
-// does not name the other does not pay for the other's scan: on 250 KB of tabs the CI runner spent most of 8.9 s in
-// the other variable's patterns. A timing check can't pin that on a quick machine, so this reads `bash -x`, which
-// prints every `[[ =~ ]]` the hook runs: the payload, then ` =~ `, then the pattern, and a variable's patterns hold
-// its name, each letter spelled as a bracket pair ([nN]) so that no pattern needs nocasematch; `unspell` turns the
+// does not name the other does not pay for the other's scan: before the skip check (fa790c230), 250 KB of tabs on the
+// CI runner spent most of 8.9 s in the other variable's patterns. A timing check can't pin that on a quick machine, so
+// this reads `bash -x`, which prints every `[[ =~ ]]` the hook runs: the payload, then ` =~ `, then the pattern, and
+// a variable's patterns hold its name, each letter spelled as a bracket pair ([nN]) so that no pattern needs nocasematch; `unspell` turns the
 // pairs back into letters. Two payload forms: one that sets the variable, and one that only names it. The hook checks
 // NIGHTLY first and leaves at once when it finds that one set, so only the UW_STREAM setter and the two names-only
 // payloads (where NIGHTLY's scan runs and finds nothing, then UW_STREAM's would) can tell a hook that skips from one
@@ -1605,6 +1942,41 @@ for (const [own, other] of [
       patterns.some((pattern) => pattern.includes(other)),
     );
   }
+}
+// A payload with no byte at or above 0x80 cannot hold one of the Unicode spaces, so the hook gives it the patterns it
+// had before the spaces were added. Git Bash's regex library slows down as a pattern grows (`export`, a run of
+// whitespace and the name took 1.2 to 1.5 times as long with the sequences in every pattern, on a library that is
+// quadratic on that shape already), and a timing check can't pin 1.2 times on a noisy machine. So this reads `bash -x`
+// again: bash prints a pattern's high bytes as octal escapes (`\342`), and an ASCII payload's patterns must hold none,
+// while a payload with a Unicode space must get patterns that do (or the spaces would not work).
+const holdsHighBytes = (line) => /[^\x00-\x7f]|\\[23][0-7]{2}/.test(line);
+for (const [label, command, wantHigh] of [
+  ['an ASCII export of the variable', `export ${UW_STREAM}`, false],
+  ['an ASCII assignment', `echo hi; ${NIGHTLY}=1 git push`, false],
+  ['an ASCII $env: assignment', `$env:${UW_STREAM} = 1`, false],
+  ['an ASCII -c override', 'git -c core.hooksPath=/x push', false],
+  ['an export with U+2003', `export${ch(0x2003)}${UW_STREAM}`, true],
+  ['an $env: assignment with U+3000', `$env:${NIGHTLY}${ch(0x3000)}=1`, true],
+  [
+    'a -c override with U+00A0',
+    `git -c${ch(0xa0)}core.hooksPath=/x push`,
+    true,
+  ],
+]) {
+  const patterns = spawnSync('bash', ['-x', hook], {
+    input: payload('Bash', command),
+    encoding: 'utf8',
+    env: spawnEnv,
+  })
+    .stderr.split('\n')
+    .filter((line) => line.includes(' =~ '))
+    .map((line) => line.slice(line.indexOf(' =~ ')));
+  check(`the hook ran patterns for ${label}`, true, patterns.length > 0);
+  check(
+    `the patterns for ${label} ${wantHigh ? 'hold' : 'hold no'} high bytes`,
+    wantHigh,
+    patterns.some(holdsHighBytes),
+  );
 }
 // Garbage in, silence out: the guard fails open.
 check(
