@@ -590,7 +590,7 @@ list wired in), `uw-stream/README.md`, plus tests.
   separate floors. Accepted: they name different things (the table and the socket), and folding
   them together would tie the rollups to `stuck_sockets`.
 
-## As measured (Phase 0, partial: 2026-12-24 16:20 CT)
+## As measured (Phase 0: 2026-12-24 16:20 CT, completed 2026-12-28 16:26 CT)
 
 Read-only Neon reads, taken early because `ws_gex_strike_expiry` drops 12-24's rows at 06:00 CT on
 12-25. Session = open to close in UTC (14:30–21:00; 12-24 a half day, to 18:00).
@@ -613,8 +613,19 @@ Read-only Neon reads, taken early because `ws_gex_strike_expiry` drops 12-24's r
   sessions (12-15 to 12-18 and 12-21 to 12-24): no session minute on `conn2` to `conn5` had under
   100 frames, and a connect brings at most 45 acks per shard. So every session minute carried data
   frames, and N stays 360 s.
-- Still to measure: one full gex session (row gaps and empty columns); the `ws_flow_alerts`
-  cross-check.
+- `ws_gex_strike_expiry`, by `received_at`, 12-28, the first full session (read the same day,
+  16:25 CT): 758,175 rows over 21 tickers, every row with expiry 12-28. The table keeps 0DTE rows
+  only, so the count follows the names with an expiry that day: 12-24, the week's last expiry
+  before the holiday, had 85; this Monday had AAPL, AMD, AMZN, AVGO, GOOGL, IBIT, IWM, META, MSFT,
+  MU, NDX, NVDA, QQQ, RUT, SLV, SMH, SPX, SPY, TLT, TQQQ and TSLA. Worst gap 42.1 s, at the open
+  (14:30:43 to 14:31:25 UTC); p99 2.1 s, p99.9 4.1 s. Inside the watch window (from open + 15
+  min) the worst was 34.8 s, ending 14:54:28 UTC. `price` and all 24 Greek columns had zero NULLs.
+  **Final: gex N = max(300 s, 3 × 42.1 s = 126 s) = 300 s, and all 25 columns stay on the watch
+  list.** Units 2a and 2b need no change.
+- `ws_flow_alerts` cross-check, by `received_at`, 12-28 session: 33,255 rows, worst gap 16.1 s
+  (ending 15:53:37 UTC), p99 6.1 s, p99.9 10.1 s. That matches the 16–18 s (12-14 to 12-16) noted
+  beside `FLOW_ALERTS_SILENT_S`, whose 300 s stays more than 18 times the worst gap.
+- Phase 0 is complete (plan Task 0, 2026-12-28).
 
 ## Open questions, with the defaults the plan uses
 
