@@ -31,7 +31,11 @@
  * source rows it left out, in total (`zeroLadderRowsSkipped`) and per ticker
  * (`zeroLadderSkippedByTicker`), in the response and Axiom `meta`. Skipping
  * rows never changes the status: a run that skips some rows and inserts
- * others is 'success', and so is a day that skips every row.
+ * others is 'success', and so is a day that skips every row. That last case
+ * (a trading day that inserted 0 rows and skipped some) also sends a Sentry
+ * warning, because the archive got nothing real that day. A manual re-run of
+ * a day already copied inserts 0 too (ON CONFLICT), so it warns the same way
+ * when that day held zero ladders.
  *
  * Status (deriveCronStatus over the source tickers): 'success' only when
  * every ticker was copied. A failed ticker (already captured to Sentry by
@@ -69,7 +73,10 @@ const JOB = 'rollup-ws-gex-strike-expiry';
  *   completion check-in POST (5 s abort)       ~295 s, then the Axiom
  *                                              event and the response
  * Write time dominates, and per-ticker write time is unmeasured. The
- * evidence that a day fits: on 10-09 the old single statement wrote all
+ * zero-ladder guard (2026-12-28) adds a read: each statement scans its
+ * ticker-day a second time, in the aggregate CTE before the copy. That cost
+ * on prod is unmeasured: check `durationMs` on the first post-deploy run.
+ * The evidence that a day fits: on 10-09 the old single statement wrote all
  * 3.12M rows, every ticker, inside the old 120 s limit. SPX runs first,
  * so the statement in flight at 240 s is never SPX. If the budget runs
  * out, the remaining tickers are deferred with a warning (re-run them
@@ -163,6 +170,26 @@ export default withCronInstrumentation(
         level: 'warning',
         fingerprint: [JOB, 'deferred'],
         tags: { 'cron.anomaly': 'ws-gex-rollup-deferred' },
+        extra: detail,
+      });
+    }
+
+    if (inserted === 0 && zeroLadderRowsSkipped > 0 && isTradingDay(date)) {
+      // Nothing was inserted and zero ladders were skipped. On a first run
+      // that means the archive got nothing real for a trading day. Still not
+      // an error (owner decision 2026-12-28): the status stays what
+      // deriveCronStatus says, and this warning is the only signal.
+      const title = `${JOB}: trading day archived no rows (zero ladders skipped)`;
+      const detail = {
+        date,
+        zeroLadderRowsSkipped,
+        zeroLadderSkippedByTicker,
+      };
+      ctx.logger.warn(detail, title);
+      Sentry.captureMessage(title, {
+        level: 'warning',
+        fingerprint: [JOB, 'all-zero-ladders'],
+        tags: { 'cron.anomaly': 'ws-gex-rollup-all-zero-ladders' },
         extra: detail,
       });
     }

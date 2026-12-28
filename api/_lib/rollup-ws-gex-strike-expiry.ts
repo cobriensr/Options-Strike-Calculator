@@ -41,12 +41,13 @@
  *
  * Zero-ladder guard (owner decision 2026-12-28): a (ticker, ts_minute) group
  * with 10 or more rows to copy, every one with call and put gamma OI of zero
- * or NULL, is not copied. UW sends such a ladder of zeros before open interest
- * loads; the zeros are not real exposure, so they stay out of the archive. A group with
- * fewer than 10 rows stays even when all zero (a single-strike frame whose
- * strike has no open interest is a real zero), and so does any group in which
- * one strike has non-zero call or put gamma OI. The skipped source rows are
- * counted in the same statement, per ticker, and reach the cron's metadata.
+ * or NULL, is not copied. UW sends such a ladder of zeros before open
+ * interest loads; the zeros are not real exposure, so they stay out of the
+ * archive. A group with fewer than 10 rows stays even when all zero (a
+ * single-strike frame whose strike has no open interest is a real zero), and
+ * so does any group in which one strike has non-zero call or put gamma OI.
+ * The skipped source rows are counted in the same statement, per ticker, and
+ * reach the cron's metadata.
  *
  * Delta: WS payload has no `call_delta_oi` / `put_delta_oi`, so
  * rolled-up rows have NULL delta. REST-backfilled rows retain delta;

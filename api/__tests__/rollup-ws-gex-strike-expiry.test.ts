@@ -392,9 +392,10 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
       expect(Sentry.captureMessage).not.toHaveBeenCalled();
     });
 
-    it('stays a success when the day skips every row it holds', async () => {
-      // A day of nothing but zero ladders inserts 0 rows. The skips are
-      // reported, and the status is the same as for any copied ticker.
+    it('stays a success but warns when a trading day inserts nothing and skips every row it holds', async () => {
+      // A day of nothing but zero ladders inserts 0 rows: the archive got
+      // nothing real. The status is the same as for any copied ticker
+      // (owner decision), but the empty archive is surfaced as a warning.
       routeQuery({
         tickers: ['SPX', 'TLT'],
         skips: { SPX: 40, TLT: 10 },
@@ -403,12 +404,85 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
       const res = mockResponse();
       await handler(authedReq(), res);
 
+      expect(res._status).toBe(200);
       expect(res._json).toMatchObject({
         status: 'success',
         rows: 0,
         tickerCount: 2,
         zeroLadderRowsSkipped: 50,
         zeroLadderSkippedByTicker: { SPX: 40, TLT: 10 },
+      });
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        `${JOB}: trading day archived no rows (zero ladders skipped)`,
+        {
+          level: 'warning',
+          fingerprint: [JOB, 'all-zero-ladders'],
+          tags: { 'cron.anomaly': 'ws-gex-rollup-all-zero-ladders' },
+          extra: {
+            date: TODAY,
+            zeroLadderRowsSkipped: 50,
+            zeroLadderSkippedByTicker: { SPX: 40, TLT: 10 },
+          },
+        },
+      );
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ date: TODAY, zeroLadderRowsSkipped: 50 }),
+        `${JOB}: trading day archived no rows (zero ladders skipped)`,
+      );
+      // The run did not fail: no exception, no cron_health event.
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+    });
+
+    it('does not warn when the day inserts even one row beside the skipped ones', async () => {
+      // The warning's boundary: it is for a day that archived nothing, not
+      // for a day that also skipped a lot.
+      routeQuery({
+        tickers: ['SPX', 'TLT'],
+        counts: { SPX: 1 },
+        skips: { SPX: 500, TLT: 10 },
+      });
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(res._json).toMatchObject({
+        status: 'success',
+        rows: 1,
+        zeroLadderRowsSkipped: 510,
+      });
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('does not warn when a trading day inserts nothing and skips nothing', async () => {
+      // 0 inserted with 0 skipped is a re-run whose rows were all present
+      // (ON CONFLICT), not an archive of zero ladders.
+      routeQuery({ tickers: ['SPX', 'TLT'] });
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(res._json).toMatchObject({
+        status: 'success',
+        rows: 0,
+        zeroLadderRowsSkipped: 0,
+      });
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('does not warn on a non-trading day that inserts nothing and skips rows', async () => {
+      // 2026-05-16 is a Saturday. The same input on a trading day warns (the
+      // first test of this block), so only the date separates the two.
+      routeQuery({ tickers: ['SPX'], skips: { SPX: 30 } });
+
+      const res = mockResponse();
+      await handler(authedReq({ date: '2026-05-16' }), res);
+
+      expect(res._json).toMatchObject({
+        status: 'success',
+        rows: 0,
+        date: '2026-05-16',
+        zeroLadderRowsSkipped: 30,
       });
       expect(Sentry.captureMessage).not.toHaveBeenCalled();
     });

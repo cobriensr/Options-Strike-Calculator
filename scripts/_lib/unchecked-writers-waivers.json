@@ -217,10 +217,6 @@
       "reason": "one-shot .mjs replay that inserts and updates vega_spike_events; port to TypeScript per owner preference 2026-11-13"
     },
     {
-      "file": "scripts/rescue-rollup-ws-gex-strike-expiry.mjs",
-      "reason": "one-shot .mjs rescue that inserts strike_exposures rows; port to TypeScript per owner preference 2026-11-13"
-    },
-    {
       "file": "scripts/takeit-rollback.mjs",
       "reason": "legacy .mjs CLI that writes the Take-It manifest to Vercel Blob; port to TypeScript per owner preference 2026-11-13"
     },
