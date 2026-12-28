@@ -55,6 +55,7 @@ import {
   getPrimaryExpiry,
   type ZeroGammaTicker,
 } from '../api/_lib/zero-gamma-tickers.ts';
+import { getTradingDays } from './_lib/trading-days.mjs';
 import {
   countForeignRows,
   guardDate,
@@ -80,25 +81,6 @@ const sql = neon(DATABASE_URL);
 const days = args.days;
 
 // ── Helpers ─────────────────────────────────────────────────
-
-function getTradingDays(count: number): string[] {
-  const dates: string[] = [];
-  const d = new Date();
-
-  const today = d.getDay();
-  if (today !== 0 && today !== 6) {
-    dates.push(d.toISOString().slice(0, 10));
-  }
-
-  while (dates.length < count) {
-    d.setDate(d.getDate() - 1);
-    const day = d.getDay();
-    if (day === 0 || day === 6) continue;
-    dates.push(d.toISOString().slice(0, 10));
-  }
-
-  return dates.reverse();
-}
 
 function netGammaAtSpot(
   curve: Array<{ spot: number; netGamma: number }>,
@@ -200,6 +182,11 @@ async function loadSnapshots(
 // ── Main ────────────────────────────────────────────────────
 
 async function main() {
+  // The last `days` weekdays ending today, by the CT calendar (today is the
+  // last when it is a weekday). strike_exposures.date is an ET date: the two
+  // differ only from 23:00 to 24:00 CT, when ET is already tomorrow and holds
+  // no rows yet, so no date with data is missed. Holidays are not known; a
+  // holiday prints "no snapshot".
   const tradingDays = getTradingDays(days);
   const startDate = tradingDays[0]!;
   const endDate = tradingDays.at(-1)!;

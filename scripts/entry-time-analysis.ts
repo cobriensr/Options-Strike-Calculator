@@ -26,6 +26,7 @@ if (!COOKIE) {
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getTradingDaysBeforeToday } from './_lib/trading-days.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -222,19 +223,6 @@ function analyzeEntry(
 // FETCH + ANALYZE
 // ============================================================
 
-function getTradingDays(count: number): string[] {
-  const days: string[] = [];
-  const d = new Date();
-  d.setDate(d.getDate() - 1);
-  while (days.length < count) {
-    if (d.getDay() !== 0 && d.getDay() !== 6) {
-      days.push(d.toISOString().split('T')[0]!);
-    }
-    d.setDate(d.getDate() - 1);
-  }
-  return days;
-}
-
 async function fetchDay(
   date: string,
   verbose = false,
@@ -298,7 +286,8 @@ async function main() {
   }
 
   console.log('Fetching ~70 trading days...\n');
-  const days = getTradingDays(70);
+  // Finished days only, newest first (the first batch prints verbose).
+  const days = getTradingDaysBeforeToday(70).reverse();
 
   type DayRow = {
     date: string;
