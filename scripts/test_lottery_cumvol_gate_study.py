@@ -58,7 +58,11 @@ def _no_provenance(monkeypatch):
     """Each run records where it ran from: two git calls at its start, and at its finish the git
     blob hash of every repo module loaded in the process. Together they cost 0.2 to 0.5 s a run
     here (more in a full suite, which loads more modules), and this file ends about fifty runs.
-    Nothing below reads those fields, so both are skipped."""
+    Nothing below reads those fields, so both are skipped.
+
+    These are private names of the ledger, patched on purpose: a rename there fails this fixture
+    at once (`setattr` raises on a missing name), and ml/tests/test_research_ledger_cli.py patches
+    `_git` the same way. Leave them patched."""
     monkeypatch.setattr(research_ledger.ledger, '_repo_modules', dict)
     monkeypatch.setattr(research_ledger.ledger, '_git', lambda *args: None)
 
@@ -809,6 +813,7 @@ def test_replay_reports_a_corrupt_tape_by_class_and_goes_on(replaying, capsys):
 
 def test_a_failed_day_file_write_leaves_no_meta_so_the_day_is_redone(replaying, monkeypatch, capsys):
     replaying.add_day(DAY)
+    write_parquet = study.write_parquet_atomic
 
     def refuse(frame, path):
         raise OSError('disk full at /made-up/place')
@@ -824,23 +829,127 @@ def test_a_failed_day_file_write_leaves_no_meta_so_the_day_is_redone(replaying, 
     assert not study.meta_path(replaying.out_dir, DAY).exists()
     assert replaying.released() == [date(2026, 12, 1)]
 
+    # The disk has room again: the next run replays the day.
+    monkeypatch.setattr(study, 'write_parquet_atomic', write_parquet)
 
-@pytest.mark.parametrize('where', ['from_env', 'landed_days'])
-def test_replay_reports_a_reader_that_cannot_list_the_lake_by_class_and_exits_1(replaying, capsys, where):
-    error = TapeReadError('R2 is not configured: missing R2_ENDPOINT_URL')
+    assert replaying.run('--from', DAY, '--to', DAY) == 0
+
+    assert _meta(replaying.out_dir, DAY)['stamp'] == study.replay_stamp(WS_CHECK)
+    assert study.day_path(replaying.out_dir, DAY).is_file()
+    assert replaying.fetched() == [date(2026, 12, 1), date(2026, 12, 1)]
+
+
+def test_a_stale_day_whose_meta_cannot_be_written_keeps_no_old_meta_over_its_new_parquet(
+    replaying, monkeypatch, capsys
+):
+    replaying.add_day(DAY)
+    assert replaying.run('--from', DAY, '--to', DAY) == 0
+    replaying.write_ws_check(ms_mode='round')  # the day's meta now carries a stale stamp
+    write_json = study.write_json_atomic
+
+    def refuse_a_meta(payload, path):
+        if path.name.endswith('.meta.json'):
+            raise OSError('disk full at /made-up/place')
+        write_json(payload, path)
+
+    monkeypatch.setattr(study, 'write_json_atomic', refuse_a_meta)
+
+    assert replaying.run('--from', DAY, '--to', DAY) == 1
+
+    captured = capsys.readouterr()
+    assert f'{DAY} FAILED: OSError' in captured.err
+    assert '/made-up/place' not in captured.err + captured.out
+    # The new Parquet is in place, and the meta that vouched for the old one is gone, so the day
+    # reads as not replayed (not as replayed under a stamp the code no longer has).
+    assert study.day_path(replaying.out_dir, DAY).is_file()
+    assert not study.meta_path(replaying.out_dir, DAY).exists()
+    _, metas, not_replayed, _ = study.read_days(replaying.out_dir, (DAY, DAY))
+    assert metas == []
+    assert not_replayed == [DAY]
+
+
+def test_replay_counts_a_no_tape_marker_it_cannot_write_as_a_failed_day(replaying, monkeypatch, capsys):
+    replaying.add_day(DAY)  # DAY2 has no tape
+    write_json = study.write_json_atomic
+
+    def refuse_a_marker(payload, path):
+        if path.name.endswith('.no-tape.json'):
+            raise OSError('disk full at /made-up/place')
+        write_json(payload, path)
+
+    monkeypatch.setattr(study, 'write_json_atomic', refuse_a_marker)
+
+    assert replaying.run('--from', DAY, '--to', DAY2) == 1
+
+    captured = capsys.readouterr()
+    assert f'{DAY2} FAILED: OSError' in captured.err.splitlines()
+    assert '/made-up/place' not in captured.err + captured.out
+    assert 'replayed=1 skipped=0 no_tape=0 failed=1' in captured.out
+    assert study.meta_path(replaying.out_dir, DAY).is_file()  # the other day was replayed
+    _, finish = _last_run(replaying.ledger_store)
+    assert finish['metrics']['days_replayed'] == 1  # and the run still recorded its metrics
+
+
+@pytest.mark.parametrize(
+    ('where', 'error', 'code', 'said'),
+    [
+        pytest.param(
+            'from_env',
+            TapeReadError('R2 is not configured: missing R2_ENDPOINT_URL'),
+            2,
+            'R2 reader could not be built: TapeReadError',
+            id='R2 is not configured',
+        ),
+        pytest.param(
+            'from_env',
+            OSError('cannot make /made-up/cache'),
+            1,
+            'R2 reader could not be built: OSError',
+            id='the cache folder cannot be made',
+        ),
+        pytest.param(
+            'landed_days',
+            TapeReadError('listing fulltape/ failed (made-up detail)'),
+            1,
+            'listing the landed tape days failed: TapeReadError',
+            id='the listing fails',
+        ),
+    ],
+)
+def test_replay_reports_a_reader_it_cannot_build_or_list_by_class(replaying, capsys, where, error, code, said):
+    # A missing R2 setting is a missing prerequisite (exit 2); any other failure is a failure (exit 1).
     if where == 'from_env':
         replaying.from_env.side_effect = error
     else:
         replaying.reader.landed_days.side_effect = error
 
-    assert replaying.run('--from', DAY, '--to', DAY) == 1
+    assert replaying.run('--from', DAY, '--to', DAY) == code
 
     err = capsys.readouterr().err
-    assert 'TapeReadError' in err
+    assert said in err.splitlines()
     assert 'R2_ENDPOINT_URL' not in err
+    assert '/made-up' not in err
+    assert 'made-up detail' not in err
     assert not (replaying.out_dir / 'days').exists()
     if where == 'landed_days':
         replaying.reader.close.assert_called_once_with()
+    else:
+        replaying.reader.close.assert_not_called()  # there was no reader to close
+
+
+def test_replay_reports_a_reader_that_cannot_clean_its_cache_by_class_and_exits_1(replaying, capsys):
+    replaying.add_day(DAY)
+    replaying.reader.close.side_effect = OSError('cannot delete /made-up/cache/file')
+
+    # The day itself replays; the failed clean-up is what makes the run end 1.
+    assert replaying.run('--from', DAY, '--to', DAY) == 1
+
+    captured = capsys.readouterr()
+    assert 'closing the tape reader failed: OSError' in captured.err.splitlines()
+    assert '/made-up/cache' not in captured.err + captured.out
+    assert study.meta_path(replaying.out_dir, DAY).is_file()
+    _, finish = _last_run(replaying.ledger_store)
+    assert finish['metrics']['days_replayed'] == 1
 
 
 def test_replay_marks_an_unlanded_session_no_tape(replaying):
@@ -1188,7 +1297,7 @@ def test_port_parity_lists_the_first_twenty_mismatched_minutes_and_records_them_
     header = next(i for i, line in enumerate(lines) if line.startswith('2026-10-27 MISMATCH'))
     detail = list(itertools.takewhile(lambda line: line.startswith(' '), lines[header + 1 :]))
     assert [line.split()[0] for line in detail if re.match(r'\s+\d\d:\d\d ', line)] == quiet[:20]
-    assert any('5 more' in line for line in detail)
+    assert '  ... and 5 more minutes' in detail  # the count past the cap, not the whole count
     assert [entry['min'] for entry in parity.report()['days']['2026-10-27']['mismatched_minutes']] == quiet
 
 
@@ -1216,6 +1325,44 @@ def test_port_parity_reports_a_day_it_cannot_read_by_class_and_checks_the_rest(p
     assert '2026-10-28 ok' in captured.out
     assert parity.report()['days']['2026-10-27'] == {'error': named, 'ok': False}
     assert parity.report()['ok'] is False
+
+
+def test_port_parity_observes_only_the_days_it_could_read(parity, capsys):
+    parity.edit('2026-10-28', lambda reference: reference.pop('perRun'))  # the last day cannot be read
+
+    assert parity.run() == 1
+
+    assert '2026-10-28 FAILED: KeyError' in capsys.readouterr().err
+    start, finish = _last_run(parity.ledger_store)
+    assert start['declared_window'] == {'start': '2026-10-26', 'end': '2026-10-28'}
+    assert finish['observed_window'] == {'start': '2026-10-26', 'end': '2026-10-27'}
+
+
+def test_port_parity_lists_the_first_twenty_missed_samples_and_records_them_all(parity, capsys):
+    def add_samples(reference: dict) -> None:
+        # Sampled fires the port never stored: made-up contracts, one per minute.
+        for k in range(25):
+            when = f'2026-10-27T15:{k:02d}:05.000Z'
+            reference['missingSample'].append(
+                {
+                    'chain': f'ZZZ261027C{k:08d}', 'ticker': 'ZZZ', 't': when,
+                    'firstRunMin': f'2026-10-27T15:{k:02d}:00.000Z', 'mode': 'A_intraday_0DTE',
+                }
+            )
+
+    parity.edit('2026-10-27', add_samples)
+
+    assert parity.run() == 1
+
+    lines = capsys.readouterr().out.splitlines()
+    header = next(i for i, line in enumerate(lines) if line.startswith('2026-10-27 MISMATCH'))
+    detail = list(itertools.takewhile(lambda line: line.startswith(' '), lines[header + 1 :]))
+    listed = [line for line in detail if line.lstrip().startswith('sample ')]
+    assert [line.split()[1] for line in listed] == [f'ZZZ261027C{k:08d}' for k in range(20)]
+    assert '  ... and 5 more samples' in detail  # the count past the cap, not the whole count
+    misses = parity.report()['days']['2026-10-27']['sample_misses']
+    assert [miss['chain'] for miss in misses] == [f'ZZZ261027C{k:08d}' for k in range(25)]
+    assert all(miss['port_first_run_min'] is None for miss in misses)
 
 
 def test_port_parity_refuses_when_a_tape_or_a_reference_is_missing(parity, capsys):

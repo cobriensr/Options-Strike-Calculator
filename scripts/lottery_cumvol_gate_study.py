@@ -131,12 +131,21 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+def _calendar_days(first: Date, last: Date) -> list[Date]:
+    """Every date from `first` to `last`, both included."""
+    return [first + timedelta(days=n) for n in range((last - first).days + 1)]
+
+
+def _is_session(day: Date) -> bool:
+    """Whether the market is open on `day`. The calendar is the one the engine walks (uw-stream's), so a
+    weekend and a holiday are not sessions."""
+    return bool(cron_scan_ends(day, SCAN_OFFSET_MS))
+
+
 def _trading_days(start: str, end: str) -> list[str]:
-    """The open sessions from `start` to `end`, both included, as YYYY-MM-DD. The calendar is the one
-    the engine walks (uw-stream's), so a weekend and a holiday are not days."""
-    first, last = Date.fromisoformat(start), Date.fromisoformat(end)
-    days = (first + timedelta(days=n) for n in range((last - first).days + 1))
-    return [day.isoformat() for day in days if cron_scan_ends(day, SCAN_OFFSET_MS)]
+    """The open sessions from `start` to `end`, both included, as YYYY-MM-DD."""
+    days = _calendar_days(Date.fromisoformat(start), Date.fromisoformat(end))
+    return [day.isoformat() for day in days if _is_session(day)]
 
 
 def _empty_fires() -> pd.DataFrame:
@@ -217,7 +226,10 @@ def _compare_port_day(tapes_dir: Path, day_text: str) -> dict[str, Any]:
     scan_ends = cron_scan_ends(day, PORT_PARITY_OFFSET_MS)
     fires = walk_windowed(frame, scan_ends, ('window7',))['window7']
     # The run minute each stored fire first appeared in: its scan's minute, 17 s before the scan.
-    run_minute = {(fire.chain, fire.trigger_ms): fire.scan_end_ms - PORT_PARITY_OFFSET_MS for fire in fires}  # type: ignore[operator]
+    run_minute: dict[tuple[str, int], int] = {}
+    for fire in fires:
+        assert fire.scan_end_ms is not None  # walk_windowed sets it on every fire it returns
+        run_minute[(fire.chain, fire.trigger_ms)] = fire.scan_end_ms - PORT_PARITY_OFFSET_MS
     port_by_minute = Counter(_minute_label(ms) for ms in run_minute.values())
 
     mismatched = [
@@ -294,7 +306,6 @@ def run_port_parity(args: argparse.Namespace, run: Run) -> int:
         return 2
     results: dict[str, dict[str, Any]] = {}
     for day in PORT_PARITY_DAYS:
-        run.observe_dates([day])
         try:
             results[day] = _compare_port_day(tapes_dir, day)
         except Exception as exc:
@@ -302,6 +313,7 @@ def run_port_parity(args: argparse.Namespace, run: Run) -> int:
             results[day] = {'error': type(exc).__name__, 'ok': False}
             print(f'{day} FAILED: {type(exc).__name__}', file=sys.stderr, flush=True)
             continue
+        run.observe_dates([day])  # a day that could not be read has not been looked at
         _print_port_day(day, results[day])
     bad = [day for day, result in results.items() if not result['ok']]
     write_json_atomic({'days': results, 'ok': not bad}, args.out_dir / 'port_parity.json')
@@ -318,11 +330,9 @@ def run_port_parity(args: argparse.Namespace, run: Run) -> int:
 
 
 def _load_helpers() -> Any:
-    """ml/src's anchor_backfill_extract, which owns the env file. Imported here, not at the top: it
-    needs ml/src (and this folder) first on the path, as lottery_exit_study's loader does."""
-    for folder in (ML_SRC, HERE):
-        if str(folder) not in sys.path:
-            sys.path.insert(0, str(folder))
+    """ml/src's anchor_backfill_extract, which owns the env file. Imported here, not at the top, only so
+    that a command that never reads the env file (`port-parity`) does not import it. It is found through
+    the ml/src entry appended to sys.path at the top of this file."""
     import anchor_backfill_extract
 
     return anchor_backfill_extract
@@ -361,8 +371,7 @@ def _git_sha() -> str | None:
 def _wanted_days(args: argparse.Namespace) -> list[Date]:
     if args.dates is not None:
         return [Date.fromisoformat(text) for text in args.dates]
-    first, last = Date.fromisoformat(args.from_date), Date.fromisoformat(args.to_date)
-    return [first + timedelta(days=n) for n in range((last - first).days + 1)]
+    return _calendar_days(Date.fromisoformat(args.from_date), Date.fromisoformat(args.to_date))
 
 
 def _replay_one(
@@ -374,9 +383,10 @@ def _replay_one(
     ws_check: Mapping[str, Any],
     git_sha: str | None,
 ) -> tuple[dict[str, int], float]:
-    """Fetch, load and replay one day and write its files: the Parquet, then the meta (the meta vouches
-    for the Parquet, so it goes last), then the removal of a stale no-tape marker. The day's cached tape
-    is released however this ends. Returns the fires of each version and the seconds it took."""
+    """Fetch, load and replay one day and write its files: the removal of the old meta, the Parquet, then
+    the new meta (a meta vouches for the Parquet beside it, so it goes last, and an old one must not
+    outlive the Parquet it vouched for), then the removal of a stale no-tape marker. The day's cached
+    tape is released however this ends. Returns the fires of each version and the seconds it took."""
     text = day.isoformat()
     started = time.monotonic()
     try:
@@ -386,6 +396,7 @@ def _replay_one(
         run.observe_dates([text])
         frame = load_tape_day(parquet, day, ms_mode=ws_check['ms_mode'], ids_match=ws_check['ids_match'])
         fires = replay_day(frame, cron_scan_ends(day, SCAN_OFFSET_MS))
+        meta_path(args.out_dir, text).unlink(missing_ok=True)
         write_parquet_atomic(fires, day_path(args.out_dir, text))
         counts = {version: int((fires['version'] == version).sum()) for version in ALL_VERSIONS}
         secs = round(time.monotonic() - started, 1)
@@ -415,6 +426,13 @@ def _replay_one(
         reader.release(day)
 
 
+def _note_failure(failed: list[str], text: str, exc: Exception) -> None:
+    """Count a day as failed and say so, by the exception's class only: a read error's text can hold the
+    object key, a path or a connection detail."""
+    failed.append(text)
+    print(f'{text} FAILED: {type(exc).__name__}', file=sys.stderr, flush=True)
+
+
 def _replay_days(
     args: argparse.Namespace,
     run: Run,
@@ -440,19 +458,21 @@ def _replay_days(
             skipped += 1
             print(f'{text} skipped (current)', flush=True)
         elif day not in landed:
-            write_json_atomic(
-                {'date': text, 'checked_at': datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')},
-                no_tape_path(args.out_dir, text),
-            )
+            try:
+                write_json_atomic(
+                    {'date': text, 'checked_at': datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')},
+                    no_tape_path(args.out_dir, text),
+                )
+            except Exception as exc:
+                _note_failure(failed, text, exc)
+                continue
             no_tape += 1
             print(f'{text} no tape landed', flush=True)
         else:
             try:
                 counts, secs = _replay_one(args, run, reader, day, stamp, ws_check, git_sha)
             except Exception as exc:
-                # The class only: a read error's text can hold the object key, a path or a connection detail.
-                failed.append(text)
-                print(f'{text} FAILED: {type(exc).__name__}', file=sys.stderr, flush=True)
+                _note_failure(failed, text, exc)
                 continue
             replayed += 1
             fires_total.update(counts)
@@ -467,8 +487,9 @@ def _replay_days(
 
 def run_replay(args: argparse.Namespace, run: Run) -> int:
     """Replay the open sessions of the range (or of `--dates`) that have a landed tape. Resumable: a day
-    whose meta carries the current stamp is skipped. Exit 2 without a usable ws_check.json or an env file;
-    1 when R2 cannot be listed or any day failed (the others are still replayed)."""
+    whose meta carries the current stamp is skipped. Exit 2 without a usable ws_check.json, an env file or
+    R2 settings; 1 when R2 cannot be listed, the reader cannot clean its cache, or any day failed (the
+    others are still replayed)."""
     ws_check = _read_ws_check(args.out_dir)
     if ws_check is None:
         print(
@@ -484,23 +505,39 @@ def run_replay(args: argparse.Namespace, run: Run) -> int:
     helpers.load_env_local(env_file)
 
     wanted = _wanted_days(args)
-    days = [day for day in wanted if cron_scan_ends(day, SCAN_OFFSET_MS)]
+    days = [day for day in wanted if _is_session(day)]
     if args.dates is not None:
         for day in wanted:
             if day not in days:
                 print(f'{day.isoformat()} is not a session: skipped', flush=True)
-    reader: TapeReader | None = None
+    try:
+        reader = TapeReader.from_env(args.out_dir / 'tape-cache')
+    except Exception as exc:
+        print(f'R2 reader could not be built: {type(exc).__name__}', file=sys.stderr)
+        # R2 settings that are missing are a missing prerequisite; any other failure is a failure.
+        return 2 if isinstance(exc, TapeReadError) else 1
     try:
         try:
-            reader = TapeReader.from_env(args.out_dir / 'tape-cache')
             landed = reader.landed_days()
         except Exception as exc:
             print(f'listing the landed tape days failed: {type(exc).__name__}', file=sys.stderr)
-            return 1
-        return _replay_days(args, run, reader, landed, days, replay_stamp(ws_check), ws_check)
+            code = 1
+        else:
+            code = _replay_days(args, run, reader, landed, days, replay_stamp(ws_check), ws_check)
     finally:
-        if reader is not None:
-            reader.close()
+        closed = _close_reader(reader)
+    # A reader that could not clean its cache leaves tape files on disk: the run did not end clean.
+    return code if closed else (code or 1)
+
+
+def _close_reader(reader: TapeReader) -> bool:
+    """Close the reader. False when it could not (say so, by class only)."""
+    try:
+        reader.close()
+    except Exception as exc:
+        print(f'closing the tape reader failed: {type(exc).__name__}', file=sys.stderr)
+        return False
+    return True
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
