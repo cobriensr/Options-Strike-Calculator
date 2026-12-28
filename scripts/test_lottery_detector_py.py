@@ -368,6 +368,16 @@ def test_detector_skips_fire_when_trigger_tick_has_null_spot():
     assert detect_chain_fires(ticks, 1000, 0) == []
 
 
+def test_detector_skips_fire_when_trigger_tick_has_zero_spot():
+    # A spot of 0.0 is as unusable as a missing one: the guard is `<= 0`,
+    # not just `is None`, matching the first-tick guard.
+    ticks = [
+        replace(t, underlying_price=0.0) if i >= 4 else t
+        for i, t in enumerate(fireable_stream())
+    ]
+    assert detect_chain_fires(ticks, 1000, 0) == []
+
+
 def test_detector_spot_at_trigger_per_cooldown_separated_burst():
     first = fireable_stream()  # spot 1170 on every tick
     second = [
