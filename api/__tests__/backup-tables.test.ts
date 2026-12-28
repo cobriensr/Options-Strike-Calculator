@@ -920,17 +920,20 @@ describe('backup-tables handler', () => {
   });
 
   // ── Blob deadline ─────────────────────────────────────────
-  // @vercel/blob retries a failing call up to 10 times with a backoff that
-  // does not watch an abort signal, so a degraded Blob would hold the run until
-  // Vercel killed it at 300 s, before the closing check-in. Every put, list and
-  // del is aborted at the Blob deadline instead, and the run reports it.
+  // @vercel/blob 3.0.1 retries a failing call up to 10 times, sleeping at
+  // least 17 minutes in all, so a degraded Blob would hold the run until Vercel
+  // killed it at 300 s, before the closing check-in. 3.0.1 stops its retries
+  // when the call's signal aborts, but its credentials step takes no signal, so
+  // the cron does not rely on the package to settle. Every put, list and del is
+  // aborted at the Blob deadline and raced against it, and the run reports it
+  // (see BLOB_DEADLINE_MS in api/cron/backup-tables.ts).
 
   const ABORT_REJECTIONS: [
     string,
     (opts: { abortSignal: AbortSignal }) => unknown,
   ][] = [
     [
-      'stuck in its retry backoff (never settles)',
+      'never settles, whatever the signal does',
       () => new Promise(() => undefined),
     ],
     [

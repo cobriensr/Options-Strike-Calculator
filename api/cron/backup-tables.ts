@@ -100,23 +100,22 @@ const TABLE_LOOP_BUDGET_MS = 210_000;
 // before the closing check-in. The backup-tables monitor is muted, so a silent
 // kill would tell no one.
 //
-// Why a deadline of our own: @vercel/blob 2.4.0 retries a failing call up to
-// 10 times (VERCEL_BLOB_RETRIES) with a backoff of 1 s, 2 s, 4 s ... (each x1
-// to x2) that never looks at the abort signal, and it stops only when an
-// attempt starts and sees an AbortError. So its own rejection can come minutes
-// late, and a signal made with AbortSignal.timeout() is worse: that aborts with
-// a TimeoutError, which it does not treat as an abort, so it retries on
-// regardless (checked against the installed package with a local server that
-// answers 503: 9.9 s with 3 retries; the default 10 back off for at least 17
-// minutes: 1 s + 2 s + ... + 512 s). blobCallBefore
-// therefore aborts an AbortController (AbortError, so the package stops
-// sending) and races the call against the deadline (so this run gets its
-// rejection on time, backoff or not), and it starts no call after the
-// deadline. An abort that lands mid-backoff still leaves the package's
-// sleeping setTimeout armed after the response, for up to about 256 s (the
-// longest sleep that can still be running at 240 s is the 8th retry's, 128 to
-// 256 s). It holds the body Buffer but sends nothing: the next attempt sees
-// the aborted signal and bails.
+// Why a deadline of our own: @vercel/blob 3.0.1 retries a failing call (a 503,
+// an unknown error or a network error) up to 10 times (VERCEL_BLOB_RETRIES)
+// with a backoff of 1 s, 2 s, 4 s ... (each x1 to x2), so left alone a call
+// against a degraded Blob sleeps for at least 17 minutes: 1 s + 2 s + ... +
+// 512 s (`retry` in dist/chunk-LNAVPVPL.js). Given a signal, 3.0.1 stops
+// early: the backoff sleep watches it, clears its timer and rejects, and an
+// attempt in flight aborts with it, so nothing is left armed. Probed on
+// 2026-12-27 against a local server that answers 503: abort() at 0.3 s, and at
+// 1.5 s (mid-backoff), each rejected within 5 ms with BlobRequestAbortedError,
+// and AbortSignal.timeout(300) rejected at 0.31 s with its TimeoutError. The
+// credentials step before the retry loop (`resolveBlobAuth`, which can wait
+// on @vercel/oidc refreshing a token) is passed no signal. blobCallBefore
+// therefore aborts an AbortController (so the package stops sending) and
+// also races the call against the deadline (so this run gets its rejection on
+// time whatever the package is doing), and it starts no call after the
+// deadline.
 //
 // What follows, counted from invocation:
 //     5 s  the `in_progress` check-in withCronCheckin sends before startTime
@@ -273,7 +272,10 @@ async function blobCallBefore<T>(
 
 /**
  * List every blob under `backups/`, following `cursor` while `hasMore`. A
- * list() call returns 1000 blobs by default (@vercel/blob 2.4.0, `limit`). The
+ * list() call returns 1000 blobs by default (@vercel/blob 3.0.1 documents
+ * `limit` as defaulting to 1000, in dist/index.d.ts; the package sends no
+ * `limit` unless the caller sets one, in `list` of dist/index.js, so the
+ * default is the server's). The
  * listing is about 300 blobs today and stays under about 400 (the floor's
  * folders are fixed and the rest are pruned at 4 weeks), so one call would do
  * now; but a call that stopped at 1000 would pass a truncated listing off as
