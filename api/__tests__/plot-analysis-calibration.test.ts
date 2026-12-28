@@ -2,10 +2,7 @@
 
 import { describe, it, expect } from 'vitest';
 
-import {
-  PLOT_CALIBRATIONS,
-  getPlotCalibration,
-} from '../_lib/plot-analysis-calibration.js';
+import { PLOT_CALIBRATIONS } from '../_lib/plot-analysis-calibration.js';
 import { PUBLIC_ML_PLOT_NAMES } from '../../src/data/ml-plot-groups.js';
 
 // The 8 carousel plots built on the review grade, pulled on 2026-12-04.
@@ -63,46 +60,6 @@ describe('plot-analysis-calibration.ts', () => {
         expect(value).toBe('');
         // Verify key is a non-empty string
         expect(key.length).toBeGreaterThan(0);
-      }
-    });
-  });
-
-  // ============================================================
-  // getPlotCalibration
-  // ============================================================
-  describe('getPlotCalibration', () => {
-    it('returns empty string for a known plot with no calibration', () => {
-      const result = getPlotCalibration('correlations');
-      expect(result).toBe('');
-    });
-
-    it('returns empty string for an unknown plot name', () => {
-      const result = getPlotCalibration('nonexistent_plot');
-      expect(result).toBe('');
-    });
-
-    it('returns empty string for empty string input', () => {
-      const result = getPlotCalibration('');
-      expect(result).toBe('');
-    });
-
-    it('returns the calibration value when one exists', () => {
-      // Temporarily set a calibration value to test retrieval
-      const original = PLOT_CALIBRATIONS['correlations'];
-      PLOT_CALIBRATIONS['correlations'] =
-        'Gold standard analysis for correlations plot';
-
-      const result = getPlotCalibration('correlations');
-      expect(result).toBe('Gold standard analysis for correlations plot');
-
-      // Restore original value
-      PLOT_CALIBRATIONS['correlations'] = original!;
-    });
-
-    it('returns values for all known plot names', () => {
-      for (const key of Object.keys(PLOT_CALIBRATIONS)) {
-        const result = getPlotCalibration(key);
-        expect(typeof result).toBe('string');
       }
     });
   });

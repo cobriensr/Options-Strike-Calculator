@@ -34,8 +34,3 @@ export const PLOT_CALIBRATIONS: Record<MLPlotName, string> = {
   flow_by_vix: '',
   cluster_transitions: '',
 };
-
-export function getPlotCalibration(plotName: string): string {
-  // The narrow record won't take a plain string index.
-  return (PLOT_CALIBRATIONS as Record<string, string>)[plotName] ?? '';
-}
