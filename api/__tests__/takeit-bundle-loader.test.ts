@@ -1130,7 +1130,9 @@ describe('getBundle: the load deadline', () => {
 
   it('gives up at the deadline when list() never answers, and starts no further attempt', async () => {
     // Ignores the signal on purpose: the deadline must not depend on the
-    // SDK honouring it (its own retry sleeps do not).
+    // SDK honouring it. @vercel/blob 3.0.1 does honour it in its retry sleep
+    // (`sleep` in dist/chunk-LNAVPVPL.js), so the race is belt and braces;
+    // 2.x did not, and its credentials step is passed no signal even now.
     vi.mocked(list).mockImplementation(() => new Promise(() => {}));
     const onUnavailable = vi.fn();
 
@@ -1151,9 +1153,11 @@ describe('getBundle: the load deadline', () => {
       expect.objectContaining({ level: 'warning' }),
     );
     // list() was handed a signal, and the deadline aborted it, with the
-    // default AbortError reason: the real SDK stops on that one only and
-    // retries any other reason (AbortSignal.timeout() included) with its own
-    // backoff (probed 2026-11-06, a mock of list() cannot show it).
+    // default AbortError reason. The 2.x SDK stopped on that one only and
+    // retried any other reason (AbortSignal.timeout() included) with its own
+    // backoff (probed 2026-11-06); @vercel/blob 3.0.1 stops on every reason
+    // (`requestApi` in dist/chunk-LNAVPVPL.js, probed 2026-12-27). A mock of
+    // list() cannot show either.
     expect(listSignals()[0]?.aborted).toBe(true);
     expect(listSignals()[0]?.reason).toMatchObject({ name: 'AbortError' });
 

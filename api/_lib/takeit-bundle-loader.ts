@@ -58,10 +58,11 @@ const BUNDLE_FETCH_BACKOFFS_MS = [200, 800];
  * One deadline for a whole getBundle() refresh: the manifest read, the
  * bundle download (~3.5 MB) and every retry between them. A healthy read
  * takes well under 1 s. Nothing below it had a bound: the SDK's list()
- * retries a failing Blob up to 10 times with growing sleeps, and a fetch()
- * to a stalled Blob waits out undici's 5-minute defaults, so a hung request
- * held a detect cron run until its 60 s maxDuration, with the run's fires
- * unwritten.
+ * retries a failing Blob up to 10 times with growing sleeps, at least 17
+ * minutes in all (@vercel/blob 3.0.1, `retry` in dist/chunk-LNAVPVPL.js),
+ * and a fetch() to a stalled Blob waits out Node's built-in undici 5-minute
+ * defaults, so a hung request held a detect cron run until its 60 s
+ * maxDuration, with the run's fires unwritten.
  *
  * Sized against the 60 s the detect crons share between setup and Pass 2.
  * The bundle load runs inside loadTakeitDetectContext, which then gives
@@ -79,11 +80,15 @@ const deadlineError = (): DeadlineError =>
 
 /**
  * `work`, or a DeadlineError the moment `signal` aborts. The signal cancels
- * the requests, but the SDK sleeps between its own retries without looking
- * at it: against a 503 answer, list() took 1.5 s to reject an abort sent at
- * 0.3 s (probed 2026-11-06), and the sleeps grow with every retry. The
- * race makes the deadline a wall-clock bound; the signal stops the
- * requests (and the SDK's retries) behind it.
+ * the requests and, in @vercel/blob 3.0.1, the SDK's retries too: its backoff
+ * sleep watches the signal and clears its timer (`sleep` and `retry` in
+ * dist/chunk-LNAVPVPL.js), so against a 503 answer list() rejects within
+ * 10 ms of an abort, mid-backoff included (probed 2026-12-27). 2.x slept
+ * through the signal: list() took 1.5 s to reject an abort sent at 0.3 s
+ * (probed 2026-11-06), and the sleeps grew with every retry. The race stays
+ * as belt and braces. It makes the deadline a wall-clock bound whatever the
+ * SDK is doing, the credentials step before its retry loop included (it is
+ * passed no signal); the signal stops the requests behind it.
  */
 function untilDeadline<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -237,10 +242,12 @@ function fetchFailureKind(err: unknown): BundleUnavailable['kind'] {
     // warning on every run, not as a red check-in.
     err instanceof BlobUnknownError ||
     // The deadline passed. What the signal's abort throws, by request:
-    // list() throws BlobRequestAbortedError (the SDK turns an AbortError
-    // into it; any other abort reason it retries instead), and fetch() or
-    // the read of its body a DOMException, 'AbortError' for a plain abort
-    // and 'TimeoutError' for AbortSignal.timeout (both probed on Node 24,
+    // list() throws BlobRequestAbortedError for a plain abort and for any
+    // other abort reason but a TimeoutError one, which it rethrows as is
+    // (@vercel/blob 3.0.1 `requestApi`, probed 2026-12-27; 2.x turned only an
+    // AbortError into it and retried any other reason). fetch() or the read
+    // of its body throws a DOMException, 'AbortError' for a plain abort and
+    // 'TimeoutError' for AbortSignal.timeout (both probed on Node 24,
     // 2026-11-06). untilDeadline pre-empts them with a DeadlineError, so
     // those two names are only for an abort that gets here unwrapped.
     err instanceof BlobRequestAbortedError ||
@@ -344,9 +351,12 @@ export async function getBundle(
   const cached: CacheEntry | undefined = CACHE[alertType];
   if (cached !== undefined && isFresh(cached)) return cached.bundle;
 
-  // One signal for every request of the refresh. abort() takes no reason
-  // on purpose: the SDK's list() stops on an AbortError, but retries any
-  // other reason (AbortSignal.timeout() included) with its own backoff.
+  // One signal for every request of the refresh. abort() takes no reason.
+  // That was on purpose for the 2.x SDK: its list() stopped on an AbortError
+  // only, and retried any other reason (AbortSignal.timeout() included) with
+  // its own backoff. @vercel/blob 3.0.1 stops on every reason (a TimeoutError
+  // is rethrown as is), so the choice no longer matters to the SDK; it stays
+  // because the tests pin the AbortError reason.
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), BUNDLE_LOAD_DEADLINE_MS);
   try {

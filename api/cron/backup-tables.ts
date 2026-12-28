@@ -271,17 +271,17 @@ async function blobCallBefore<T>(
 }
 
 /**
- * List every blob under `backups/`, following `cursor` while `hasMore`. A
- * list() call returns 1000 blobs by default (@vercel/blob 3.0.1 documents
- * `limit` as defaulting to 1000, in dist/index.d.ts; the package sends no
- * `limit` unless the caller sets one, in `list` of dist/index.js, so the
- * default is the server's). The
+ * List every blob under `backups/`, following `cursor` while `hasMore`. The
+ * @vercel/blob 3.0.1 type docs give `limit` a default of 1000
+ * (dist/index.d.ts), but the package sends no `limit` unless the caller sets
+ * one (`list` in dist/index.js), so the page size is the server's. The
  * listing is about 300 blobs today and stays under about 400 (the floor's
- * folders are fixed and the rest are pruned at 4 weeks), so one call would do
- * now; but a call that stopped at 1000 would pass a truncated listing off as
- * the whole one, so the prune follows the cursor. Each page is its own Blob
- * call behind `deadline`: a page that fails or is not started in time rejects
- * here, so the caller never works from a partial listing.
+ * folders are fixed and the rest are pruned at 4 weeks), so one page would do
+ * now; but a page that stopped short would pass a truncated listing off as
+ * the whole one, so the prune follows the cursor whatever the page size. Each
+ * page is its own Blob call behind `deadline`: a page that fails or is not
+ * started in time rejects here, so the caller never works from a partial
+ * listing.
  */
 async function listBackupBlobs(deadline: number) {
   const blobs: Awaited<ReturnType<typeof list>>['blobs'] = [];
