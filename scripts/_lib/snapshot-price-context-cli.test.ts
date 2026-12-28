@@ -189,8 +189,9 @@ const printed = (spy: MockInstance<typeof console.log>): string =>
   spy.mock.calls.map((call) => String(call[0])).join('\n');
 
 describe('backfill-snapshot-price-context CLI', () => {
-  // Each case imports the CLI afresh. Keep this file to 9 CLI imports or fewer:
-  // past 10 fresh imports in one file Node warns about a listener leak.
+  // Each case imports the CLI afresh. The db.js stub above keeps the Sentry
+  // client out of every fresh import, so the number of cases adds no process
+  // 'beforeExit' listeners.
 
   it('is a dry run with no arguments: prints the database host and the history origin before it runs, never a credential', async () => {
     expect(await runCli()).toBe(0);
