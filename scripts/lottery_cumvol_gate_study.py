@@ -126,6 +126,11 @@ class MixedStamps(Exception):
     and settings, so their fires cannot be compared."""
 
 
+class MisdatedMeta(Exception):
+    """A day's meta names another day than its file does (a copied or hand-edited meta): its figures would be
+    paired with the wrong day."""
+
+
 # ── The day files ───────────────────────────────────────────────────────────
 
 
@@ -198,8 +203,9 @@ def read_days(
     trading days not replayed and the trading days with no tape.
 
     A trading day is replayed when it has a readable meta and its Parquet (the meta is written last). Else
-    a `no-tape.json` marks it no tape; else it is not replayed. Raises MixedStamps when the metas of the
-    replayed days do not all carry one stamp (a meta with none counts as a stamp of its own).
+    a `no-tape.json` marks it no tape; else it is not replayed. Raises MisdatedMeta when a replayed day's meta
+    names another day (and KeyError when it names none), and MixedStamps when the metas of the replayed days
+    do not all carry one stamp (a meta with none counts as a stamp of its own).
     """
     replayed: list[tuple[str, dict[str, Any]]] = []
     not_replayed: list[str] = []
@@ -207,6 +213,8 @@ def read_days(
     for day in _trading_days(*window):
         meta = _read_json_object(meta_path(out_dir, day))
         if meta is not None and day_path(out_dir, day).is_file():
+            if meta['date'] != day:
+                raise MisdatedMeta(f'the day files in {out_dir / "days"}: the meta of {day} says {meta["date"]}')
             replayed.append((day, meta))
         elif no_tape_path(out_dir, day).is_file():
             no_tape.append(day)
@@ -856,10 +864,12 @@ def _fidelity_figure(value: float | None) -> str:
 
 def _write_fidelity(out_dir: Path, payload: Mapping[str, Any], run: Run) -> bool:
     """Write `fidelity_days.csv`, then `fidelity.json`, and attach both to `run`. The json goes last: it is
-    what marks the result as whole, so a write that fails leaves no `fidelity.json` of this run. False (said
-    on stderr, by class only: a write error's text can hold a path) when a write fails."""
+    what marks the result as whole, so a write that fails leaves no `fidelity.json`: an earlier run's is
+    removed first. False (said on stderr, by class only: a write error's text can hold a path) when a write or
+    that removal fails."""
     csv_path, json_path = out_dir / 'fidelity_days.csv', out_dir / 'fidelity.json'
     try:
+        json_path.unlink(missing_ok=True)  # an earlier run's: it must not stay to vouch for this run's csv
         write_csv_atomic(pd.DataFrame(payload['per_day'], columns=_FIDELITY_DAY_COLUMNS), csv_path)
         write_json_atomic(payload, json_path)
     except Exception as exc:
@@ -875,9 +885,10 @@ def run_fidelity(args: argparse.Namespace, run: Run) -> int:
     and write `fidelity.json` and `fidelity_days.csv`. It needs every trading day of the window replayed
     (or marked no tape) and a Neon that is awake: 05:00 to 18:00 CT, checked again before each day. A day
     in the `--bad-runs` file is read but left out of every figure. Exit 2 when it is refused (the clock,
-    a bad-runs file it cannot use, mixed stamps, a day not replayed, no day left to compare, no env file);
-    1 when a day file or a Neon read fails, writing nothing, or a file cannot be written (the json goes
-    last, so it holds only a whole result); else 0, a figure under FIDELITY_BAR included (`passed` says so)."""
+    a bad-runs file it cannot use, a meta that names another day, mixed stamps, a day not replayed, no day
+    left to compare, no env file); 1 when a day file or a Neon read fails, writing nothing, or a file cannot
+    be written (the json goes last, so it holds only a whole result); else 0, a figure under FIDELITY_BAR
+    included (`passed` says so)."""
     if not neon_is_awake(_now_ct()):
         return _say_neon_asleep(None)
     bad_dates: set[str] = set()
@@ -894,7 +905,7 @@ def run_fidelity(args: argparse.Namespace, run: Run) -> int:
     try:
         replayed_fires, metas, not_replayed, no_tape = read_days(args.out_dir, window)
         replayed_days = [meta['date'] for meta in metas]  # each meta names its own day
-    except MixedStamps as exc:
+    except (MisdatedMeta, MixedStamps) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     except Exception as exc:

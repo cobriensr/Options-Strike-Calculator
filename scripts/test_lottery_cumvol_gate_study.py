@@ -23,7 +23,6 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pyarrow as pa
@@ -41,8 +40,10 @@ from _tape_reader import TapeReader, TapeReadError  # noqa: E402
 from research_ledger import registry  # noqa: E402
 from research_ledger.store import LedgerError  # noqa: E402
 
-# The made-up Full Tape, websocket and fire rows are built in test_cumvol_checks.py, which tests the checks on them.
+# The made-up Full Tape, websocket and fire rows are built in test_cumvol_checks.py, which tests the checks on
+# them; the Central zone and the time and contract-id helpers are its too.
 from test_cumvol_checks import (  # noqa: E402
+    CT,
     FIRE_COLUMNS,
     INT4,
     MISMATCH_FIELDS,
@@ -52,19 +53,21 @@ from test_cumvol_checks import (  # noqa: E402
     _at,
     _c,
     _edit,
+    _et,
     _fire,
     _live,
     _matched,
+    _ms,
+    _occ,
     _sample_chains,
     _sample_tape_rows,
     _sampled,
+    _us,
     _ws_rows,
     _ws_tuple,
 )
 
 SLUG = 'lottery-cumvol-gate'
-ET = ZoneInfo('America/New_York')
-EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 DAY = '2026-12-01'  # a Tuesday
 DAY2 = '2026-12-02'
 WS_CHECK = {'ms_mode': 'truncate', 'ids_match': True}
@@ -154,15 +157,6 @@ NULL_VOLUME = 7  # chain A's prints carry no UW volume
 BAD_SIZE_ROWS = 1
 DUP_ID_ROWS = 2
 OFF_DATE_ROWS = 3
-
-
-def _occ(root: str, expiry: date, cp: str, strike: float) -> str:
-    """A made-up OCC contract id: root, YYMMDD, C or P, strike x 1000 in 8 digits."""
-    return f'{root}{expiry:%y%m%d}{cp}{round(strike * 1000):08d}'
-
-
-def _et(day: date, hour: int, minute: int = 0, second: int = 0) -> datetime:
-    return datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=ET)
 
 
 def _tape_rows(day: str) -> list[dict]:
@@ -387,6 +381,19 @@ def test_read_days_refuses_mixed_stamps(tmp_path):
     _day_files(tmp_path, '2026-12-02', stamp='s2')
 
     with pytest.raises(study.MixedStamps) as caught:
+        study.read_days(tmp_path, ('2026-12-01', '2026-12-02'))
+
+    assert '2026-12-01' in str(caught.value)
+    assert '2026-12-02' in str(caught.value)
+
+
+def test_read_days_refuses_a_meta_that_names_another_day(tmp_path):
+    _day_files(tmp_path, '2026-12-01')
+    _day_files(tmp_path, '2026-12-02')
+    copied = study.meta_path(tmp_path, '2026-12-01').read_text(encoding='utf-8')
+    study.meta_path(tmp_path, '2026-12-02').write_text(copied, encoding='utf-8')
+
+    with pytest.raises(study.MisdatedMeta) as caught:
         study.read_days(tmp_path, ('2026-12-01', '2026-12-02'))
 
     assert '2026-12-01' in str(caught.value)
@@ -1135,10 +1142,6 @@ STRIKES = {'SPY': 600.0, 'QQQ': 500.0}
 MINUTES = [f'{m // 60:02d}:{m % 60:02d}' for m in range(13 * 60 + 25, 20 * 60 + 6)]
 
 
-def _ms(moment: datetime) -> int:
-    return (moment - EPOCH) // timedelta(milliseconds=1)
-
-
 def _iso(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
@@ -1479,13 +1482,8 @@ def test_port_parity_refuses_when_a_tape_or_a_reference_is_missing(parity, capsy
 # send from rows held in memory, and records each one. The clock is `study._now_ct`. Every id, chain
 # and price below is made up.
 
-CT = ZoneInfo('America/Chicago')
 WS_NOW = datetime(2026, 12, 30, 16, 0, tzinfo=CT)  # the Wednesday after it, 16:00 CT
 SECRET_TEXT = 'postgres://reader:hunter2@db.example.invalid/prod'  # what a driver error can hold
-
-
-def _us(moment: datetime) -> int:
-    return (moment - EPOCH) // timedelta(microseconds=1)
 
 
 # ── the window, the session and the chains ──────────────────────────────────
@@ -2478,18 +2476,52 @@ def test_fidelity_reports_a_day_meta_with_no_date_by_class(checking, capsys):
     _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
 
 
-def test_fidelity_writes_the_json_last_so_a_failed_csv_leaves_no_result(checking, capsys, monkeypatch):
+@pytest.mark.parametrize('writer', ['write_csv_atomic', 'write_json_atomic'], ids=['the csv', 'the json'])
+def test_fidelity_leaves_no_result_when_a_file_cannot_be_written(checking, capsys, monkeypatch, writer):
     _populate(checking, DAY1, both='A')
+    # An earlier run's result: it must not stay to vouch for files it never saw.
+    (checking.out_dir / 'fidelity.json').write_text('{"passed": true}', encoding='utf-8')
 
     def full_disk(*_args, **_kwargs):
         raise OSError(f'no space left on device: {checking.out_dir}')
 
-    monkeypatch.setattr(study, 'write_csv_atomic', full_disk)
+    monkeypatch.setattr(study, writer, full_disk)
 
     assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 1
 
     captured = capsys.readouterr()
     assert 'writing the fidelity files failed: OSError' in captured.err.splitlines()
     assert str(checking.out_dir) not in captured.err + captured.out  # the class, not its text
-    _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
+    _nothing_written(checking, 'fidelity.json')
+    # The json goes last, so the csv is there only when it was the json that failed.
+    assert (checking.out_dir / 'fidelity_days.csv').exists() is (writer == 'write_json_atomic')
     assert _last_run(checking.ledger_store)[1]['attachments'] == []  # nothing was attached
+
+
+def test_fidelity_writes_nothing_when_the_old_result_cannot_be_removed(checking, capsys):
+    _populate(checking, DAY1, both='A')
+    locked = checking.out_dir / 'fidelity.json'
+    locked.mkdir()  # a folder in its place: unlinking it fails as a locked file does
+    with pytest.raises(OSError) as caught:
+        locked.unlink()
+    named = type(caught.value).__name__  # the class differs between Windows and Linux
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 1
+
+    assert f'writing the fidelity files failed: {named}' in capsys.readouterr().err.splitlines()
+    _nothing_written(checking, 'fidelity_days.csv')
+
+
+def test_fidelity_refuses_a_meta_that_names_another_day(checking, capsys):
+    # A copied or hand-edited meta would pair one day twice and drop another.
+    _populate(checking, DAY1, both='A')
+    meta = {'date': DAY2, 'stamp': 's1', 'run_id': 'run-a'}
+    study.meta_path(checking.out_dir, DAY1).write_text(json.dumps(meta), encoding='utf-8')
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 2
+
+    err = capsys.readouterr().err
+    assert DAY1 in err
+    assert DAY2 in err
+    assert checking.db.connections == []
+    _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
