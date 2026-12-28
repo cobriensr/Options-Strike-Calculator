@@ -118,50 +118,18 @@
     "GHSA-xm6h-2993-3ch9", // PathReservations.getDirs() quadratic memory via deep symlink linkpaths
 
     // undici is NOT allowlisted: package.json `overrides` forces undici onto
-    // the patched 6.x line (`^6.29.1`) under both of its 6.x users. Nested
-    // overrides only apply inside the named package, so each needs an entry.
-    // - @vercel/node: every release through 27.0.2 (checked 2026-10-23)
-    //   hard-pins undici 5.28.4, and the 5.x line has no fix for the
-    //   6.24–6.29.0 advisories, so no parent upgrade exists. It only calls
-    //   undici's `request` and `Headers` (in its `vercel dev` server), both
-    //   stable across 5→6.
-    // - @vercel/blob: a production runtime dependency (backup/archive crons,
-    //   api/ml plots, Periscope and Take-It bundle storage) whose own
-    //   `^6.23.0` range (through 2.9.0) still admits 6.23–6.29.0.
-    // Remove each entry once `npm view <pkg> dependencies.undici` reports
-    // >=6.29.1.
-
-    // ── zod under @vercel/blob (never loaded at runtime) ──────────────────
-    // GHSA-mrhx-c7xc-m3w5 (high, published 2026-10-01): zod below 4.6.6 can
-    // exhaust memory while validating an oversized constrained collection.
-    // The one path is @vercel/blob 2.9.0 > @vercel/oidc 3.8.10 >
-    // @vercel/cli-config 0.3.1 > zod 4.1.11, installed at
-    // node_modules/@vercel/blob/node_modules/zod. No fix exists (checked
-    // 2026-12-13):
-    // - Parent upgrade: blob 2.9.0 is the latest, and asks for
-    //   `@vercel/oidc ^3.6.1`. The latest 3.x, 3.8.10, exact-pins cli-config
-    //   0.3.1, which exact-pins zod 4.1.11. @vercel/oidc 4 and later (the line
-    //   @vercel/functions uses, whose cli-config 0.5.0 asks for `zod ^4.6.6`)
-    //   are outside blob's range. npm's own suggested fix is @vercel/blob
-    //   2.4.0, a downgrade.
-    // - Override: it would change only this audit. cli-config's `main` entry,
-    //   dist/index.js (its exports map offers that and `./paths`), bundles its
-    //   own zod, so the installed zod package is never required: loading
-    //   `@vercel/blob`, which loads @vercel/oidc and that entry, pulls in no
-    //   module from any zod directory (checked 2026-12-13 against
-    //   require.cache). An override would swap a package that nothing loads.
-    // Reachability: cli-config only parses the Vercel CLI's own config and
-    // auth files in the local config directory (@vercel/oidc calls
-    // getGlobalPathConfig, tryReadAuthConfig and getLikelyEffectiveCredStorage
-    // on it). Those files exist on a developer's machine after `vercel login`,
-    // not in a Vercel Function, and nothing hands cli-config request data or
-    // any other external input. The advisory needs an oversized collection
-    // in the input being validated.
-    // Remove this entry once `npm view @vercel/blob dependencies` shows an
-    // `@vercel/oidc` range whose latest release resolves zod >=4.6.6, or
-    // `npm ls zod` shows no copy below 4.6.6. audit-ci flags the entry with
-    // "Consider not allowlisting" once it matches nothing.
-    "GHSA-mrhx-c7xc-m3w5", // zod: memory exhaustion on oversized constrained collections (high)
+    // the patched 6.x line (`^6.29.1`) under @vercel/node, its one 6.x user.
+    // A nested override applies only inside the named package.
+    // - @vercel/node: every release through 27.0.2 (checked 2026-10-23), and
+    //   44.0.0, the latest (checked 2026-12-27), hard-pin undici 5.28.4, and
+    //   the 5.x line has no fix for the 6.24–6.29.0 advisories, so no parent
+    //   upgrade exists. It only calls undici's `request` and `Headers` (in its
+    //   `vercel dev` server), both stable across 5→6.
+    // @vercel/blob needed an entry too, until 3.0.1 dropped its undici
+    // dependency for Node's own fetch (its 2.x range `^6.23.0` admitted
+    // 6.23–6.29.0). Nothing in production depends on undici now.
+    // Remove the @vercel/node entry once
+    // `npm view @vercel/node dependencies.undici` reports >=6.29.1.
 
     // @tinyhttp/send is NOT allowlisted: package.json `overrides` forces it
     // to 2.2.10 under @vercel/toolbar (GHSA-6j45-w2wp-gg6g, published

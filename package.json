@@ -55,7 +55,7 @@
     "@sentry/react": "^10.78.0",
     "@upstash/redis": "^1.41.1",
     "@vercel/analytics": "^2.0.1",
-    "@vercel/blob": "^2.9.0",
+    "@vercel/blob": "^3.0.1",
     "@vercel/functions": "^3.13.0",
     "@vercel/speed-insights": "^2.1.0",
     "@vercel/toolbar": "^0.2.8",
@@ -74,9 +74,6 @@
   "overrides": {
     "@sentry/bundler-plugin-core": {
       "glob": "^14.0.6"
-    },
-    "@vercel/blob": {
-      "undici": "^6.29.1"
     },
     "@vercel/nft": {
       "glob": "^14.0.6"
