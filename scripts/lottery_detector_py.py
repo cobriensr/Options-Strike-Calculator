@@ -6,10 +6,21 @@ against EOD parquets for tickers the WS daemon doesn't subscribe to
 (e.g., SPXW). Parity-tested against the TS source-of-truth in
 scripts/test_lottery_detector_py.py.
 
+The file also serves scripts/ticker_discovery_audit.py and the
+volume-gate study. All of them now skip a trigger tick that has no
+underlying price (the TS per-fire spot check), as live does.
+
 DO NOT diverge from the TS algorithm without updating both sides.
 The TS file is the canonical version; this is its mirror. If you find
 a bug here, also fix it there. If you change a constant here, also
 change it there.
+
+Python-only extras, used only by scripts/lottery_cumvol_gate_study.py
+(spec docs/superpowers/specs/2026-12-27-lottery-cumvol-gate-study-design.md):
+OptionTradeTick.cum_volume, which, when set, is the tick's cumVol for the
+cumulative vol/OI gate, and LotteryFire.trigger_index / entry_index, the
+positions in the array passed in. The TS detector has neither; with
+cum_volume unset the port is the TS algorithm.
 
 Spec: docs/superpowers/specs/lottery-finder-2026-05-02.md
 Backfill spec: docs/superpowers/specs/spxw-backfill-2026-05-07.md
@@ -103,6 +114,9 @@ class OptionTradeTick:
     implied_volatility: Optional[float]
     delta: Optional[float]
     open_interest: Optional[int]
+    # Python-only: the tick's cumulative volume for the day. When set, the
+    # cumulative vol/OI gate reads it instead of the running sum of sizes.
+    cum_volume: Optional[int] = None
 
 
 @dataclass
@@ -120,8 +134,12 @@ class LotteryFire:
     trigger_window_size: int
     open_interest: int
     spot_at_first: float
+    spot_at_trigger: float
     alert_seq: int = 0
     minutes_since_prev_fire: float = 0.0
+    # Python-only: positions in the tick array passed to detect_chain_fires.
+    trigger_index: int = -1
+    entry_index: int = -1
 
 
 @dataclass
@@ -141,6 +159,7 @@ class LotteryFireRecord:
     trigger_window_size: int
     open_interest: int
     spot_at_first: float
+    spot_at_trigger: float
     alert_seq: int
     minutes_since_prev_fire: float
     # Metadata
@@ -341,7 +360,11 @@ def detect_chain_fires(
         if vol_to_oi_window < VOL_TO_OI_WINDOW_MIN:
             continue
 
-        vol_to_oi_cum = cum_vol / oi
+        # A tick's own cum_volume (the day's volume so far) stands in for
+        # the running sum of sizes when the caller supplies it.
+        vol_to_oi_cum = (
+            cur.cum_volume if cur.cum_volume is not None else cum_vol
+        ) / oi
         if vol_to_oi_cum < VOL_TO_OI_CUM_MIN:
             continue
 
@@ -373,6 +396,13 @@ def detect_chain_fires(
         if entry.price <= 0:
             continue
 
+        # Per-fire spot from the trigger tick, with the same null guard as
+        # the first tick. A skipped trigger sets no cooldown (last_fire_ts
+        # is only written after an append).
+        if cur.underlying_price is None or cur.underlying_price <= 0:
+            continue
+        spot_at_trigger = cur.underlying_price
+
         fires.append(LotteryFire(
             trigger_time_ct=cur.executed_at,
             entry_time_ct=entry.executed_at,
@@ -386,8 +416,11 @@ def detect_chain_fires(
             trigger_window_size=size_sum,
             open_interest=oi,
             spot_at_first=spot_at_first,
+            spot_at_trigger=spot_at_trigger,
             alert_seq=0,  # tagged below
             minutes_since_prev_fire=0.0,
+            trigger_index=i,
+            entry_index=entry_idx,
         ))
         last_fire_ts = ts_ms
 
@@ -465,6 +498,7 @@ def enrich_fires(
             trigger_window_size=f.trigger_window_size,
             open_interest=f.open_interest,
             spot_at_first=f.spot_at_first,
+            spot_at_trigger=f.spot_at_trigger,
             alert_seq=f.alert_seq,
             minutes_since_prev_fire=f.minutes_since_prev_fire,
             date=meta.date,

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import sys
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -343,6 +344,88 @@ def test_detector_cum_vol_to_oi_gate():
 
 
 # ============================================================
+# detect_chain_fires — per-fire trigger-tick spot (mirrors the TS tests)
+# ============================================================
+
+
+def test_detector_captures_trigger_tick_spot_distinct_from_first():
+    # Spot drifts from 1170 (first tick) to 1175 by the trigger tick (i=4).
+    ticks = [
+        replace(t, underlying_price=1175.0) if i >= 3 else t
+        for i, t in enumerate(fireable_stream())
+    ]
+    [f] = detect_chain_fires(ticks, 1000, 0)
+    assert f.spot_at_first == 1170.0 and f.spot_at_trigger == 1175.0
+
+
+def test_detector_skips_fire_when_trigger_tick_has_null_spot():
+    # Ticks 4 and 5 are the only candidates that can satisfy the print gate
+    # in a 6-tick stream; both carry no spot, so no fire is emitted.
+    ticks = [
+        replace(t, underlying_price=None) if i >= 4 else t
+        for i, t in enumerate(fireable_stream())
+    ]
+    assert detect_chain_fires(ticks, 1000, 0) == []
+
+
+def test_detector_spot_at_trigger_per_cooldown_separated_burst():
+    first = fireable_stream()  # spot 1170 on every tick
+    second = [
+        make_tick(400, size=50, price=0.3, underlying_price=1185.0),
+        make_tick(420, size=30, price=0.3, underlying_price=1185.0),
+        make_tick(440, size=30, price=0.3, underlying_price=1185.0),
+        make_tick(460, size=30, price=0.3, underlying_price=1185.0),
+        make_tick(480, size=30, price=0.3, underlying_price=1185.0),
+        make_tick(500, size=30, price=0.3, underlying_price=1185.0),
+    ]
+    fires = detect_chain_fires(first + second, 1000, 0)
+    assert len(fires) >= 2
+    assert [f.spot_at_trigger for f in fires[:2]] == [1170.0, 1185.0]
+    assert [f.spot_at_first for f in fires[:2]] == [1170.0, 1170.0]
+
+
+# ============================================================
+# detect_chain_fires — Python-only extras for the volume-gate study
+# ============================================================
+
+
+def test_detector_skipped_null_spot_trigger_starts_no_cooldown():
+    # Tick 4 is the first trigger candidate but has no spot: it is skipped
+    # and must not start the 5-min cooldown, so tick 5 (spot present) fires.
+    # Tick 6 at 180 s then sits inside tick 5's cooldown.
+    ticks = fireable_stream() + [make_tick(180, size=20)]
+    ticks[4] = replace(ticks[4], underlying_price=None)
+    fires = detect_chain_fires(ticks, 1000, 0)
+    assert len(fires) == 1 and fires[0].trigger_index == 5
+
+
+def test_detector_reports_trigger_and_entry_index():
+    [f] = detect_chain_fires(fireable_stream(), 1000, 0)
+    assert (f.trigger_index, f.entry_index) == (4, 5)
+    # Trigger is the last tick: the entry falls back to the trigger tick.
+    [g] = detect_chain_fires(fireable_stream()[:5], 1000, 0)
+    assert (g.trigger_index, g.entry_index) == (4, 4)
+
+
+def test_detector_cum_volume_counts_the_morning():
+    # oi 1000; six ask ticks of size 12, 30 s apart: window 60/1000 = 0.06
+    # passes, own running sum at tick 4 is 60/1000 = 0.06 and fails the
+    # 0.10 cumulative gate.
+    plain = [make_tick(30 * j, size=12) for j in range(6)]
+    assert detect_chain_fires(plain, 1000, 0) == []
+    morning = [
+        replace(t, cum_volume=300 + 12 * (j + 1)) for j, t in enumerate(plain)
+    ]
+    [f] = detect_chain_fires(morning, 1000, 0)
+    assert f.trigger_index == 4 and isclose(f.trigger_vol_to_oi_cum, 0.36)
+
+
+def test_detector_cum_volume_zero_blocks_every_fire():
+    ticks = [replace(t, cum_volume=0) for t in fireable_stream()]
+    assert detect_chain_fires(ticks, 1000, 0) == []
+
+
+# ============================================================
 # detect_chain_fires — cooldown
 # ============================================================
 
@@ -428,6 +511,7 @@ def test_enrich_reload_tag_on_fire_2():
             trigger_window_size=100,
             open_interest=1000,
             spot_at_first=1170,
+            spot_at_trigger=1170,
             alert_seq=1,
             minutes_since_prev_fire=0,
         ))(),
@@ -445,6 +529,7 @@ def test_enrich_reload_tag_on_fire_2():
             trigger_window_size=250,
             open_interest=1000,
             spot_at_first=1170,
+            spot_at_trigger=1182,
             alert_seq=2,
             minutes_since_prev_fire=330,
         ))(),
@@ -464,6 +549,29 @@ def test_enrich_reload_tag_on_fire_2():
     assert isclose(records[1].entry_drop_pct_vs_prev, -40.0)
     assert records[1].tod == 'PM'
     assert records[1].cheap_call_pm_tagged is True
+    # spot_at_trigger flows through enrich_fires untouched.
+    assert records[0].spot_at_trigger == 1170
+    assert records[1].spot_at_trigger == 1182
+
+
+def test_enrich_passes_spot_at_trigger_through_from_the_detector():
+    ticks = [
+        replace(t, underlying_price=1175.0) if i >= 3 else t
+        for i, t in enumerate(fireable_stream())
+    ]
+    fires = detect_chain_fires(ticks, 1000, 0)
+    records = enrich_fires(fires, EnrichMeta(
+        date='2026-05-01',
+        option_chain_id='SNDK260501C01175000',
+        underlying_symbol='SNDK',
+        option_type='C',
+        strike=1175.0,
+        expiry='2026-05-01',
+        dte=0,
+    ))
+    assert len(records) == 1
+    assert records[0].spot_at_first == 1170.0
+    assert records[0].spot_at_trigger == 1175.0
 
 
 if __name__ == '__main__':
