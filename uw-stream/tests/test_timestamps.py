@@ -22,9 +22,9 @@ from utils.timestamps import MAX_FUTURE_SKEW_MS, MIN_PLAUSIBLE_MS, parse_timesta
 # After the 2026-09-08 stamp used below, so that stamp is in the past.
 _NOW_MS = 1_788_900_000_000
 
-# 1788847011311 is the live futures_trades stamp the module docstring cites.
-_SAMPLE_MS = 1_788_847_011_311
-_SAMPLE = datetime(2026, 9, 8, 5, 56, 51, 311000, tzinfo=UTC)
+# 1788847004907 is the example stamp the module docstring gives.
+_SAMPLE_MS = 1_788_847_004_907
+_SAMPLE = datetime(2026, 9, 8, 5, 56, 44, 907000, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
@@ -69,7 +69,7 @@ class TestWindow:
         assert parse_timestamp("2000-01-01T00:00:00+00:00") == datetime(2000, 1, 1, tzinfo=UTC)
         assert parse_timestamp("1999-12-31T23:59:59+00:00") is None
         # 2026-09-08 is before the pinned clock; the year 2100 is past its bound.
-        assert parse_timestamp("2026-09-08T05:56:51.311+00:00") == _SAMPLE
+        assert parse_timestamp("2026-09-08T05:56:44.907+00:00") == _SAMPLE
         assert parse_timestamp("2100-01-01T00:00:00+00:00") is None
 
     @pytest.mark.parametrize("v", [0, -1, -(10**15), 10**15, 10**30])
@@ -79,21 +79,21 @@ class TestWindow:
 
 class TestAccepted:
     def test_offset_aware_iso_is_converted_to_utc(self):
-        # 00:56:51.311 at -05:00 is 05:56:51.311Z.
-        parsed = parse_timestamp("2026-09-08T00:56:51.311-05:00")
+        # 00:56:44.907 at -05:00 is 05:56:44.907Z.
+        parsed = parse_timestamp("2026-09-08T00:56:44.907-05:00")
 
         assert parsed == _SAMPLE
         assert parsed.tzinfo is UTC
         assert parsed.utcoffset() == timedelta(0)
 
     def test_positive_offset_is_converted_to_utc(self):
-        parsed = parse_timestamp("2026-09-08T11:26:51.311+05:30")
+        parsed = parse_timestamp("2026-09-08T11:26:44.907+05:30")
 
         assert parsed == _SAMPLE
         assert parsed.tzinfo is UTC
 
     def test_z_suffix_is_utc(self):
-        assert parse_timestamp("2026-09-08T05:56:51.311Z") == _SAMPLE
+        assert parse_timestamp("2026-09-08T05:56:44.907Z") == _SAMPLE
 
     @pytest.mark.parametrize("v", [f" {_SAMPLE_MS}", f"{_SAMPLE_MS} ", f"\t{_SAMPLE_MS}\n"])
     def test_digit_string_with_surrounding_whitespace_is_accepted(self, v):
@@ -102,9 +102,9 @@ class TestAccepted:
     def test_signed_digit_string_is_read_as_epoch_ms(self):
         assert parse_timestamp(f"+{_SAMPLE_MS}") == _SAMPLE
 
-    @pytest.mark.parametrize("ms", [_SAMPLE_MS, _SAMPLE_MS - 310, _SAMPLE_MS + 688])
+    @pytest.mark.parametrize("ms", [_SAMPLE_MS, _SAMPLE_MS - 906, _SAMPLE_MS + 92])
     def test_millisecond_precision_is_exact(self, ms):
-        # .311, .001 and .999: integer arithmetic, no float rounding.
+        # .907, .001 and .999: integer arithmetic, no float rounding.
         parsed = parse_timestamp(ms)
 
         assert parsed.microsecond == (ms % 1000) * 1000
@@ -114,7 +114,7 @@ class TestAccepted:
         parsed = parse_timestamp(_SAMPLE_MS)
 
         assert parsed == _SAMPLE
-        assert parsed.microsecond == 311000
+        assert parsed.microsecond == 907000
         assert parsed.tzinfo is UTC
 
     def test_float_with_a_fractional_ms_is_truncated_not_rounded(self):
@@ -138,11 +138,11 @@ class TestRejected:
             pytest.param("Infinity", id="Infinity-string"),
             pytest.param("-Infinity", id="-Infinity-string"),
             pytest.param(f"{_SAMPLE_MS}.5", id="fractional-string"),
-            pytest.param("1.788847011311e12", id="exponent-string"),
+            pytest.param("1.788847004907e12", id="exponent-string"),
             pytest.param("not-a-number", id="garbage"),
-            pytest.param("2026-09-08T05:56:51.311", id="naive-iso"),
+            pytest.param("2026-09-08T05:56:44.907", id="naive-iso"),
             pytest.param("2026-09-08", id="date-only-iso"),
-            pytest.param(b"1788847011311", id="bytes"),
+            pytest.param(b"1788847004907", id="bytes"),
             pytest.param([_SAMPLE_MS], id="list"),
             pytest.param({"ms": _SAMPLE_MS}, id="dict"),
         ],

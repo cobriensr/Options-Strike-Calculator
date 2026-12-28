@@ -6,12 +6,12 @@ Databento-fed Railway ``sidecar`` as the source of those bars. Each bar
 also carries aggressor order flow (spec Phase 2): ``buy_volume``,
 ``sell_volume``, ``buy_prints`` and ``sell_prints``.
 
-Reference payload (captured live 2026-09-08):
+Reference payload (the live frame's shape, 2026-09-08; values illustrative):
 
     {"sym": "ESU6", "product": "ES", "exchange": "XCME",
-     "executed_at": 1788847011311, "price": "7706.000000000", "size": 3,
-     "side": "sell", "nbbo_bid": "7705.750000000",
-     "nbbo_ask": "7706.000000000", "trade_id": 2787552,
+     "executed_at": 1788847004907, "price": "7712.250000000", "size": 2,
+     "side": "buy", "nbbo_bid": "7712.000000000",
+     "nbbo_ask": "7712.250000000", "trade_id": 4410938,
      "is_block": false}
 
 Those 11 keys are the whole websocket frame (frame capture,
@@ -35,9 +35,10 @@ and print count, and ``none`` or unknown prints count only toward
 ``volume``, so ``buy_volume + sell_volume <= volume``.
 
 ``executed_at`` is **epoch milliseconds (int)**, verified against the
-live feed: 1788847011311 decoded to 2026-09-08T05:56:51.311Z against a
-wall clock of 05:57:51Z. The epoch-seconds reading (1970-01-21) is
-implausible, so the unit is unambiguous. ``timestamps.parse_timestamp`` still
+live feed on 2026-09-08: read as milliseconds a live stamp matched the
+wall clock, read as seconds it lands on 1970-01-21. That reading is
+implausible, so the unit is unambiguous. Example: 1788847004907 is
+2026-09-08T05:56:44.907Z. ``timestamps.parse_timestamp`` still
 accepts an ISO-8601 string as a defensive fallback — UW uses ISO on the
 ``off_lit_trades`` channel, so a future format flip is plausible and
 would otherwise be a silent total blackout.
@@ -562,7 +563,7 @@ class FuturesTradesHandler(NightHoldHandler):
             return None
 
         # 4. Numerics. price/nbbo_* arrive as JSON STRINGS with 9 decimal
-        # places ("7706.000000000"); Decimal keeps high/low comparisons
+        # places ("7712.250000000"); Decimal keeps high/low comparisons
         # numeric so '999.00' can never sort above '1000.00'.
         price = _to_decimal(payload.get("price"))
         size = _to_int(payload.get("size"))

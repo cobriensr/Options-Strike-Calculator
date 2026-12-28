@@ -7,8 +7,9 @@ others use it so that an epoch of 0, a negative or a non-finite value cannot
 land as a 1970 row (or raise) there.
 
 UW's futures channels stamp times as epoch MILLISECONDS (int), verified
-against the live ``futures_trades`` feed on 2026-09-08 (1788847011311
-decoded to 2026-09-08T05:56:51.311Z; read as seconds it lands in 1970).
+against the live ``futures_trades`` feed on 2026-09-08: read as
+milliseconds a live stamp matched the wall clock, read as seconds it lands
+in 1970. Example: 1788847004907 is 2026-09-08T05:56:44.907Z.
 A numeric string and an offset-aware ISO-8601 string are accepted too:
 the REST block-trade probe of 2026-10-28 sent ISO for the same fields,
 and UW uses ISO on ``off_lit_trades``, so a format flip should degrade

@@ -49,8 +49,8 @@ from logger_setup import MALFORMED_PAYLOAD_LOG_INTERVAL_S, rate_limited_log
 from state import state
 from utils import timestamps
 
-# 2026-09-08T05:56:51.311Z — a real timestamp from the live probe.
-_BASE_MS = 1788847011311
+# 2026-09-08T05:56:44.907Z — the example stamp from the handler module docstring.
+_BASE_MS = 1788847004907
 # Floor of _BASE_MS to the minute: 05:56:00Z
 _BASE_MINUTE = datetime(2026, 9, 8, 5, 56, 0, tzinfo=UTC)
 
@@ -395,10 +395,10 @@ class TestPriceParsing:
         assert row.price == Decimal("6612.25")
 
     def test_full_precision_wire_format_parsed(self, handler):
-        """Live feed sends 9 decimal places, e.g. '7706.000000000'."""
-        row = handler._transform(_print(price="7706.000000000"))
+        """Live feed sends 9 decimal places, e.g. '7712.250000000'."""
+        row = handler._transform(_print(price="7712.250000000"))
         assert row is not None
-        assert row.price == Decimal("7706")
+        assert row.price == Decimal("7712.25")
 
     @pytest.mark.asyncio
     async def test_high_low_compare_numerically_not_lexicographically(self, handler):
@@ -475,8 +475,8 @@ class TestPriceParsing:
 
 class TestMinuteFlooring:
     def test_executed_at_is_epoch_ms(self):
-        """Verified against the live feed 2026-09-08."""
-        assert _floor_minute_utc(1788847011311) == datetime(2026, 9, 8, 5, 56, 0, tzinfo=UTC)
+        """The unit was checked against the live feed on 2026-09-08."""
+        assert _floor_minute_utc(1788847004907) == datetime(2026, 9, 8, 5, 56, 0, tzinfo=UTC)
 
     def test_start_and_end_of_minute_share_a_bucket(self):
         minute_start = 1788847020000  # 05:57:00.000Z exactly
@@ -502,7 +502,7 @@ class TestMinuteFlooring:
 
     def test_iso8601_string_accepted_defensively(self):
         """Live feed sends epoch-ms ints; ISO is a defensive fallback."""
-        assert _floor_minute_utc("2026-09-08T05:56:51.311Z") == datetime(
+        assert _floor_minute_utc("2026-09-08T05:56:44.907Z") == datetime(
             2026, 9, 8, 5, 56, 0, tzinfo=UTC
         )
 
@@ -512,7 +512,7 @@ class TestMinuteFlooring:
         assert _floor_minute_utc("not-a-timestamp") is None
         # Epoch SECONDS misread as ms would land in 1970 — reject loudly
         # rather than writing garbage bars.
-        assert _floor_minute_utc(1788847011) is None
+        assert _floor_minute_utc(1788847004) is None
         assert _floor_minute_utc(0) is None
 
     @pytest.mark.asyncio
