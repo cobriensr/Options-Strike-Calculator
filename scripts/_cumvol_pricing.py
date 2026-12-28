@@ -22,6 +22,7 @@ every other field None.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Literal
@@ -77,6 +78,11 @@ def _unpriced(status: Status) -> Priced:
     )
 
 
+def _usable_ask(ask: float) -> bool:
+    """True for a positive, finite ask; NaN, zero, negative and infinite fail."""
+    return 0.0 < ask < math.inf
+
+
 def exit_return(prices: np.ndarray, entry_ask: float) -> ExitResult:
     """The exit of one path entered at `entry_ask`.
 
@@ -88,8 +94,8 @@ def exit_return(prices: np.ndarray, entry_ask: float) -> ExitResult:
     path = np.asarray(prices, dtype=np.float64)
     if path.size == 0:
         raise ValueError("empty path")
-    if not entry_ask > 0.0:  # also catches NaN
-        raise ValueError("entry ask must be positive")
+    if not _usable_ask(entry_ask):
+        raise ValueError("entry ask must be positive and finite")
     ret = (path - entry_ask) / entry_ask * 100.0
     runmax = np.maximum.accumulate(ret)
     hit = ((runmax >= TRAIL_ARM_PCT) & (ret <= runmax - TRAIL_GIVEBACK_PTS)) | (
@@ -126,7 +132,7 @@ def _price_entry(
     if entry_ms > end_ms:
         return _unpriced("no_print")
     entry_ask = float(ask[idx])
-    if not entry_ask > 0.0:  # also catches NaN
+    if not _usable_ask(entry_ask):
         return _unpriced("no_ask")
     # One past the last print at or before the path end; entry_ms <= end_ms,
     # so this is past idx.
@@ -153,6 +159,7 @@ def price_at_index(
     `idx` past the last print (the trigger was the day's last print) is
     `no_print`. `delay_ms` is None: there is no known-at time.
     """
+    idx = int(idx)  # a numpy integer would leak into the result
     if idx < 0:
         raise ValueError("entry index must not be negative")
     if idx >= len(t_ms):
@@ -167,13 +174,14 @@ def price_known_at(
 
     Checked in this order: no print at or after `known_ms` is `no_print`; an
     entry more than `ENTRY_WAIT_CAP_MS` after it is `no_timely_entry`; an
-    entry after `end_ms` is `no_print`; a NaN or non-positive ask is `no_ask`.
+    entry after `end_ms` is `no_print`; a NaN, non-positive or infinite ask is
+    `no_ask`.
     `delay_ms` is the entry time minus `known_ms`.
     """
     idx = int(np.searchsorted(t_ms, known_ms, side="left"))
     if idx >= len(t_ms):
         return _unpriced("no_print")
-    delay_ms = int(t_ms[idx]) - known_ms
+    delay_ms = int(t_ms[idx]) - int(known_ms)  # plain ints: json.dumps-safe
     if delay_ms > ENTRY_WAIT_CAP_MS:
         return _unpriced("no_timely_entry")
     return _price_entry(t_ms, price, ask, idx, end_ms, delay_ms)

@@ -8,7 +8,9 @@ Pure numpy, no I/O. Every array is a made-up chain-day: sorted `t_ms`
 
 from __future__ import annotations
 
+import json
 import sys
+from dataclasses import asdict
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -31,6 +33,7 @@ from _cumvol_pricing import (  # noqa: E402
 )
 
 NAN = float("nan")
+INF = float("inf")
 KNOWN = 100_000  # an arbitrary known-at time, epoch ms
 END = 10_000_000  # an arbitrary path end, epoch ms
 
@@ -158,7 +161,7 @@ def test_exit_return_peak_covers_the_whole_path_not_just_up_to_the_exit():
     assert res.peak_pct == pytest.approx(200.0)
 
 
-@pytest.mark.parametrize("entry_ask", [0.0, -1.0, NAN])
+@pytest.mark.parametrize("entry_ask", [0.0, -1.0, NAN, INF])
 def test_exit_return_refuses_an_unusable_entry_ask(entry_ask):
     with pytest.raises(ValueError):
         exit_return(np.array([1.0, 1.1]), entry_ask)
@@ -292,7 +295,9 @@ def test_a_bad_ask_past_1615_is_no_print_not_no_ask():
     _assert_unpriced(price_known_at(t, p, a, known, END), "no_print")
 
 
-@pytest.mark.parametrize("bad_ask", [0.0, NAN, -0.5], ids=["zero", "nan", "negative"])
+@pytest.mark.parametrize(
+    "bad_ask", [0.0, NAN, -0.5, INF], ids=["zero", "nan", "negative", "inf"]
+)
 def test_zero_or_nan_ask_is_no_ask(bad_ask):
     t, p, a = _day((KNOWN, 1.0, bad_ask), (KNOWN + 1, 1.5, 1.0))
     _assert_unpriced(price_known_at(t, p, a, KNOWN, END), "no_ask")
@@ -377,7 +382,7 @@ def test_detector_entry_after_1615_is_no_print():
     _assert_unpriced(price_at_index(t, p, a, 0, END), "no_print")
 
 
-@pytest.mark.parametrize("bad_ask", [0.0, NAN], ids=["zero", "nan"])
+@pytest.mark.parametrize("bad_ask", [0.0, NAN, INF], ids=["zero", "nan", "inf"])
 def test_detector_entry_with_zero_or_nan_ask_is_no_ask(bad_ask):
     t, p, a = _day((KNOWN, 1.0, bad_ask))
     _assert_unpriced(price_at_index(t, p, a, 0, END), "no_ask")
@@ -395,3 +400,76 @@ def test_a_negative_index_is_refused_not_wrapped():
     t, p, a = _day((KNOWN, 1.0, 1.0), (KNOWN + 1, 1.0, 1.0))
     with pytest.raises(ValueError):
         price_at_index(t, p, a, -1, END)
+
+
+# ── plain Python results from numpy arguments ────────────────────────────────
+
+
+def test_numpy_integer_arguments_still_give_plain_python_ints():
+    # The replay hands in numpy integers (an index from a search, a time read
+    # from an array). A numpy int left in a result makes json.dumps raise.
+    t, p, a = _day((KNOWN, 1.0, 1.0), (KNOWN + 1, 0.5, 1.0))
+    known = price_known_at(t, p, a, np.int64(KNOWN - 3), np.int64(END))
+    detector = price_at_index(t, p, a, np.int64(0), np.int64(END))
+    for res in (known, detector):
+        assert res.status == "priced"
+        assert type(res.entry_idx) is int
+        assert type(res.entry_ms) is int
+        json.dumps(asdict(res))
+    assert type(known.delay_ms) is int
+    assert known.delay_ms == 3
+    assert detector.delay_ms is None
+    stopped = exit_return(np.array([1.0, 0.5]), np.float64(1.0))
+    assert type(stopped.exit_offset) is int
+    json.dumps(asdict(stopped))
+
+
+# ── several prints stamped the same millisecond ──────────────────────────────
+
+
+def test_known_at_takes_the_first_of_several_prints_stamped_exactly_known_ms():
+    t, p, a = _day(
+        (KNOWN - 1, 0.50, 0.50),
+        (KNOWN, 1.00, 1.00),
+        (KNOWN, 1.20, 2.00),
+        (KNOWN, 1.30, 3.00),
+        (KNOWN + 1, 1.40, 4.00),
+    )
+    res = price_known_at(t, p, a, KNOWN, END)
+    assert (res.status, res.entry_idx, res.entry_ask, res.delay_ms) == (
+        "priced",
+        1,
+        1.00,
+        0,
+    )
+    # The other prints at known_ms are on the path, not skipped.
+    assert res.ret_pct == pytest.approx(40.0)
+
+
+def test_every_print_stamped_exactly_the_path_end_is_on_the_path():
+    # Both prints at END count: the second one (0.50) stops the fire.
+    t, p, a = _day(
+        (END - 5, 1.00, 1.00),
+        (END, 1.10, 1.00),
+        (END, 0.50, 1.00),
+        (END + 1, 1.00, 1.00),
+    )
+    res = price_known_at(t, p, a, END - 5, END)
+    assert res.ret_pct == pytest.approx(-50.0)
+    assert res.stopped is True
+    assert res.stopped_on_entry is False
+    assert res.peak_pct == pytest.approx(10.0)
+
+
+def test_entry_prints_sharing_the_path_end_stamp_are_all_on_the_path():
+    # The first print at END is the entry, at its own ask; the second is on
+    # the path after it.
+    t, p, a = _day((END, 1.00, 1.00), (END, 0.50, 2.00))
+    for res in (
+        price_known_at(t, p, a, END - 1_000, END),
+        price_at_index(t, p, a, 0, END),
+    ):
+        assert (res.status, res.entry_idx, res.entry_ask) == ("priced", 0, 1.00)
+        assert res.ret_pct == pytest.approx(-50.0)
+        assert res.stopped is True
+        assert res.stopped_on_entry is False
