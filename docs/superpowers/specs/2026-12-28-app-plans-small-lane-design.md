@@ -1,0 +1,415 @@
+# App plans in the small lane
+
+**Goal:** an `app` gate (a change under `src/` or `api/`) that finds a full gate holding the main lock, and whose tests are few, runs beside it in the small lane instead of waiting 20-odd minutes.
+
+**Status:** draft, revision 3, 2026-12-28.
+- **Origin:** written at the owner's request ("Write the spec", 2026-12-28, about 01:00 CT), after the log estimate below.
+- **Review 1:** verdict revise, 15 findings. Four were the owner's, answered on 2026-12-28 at about 13:20 CT ("Owner decisions" below).
+- **Review 2:** verdict revise, no blockers. One finding was the owner's, answered the same afternoon (owner decision 5); this revision settles the rest. Both allowed reviews are done.
+- **Next:** the owner reads it.
+
+## Owner decisions (2026-12-28)
+
+1. **The build-file-set test may run in the lane for `app` gates** ("Allow it").
+   - **The test:** `scripts/_lib/vercel-build-file-set.test.mjs`, `BUILD_FILE_SET_TEST` in `gate-plan.mjs`.
+   - **Why it matters:** every `app` path brings it in, and it is a spawn test.
+   - **What it reverses:** the small-lane rule "spawn tests stay out", for this one file, in `app` lane gates only. Every other spawn test still sends a gate to the main lock.
+2. **The first week is the test** ("First week is the test").
+   - **The condition not met:** the owner's condition of 12-25 for lifting small-lane decision 4 asked for the lane's real hold times beside a running full gate. This spec doesn't meet it: it has app-gate holds measured in the main lock and a one-worker estimate, not lane holds.
+   - **What happens instead:** the change ships and the first week measures it (Phase 8).
+   - **The way back:** if full gates suffer, reverting one commit switches it off.
+     - Each worktree runs its own `review-gate.mjs`, so a worktree branched before the revert keeps using the app lane until it rebases.
+3. **Main first, lane if busy** ("Main first, lane if busy"). An eligible `app` gate takes the main lock when it is free, and runs there as today: 15 workers, the 75 min cap. It uses the lane only when the main lock is held, and decision 5 narrows that to a full gate holding it.
+4. **A gate that moves from the lane to the main lock keeps its arrival time** ("Keep its arrival time"). It joins main's line at the time it first queued, not at the back.
+5. **The lane only behind a full gate** ("Only behind a full gate", answering review 2).
+   - **The rule:** an app gate goes to the lane only when the main lock's holder is a full gate, or a holder that doesn't say what it is, such as a gate from an older worktree.
+   - **Otherwise:** behind an app or `scripts` gate, it waits in main's line as today.
+   - **Why:** those waits run about 2 min. Waiting and then running at full width beats 2–5 min on one worker, and keeps the lane free for small gates.
+
+## Facts (code read 2026-12-28 at `cba7e39dc`; logs from 12-24 15:41 to 12-28 00:20 CT)
+
+**The logs:** the study's report, CSV and stage tables are in `docs/tmp/app-lane-logs-2026-12-28/` in the main checkout (untracked): `waits-report.md`, `gates.csv`, `app_gates.md`, `full_gates.md` and `derived.json`.
+
+### What app gates wait for, and what removing the wait could save
+
+From a read-only scan of 113 gate logs: 47 app gates, plus waiting-line fragments.
+- **Waiting behind full gates:** 47 app gates waited 656 min in all, and 498 min of that was behind full gates.
+  - That is 148 min a day summed over gates, or 130 min a day of wall clock with at least one app gate waiting.
+  - Since the lane went live (12-25 22:49 CT), it is 93 min a day.
+  - Days vary widely: 12-25 had 296 min and 12-27 had 34.
+- **Per gate:** among the 21 app gates that waited behind a full gate, the median wait was 23.7 min.
+- **Behind other holders:**
+  - 12 app gates waited behind another app gate, 91 min in all, mostly on 12-24, with a median of 1.9 min;
+  - 4 waited behind `scripts`/`guarded` gates, 2 min in all, with a median of 0.5 min.
+
+  These waits are short, so under owner decision 5 they stay in main's line.
+- **The totals are a floor.** 81 commits touched `src/` or `api/` in the period, against 47 logged app gates.
+
+### How long app gates hold, and why the long ones are long
+
+- **Overall:** 41 app gates have an anchored hold. The median is 88 s; 21 held 100 s or less and 6 held over 300 s.
+- **Two gates with a clock stamp on every line** held 66 s and 89 s. Their stage times, in seconds:
+  - tsc `src` + `api`: 9–10;
+  - tsc `scripts` + ESLint: 9;
+  - Prettier: 3;
+  - `vite build`: 8;
+  - gate-select's walk for the app stage: 11;
+  - app Vitest: 4–6;
+  - the scripts walk: 3;
+  - scripts Vitest: 18–36;
+  - seal: 1.
+- **Test files run:** 40 of 45 gates ran at most 49 app test files and 24 scripts test files.
+- **Five of the six long holds ran a whole stage.** gate-select runs every file of a stage when more than half are selected (`decideSelection` in `scripts/_lib/gate-select.mjs`).
+  - Three ran all 914 app files and all 168 scripts files.
+  - Two selected 363 app files, under half, so those ran as selected; their scripts stage selected 96 of 168 and ran all 168.
+  - All five took 12–27 min.
+  - The sixth (12-27 18:27) had a cold cache, with no "(cached)" Prettier line, and spent about 440 s before Vitest started.
+
+### The one-worker estimate, and its method
+
+- **Method:** for each app gate, a one-worker hold ≈ its measured time before Vitest (`pre` in `derived.json`) + each Vitest stage's summed per-file time + 10 s.
+  - The summed per-file time is everything Vitest's `Duration` line lists for the stage, added up: transform, setup, import, tests and environment (`aWork` and `sWork` in `derived.json`).
+  - The sums come from runs at 15 workers, where contention inflates them. The estimate leaves out any slowdown from running beside a full gate.
+- **Tool time before Vitest, warm gates:** a median of 52 s and a maximum of 212 s.
+- **Result:**
+  - 41 app gates have all three numbers.
+  - The 5 whole-stage runs above would leave the lane on their selection (Design 5).
+  - That leaves 36 within the file caps: a median of 128 s, a 90th percentile of 280 s, and a largest of 516 s for a warm gate (12-26 00:19) and 525 s for a cold one.
+  - Against the 8 min cap, 34 of the 35 warm gates fit. The cold one would go to main (Design 2).
+
+### Every app change brings a spawn test
+
+- **The rule:** in `RULES` (`scripts/_lib/gate-plan.mjs`), the paths `src/**`, `api/**`, `e2e/**`, `index.html` and `.vercelignore` all map to `BUILD_FILE_SET_TEST`.
+- **The lists:** that file is in `SPAWN_RULE_TESTS` and in `SCRIPTS_SPAWN_TEST_FILES` (`vitest.scripts.config.ts`). A plan for any `src/` or `api/` file has it in `extraTests`, so it runs in the scripts stage of every `app` gate.
+- **The test itself:** 24 tests, each starting `git` synchronously, under a 120 s `testTimeout`.
+- **Its time is not in the logs.** Vitest prints no per-file time for a passing file, so the one-worker estimate holds it only inside the scripts stage's sum.
+- **Others:** `vercel.json` maps to `api/__tests__/vercel-ignore-command.test.ts`, also a spawn test. Only a change confined to `public/**` gets no spawn test.
+
+### What a full gate uses while it holds the lock
+
+- **The box:** 16 logical processors (Ryzen 7 9800X3D, 8 cores) and 190 GiB of RAM.
+- **Vitest width:** with `VITEST_MAX_WORKERS` unset, Vitest runs `availableParallelism() - 1` = 15 workers (`resolveMaxWorkers`, Vitest 4.1.12). The `spawn` and `scripts-spawn` projects cap themselves at 6.
+- **Stage shares:** 31 full gates with anchored totals had a median of 23.8 min (14.9–65.2). Their time splits into:
+  - **before Vitest:** 17%;
+  - **app Vitest:** 19%, about 12 effective Vitest workers;
+  - **scripts Vitest:** 64%, about **4.2** effective Vitest workers.
+- **What "effective" counts:** the stage's summed per-file time divided by its wall time. That counts busy Vitest workers, not busy CPUs. The scripts-spawn tests' child processes (`git`, `node`, nested Vitest) use CPU outside those sums.
+- **So:** for about two-thirds of a full gate most Vitest workers are idle. How busy the CPUs are then is not measured.
+- **Interference so far:** two small-lane gates ran inside a full gate's app Vitest window (12-25 23:46 and 23:47) and left no visible mark. That full gate's app Vitest ranked 4th of 6 among its worktree's full gates. Run-to-run spread is ±25% or more, so this can't show an effect of a few seconds either way.
+- **Why gates were ever serialized:** on 11-21, two or three gates at about 15 workers each pinned the CPU for hours and failed gates on load timeouts (`gate-lock-2026-11-21.md`). The small-lane spec turned down "two gates at once" for that reason, and kept spawn tests out of the lane. Process starts collapse once runnable threads outnumber cores: git `rev-parse` took 60 ms with 8 busy cores, 674 ms with 16 and 22.9 s with 48.
+
+### How the lane works today
+
+- **Choosing the lane:** `runPlan` in `scripts/review-gate.mjs` picks the pipe from the early plan, before queueing: `isSmallPlan(early.plan) ? lanePipe : mainPipe`. After taking the lock it plans again. A lane gate whose plan is no longer small releases the lane and queues for main.
+- **Arrival time:** `acquireGateLock` in `scripts/_lib/gate-lock.mjs` sets `queuedAt = Date.now()` when it is called, and sends that as its ticket. Tickets rank by `queuedAt` (`rank`). So today a gate that moves joins main's line at the back.
+- **`isSmallPlan`** in `scripts/_lib/gate-plan.mjs` requires:
+  - only Vitest stages and the seal;
+  - at most `SMALL_MAX_TEST_FILES` (3) test files;
+  - no folder filter;
+  - nothing in `SPAWN_RULE_TESTS`.
+
+  `stagesFor` gives an `app` plan all nine stages, so an `app` plan is never small.
+- **`laneOf(pipe)`:** for the lane it returns `SMALL_HOLD_CAP_MS` (5 min) and `env: { VITEST_MAX_WORKERS: '1' }`. The env var overrides every project's `maxWorkers`, the spawn projects' 6 included.
+- **A cap kill:** `runChain` in `scripts/_lib/gate-runner.mjs` kills the chain at the cap.
+  - The tree goes deepest first on Windows, or by process group on Linux.
+  - It prints the lane's hint ("…isSmallPlan let through a plan that is not small. Report to the owner.").
+  - It resolves `finish(capped ? 1 : (code ?? 1))`. Its give-up timer (`KILL_WAIT_MS`, 10 s) also resolves 1. So the caller can't tell a cap from a failure.
+  - Nor can it tell a clean kill from one that may have left processes running:
+    - the `SHELL_ONLY` case, where only the shell could be stopped;
+    - processes with no start time, which `capMessage` reports as "left running";
+    - processes the chain started after the process list was read. `gate-kill-pid-reuse-2026-12-03.md` accepted that window because "At a real cap the chain is hung, so that is rare".
+  - Nothing requeues it: the agent re-runs `npm run review`.
+- **Callers of `runGate`:** `runPlan` in `scripts/review-gate.mjs`, and `sync` in `scripts/sync-deps.mjs`, which logs the result as an exit code ("failed: the install step exited with code N", pinned in `scripts/_lib/sync-deps.test.mjs`) and passes it to `process.exit`.
+- **Exit codes a chain already uses:** the chain's code is the failing step's code, under cmd.exe and Git Bash alike. `tsc --noEmit` exits 2 on a type error, ESLint 2 on a crash, and Node reserves 1–14 (13 is an unsettled top-level await, which `scripts/gate-select.mjs` uses). No exit code is free to mean "leave the lane".
+- **App test selection happens inside the chain, not at plan time.**
+  - `appChainFor` emits `node scripts/gate-select.mjs vitest` and `… scripts-vitest`. Each walks Vitest's module graph (`createVitest` with `related`).
+  - `gate-select` reads the plan record (`readPlanRecord` in `scripts/_lib/review-gate.mjs`; `writePlanRecord` writes it in the git dir before the chain starts).
+  - `buildPlan` gives an `app` plan only `rulesFor(paths)` as `extraTests`, so its real test count is unknown when the lane is chosen.
+  - Walking at plan time would need `node_modules` and Vite, which `gate-plan.mjs` must not import (`review-gate.mjs` runs in worktrees with none). It costs about 21 s on a busy box (`2026-12-04-gate-tiers-design.md`).
+- **Caches:** `.cache/` is per worktree. An `app` plan keeps it; only `shouldClearCaches` clears it.
+  - The tsc build info lives at `.cache/tsc/{src,api,scripts}.tsbuildinfo` and Prettier's cache at `.cache/prettier/.prettier-cache`.
+  - **Their dates say nothing about freshness.** TypeScript (`emitBuildInfo`) and Prettier (`save()`) rewrite their cache only when something changed. In the main checkout, `src.tsbuildinfo` dates from 12-18 while `scripts.tsbuildinfo` dates from 12-22, written by the same run.
+  - **ESLint keys its cache by working folder.** It writes one file per folder string in `.cache/eslint/`, named `.cache_<hash>` (`getCacheFile` in ESLint's `eslint-helpers.js`). The main checkout holds two, which fits its `f:` and `F:` spellings. A gate started under the other spelling runs ESLint cold.
+  - **A dependency bump makes them stale.** Five of 23 worktrees share the main checkout's `node_modules` through a link. After sync-deps' `npm ci` with a bump, every cache in those worktrees goes stale at once, while its files still exist.
+  - **Cost:** cold, then warm, the tools take: tsc 47.7 s then 9.5 s, ESLint 170.7 s then 5.5 s, Prettier 41.3 s then 2.0 s.
+- **sync-deps** takes the main lock, then the lane, around `npm ci` (`sync` in `scripts/sync-deps.mjs`, `jointLock`). While it waits for the lane it holds main idle.
+- **Order:** each pipe keeps its own first-come line (`queuedAt` and `rank` in `scripts/_lib/gate-lock.mjs`). `acquireGateLock` can't be cancelled.
+- **review-summary** (`scripts/_lib/review-summary.mjs`) reads a whole log as one run.
+  - The first plan line wins (`scan.plan ??=`).
+  - A hold-cap line fails the stage it interrupted (`scan.holdCap ??=`).
+  - Its zones only move forward.
+
+  A log holding a lane run and then a main run would be misread.
+- **Priority:** a process started from a below-normal process starts below-normal. Review 1 probed it on Windows under cmd.exe and Git Bash: grandchildren, later `&&` steps and processes run after `npm` all came out at priority 10. This spec doesn't use it (Design 10).
+- **Decision 4 of the small-lane spec** (2026-12-23): no tsc, ESLint or Prettier in the lane until the `app` tier exists. On 12-25, after the `app` tier shipped, the owner kept them out "until the lane's real hold times are known". Owner decision 2 above settles this differently: the first week is the test. The tooling spec (`2026-12-28-hooks-gate-area-design.md`) has since let Prettier and a syntax check into the lane, for tooling plans only.
+
+## The case, by the owner rule of 2026-12-27
+
+That rule says to show the time saved, from existing numbers, before building.
+
+- **Saving:** up to 93 min a day of app gates waiting behind full gates since the lane went live, with a median of 23.7 min per waiting gate.
+  - Under owner decision 3 those gates use the lane, since a full gate holds main.
+  - On the one-worker estimate, 34 of the 41 app gates with full numbers would have run start to finish in the lane:
+    - 5 would have left on their selection;
+    - 1 had a cold cache and would have gone to main;
+    - 1 would have hit the cap and moved.
+- **Noise:** day-to-day the waits run from 34 to 296 min. Even the quietest day has waits a lane would remove.
+- **Cost, to the full gate:** estimated, not measured.
+  - **Work added:** a lane app gate is one-thread tools plus one Vitest worker, about 1–2 busy threads for 2–5 minutes.
+  - **Beside the full gate's scripts Vitest** (64% of its time, about 4 busy Vitest workers): probably spare capacity, though the spawn tests' child processes make that unmeasured.
+  - **Beside its app Vitest** (19%, about 12 busy): it competes. An upper bound is under a minute added to a full gate per overlapping app gate, against a ±25% run-to-run spread.
+- **The real risk is not average slowdown but time limits.** Owner decision 1 puts the build-file-set test, 24 tests that each start `git`, beside the full gate's own spawn tests. Either side could be slowed past a time limit when the two overlap. The first week watches for it (Phase 8).
+- **Cost, to the app gate itself:** on one worker an app gate holds 2–5 minutes where today it holds about 1.5. It pays that only when main is held.
+  - Behind a full gate, it would have waited a median of 23.7 min.
+  - Behind another app gate or a `scripts` gate, it would wait about 2 min and then run fast, which beats the lane. Owner decision 5 keeps it in main's line there.
+- **Cost, to small gates:** the lane holds one gate at a time. A few-seconds Vitest-only gate can now wait up to 8 min behind an app gate in the lane, and a second app gate waits behind the first.
+- **Cost, to sync-deps:** while it waits for the lane it holds main idle, now for up to 8 min per app gate in the lane ahead of it. It is rare: no `npm ci` ran in the study period.
+
+## Design
+
+1. **Which plans are `app` lane plans: `laneKind`.** A new pure function `laneKind(plan)` in `gate-plan.mjs` returns `'small'`, `'app'` or `'main'`:
+   - `'small'` when `isSmallPlan(plan)`, unchanged. Under the tooling spec that includes a `tooling` plan.
+   - `'app'` when all of these hold:
+     - the plan has an `app` area;
+     - it is not full (no `global` or `unknown` path);
+     - every `extraTests` entry is a file, not a folder filter;
+     - none is in `SPAWN_RULE_TESTS`, except `BUILD_FILE_SET_TEST` (owner decision 1).
+
+     An `app` plan that also has the `scripts` area carries the `scripts/_lib/` folder filter, so it is `'main'`.
+   - `'main'` otherwise.
+
+   `isSmallPlan` keeps its meaning, a few tests only. A plan with `app` plus `tooling` is `'app'` when it meets the same conditions.
+2. **Choosing the pipe in `runPlan`.**
+   - **`'small'`:** queue for the lane, as today.
+   - **`'main'`:** queue for main, as today.
+   - **`'app'` with cold caches:** queue for main.
+   - **Telling warm from cold: a stamp.** A cache file's date can't say whether it's fresh (Facts), so the gate keeps its own stamp.
+     - **Writing it:** after a chain exits 0 whose plan ran type-check, ESLint and Prettier, `runPlan` writes `.cache/gate-warm.json`, holding the `process.cwd()` string the chain ran under.
+     - **Where it lives:** in `.cache/`, so `shouldClearCaches` removes it with the caches.
+     - **The test:** `cachesWarm(worktree)` in `scripts/_lib/review-gate.mjs`, so `gate-plan.mjs` stays pure and the function can be unit-tested. Warm means all of these:
+       - the stamp exists;
+       - its folder string equals this run's `process.cwd()` exactly, so ESLint's per-folder cache matches;
+       - it is newer than the worktree's `node_modules/.package-lock.json`, read through a link where there is one;
+       - a missing lock file counts as cold.
+     - **Why it doesn't stick cold:** a gate sent to main for cold caches rewrites the stamp when it passes. So after a dependency bump only the first gate in each worktree goes to main.
+   - **`'app'` with warm caches:** try the main lock once, without waiting, through a new `tryGateLock({ pipeName, holder })` in `gate-lock.mjs`.
+     - **What it resolves:** `{ lock }`, the same lock object `acquireGateLock` gives, when the listen succeeds. When the pipe is held, it resolves `{ holder }`: it connects, reads the holder's line as `acquireGateLock` does, and hangs up without sending a ticket. It never joins the line.
+     - **What the holder says:** a gate's holder info gains `full`, true for a full plan and false for any other. sync-deps holds both locks, so a gate behind it waits either way.
+     - **Other listen errors:** on any error other than "held", `runPlan` queues for main with `acquireGateLock`, as today.
+     - **Main free:** hold it and run as today (owner decision 3).
+     - **Main held by a full gate, or by a holder whose line has no `full`:** queue for the lane (owner decision 5).
+     - **Main held by any other gate:** queue for main with `acquireGateLock`, as today.
+     - **After that:** once queued for the lane, the gate stays there even if main frees up meanwhile.
+3. **Re-planning under the lock.** Once a gate holds the lane, it plans again (as today) and works out `laneKind` again, along with `cachesWarm` for an `'app'` result. A gate in the lane:
+   - stays and runs as small when the kind is now `'small'`;
+   - stays and runs as app when the kind is now `'app'` with warm caches. This holds even for a gate that queued as `'small'`, which therefore never tried main. It happens only when the worktree changed during a lane wait of seconds, so the exception to owner decision 3 is accepted;
+   - otherwise moves to main (Design 7).
+
+   A gate holding main stays there, as today. The lane's holder line has already told waiters one cap. `describeHoldCap`'s wording names both lane caps, so a gate whose kind changed under the lock doesn't make the line wrong.
+4. **The lane kind goes in the plan record, not the environment.**
+   - `writePlanRecord({ plan, lane })` gains an optional `lane` field: `'app'` for an app chain in the lane, absent otherwise. `readPlanRecord` returns it.
+   - No env var is added (R7).
+   - `laneOf` takes the kind as well as the pipe: `laneOf(pipe, kind)`. For `'app'` it returns `APP_LANE_HOLD_CAP_MS`, the same `VITEST_MAX_WORKERS: '1'`, its own label and its own cap hint. The small lane's values don't change.
+5. **gate-select can ask to leave the lane.**
+   - **When:** with `lane: 'app'` on record, gate-select checks its selection before running Vitest, and asks to leave if any of these holds:
+     - `decideSelection` chose the whole suite;
+     - the selection holds a file of the `spawn` or `scripts-spawn` project other than `BUILD_FILE_SET_TEST`;
+     - it selected more than `APP_LANE_MAX_FILES` for its stage.
+   - **How it asks:** it writes a marker file, `LEAVE_LANE_FILE`, in the git dir beside the plan record, holding `{ stage, reason }`, and exits 1. The chain stops there, since its steps are joined with `&&`.
+   - **How `runPlan` reads it:** after an app lane chain ends by itself, the marker means "leave", and no marker means an ordinary result. After an `'unconfirmed'` cap (Design 8), the marker is ignored: the gate doesn't move.
+   - **No stale markers:** `runPlan` deletes any marker before it starts a chain. A marker found after any other chain is deleted and ignored.
+   - **Why a file, not an exit code:** every small exit code is taken (Facts).
+6. **The gate-runs ledger.** `runPlan` appends one JSON line per gate to `gate-runs.jsonl` in the git common dir, with one `appendFileSync` call per line.
+   - **What a line holds:**
+     - start and end in ISO time;
+     - the pipe and the lane kind;
+     - the worktree and the plan label;
+     - the exit code and the cap result;
+     - any move and its reason.
+   - **Size:** past about 1 MB the writer renames the file to `gate-runs.1.jsonl` and starts a new one, keeping one old file.
+   - **Why:** the first week's numbers need every gate's times and outcome, and saved logs cover only some gates (47 app gates logged against 81 commits). Shipped first (Phase 1), it also gives a before-the-switch baseline.
+7. **Moving to main.** A lane gate moves to main when gate-select asks (Design 5), when its kind changes under the lock (Design 3), or when an app gate is capped with a confirmed kill (Design 8).
+   - **Order:** it gives back the lane first, then queues for main, as today. The lane is never held while waiting for main, because sync-deps takes them in the other order.
+   - **Its place:** it queues with the arrival time of its first queue in this run (owner decision 4). `acquireGateLock` takes an optional `queuedAt`; without one it uses `Date.now()`, as today.
+   - **What it prints:** `review-gate: moving to the main lock: <reason>`, then, once it holds main, the plan line again.
+   - **What it re-runs:** the chain starts again from the beginning. The record is written with no `lane` and `coverage/` is removed. The tools re-run warm, in about a minute.
+   - **At most once:** a gate in main never moves again, so there is no loop.
+8. **The app hold cap and a confirmed kill.**
+   - **The value:** an app gate in the lane gets `APP_LANE_HOLD_CAP_MS`, 8 min.
+     - On the estimate, 34 of 35 warm gates fit. The one that doesn't is 516 s.
+     - A gate that hits the cap moves to main keeping its place in main's line (owner decision 4), so it loses little beyond the lane time it overlapped with waiting.
+     - Phase 8 counts cap moves.
+   - **The new return:** `runGate` resolves `{ code, cap }`, where `cap` is one of:
+     - `'none'`: the chain ended by itself;
+     - `'confirmed'`: capped, and all three of these hold:
+       - the chain's own exit was seen after the kill;
+       - no process under it lacked a start time;
+       - a second process listing taken after that exit finds no live process descended from the first listing. Descent follows parent pids, each child created after its parent, as `chainProcesses` already checks. A Vitest worker started after the first listing still has a listed parent, so this catches it;
+     - `'unconfirmed'`: capped, and any of the above failed, the `KILL_WAIT_MS` give-up and the shell-only case included.
+   - **Callers:** `runPlan` and `sync` (`sync-deps.mjs`) both read `code` from the result. Behavior doesn't change for main or small-lane chains.
+   - **An app lane gate at the cap:**
+     - with `'confirmed'`, it moves to main (Design 7), and the message says it was moved for the cap;
+     - with `'unconfirmed'`, it does not move. It exits 1 with the cap line and says the old chain may still be running, so it can't start another in this worktree. Today's process-list hint follows.
+   - **A small lane gate at the cap:** unchanged. It exits 1 with today's hint.
+9. **Workers.** The lane keeps `VITEST_MAX_WORKERS=1` for app gates. The estimate assumes it. A second worker is the first thing to try if lane app gates run long.
+10. **No priority change.** Below-normal priority for the lane was in revision 1. Review 1 raised its cost:
+    - **The risk:** when normal-priority threads fill all 16 logical processors, which the full gate's spawn and main groups can do, a below-normal thread runs only on Windows' boosts for starved threads.
+    - **What that would cause:** a lane test could then hit its 15 s `testTimeout`, the build-file-set test its 120 s one, or the hold cap. A small-lane cap prints "Report to the owner", so these would be false alarms.
+    - **The decision:** priority stays normal. If the first week shows full gates slowed, lowering the lane's priority is the first thing to try before a revert.
+11. **review-summary reads a moved gate.** The `moving to the main lock` line is a run boundary. review-summary starts afresh there:
+    - zones, the plan, the cap state, failures and stage totals all reset;
+    - the plan line that follows is the plan it reads;
+    - the summary reports the run in main.
+12. **Log lines.**
+    - Every lane gate prints its kind on the lane line.
+    - A gate that leaves prints the reason (Design 7).
+    - Times and outcomes go to the ledger (Design 6), not the log.
+13. **Unchanged:**
+    - one full gate at a time;
+    - sync-deps holding both pipes (its comment about lane waits is updated);
+    - the worktree lock;
+    - small plans, with their cap and message;
+    - gate-select's behavior with no `lane` on record.
+
+## Thresholds and constants
+
+| Name | Value | Why |
+|---|---|---|
+| `APP_LANE_HOLD_CAP_MS` | 8 min | On the estimate, 34 of 35 warm gates fit; a capped gate keeps its place in main's line |
+| `APP_LANE_MAX_FILES` | 60 app, 30 scripts | 40 of 45 app gates ran at most 49 and 24 |
+| Lane worker cap | 1 (unchanged) | The estimate assumes it |
+| Lane priority | normal (unchanged) | Design 10 |
+
+## Phases
+
+**Order:** this builds after the tooling spec (`2026-12-28-hooks-gate-area-design.md`), so `laneKind` sees the `tooling` area and the `tooling-syntax` stage.
+
+**The gates:** Phases 1–6 each touch a file `classifyPath` calls `global`, so each runs a full gate. Phase 7 is docs and `guarded` files.
+
+1. **The ledger and the warm stamp** (Design 6, and Design 2's stamp and `cachesWarm`).
+   - **Files:** `scripts/review-gate.mjs` and `scripts/_lib/review-gate.mjs` with their tests.
+   - **Effect:** nothing reads the stamp yet. The ledger starts the baseline.
+   - **Ship:** push.
+2. **`runGate` reports a cap and whether the kill was confirmed** (Design 8's `runGate` half).
+   - **Files:**
+     - `scripts/_lib/gate-runner.mjs` and its test;
+     - `scripts/review-gate.mjs`;
+     - `scripts/sync-deps.mjs` and `scripts/_lib/sync-deps.test.mjs`, reading `code` from the new shape with no change in behavior.
+   - **Ship:** push.
+3. **The lock: try once, say whether the holder is full, and keep an arrival time** (Design 2's `tryGateLock` and the holder's `full`, Design 7's `queuedAt`).
+   - **Files:** `scripts/_lib/gate-lock.mjs` and its tests, plus `scripts/review-gate.mjs` passing `full` in its holder info.
+   - **Effect:** gates start announcing `full`, which no gate reads yet.
+   - **Ship:** push.
+4. **gate-select can ask to leave** (Designs 4 and 5).
+   - **Files:**
+     - `scripts/gate-select.mjs`;
+     - `scripts/_lib/gate-select.mjs`;
+     - the plan record's `lane` field and the `LEAVE_LANE_FILE` helpers in `scripts/_lib/review-gate.mjs`;
+     - their tests: six files.
+   - **Effect:** nothing writes `lane: 'app'` yet, so behavior doesn't change.
+   - **Ship:** push.
+5. **review-summary reads a moved gate** (Design 11).
+   - **Files:** `scripts/_lib/review-summary.mjs`, its test and fixtures.
+   - **Ship:** push.
+6. **App plans take the lane** (Designs 1–3, 7, 8's `runPlan` half, and 12).
+   - **Files:**
+     - `scripts/_lib/gate-plan.mjs`: `laneKind`, `laneOf(pipe, kind)` and the two constants;
+     - `gate-plan.test.mjs`;
+     - `scripts/review-gate.mjs`: main first, re-planning and the move;
+     - its tests;
+     - `describeHoldCap`'s wording in `gate-lock.mjs`, and the lines in `gate-lock.test.mjs` that pin it;
+     - the lane-wait comment in `sync` in `sync-deps.mjs`.
+
+     That is about nine files, over the soft five, on purpose: this is the one commit that switches the change on.
+   - **Ship:** push. Reverting this commit switches it off, and Phases 1–5 stay inert. Owner decision 2 notes how worktrees branched before a revert behave.
+7. **Docs:**
+   - the `CLAUDE.md` commit-gate sentence;
+   - `scripts/README.md`;
+   - `.claude/agents/implementer.md`, restating its poll bound. A gate that moves can wait for the lane, hold it up to 8 min, wait up to 120 min for main, then hold main up to 75 min. After this edit, run `.claude/hooks/tests/claim-gate.test.mjs` by hand: only CI runs it;
+   - a decision-4 status line in `2026-12-23-gate-small-lane-design.md`, citing owner decision 2;
+   - this spec's As built notes.
+8. **The first week, starting from Phase 6's push** (owner decision 2).
+   - **The data:** the ledger (Design 6), against its own baseline from Phase 1 on. Saved logs fill in only where a failure's reason is needed.
+   - **What it measures:**
+     - lane app holds, and moves to main by reason;
+     - caps, confirmed or not;
+     - full gates' Vitest times with and without an app gate beside them;
+     - any gate, full or lane, that failed on a time limit while the two overlapped, against the week's other time-limit failures;
+     - small-lane caps.
+   - **Enough data:** the week counts once at least 10 full gates have overlapped an app lane gate. The week includes New Year's Day, so it may fall short. If it does, it runs on for up to a second week, then reports what it has.
+   - **What happens next:** the result goes to the owner with the numbers and a recommendation: keep, keep with the lane lowered (Design 10), or revert Phase 6.
+     - The author proposes reverting at once if a full gate's spawn test fails on a time limit twice while an app lane gate overlapped it.
+     - Below that, it is the owner's call.
+
+## Tests (TDD)
+
+- **`laneKind`:** a table with these rows:
+  - full and `global` plans;
+  - `app`;
+  - `app` with the build-file-set test;
+  - `app` with another spawn test;
+  - `app` with a folder filter;
+  - `app` plus `scripts`;
+  - `app` with `tooling`;
+  - `tooling` alone;
+  - small;
+  - `scripts`.
+- **`laneOf(pipe, kind)`:** the small and app kinds give their caps, `env`, labels and hints; main gives no `env`.
+- **The stamp and `cachesWarm`:**
+  - a passing chain with the tool stages writes the stamp; a failing one, or one without those stages, doesn't;
+  - warm;
+  - cold with no stamp;
+  - cold under another folder spelling;
+  - cold with a stamp older than `.package-lock.json`;
+  - cold with no lock file.
+- **The ledger:**
+  - each gate writes one line with every field;
+  - a moved gate's line records the move;
+  - past the size limit, the file rotates to `gate-runs.1.jsonl`.
+- **`tryGateLock`:** takes a free pipe; on a held one, resolves the holder's info, `full` included, without joining its line, and the holder's line gains no waiter.
+- **`acquireGateLock` with `queuedAt`:** an older ticket ranks ahead of a waiter that queued earlier in wall time.
+- **gate-select with `lane: 'app'`:**
+  - each of these writes the marker and exits 1 without running Vitest: a whole-suite decision, a spawn-project file other than the build-file-set test, an over-cap count;
+  - a small selection with the build-file-set test runs;
+  - with no `lane`, nothing changes.
+- **`runGate`:**
+  - a normal end gives `cap: 'none'`;
+  - a cap with the chain's exit seen and an empty second listing gives `'confirmed'`;
+  - each of these gives `'unconfirmed'`: the give-up timer, the shell-only case, a process without a start time, a descendant in the second listing.
+- **`sync`:** still logs "failed: the install step exited with code N" from the new result.
+- **`runPlan`:**
+  - an app gate takes main when main is free; the lane when a full gate holds main, or a holder with no `full`; and main's line when any other gate holds it;
+  - a listen error other than "held" queues for main;
+  - cold caches send an app gate to main;
+  - a marker, and a confirmed app cap, each move the gate to main once, with its first `queuedAt`;
+  - an unconfirmed app cap exits 1 without moving, even with a marker present;
+  - a stale marker before a chain is deleted;
+  - a marker after a main chain is ignored;
+  - a small-lane cap still exits 1 with today's hint.
+- **review-summary:** a log with a capped lane run, the move line and a passing main run reads as passing, with the main run's plan and stages.
+
+## Data dependencies
+
+No tables, migrations, env vars or APIs. Two new local files:
+- `.cache/gate-warm.json`, per worktree;
+- `gate-runs.jsonl` and its one rotated copy, in the git common dir.
+
+The lane kind travels in the plan record, and the leave request is a file in the git dir.
+
+## Open questions for the owner (defaults in bold)
+
+1. `APP_LANE_HOLD_CAP_MS` 8 min, and `APP_LANE_MAX_FILES` 60 app / 30 scripts: **yes**.
+2. The revert rule for the first week (Phase 8): **revert at once on two overlapped spawn time-limit failures in full gates; otherwise the owner decides from the numbers**.
+3. Normal priority for the lane, as today (Design 10): **yes**.
+
+## Found along the way
+
+- **The full gate's long pole is the scripts Vitest stage.** It is 64% of a full gate at about 4 effective Vitest workers of 15. Speeding it up would shorten every wait behind a full gate, app or not. Per the owner rule of 2026-12-27, that needs its own time-saved check first. Not in scope here.
+- **Two `research-ledger` gates on 12-25/26 waited 19–27 min in the main lock with plans that look small** (`guarded+docs+python`). The same worktree used the lane on 12-26 at 12:32. The likely cause is that the worktree's branch predated the lane commit, since each worktree runs its own `review-gate.mjs`. Unverified.
+
+## Not in scope
+
+- Two full gates at once (turned down in the small-lane spec).
+- Changing gate-select's whole-suite rule.
+- A second lane slot.
+- Lowering the lane's priority (Design 10), unless the first week calls for it.
