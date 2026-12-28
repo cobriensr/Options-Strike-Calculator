@@ -18,12 +18,17 @@ scripts/conftest.py) loads this module by path, runs the session inside
 `offline_ledger` and gives each test a fresh store through its autouse
 `ledger_store` fixture. `HOLDER` is what `research_ledger.store.open_store` hands
 out. `runs` reads a fake's records back for a study's test, and `the_run` reads the
-one run it expects. A test that needs the real `open_store` or `read_env_files`
-carries `@pytest.mark.real_ledger_store`. `spy_on_observe_all_history` counts the
+one run it expects. A module-scoped fixture that runs a study wraps the run in
+`own_ledger`, so the tests that read it find its records in a store of their own. A
+test that needs the real `open_store` or `read_env_files` carries
+`@pytest.mark.real_ledger_store`. `spy_on_observe_all_history` counts the
 calls a study makes to declare its load undated, and `spy_on_observe_dates` lists
-the values it observed. A test module takes the fixture as a parameter and never
-imports it: an imported one would override the conftest's autouse fixture in that
-module.
+the values it observed. `offline_ledger` also keeps the ledger's scan of loaded
+modules (`remember_repo_modules`) and its two questions to git (`remember_git`),
+which every run repeats at a cost of 0.1 s or more, until REPO_ROOT, a module's file
+or what git is asked changes. A test module takes the fixture as a parameter and
+never imports it: an imported one would override the conftest's autouse fixture in
+that module.
 """
 
 from __future__ import annotations
@@ -32,6 +37,8 @@ import fnmatch
 import hashlib
 import io
 import json
+import os
+import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -42,7 +49,7 @@ from typing import Any
 import pytest
 from botocore.exceptions import ClientError
 
-from research_ledger import constants, envfiles, store
+from research_ledger import constants, envfiles, ledger, store
 from research_ledger.ledger import Run
 
 BUCKET = "ledger-test-bucket"
@@ -310,6 +317,78 @@ def spy_on_observe_dates(monkeypatch: pytest.MonkeyPatch) -> list[list[Any]]:
     return seen
 
 
+#: How many different answers each `remember_*` wrapper keeps.
+_ANSWERS_KEPT = 8
+
+
+def _kept(answers: dict[Any, Any], key: Any, compute: Callable[[], Any]) -> Any:
+    """`answers[key]`, from `compute()` the first time; past `_ANSWERS_KEPT` answers
+    the oldest is dropped."""
+    if key not in answers:
+        if len(answers) >= _ANSWERS_KEPT:
+            del answers[next(iter(answers))]
+        answers[key] = compute()
+    return answers[key]
+
+
+def remember_repo_modules(
+    scan: Callable[[], dict[str, str]],
+) -> Callable[[], dict[str, str]]:
+    """`scan` (the ledger's `_repo_modules`), run again only when what it reads changed.
+
+    Every run's finish record scans `sys.modules`: it resolves the path of each module
+    to see whether it lies in the repo. Once pandas, scikit-learn and matplotlib are
+    loaded that is some thousands of paths, 0.1 to 0.4 s of every run, and a suite makes
+    some thousand runs. The scan reads only `constants.REPO_ROOT`, each module's
+    `__file__` and the bytes of those files, so the answer is kept under the first two.
+    A test run edits no repo file (the conftest's tracked-file guard fails the session
+    if one does), so the third cannot change between two scans of one key. A test that
+    points REPO_ROOT elsewhere, or puts a made-up module in `sys.modules`, changes the
+    key and gets a fresh scan. The answer is copied on the way out, so a caller cannot
+    change what the next one gets.
+    """
+    scans: dict[Any, dict[str, str]] = {}
+
+    def remembered() -> dict[str, str]:
+        files: list[tuple[str, str | None]] = []
+        for name, module in list(sys.modules.items()):
+            try:
+                file = module.__file__
+            except Exception:  # a lazy module can raise on any attribute
+                file = None
+            files.append((name, file if isinstance(file, str) else None))
+        return dict(_kept(scans, (constants.REPO_ROOT, tuple(files)), scan))
+
+    return remembered
+
+
+def remember_git(git: Callable[..., str | None]) -> Callable[..., str | None]:
+    """`git` (the ledger's `_git`), run once for each question it is asked of a checkout.
+
+    Every run's start record asks git for HEAD and for the status of the checkout: two
+    processes, 30 to 100 ms of every run. The answer depends on the arguments,
+    `constants.REPO_ROOT` and the `GIT_*` variables git reads (`GIT_DIR` and the like),
+    and those are the key. A test that patches `subprocess.run` to see or fake what git
+    is sent gets the real `git` function and nothing kept, so the tests of the git
+    arguments and of a git that fails run as they are written. The status of the
+    checkout is the one it had when the question was first asked: no test reads it.
+    """
+    answers: dict[Any, str | None] = {}
+    genuine_run = ledger.subprocess.run
+
+    def remembered(*args: str) -> str | None:
+        if ledger.subprocess.run is not genuine_run:
+            return git(*args)
+        variables = tuple(
+            sorted((k, v) for k, v in os.environ.items() if k.startswith("GIT_"))
+        )
+        return _kept(
+            answers, (constants.REPO_ROOT, args, variables), lambda: git(*args)
+        )
+
+    return remembered
+
+
 @dataclass
 class Holder:
     """What `research_ledger.store.open_store` hands out, while a session is patched.
@@ -329,6 +408,24 @@ HOLDER = Holder()
 
 
 @contextmanager
+def own_ledger() -> Iterator[store.LedgerStore]:
+    """A fresh in-memory store for the runs a module-scoped fixture makes in the block.
+
+    A module-scoped fixture is set up before any test's own `ledger_store`, so its runs
+    land in `HOLDER.fallback`, which every module's fixtures share: a test could not
+    tell which runs there are its own. Inside this block `open_store` hands out a store
+    of its own, which the block yields, and the store that was current comes back when
+    the block ends, whether it ended in an error or not.
+    """
+    previous = HOLDER.current
+    HOLDER.current = own = make_store()[0]
+    try:
+        yield own
+    finally:
+        HOLDER.current = previous
+
+
+@contextmanager
 def offline_ledger(extra_roots: Sequence[Path] = ()) -> Iterator[Holder]:
     """Run the block against an in-memory ledger; everything is restored on exit.
 
@@ -341,6 +438,10 @@ def offline_ledger(extra_roots: Sequence[Path] = ()) -> Iterator[Holder]:
       a report that lands under a temporary folder;
     - the nightly child variables are gone from `os.environ`, so a run cannot be
       taken for a child that records nothing;
+    - `ledger._repo_modules`, the scan of loaded modules that every finish record
+      holds, and `ledger._git`, the two questions every start record asks git, are
+      `remember_repo_modules` and `remember_git` of the real ones: a speed-up that
+      changes no record;
     - `HOLDER.current` and `HOLDER.fallback` are one new store, and
       `HOLDER.originals` holds the `open_store` and `read_env_files` it replaced.
     """
@@ -352,6 +453,10 @@ def offline_ledger(extra_roots: Sequence[Path] = ()) -> Iterator[Holder]:
         }
         patches.setattr(store, "open_store", lambda: HOLDER.current)
         patches.setattr(envfiles, "read_env_files", lambda: [])
+        patches.setattr(
+            ledger, "_repo_modules", remember_repo_modules(ledger._repo_modules)
+        )
+        patches.setattr(ledger, "_git", remember_git(ledger._git))
         patches.setattr(
             constants,
             "ATTACHMENT_ROOTS",

@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import types
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -23,7 +24,14 @@ import ledger_fakes
 import pytest
 from ledger_fakes import HOLDER, FakeS3, make_store, runs
 
-from research_ledger import constants, envfiles, registry, research_run, store
+from research_ledger import (
+    constants,
+    envfiles,
+    ledger,
+    registry,
+    research_run,
+    store,
+)
 from research_ledger.store import LedgerUnavailable
 
 ML_ROOT = Path(__file__).resolve().parents[1]
@@ -155,6 +163,61 @@ def test_a_module_scoped_fixture_run_writes_to_the_fallback_store(
     assert start_key not in ledger_store.client.objects
 
 
+@pytest.fixture(scope="module")
+def own_ledger_run() -> tuple[object, str, object]:
+    """A run opened by a module-scoped fixture inside `ledger_fakes.own_ledger`: the
+    store that was current, the run's id and the store the block gave."""
+    with pytest.MonkeyPatch.context() as patches:
+        no_secrets(patches)
+        study = registry.Study(
+            slug=MODULE_SLUG, entry_files=(), modules=(), make_targets=()
+        )
+        patches.setitem(registry.STUDIES, MODULE_SLUG, study)
+        before = HOLDER.current
+        with ledger_fakes.own_ledger() as own:
+            with research_run(
+                MODULE_SLUG, params={}, declared_window=(None, None), seed=None
+            ) as run:
+                run_id = run.run_id
+        assert HOLDER.current is before
+    return before, run_id, own
+
+
+def test_a_module_scoped_run_inside_own_ledger_lands_in_a_store_of_its_own(
+    own_ledger_run, ledger_store
+):
+    before, run_id, own = own_ledger_run
+    start_key = f"research-ledger/runs/{MODULE_SLUG}/{run_id}/start.json"
+
+    assert start_key in own.client.objects
+    assert own is not before
+    assert own is not HOLDER.fallback
+    assert start_key not in HOLDER.fallback.client.objects
+    assert start_key not in ledger_store.client.objects
+    assert len(runs(own.client, MODULE_SLUG)) == 1
+
+
+@pytest.mark.parametrize("raising", [False, True], ids=["clean exit", "an error"])
+def test_own_ledger_gives_the_current_store_back(raising):
+    before = HOLDER.current
+
+    def block() -> None:
+        with ledger_fakes.own_ledger() as own:
+            assert HOLDER.current is own
+            assert store.open_store() is own
+            assert set(own.client.objects) == set(constants.CANARY_KEYS)
+            if raising:
+                raise RuntimeError("the block failed")
+
+    if raising:
+        with pytest.raises(RuntimeError, match="the block failed"):
+            block()
+    else:
+        block()
+
+    assert HOLDER.current is before
+
+
 # ── ledger_fakes.offline_ledger ─────────────────────────────────────────────
 
 
@@ -214,6 +277,211 @@ def test_offline_ledger_adds_no_attachment_root_by_default():
         assert constants.ATTACHMENT_ROOTS == before
 
     assert constants.ATTACHMENT_ROOTS == before
+
+
+# ── ledger_fakes.remember_repo_modules and remember_git ─────────────────────
+
+
+class Counted:
+    """A stand-in for one of the ledger's scans that counts its calls."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.calls: list[tuple] = []
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        return self.answer() if callable(self.answer) else self.answer
+
+
+MODULES = {"ml/src/study.py": "a" * 40}
+
+
+def put_module(monkeypatch, name: str, file) -> types.ModuleType:
+    module = types.ModuleType(name)
+    module.__file__ = file
+    monkeypatch.setitem(sys.modules, name, module)
+    return module
+
+
+def test_the_module_scan_runs_once_while_nothing_it_reads_has_changed():
+    scan = Counted(MODULES)
+    remembered = ledger_fakes.remember_repo_modules(scan)
+
+    first, second = remembered(), remembered()
+
+    assert first == second == MODULES
+    assert len(scan.calls) == 1
+
+
+def test_the_module_scan_is_copied_so_a_caller_cannot_change_the_next_answer():
+    remembered = ledger_fakes.remember_repo_modules(Counted(MODULES))
+
+    remembered()["ml/src/other.py"] = "b" * 40
+
+    assert remembered() == MODULES
+    assert MODULES == {"ml/src/study.py": "a" * 40}
+
+
+def test_the_module_scan_runs_again_for_another_repo_root(monkeypatch, tmp_path):
+    scan = Counted(MODULES)
+    remembered = ledger_fakes.remember_repo_modules(scan)
+    remembered()
+
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+    remembered()
+    remembered()
+
+    assert len(scan.calls) == 2
+
+
+def test_the_module_scan_runs_again_when_a_module_arrives_or_changes_its_file(
+    monkeypatch,
+):
+    scan = Counted(MODULES)
+    remembered = ledger_fakes.remember_repo_modules(scan)
+    remembered()
+
+    module = put_module(monkeypatch, "demo_remembered", "elsewhere/one.py")
+    remembered()
+    remembered()
+    assert len(scan.calls) == 2
+
+    module.__file__ = "elsewhere/two.py"
+    remembered()
+    assert len(scan.calls) == 3
+
+    monkeypatch.delitem(sys.modules, "demo_remembered")
+    remembered()  # the modules it began with: still kept
+    assert len(scan.calls) == 3
+
+
+class NoFile(types.ModuleType):
+    @property
+    def __file__(self):
+        raise RuntimeError("a lazy module that cannot say")
+
+
+def test_the_module_scan_reads_a_module_with_no_file_or_a_file_it_cannot_read(
+    monkeypatch,
+):
+    scan = Counted(MODULES)
+    remembered = ledger_fakes.remember_repo_modules(scan)
+    monkeypatch.setitem(sys.modules, "demo_no_file", types.ModuleType("demo_no_file"))
+    monkeypatch.setitem(sys.modules, "demo_raises", NoFile("demo_raises"))
+    monkeypatch.setitem(sys.modules, "demo_blocked", None)
+    put_module(monkeypatch, "demo_none_file", None)
+
+    assert remembered() == MODULES
+    assert remembered() == MODULES
+    assert len(scan.calls) == 1
+
+
+def test_the_scans_kept_are_bounded_and_the_oldest_goes_first(monkeypatch, tmp_path):
+    scan = Counted(MODULES)
+    remembered = ledger_fakes.remember_repo_modules(scan)
+    roots = [tmp_path / str(n) for n in range(ledger_fakes._ANSWERS_KEPT + 1)]
+    for root in roots:
+        monkeypatch.setattr(constants, "REPO_ROOT", root)
+        remembered()
+    assert len(scan.calls) == len(roots)
+
+    monkeypatch.setattr(constants, "REPO_ROOT", roots[-1])
+    remembered()  # the newest is still kept
+    assert len(scan.calls) == len(roots)
+
+    monkeypatch.setattr(constants, "REPO_ROOT", roots[0])
+    remembered()  # the first was dropped for the ninth
+    assert len(scan.calls) == len(roots) + 1
+
+
+def test_git_is_asked_once_for_each_question_of_a_checkout():
+    git = Counted(lambda: "a" * 40)
+    remembered = ledger_fakes.remember_git(git)
+
+    head = remembered("rev-parse", "HEAD"), remembered("rev-parse", "HEAD")
+    status = remembered("status", "--porcelain=v1")
+
+    assert head == ("a" * 40, "a" * 40)
+    assert status == "a" * 40
+    assert git.calls == [("rev-parse", "HEAD"), ("status", "--porcelain=v1")]
+
+
+def test_a_git_that_failed_is_not_asked_again_either():
+    git = Counted(None)
+    remembered = ledger_fakes.remember_git(git)
+
+    assert (remembered("rev-parse", "HEAD"), remembered("rev-parse", "HEAD")) == (
+        None,
+        None,
+    )
+    assert len(git.calls) == 1
+
+
+def test_git_is_asked_again_for_another_repo_root_or_other_git_variables(
+    monkeypatch, tmp_path
+):
+    git = Counted("x")
+    remembered = ledger_fakes.remember_git(git)
+    remembered("status")
+
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+    remembered("status")
+    remembered("status")
+    assert len(git.calls) == 2
+
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / ".git"))
+    remembered("status")
+    remembered("status")
+    assert len(git.calls) == 3
+
+    monkeypatch.setenv("GITHUB_SHA", "1" * 40)  # CI sets it; git does not read it
+    remembered("status")
+    assert len(git.calls) == 3
+
+
+def test_a_patched_subprocess_run_gets_every_question_and_nothing_is_kept(
+    monkeypatch,
+):
+    git = Counted("x")
+    remembered = ledger_fakes.remember_git(git)
+    remembered("status")
+    with monkeypatch.context() as patches:
+        patches.setattr(ledger.subprocess, "run", lambda *args, **kwargs: None)
+        remembered("status")
+        remembered("status")
+
+    assert len(git.calls) == 3
+    remembered("status")  # back to the genuine run: the first answer is still there
+    assert len(git.calls) == 3
+
+
+def test_offline_ledger_keeps_the_scans_and_puts_the_ledgers_own_back():
+    scan, git = ledger._repo_modules, ledger._git
+
+    with ledger_fakes.offline_ledger():
+        assert ledger._repo_modules is not scan
+        assert ledger._git is not git
+
+    assert (ledger._repo_modules, ledger._git) == (scan, git)
+
+
+def test_two_runs_of_an_offline_ledger_scan_the_modules_and_ask_git_once(monkeypatch):
+    modules = Counted(MODULES)
+    git = Counted(lambda: "c" * 40)
+    monkeypatch.setattr(ledger, "_repo_modules", modules)
+    monkeypatch.setattr(ledger, "_git", git)
+
+    with ledger_fakes.offline_ledger() as holder:
+        for _ in range(2):
+            with research_run(SLUG, params={}, declared_window=(None, None), seed=None):
+                pass
+        found = runs(holder.current.client, SLUG)
+
+    assert [finish["modules"] for _, finish in found] == [MODULES, MODULES]
+    assert [start["git"]["head"] for start, _ in found] == ["c" * 40, "c" * 40]
+    assert len(modules.calls) == 1
+    assert [args[0] for args in git.calls] == ["rev-parse", "status"]
 
 
 # ── ledger_fakes.runs ───────────────────────────────────────────────────────
