@@ -120,7 +120,7 @@ RUTW has the same gap, but there are no RUT bars to price it from (see Non-goals
 - `INDEX_SPOT_SYMBOLS`: `SPXW → 'SPX'` and `NDXP → 'NDX'`. These are the roots that need a spot and have bars. RUTW has no bars. The SPX and NDX monthlies never get a Lottery mode.
 - **No age cap on the price within the day** (owner decision 4, 2026-11-25; Open question 7 confirms it applies here). A cap would lose fires, not delay them: `SCAN_WINDOW_MIN` is the 5-minute window plus 2 minutes of slack. So a trigger at T keeps its full window only while `scanEnd ≤ T + 2 min`, about two runs. After that, its window and its window-based `cumVol` are cut short, and the v4 gates can fail.
 - `INDEX_SPOT_STALE_ALERT_MS = 300_000`, for the alarm only (below); it never stops a fill.
-  - `closedSchwabBars` (`api/_lib/index-bar-rules.ts`) holds Schwab's newest closed bar back until a later bar appears. So at detect time, about 48 s into the minute, the newest `price_at` can be about 108 s old on a normal run. Five minutes leaves room for that and one missed candle run.
+  - `closedSchwabBars` (`api/_lib/index-bar-rules.ts`) holds Schwab's newest closed bar back until a later bar appears. So at detect time, about 16 s into the minute, the newest `price_at` can be about 76 s old on a normal run. Five minutes leaves room for that and one missed candle run.
   - The plan measures how often bars are held back, from `index_candles_1m_revisions.seen_at` minus the bar time, before fixing the number.
   - It is not an env var (R7): there is one caller, and a change should go through review.
 - `fetchIndexSpotMinutes(db, from, to)`: one query, no per-tick calls. For each symbol and each minute `m` from the floor of the scan's first minute to the floor of `scanEnd` plus one minute, it returns `index_price_at(symbol, <ET date of m>, m)` with `price_at`.
@@ -208,6 +208,8 @@ This phase ships on its own and isn't an owner read.
 
 ### Phase 3: rebuild 2026-06-11 → the go-live session
 
+> **Status, 2026-12-27: on hold.** The live "volume since the open" gate counts only the 7-minute scan, but the gate was tuned on whole-day volume (confirmed 2026-12-27). This phase copies the 7-minute behavior, so it waits on the owner's decision from `2026-12-27-lottery-cumvol-gate-study-design.md`. Phases 1 and 2 don't touch the gate.
+
 **A new script, `scripts/backfill-lottery-index-fires.ts` (name is the builder's call).** For one ET date at a time:
 
 1. **Read the trades.** Read SPXW and NDXP trades from the Full Tape (`fulltape/{date}-fulltape.parquet` in R2; every day from 06-11 on is in a layout that has every column used here).
@@ -224,7 +226,7 @@ This phase ships on its own and isn't an owner read.
    - call `detectChainFires`, `enrichFires` and the mode filter.
 
    Pass 1's per-group steps live inline in the cron handler today: the eligibility filter (`PER_CHAIN_MIN_PRINTS`, `oi`), DTE from the first tick, the per-fire date re-derivation, and the mode filter. They move into one `api/_lib` function that both the cron and the script call, so the replay can't drift from live (R3; plan B–E, finding 7). This is a cron change, so it is an owner read.
-   - **The replay's `scanEnd`** is each minute plus 48 s, the offset at which Vercel starts detect (measured for the candles cron, 2026-12-07). Where Axiom holds a session's logged run starts, the plan may use those instead.
+   - **The replay's `scanEnd`** is each minute plus 16 s, the offset at which Vercel starts detect. Axiom run reports land a median 21.0 s past the minute, and the INSERT follows about 5 s after the start (`docs/tmp/fire-insert-lag-results-2026-11-12.md`). An earlier draft used 48 s, which was measured for the candles cron. Where Axiom holds a session's logged run starts, the plan may use those instead.
 3. **Write only what live writes and the replay can rebuild faithfully.** Live and rebuilt rows must be comparable.
    - **Written:**
      - the detector fields, `spot_at_first` and `spot_at_trigger`;
@@ -262,7 +264,7 @@ This phase ships on its own and isn't an owner read.
    - the tags format;
    - same-millisecond order, which live breaks by `ws_option_trades.id` and the tape has no equivalent for;
    - live's open-ended last slice;
-   - live's `scanEnd` falling about 48 s into the minute.
+   - live's `scanEnd` falling about 16 s into the minute.
 
    - **Measure the achievable bar first, on SPY and QQQ.** Live fires depend on things no replay reproduces: each run's real `scanEnd`, runs that failed or were killed, and which bars were stored at run time. Plan `2026-10-29-lottery-phase-b-e.md`'s ≥ 98% Jaccard bar compared two replays with the same timing, so it may not be reachable against live.
      - The script takes its roots as an argument. Replay two or three recent SPY and QQQ sessions from the tape (dry run), with the tape's own UW spot, since the fill covers index roots only. Compare fire keys with their live rows, using plan B–E's fire key.
@@ -433,7 +435,7 @@ Separately, live and Jan–Jun rows are built under different detector windows (
 - **Phase 3.**
   - `flow_data` is read as-of through `flow_data_revisions`, because restated and backdated rows defeat a `created_at` bound.
   - Score and flow are filled by the existing repair code instead of being left NULL. The old double-count reason is out of date, and the repair would have scored only the newest rebuilt days.
-  - The replay's `scanEnd` is fixed at minute + 48 s.
+  - The replay's `scanEnd` is fixed at minute + 48 s. (Corrected 2026-12-27 to 16 s: the cumvol study's review found that 48 s was the candles cron's offset, not detect's.)
   - Pass 1's inline steps are shared with the cron.
   - The fire-key bar is measured on SPY and QQQ first.
   - The manifest is flushed per batch.
