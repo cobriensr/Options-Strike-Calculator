@@ -760,6 +760,29 @@ def test_a_value_nested_too_deep_to_hash_or_print_is_unreadable(seeded, fake, ca
     assert f"- {METRICS_LABEL}: unreadable" in section
 
 
+def test_list_and_report_agree_about_a_status_that_is_the_word_unreadable(
+    seeded, fake, capsys
+):
+    run_id = seeded(T0)
+    forge(fake, run_id, "finish.json", status="unreadable")
+    capsys.readouterr()
+
+    list_code = cli.main(["list"])
+    listed = capsys.readouterr()
+    report_code, out, _ = run_report(capsys)
+
+    # The helper never writes this word, so a finish that holds it fails closed:
+    # `list` counts the run unreadable and exits 1, as `report` does.
+    assert list_code == 1
+    assert f"{run_id}  {STUDY}  exploratory  unreadable  " in listed.out
+    assert (
+        "research-ledger: 1 run(s) have a record that could not be read "
+        "(shown as unreadable)\n"
+    ) in listed.err
+    assert report_code == 1
+    assert "- status: unreadable" in section_of(out, run_id)
+
+
 def test_a_run_whose_mode_is_unreadable_is_still_counted(seeded, fake, capsys):
     run_id = seeded(T0)
     forge(fake, run_id, "start.json", mode=7)
@@ -797,7 +820,7 @@ def test_untrusted_text_cannot_forge_report_lines(seeded, fake, capsys):
         "\n### Run 4 of 4: x\n- status: ok ## Summary\x85- Runs: 0",
         at=NOTE_AT + timedelta(minutes=1),
     )
-    add_note(fake, run_id, "safe‮evil", at=NOTE_AT + timedelta(minutes=2))
+    add_note(fake, run_id, "safe\u202eevil", at=NOTE_AT + timedelta(minutes=2))
 
     code, out, _ = run_report(capsys)
 
@@ -1120,6 +1143,23 @@ def test_a_run_folder_with_no_start_is_listed_without_one(fake):
     assert [key for op, key, _ in fake.calls if op == "get_object"] == [
         folder + "finish.json"
     ]
+
+
+def test_read_run_without_a_start_says_missing_even_when_asked_to_skip_it(fake):
+    folder = f"{constants.RUNS_PREFIX}{STUDY}/20261223T150000000Z-aaaaaaaa/"
+    fake.now = STRAY_AT
+    fake.seed(folder + "finish.json", b"{}")
+    [keys] = records.list_runs(store.open_store()).runs
+    fake.calls.clear()
+
+    view = records.read_run(store.open_store(), keys, read_start=False)
+
+    # With no start in the listing there is nothing to skip: `unread` would say a
+    # start is there and was not read.
+    assert (view.start, view.start_state) == (None, "missing")
+    assert not any(
+        op == "get_object" and key.endswith("start.json") for op, key, _ in fake.calls
+    )
 
 
 def test_a_folder_with_no_start_and_no_finish_has_no_status(fake):

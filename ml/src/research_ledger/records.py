@@ -240,7 +240,9 @@ def read_run(
     """One run's `start.json`, then its `finish.json`, then (with `read_notes`)
     each note, oldest first. A record the listing did not show is `missing` and
     costs no read. With `read_start=False` the start is not read at all: its state
-    is `unread` and `start` is None.
+    is `unread` and `start` is None. `missing` wins over `unread`: with no
+    `start.json` in the listing there is nothing to skip, and `unread` means a
+    start that is there and was not read.
 
     The view holds this run's bodies and nothing else. A caller reads a run, uses
     it and drops it before it reads the next one.

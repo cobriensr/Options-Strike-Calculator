@@ -13,7 +13,8 @@ record holds is untrusted:
 
 - Every character that can end a line or hide in one (a control character, a
   format character such as a bidi override, a line or paragraph separator) is
-  printed as `\\xNN` (`\\uNNNN` past 0xFF); a note keeps its newlines.
+  printed as `\\xNN` (`\\uNNNN` past 0xFF, `\\UNNNNNNNN` past 0xFFFF); a note
+  keeps its newlines.
 - A field that stays on one line escapes the newline too.
 - A multi-line text, a note or an error message, is printed with every line after
   `> `, so it cannot start a line that looks like a heading or a field.
