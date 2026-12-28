@@ -56,7 +56,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import numpy as np
 import pandas as pd
@@ -130,7 +130,8 @@ LABEL_INTERCEPT: Final = -1.95
 def _label_logit(frame: pd.DataFrame) -> pd.Series:
     """The label's log-odds. A missing `num_00` counts as +1.5 and a missing
     `num_01` as -1.5, so a missing value has an effect the trees can learn."""
-    return (
+    return cast(
+        pd.Series,
         LABEL_INTERCEPT
         + 1.3 * frame["num_00"].fillna(1.5)
         + 1.1 * frame["num_01"].fillna(-1.5)
@@ -139,7 +140,7 @@ def _label_logit(frame: pd.DataFrame) -> pd.Series:
         + 0.9 * (frame["cat_a"] == "l1")
         + 0.7 * (frame["cat_b"] == "m2")
         + 1.0 * (frame["ticker_bucket"] == "AAA")
-        + 0.8 * (frame["ticker_bucket"] == "DDD")
+        + 0.8 * (frame["ticker_bucket"] == "DDD"),
     )
 
 
