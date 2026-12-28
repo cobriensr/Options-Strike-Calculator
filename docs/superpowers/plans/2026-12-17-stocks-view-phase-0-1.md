@@ -876,7 +876,8 @@ export interface MetricResult {
   //   removed: …" on B8, 1.8, 1.11 and 4.10 (spec decision 45)
   inputs: MetricInput[];
   formulaId: string;
-  figures?: MetricFigure[]; // rows that show several figures (3.1 with/without goodwill, 1.6 P/B and P/TBV): value = the headline
+  figures?: MetricFigure[]; // rows that show several figures (3.1 with/without goodwill, 1.6 P/B and P/TBV, a REIT's 1.8
+  //   and 4.10 on plain EBITDA: spec decision 45): value = the headline
   ranks?: Record<FigureKey, FigureRank>; // only on the rank rows: 1.16 (own history), 1.17, 1.20, 3.14 and 3.26 (peers); Task 19
   evidence?: string;
   guardHeld?: boolean; // set only by a row with a "shown only when" guard (7.27 in P2): whether the guard held (Task 15's recheck)
@@ -937,8 +938,8 @@ export type RefiledAnswer =
 export type FigureKey = string; // a row id (that row's value) or '{rowId}:{figure key}' (one of its figures); Phase 1c intro
 export interface OwnHistory {
   series: { date: string; value: number }[];
-  label: string; // the series' basis: "on restated figures", plus for a REIT's 1.8 B8's "gains not removed: …" when the
-  //   series reads ebitda.plain (Task 19; spec decision 45)
+  label: string; // the series' basis: "on restated figures", plus for a REIT's 1.8 "on plain EBITDA (property-sale gains
+  //   and impairments left in)": its series always reads ebitda.plain (Task 19; spec decision 45)
   pct5y: number | null; // 0–100, as PeerRank's percentile
   pct10y: number | null;
   min: number;
@@ -951,6 +952,8 @@ export interface PeerRank {
   median: number;
   n: number;
   label: string; // "vs N peers", plus the basis labels
+  basisKey: FigureKey; // the key the subject and peers were ranked on: the rank's own key, 15.3's PEER_RANK_BASIS key,
+  //   or a REIT's 1.8:plain and 4.10:plain (Task 19; spec decision 45). The drawer lists the peers' values for it
 }
 export interface FigureRank {
   own?: OwnHistory | null;
@@ -1014,8 +1017,6 @@ export interface PeerFigures {
   price: number;
   marketCap: number;
   values: Record<FigureKey, number | null>; // PEER_FIGURES → the figure when its row (or figure) is ok, else null
-  ebitdaPlain: boolean | null; // a REIT-typed peer: true when its B8 kept the gains (the plain figure), false when it
-  //   removed them; null for any other type or when B8 isn't ok (spec decision 45)
 }
 ```
 
@@ -2274,9 +2275,11 @@ export interface RowDef {
 | ---- | ----------------------------------------------------------------- |
 | 1.6  | `pb`, `ptbv`                                                      |
 | 1.7  | `pfcf`, `fcfYield`, `pfcfAfterSbc`, `fcfYieldAfterSbc`            |
+| 1.8  | `plain` (EV ÷ plain EBITDA; a REIT only, spec decision 45)        |
 | 1.13 | `ey` (EPS ÷ price), `ebitEv`                                      |
 | 1.20 | `ebitEv`, `roc` (EBIT ÷ (net working capital + net fixed assets)) |
 | 3.12 | `rdToSales`, alongside its other figures                          |
+| 4.10 | `plain` (net debt ÷ plain EBITDA; a REIT only, spec decision 45) |
 | 10.19 | `ffo`, `ffoPerShare`, `pffo`, `ffoYield` (P1, a REIT only); `pAffo`, `affoYield` (`not_built` until P2) |
 | 15.3 | `fcf` (FCF yield − DFII10), `earnings` (earnings yield − DFII10)  |
 
@@ -2361,8 +2364,9 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
 
 - **A quarter whose gain or impairment isn't a value** (no gain tagged, disputed, EDGAR unavailable, not posted, or refused by Task 13e's check): the plain figure without those two terms, state `ok`, with `basis` "gains not removed: {the first such quarter's reason}". When the two values are absent, because `applyReitFlows` didn't run (a peer from the sector round or `stock-peers`, Task 23), the reason is "not read for this peer".
 - **`plain`.** For a REIT, `ebitda.plain` holds the plain figure whenever net income, interest, taxes and D&A are values, whichever figure `value` holds, so a series or a rank can stay on one basis (Task 19).
-- **The window.** It never takes `ffo()`'s older window or fiscal year: EV's balance sheet is the newest quarter's. A past day's inputs (Task 19) take the same rule over that day's four quarters, and Task 19 keeps 1.8's series on today's basis.
-- **The labels.** B8's own row carries the basis as its `label`. The rows built on it add it too: 1.8, 1.11 and 4.10 in their `label`, 3.14's 4.10 leg and 1.17's 1.8 in their `PeerRank.label`, and 1.16's 1.8 in its `OwnHistory.label`, as 10.19 adds `ffo()`'s.
+- **The window.** It never takes `ffo()`'s older window or fiscal year: EV's balance sheet is the newest quarter's. A past day's inputs (Task 19) take the same rule over that day's four quarters, and Task 19 keeps a REIT's 1.8 series on `ebitda.plain`.
+- **The labels.** B8's own row carries the basis as its `label`. The rows built on it add it too: 1.8, 1.11 and 4.10 in their `label`, as 10.19 adds `ffo()`'s. 1.16's 1.8, 1.17's 1.8 and 3.14's 4.10 leg name their own plain basis instead (Task 19's rank rows).
+- **The plain figures.** For a REIT, 1.8 and 4.10 carry the figure `plain`: EV ÷ `ebitda.plain` and net debt ÷ `ebitda.plain`, labeled "on plain EBITDA (property-sale gains and impairments left in)". It has its own state, whatever the value's: `na` "undefined: plain EBITDA isn't positive" when `ebitda.plain` isn't positive, as the value is `na` "undefined: EBITDA isn't positive" when B8's isn't (Review Focus 4; Tasks 17 and 18), and otherwise the state and reason of EV (1.8) or net debt (4.10) when that isn't a value. It equals the value when B8 is plain. The drawer shows it with the row's other figures; the row itself shows only its value and `label`. A REIT's peer ranks read it as `1.8:plain` and `4.10:plain` (Task 19; spec decision 45, the owner's "One basis for all" and "Always plain", 2026-12-28).
 - For every other company type, B8 is as before.
 
 **Total debt (B4).** The sum of the period's `shortTermDebt`, `longTermDebt` and `financeLeaseLiability`. Its inputs list all three, the last with its `sources` entry, so the drawer shows the EDGAR tag and date.
@@ -2646,7 +2650,8 @@ A smaller move isn't a change: total debt into an EV multiple, or "about 3.1 yea
   - `10.19 for a REIT: price 60, ffoPerShare 4.00 → pffo 15 and ffoYield 6.67%; pAffo not_built "arrives in P2"`; `FFO per share −0.50 → pffo na "undefined: FFO is negative; see the FFO yield", ffoYield computes`; `ffo missing (no gain tagged) → every figure missing with that reason`; `ffo disputed → every figure disputed`; `ffo through EDGAR's lag → each figure's label carries the basis`; `each P1 figure's label carries the SEC-built note, with or without a basis`; `10.19 for a bank → na "n/a: a REIT's row"`; `7.20 for a REIT → not_built "arrives in P2"`.
   - `a bank's ey computes and its ebitEv is na; a REIT's ey is na "n/a for REITs: reads GAAP earnings", so its whole 1.13 is na` (1.13 declares `rows: ['B6']`, `legRows: ['B7']`, `legFigures: ['gaapEarnings']`, `definitions: ['1.1']`).
   - `a REIT's 1.14 and 1.24 are na, each reason naming what it reads`.
-  - `1.8 EV ÷ TTM EBITDA`; `1.8 for a REIT whose B8 has the basis "gains not removed: …" adds it to its label` (spec decision 45).
+  - `1.8 EV ÷ TTM EBITDA`; `1.8 with TTM EBITDA −5 → na "undefined: EBITDA isn't positive"` (Review Focus 4); `1.8 for a REIT whose B8 has the basis "gains not removed: …" adds it to its label` (spec decision 45).
+  - `a REIT's 1.8 with EV 16,900, EBITDAre 1,080 and ebitda.plain 1,050 → value 15.65 and figure plain 16.10, labeled "on plain EBITDA (property-sale gains and impairments left in)"; with B8 plain, the figure equals the value; EBITDAre −20 and ebitda.plain 50 → the value is na "undefined: EBITDA isn't positive" and the figure plain is 338.00; ebitda.plain −10 → the figure plain is na "undefined: plain EBITDA isn't positive"; a general company's 1.8 has no plain figure` (spec decision 45).
   - `1.13 earnings yield is defined when earnings are negative, an unprofitable company's included`.
   - `1.14 with 6 years of EPS → missing "needs 7 years; has 6"`.
   - `1.14 deflates each year's EPS by CPIAUCSL`.
@@ -2674,7 +2679,8 @@ A smaller move isn't a change: total debt into an EV multiple, or "about 3.1 yea
 - [ ] **Step 1: Write the failing tests:**
   - `4.9 with interestExpense missing (the Apple case) → missing, with the reason naming finding 2`.
   - `4.9 EBIT 85 ÷ interest 10 → 8.5`.
-  - `4.10 net debt ÷ EBITDA; bank → na`; `4.10 for a REIT whose B8 has the basis "gains not removed: …" adds it to its label` (spec decision 45).
+  - `4.10 net debt ÷ EBITDA; bank → na`; `4.10 with net debt 5,000 and EBITDA −10 → na "undefined: EBITDA isn't positive", never −500` (Review Focus 4); `4.10 for a REIT whose B8 has the basis "gains not removed: …" adds it to its label` (spec decision 45).
+  - `a REIT's 4.10 with net debt 5,900, EBITDAre 1,080 and ebitda.plain 1,050 → value 5.46 and figure plain 5.62; a general company's 4.10 has no plain figure` (spec decision 45).
   - `4.13 a bank's current ratio → na`.
   - `4.14 burn from the last two quarters, annualized ÷ 12`.
   - `4.14 for a bank and for a REIT → na with figureNotApplicable's fcf reason` (4.14 declares `figures: ['fcf']`: its burn, CFO − capex, is FCF in any form, though its Inputs cell cites no B11).
@@ -2736,6 +2742,7 @@ export const PEER_FIGURES: readonly FigureKey[] = [
   '1.7:pfcfAfterSbc',
   '1.7:fcfYield',
   '1.8',
+  '1.8:plain', // a REIT and its peers: 1.8 on ebitda.plain, the basis a REIT's peer rank uses (spec decision 45)
   '1.9',
   '1.10',
   '10.19:pffo', // a REIT and its REIT peers (spec decision 42; Task 23 fits the peers' gains)
@@ -2749,6 +2756,7 @@ export const PEER_FIGURES: readonly FigureKey[] = [
   '3.12:rdToSales',
   '4.9',
   '4.10',
+  '4.10:plain', // likewise
 ]; // every figure a peer rank reads. Each one's row needs at most 'quote', and 11 fiscal years and 8 quarters compute it
 export const PEER_RANK_BASIS: Readonly<Record<FigureKey, FigureKey>> = {
   '15.3:fcf': '1.7:fcfYield',
@@ -2759,25 +2767,24 @@ export const PEER_RANK_BASIS: Readonly<Record<FigureKey, FigureKey>> = {
 export function figureValue(results: MetricMap, key: FigureKey): number | null; // null unless that row or figure is ok
 export function peerPercentile(
   subject: number,
-  peers: number[], // inputs.peers.data.peers[i].values[key], nulls left out
+  peers: number[], // inputs.peers.data.peers[i].values[basisKey], the rank's basis key (Task 19), nulls left out
 ): { percentile: number; median: number; n: number };
 // peer-figures.ts
 export function computePeerFigures(
   peer: PeerInputs,
   companyType: CompanyType,
-): { values: Record<FigureKey, number | null>; ebitdaPlain: boolean | null }; // the two PeerFigures fields Task 23 fills
+): Record<FigureKey, number | null>; // PeerFigures.values, which Task 23 fills
 // Runs on the server (Task 23). It builds the peer's StockInputs from its statements, its price as the quote,
 // sharesOutstanding = marketCap ÷ price, every block unavailable ("not fetched for peers") and statements.refiled
 // emptied, so a peer is never rechecked (B18 reruns the subject only: spec decision 41), runs computeAll,
-// and reads each PEER_FIGURES key with figureValue. ebitdaPlain reads the B8 row: for a REIT-typed peer whose B8 is ok,
-// true when it carries a label (the fallback's basis is the only label B8 carries) and false when not; else null
+// and reads each PEER_FIGURES key with figureValue
 ```
 
 **The rank rows.** Each carries its ranks in `ranks` (Task 7), keyed by figure:
 
 - **1.16** (needs `priceHistory`): one entry per `HISTORY_FIGURES` key that applies to the company type, with `own` from `ownHistory`. A key whose row has a type reason (Task 15's reads rule) is left out, so a bank ranks `1.6:ptbv` and `15.3:earnings`, never `1.9`. So is `10.19:pffo` for every type but a REIT (amended 2026-12-26): its `na` there comes from 10.19's own computer ("n/a: a REIT's row", Task 17), not from the reads rule. A row that is `na` for another reason, such as a P/E on negative earnings, keeps its key and ranks on the yield form. A `15.3` key with `macro` unavailable gets `own: null` and the reason, and the other keys still rank. Its `value` is the years of history the series spans.
-- **A REIT's EBITDA basis in the peer ranks (spec decision 45).** 1.17's `1.8` and 3.14's `4.10` rank every peer with a figure. When any peer's `ebitdaPlain` differs from the subject's, the label adds "{N} peers' EBITDA keeps property-sale gains" when the subject's removes them, or "{N} peers' EBITDA removes property-sale gains" when the subject's is the plain figure. N counts only the peers ranked on that key, so a peer whose EV is missing isn't in it. For a REIT subject every peer is normalized as a REIT (Task 23), so a null `ebitdaPlain` means its B8 isn't ok, and it has no figure to rank.
-- **1.17** (needs `peers`): the same keys, with `peers`. The subject's figure comes from `figureValue`, and each peer's from `values[key]`. A `15.3` key ranks through `PEER_RANK_BASIS`, and its label adds "ranked on FCF yield (the real 10-year is the same for every peer)", or "earnings yield" for `15.3:earnings`. Its `value` is N, the peer count.
+- **A REIT's EBITDA basis in the peer ranks (spec decision 45; the owner's "One basis for all" and "Always plain", 2026-12-28).** For a REIT subject, 1.17's `1.8` and 3.14's `4.10` rank the subject and every peer on `1.8:plain` and `4.10:plain`, whatever basis anyone's B8 took. Their `basisKey` is that plain key, and the `ranks` entry keeps the key `1.8` or `4.10`. The label adds "ranked on plain EBITDA (property-sale gains and impairments left in), so every peer compares alike", written "(property-sale gains and impairments left in, {the subject's plain figure} here)" when the subject's B8 removed the gains (its `ebitda.basis` doesn't say "gains not removed"). A subject whose plain figure isn't a value gets `peers: null` with that figure's own reason: "undefined: plain EBITDA isn't positive", or EV's or net debt's (an EDGAR lease request that failed, say), even when the value it shows computes. One whose shown value is `na` (EBITDAre isn't positive) still ranks when its plain figure computes. N counts the peers with a plain figure, so a peer whose EV (1.8) or net debt (4.10) is missing isn't in it. For a REIT subject every peer is normalized as a REIT (Task 23), so every peer with an ok B8 has the plain figures. Every other company type ranks `1.8` and `4.10` on those keys, with no basis label.
+- **1.17** (needs `peers`): the same keys, with `peers`. The subject's figure comes from `figureValue`, and each peer's from `values[key]`, both read on the rank's `basisKey`: the key itself, unless `PEER_RANK_BASIS` or a REIT's EBITDA basis (above) names another. A `15.3` key ranks through `PEER_RANK_BASIS`, and its label adds "ranked on FCF yield (the real 10-year is the same for every peer)", or "earnings yield" for `15.3:earnings`. Its `value` is N, the peer count.
 - **1.20** (needs `quote`): its figures `ebitEv` and `roc` compute for any company whose type supplies EBIT and current assets (not a bank, insurer, lender or broker, or REIT: Task 15's reads rule), a peer included. With the peers block ok, `ranks` holds their ranks. Without it, the figures stay and `ranks` gives the reason. Its `value` is `ebitEv`. The catalog marks 1.20 `unverified`, so the Phase 1c intro's check applies, and a 1.20 that ships as `notBuilt(id, 'paper')` leaves `1.20:roc` null for peers.
 - **3.14** (needs `peers`): the ranks of 3.1, 3.6, 3.7, 3.9, 4.9 and 4.10 against the peers, as a table. Its `value` is the count of legs ranked.
 - **3.26** computes its five-lag slopes for any company. With the peers block ok, it ranks `3.12:rdToSales`. Outside the top third it is `na` ("n/a: R&D ÷ sales is outside the top third of N peers"). Inside it, the row shows its slopes. Without peers, the slopes show and the reason reads "top-third cut unavailable: {peers reason}".
@@ -2791,7 +2798,7 @@ export function computePeerFigures(
   - **The share count on a past day.** `thoseInputs.sharesOutstanding` is the period in force's `sharesPointInTime` (EDGAR's count, Task 13c, else that period's diluted weighted average), so a past market cap uses the count at that balance-sheet date.
   - **Today's point uses the same basis.** It takes today's count (Task 14) only when the newest period's `sharesOutstandingPit` is `ok`. Otherwise it takes the latest quarter's diluted weighted average, as the past points do, so one series never mixes the two bases: a multi-class filer's history stays on the weighted average throughout.
   - A day whose blocks give a figure `missing` or `unavailable` has no point for that figure. The series skips it; it never stands in a value without the missing term.
-  - **A REIT's EBITDA keeps one basis (spec decision 45).** 1.8's series follows today's B8. When today's `ebitda.basis` says the gains weren't removed, every point reads EV ÷ `ebitda.plain`. Otherwise a past day whose B8 fell back has no 1.8 point, as a missing term would leave none. The label names the basis. While EDGAR hasn't posted FMP's newest 10-Q, today's B8 is plain and the whole series reads plain. Once it posts, the series moves to the other basis and loses its fallen-back days, so the percentile can move between two lookups on one day. That is the rule working, not a bug.
+  - **A REIT's EBITDA keeps one basis (spec decision 45; the owner's "Plain too", 2026-12-28).** For a REIT, 1.16's `1.8` series reads `1.8:plain` on every day, today's point included: EV ÷ that day's `ebitda.plain`, whether that day's B8 removed the gains or fell back. So no day is left out for its gains, nothing switches while EDGAR lags FMP's newest 10-Q, and the drawer's history and peer bars mark the same figure. Its `OwnHistory.label` adds "on plain EBITDA (property-sale gains and impairments left in)". A day whose plain figure isn't a value has no point, as any missing term leaves none. Every other company type's 1.8 series reads `1.8` as before.
   - **No point today** (amended 2026-12-26). When today's yield-form value for a key has no value (`missing`, `unavailable` or `disputed`: a REIT whose trailing FFO is `missing`), that key's `own` is null with today's reason: there is nothing to rank, and an older day's value never stands in. A key whose multiple is `na` today (a P/E on negative earnings) still has its yield-form point, and ranks.
 - The series is labeled "on restated figures".
 - 15.3's point subtracts that week's `DFII10` from `inputs.macro`.
@@ -2811,7 +2818,7 @@ export function computePeerFigures(
     - `10 years of daily history call buildBlocks once per trading day, shared by all 12 keys` (a spy counts the calls).
     - `a past day's 1.6:pb divides by the period in force's EDGAR count; today's point uses shares-float when the newest period's EDGAR count is ok, and the diluted weighted average when it is missing`.
     - `a past day's 1.8 uses that period's B4: on a WMT-shaped history, EV includes the period's EDGAR finance lease, and a period whose finance lease is missing leaves those days without a 1.8 point`.
-    - `a REIT whose gains are tagged through 2023 only: today's B8 is plain, so every 1.8 point uses ebitda.plain and its OwnHistory.label adds "gains not removed: …"; a REIT tagged today but not in 2022: the 2022 days have no 1.8 point` (spec decision 45).
+    - `a REIT's 1.8 series reads EV ÷ ebitda.plain on every day: one tagged today but not in 2022 keeps its 2022 points, today's point is 16.10 while the row shows 15.65, and its OwnHistory.label adds "on plain EBITDA (property-sale gains and impairments left in)"; a general company's 1.8 series reads 1.8` (spec decision 45).
     - `a Saturday acceptance joins Monday's close` (the first close on or after).
     - `percentile rank within 5 and 10 years on the yield form, a loss year included`.
     - `fewer than 8 quarters → null and the row shows missing`.
@@ -2824,18 +2831,18 @@ export function computePeerFigures(
     - `peer percentile and median with n; a peer whose figure is null is left out of n`.
     - `figureValue reads a row's value for a bare id and a figure for rowId:key, and null when it isn't ok`.
     - `every PEER_FIGURES key's row needs nothing beyond the quote` (the real registry).
-    - `1.17 ranks 15.3:fcf through 1.7:fcfYield, with the basis label`.
+    - `1.17 ranks 15.3:fcf through 1.7:fcfYield, with the basis label and basisKey 1.7:fcfYield; a plain key such as 1.1 has basisKey 1.1`.
     - `a bank's 1.17 ranks 1.6:ptbv, not P/B`.
     - `a REIT's 1.17 ranks 10.19:pffo against the peers that have one, and n leaves out a peer whose FFO is missing`.
     - `1.20 keeps ebitEv and roc when peers are unavailable, and its ranks give the reason`.
     - `3.14 ranks 3.1, 3.6, 3.7, 3.9, 4.9 and 4.10`.
-    - `a REIT subject whose gains are removed: 1.17's 1.8 and 3.14's 4.10 count the 2 peers whose ebitdaPlain is true in their label; a plain subject counts the peers whose ebitdaPlain is false; a plain peer whose EV is missing isn't counted` (spec decision 45).
+    - `a REIT subject whose gains are removed, with 8 peers (2 plain): 1.17's 1.8 and 3.14's 4.10 rank the subject and all 8 on 1.8:plain and 4.10:plain, ranks keeps the keys 1.8 and 4.10, basisKey is the plain key, 1.17's 1.8 label adds "ranked on plain EBITDA (property-sale gains and impairments left in, 16.1× here), so every peer compares alike", and 3.14's 4.10 leg the same with "5.6× here"`; `with every peer's gains removed too → still 1.8:plain and 4.10:plain`; `a plain REIT subject → the same keys, the label without "here"`; `a REIT subject whose ebitda.plain is −10 and EBITDAre 40 → 1.8's peers null, reason "undefined: plain EBITDA isn't positive"`; `a REIT subject whose EDGAR lease request failed → 1.8:plain is unavailable, and 1.8's peers null with that unavailable reason`; `a REIT subject whose EBITDAre is −20 and ebitda.plain 50 → 1.8 is na and its peer rank computes on 1.8:plain`; `a peer whose debt is missing (so its EV and net debt are) → in neither n`; `a general company's 1.17 ranks 1.8 and its 3.14 ranks 4.10, basisKey the key itself, no basis label` (spec decision 45).
     - `3.26 outside the peers' top third by rdToSales → na; inside it → its slopes`.
     - `1.17's label carries "vs 12 peers" and "screened on FMP data only"`.
   - In `peer-figures.test.ts`:
     - `computePeerFigures returns every PEER_FIGURES key, and null for one whose row isn't ok`.
     - `a peer's figures use its price as the quote and marketCap ÷ price as its shares`.
-    - `a REIT-typed peer from the sector round → ebitdaPlain true; one whose gains were read → false; a general peer → null`.
+    - `a REIT-typed peer's values carry 1.8:plain and 4.10:plain: for one from the sector round they equal 1.8 and 4.10, for one whose gains were read they don't; a general peer's are null` (spec decision 45).
     - `a peer whose statements carry refiled filings → computeAll runs once for it` (a spy on a fake row's computer).
 - [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/history.test.ts src/__tests__/stocks/peer-rank.test.ts src/__tests__/stocks/peer-figures.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement them.**
@@ -3074,7 +3081,7 @@ export async function selectPeers(
   - `normalizeStatements` throws on a malformed recent record;
   - or its split adjustment comes back "unchecked". A peer carries figures only, with no label to warn of a wrong share basis, so a peer split nothing has been filed since is left out.
   - The labels gain `"{N} peers dropped: FMP data malformed or unavailable"` when N > 0. One bad peer never makes the whole block `unavailable`.
-- **Figures, not statements.** For each kept peer, `computePeerFigures(peer, subject.companyType)` (Task 19) runs here on the server, and the `PeerSet` carries only the resulting `PeerFigures`: its `values` and `ebitdaPlain` (spec decision 45) beside the peer's symbol, name, price and market cap. A peer's statements would cost about 125 KB each in the response; its figures cost about 1 KB. The browser still computes each percentile from the peer set (spec: "computed in the browser from the peer set").
+- **Figures, not statements.** For each kept peer, `computePeerFigures(peer, subject.companyType)` (Task 19) runs here on the server, and the `PeerSet` carries only the resulting `PeerFigures`: its `values` beside the peer's symbol, name, price and market cap. A peer's statements would cost about 125 KB each in the response; its figures cost about 1 KB. The browser still computes each percentile from the peer set (spec: "computed in the browser from the peer set").
 - **The figures peers rank on.** `PEER_FIGURES` (Task 19) lists only figures that 11 years and 8 quarters can compute. 3.6's 10-year stability and 3.7's 3- and 5-year sums are on it; a row needing more stays off.
 - **Labels.** Always `"screened on FMP data only"` in Phase 1.
 
@@ -3621,8 +3628,6 @@ export const lookupResponseSchema = z.discriminatedUnion('status', [
 // (toExtend, not toMatchTypeOf, which expect-type 1.2 deprecated; 1.4.0 is installed)
 // (amended 2026-12-25, B18) the ok branch's statements carry refiled (RefiledSet, Task 7): figures, filings and notChecked,
 //   each FilingRef with accn, form and filed, each substitute with its keys; the toExtend test fails without it
-// (amended 2026-12-28, spec decision 45) each peer's PeerFigures carries ebitdaPlain: z.boolean().nullable(); the
-//   toExtend test fails without it
 export function useStockLookup(symbol: string | null): {
   status: 'idle' | 'loading' | 'ok' | 'refused' | 'error';
   data: LookupResponse | null;
@@ -3952,7 +3957,8 @@ export function HistoryPanel(props: {
 - **`MetricDrawer`** is a dialog built on `useFocusTrap`. It shows:
   - the formula (`catalogRow(id).formula`);
   - each input with its source and as-of date;
-  - for each of the row's figure keys that 1.16's or 1.17's `ranks` holds: the own-history sparkline, as hand-rolled SVG, and the peer percentile, as a `PercentileBar` with "vs N peers" and the label. Under the bar, each ranked peer's symbol and value for that figure (from `PeerFigures`), sorted, with the subject's place marked, so the percentile traces to its inputs;
+  - for each of the row's figure keys that 1.16's or 1.17's `ranks` holds: the own-history sparkline, as hand-rolled SVG, and the peer percentile, as a `PercentileBar` with "vs N peers" and the label. Under the bar, each ranked peer's symbol and value for the rank's `basisKey` (from `PeerFigures`), sorted, with the subject's place marked at its own value for that key, so the percentile traces to its inputs;
+  - on a rank row (1.16, 1.17, 1.20, 3.14 and 3.26), its whole `ranks` as a table, one line per key: the figure's name, the subject's value on the rank's `basisKey`, and the same percentile bar, label and peer list. 3.14's legs show here and nowhere else, as the catalog's "shown as a table" asks (Claude's call, 2026-12-28, after spec decision 45's review);
   - the state and its reason;
   - `figures`.
     Escape closes it, and focus returns to the row.
@@ -3976,6 +3982,8 @@ export function HistoryPanel(props: {
   - `a guard entry heldOn 'other' reads "The fit fails on the figures used and holds on the {form} filed {filed}'s …", and no fitted c or target appears anywhere in the row or drawer`.
   - `percentile bar text says "vs 12 peers"`.
   - `the drawer lists the 12 peers' values for the figure, sorted, with the subject's place marked`.
+  - `a REIT's 1.8 drawer lists the peers' 1.8:plain values and marks the subject at its plain 16.1, not its shown 15.6` (spec decision 45).
+  - `the 3.14 drawer shows one line per ranked leg; a REIT's 4.10 leg reads "ranked on plain EBITDA (property-sale gains and impairments left in, 5.6× here)" and lists the peers' 4.10:plain values`.
   - `typing 12 in the hurdle and pressing Enter calls save({ field: 'hurdleRate', value: 0.12 }) once`.
   - `a hurdle of 45 isn't sent, and the field shows 1–30%`.
   - `an empty hurdle field and a blur with no change send nothing`.

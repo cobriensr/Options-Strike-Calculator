@@ -1230,7 +1230,7 @@ Ten items, in reading order; everything else is a drill-down. The design spec's 
 
 ## 20. Earnings news from the company's own history
 
-**Phase:** P2 (design spec Phase 2: first-filed values from `companyfacts`; event dates from 8-K Item 2.02 acceptance times bounded by FMP's `/earnings` announcement `date`, never its estimate fields; finding 6). Exception: 20.9's reading of the pattern (improving, steady or deteriorating), which 17.50 reads → P5. **Tab:** Business.
+**Phase:** P2 (design spec Phase 2: first-filed values from `companyfacts`; event dates from 8-K Item 2.02 acceptance times bounded by FMP's `/earnings` announcement `date`, never its estimate fields; finding 6). Exception: 20.9's reading of the pattern (improving, steady or deteriorating) → P5 (17.50 reads it). **Tab:** Business.
 
 This group stands in for analyst revisions (9.9, dropped) and for surprise against consensus (decision 5); 9.10 summarizes it. Every number comes from filed results and prices. **Inputs here are the exception to "FMP first":** the values are EDGAR's as first filed (B17), because FMP keeps only restated figures and a surprise must be measured against what the market saw; FMP's quarterly fields serve only as a parity cross-check labeled "restated". Per-share values are rebuilt from totals ÷ split-adjusted shares (B2): EPS from `NetIncomeLossAvailableToCommonStockholdersBasic` (else `NetIncomeLoss`) ÷ `WeightedAverageNumberOfDilutedSharesOutstanding`, with the filed `EarningsPerShareDiluted` as the check, quarters selected on `start`/`end` and Q4 derived as the full year less nine months (B1, finding 4). Applies to every kind of company (finding 12).
 
