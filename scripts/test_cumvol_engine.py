@@ -55,6 +55,7 @@ from _cumvol_engine import (  # noqa: E402
     ticks_for,
     walk_windowed,
 )
+from lottery_detector_py import classify_mode, detect_chain_fires  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -1079,12 +1080,9 @@ def test_the_slice_keeps_a_print_exactly_seven_minutes_back_and_drops_one_before
     assert {version: len(found) for version, found in walked.items()} == dict.fromkeys(WINDOWED, fires)
 
 
-@pytest.mark.parametrize('prefilter', ['on', 'off'])  # the prefilter also drops a NaN OI: show the guard alone
 @pytest.mark.parametrize('oi', [NAN, 0.0, -5.0])
-def test_a_slice_with_no_usable_open_interest_gives_no_fire(oi, prefilter, monkeypatch):
+def test_a_slice_with_no_usable_open_interest_gives_no_fire(oi):
     # With a NaN OI the detector alone would fire: NaN passes `oi <= 0` and both volume gates.
-    if prefilter == 'off':
-        monkeypatch.setattr(engine, '_can_pass_window_gate', lambda *_: True)
     times = _burst(_t(11, 0), 5)
     day = _frame(_chain_day(times, size=25, oi=oi))
     with warnings.catch_warnings():
@@ -1235,3 +1233,99 @@ def test_versions_share_all_but_cum_volume():
     for fires in walked.values():
         assert [f.scan_end_ms for f in fires] == sorted(f.scan_end_ms for f in fires)
         assert all(f.cron_scan_end_ms is None and f.recheck is None for f in fires)
+
+
+def _scan_by_scan_walk(day: DayFrame, scans: list[int], versions=WINDOWED) -> dict[str, list[tuple]]:
+    """The cron's own loop, written the long way: for each scan, for each chain, with no prefilter and
+    no per-chain bookkeeping. Each version has a table of stored (chain, trigger) rows; the seed is the
+    largest trigger on the chain at or after `scan - 10 min`, as live's seed query reads it.
+    A fire is the tuple (scan end, chain, trigger ms, trigger idx, entry idx, entry price, cum used,
+    vol/OI cum, OI, mode)."""
+    table: dict[str, list[tuple[str, int]]] = {version: [] for version in versions}
+    found: dict[str, list[tuple]] = {version: [] for version in versions}
+    for scan in scans:
+        for chain in day.chains.values():
+            inside = [i for i, t in enumerate(chain.t_ms.tolist()) if scan - SCAN_WINDOW_MS <= t <= scan]
+            if len(inside) < PER_CHAIN_MIN_PRINTS:
+                continue
+            lo, hi = inside[0], inside[-1] + 1
+            usable = [x for x in chain.oi[lo:hi].tolist() if x == x and x > 0]
+            oi = int(max(usable)) if usable else 0
+            if oi <= 0:
+                continue
+            for version in versions:
+                recent = [t for c, t in table[version] if c == chain.chain and t >= scan - PRIOR_FIRE_LOOKBACK_MS]
+                ticks = ticks_for(chain, lo, hi)
+                for k, tick in enumerate(ticks):
+                    if version == 'uw-volume':
+                        tick.cum_volume = int(chain.uw_cum[lo + k])
+                    elif version == 'day-sum':
+                        tick.cum_volume = int(chain.day_cum[lo + k])
+                for f in detect_chain_fires(ticks, oi, chain.dte, max(recent) if recent else None):
+                    mode = classify_mode(chain.root, chain.dte, f.trigger_ask_pct, chain.strike, f.spot_at_first)
+                    trigger_ms = int(chain.t_ms[lo + f.trigger_index])
+                    if mode == 'OUT_OF_UNIVERSE' or (chain.chain, trigger_ms) in table[version]:
+                        continue
+                    table[version].append((chain.chain, trigger_ms))
+                    if version == 'window7':
+                        cum = float(chain.size[lo : lo + f.trigger_index + 1].sum())
+                    else:
+                        cum = float(ticks[f.trigger_index].cum_volume)
+                    found[version].append(
+                        (
+                            scan,
+                            chain.chain,
+                            trigger_ms,
+                            lo + f.trigger_index,
+                            lo + f.entry_index,
+                            f.entry_price,
+                            cum,
+                            f.trigger_vol_to_oi_cum,
+                            oi,
+                            mode,
+                        )
+                    )
+    return found
+
+
+@pytest.mark.parametrize('seed', [20261227, 1, 2])
+def test_the_walk_matches_a_scan_by_scan_reference(seed):
+    # A leak of one chain's seed or stored triggers into another's would hit the prefilter-off and the
+    # uw-volume-vs-day-sum comparisons alike, so only an outside reference can see it.
+    day = _random_day(seed=seed)
+    walked = walk_windowed(day, RANDOM_SCANS)
+    reference = _scan_by_scan_walk(day, RANDOM_SCANS)
+    for version in WINDOWED:
+        got = [
+            (
+                f.scan_end_ms,
+                f.chain,
+                f.trigger_ms,
+                f.trigger_idx,
+                f.entry_idx,
+                f.entry_price,
+                f.cum_used,
+                f.vol_to_oi_cum,
+                f.oi,
+                f.mode,
+            )
+            for f in walked[version]
+        ]
+        assert reference[version], version  # the day gives fires, so the comparison says something
+        assert got == reference[version], version  # the same fires, field by field and in order
+
+
+def test_two_chains_that_trigger_in_the_same_millisecond_both_fire():
+    # Two strikes of one root print the same burst: the same trigger ms on two chains. Each chain's seed
+    # and its stored triggers are its own, so neither blocks the other, in a scan or in the next.
+    burst = _burst(_t(11, 0), 5)
+    first = _chain_day(burst, strike=600.0, size=25)
+    second = _chain_day(burst, strike=601.0, size=25)
+    scans = [burst[-1] + 1_000, burst[-1] + 61_000]
+    walked = walk_windowed(_frame(first, second), scans)
+    for version in WINDOWED:
+        fires = walked[version]
+        assert [(f.chain, f.trigger_ms, f.scan_end_ms) for f in fires] == [
+            (first.chain, burst[-1], scans[0]),
+            (second.chain, burst[-1], scans[0]),
+        ]

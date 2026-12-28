@@ -1,5 +1,6 @@
 """The day frame of the Lottery Finder volume-gate study: one session's prints as
-per-chain, time-sorted arrays, and the cron's scan minutes.
+per-chain, time-sorted arrays, the cron's scan minutes, and the walk of those minutes
+for the windowed versions.
 
 Two sources fill the same frame:
 
@@ -764,9 +765,10 @@ def walk_windowed(
     dropped, as live drops it before the INSERT, and seeds nothing. A (chain, trigger) not stored
     yet is stored with this `scan_end`; one already stored is not stored again (live's ON CONFLICT).
 
-    A version's state is per chain, so the loop goes chain by chain over every scan; the fires come
-    back in the cron's order (by scan, then in chain order). Raises ValueError for a version that is
-    not windowed, `scan_ends` that do not ascend, and a counter that holds NaN or an infinity.
+    A version's state (its seed and what it has stored) is per chain, so the loop goes chain by
+    chain over every scan; the fires come back ordered by scan, then in the order of `day.chains`
+    (chain id, for a loaded day). Raises ValueError for a version that is not windowed, `scan_ends`
+    that do not ascend, and a counter that holds NaN or an infinity.
     """
     for version in versions:
         if version not in WINDOWED:
