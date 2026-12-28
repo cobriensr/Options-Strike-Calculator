@@ -872,10 +872,10 @@ def walk_windowed(
 
 STREAMING = 'streaming'
 ALL_VERSIONS = (*WINDOWED, STREAMING)
-# The entry rules each version is priced under. `known_at` is the first print at or after the moment the
-# alert could have been seen, plus KNOWN_AT_DELAY_MS: the emitting scan for a windowed version, the trigger
-# for streaming. `cron` (streaming only) is the same wait from the first scan at or after the trigger.
-# `detector` is the print the detector names as its entry.
+# The entry rules each version is priced under. `known_at` enters on the first print at or after
+# (seen + KNOWN_AT_DELAY_MS), where `seen` is the moment the alert could have been seen: the emitting scan
+# for a windowed version, the trigger for streaming. `cron` (streaming only) waits the same delay from the
+# first scan at or after the trigger. `detector` is the print the detector names as its entry.
 RULES = {
     'window7': ('known_at', 'detector'),
     'uw-volume': ('known_at', 'detector'),
@@ -927,8 +927,8 @@ _PRICE_DTYPES = {
     'stopped_on_entry': 'boolean',
     'peak_pct': 'float64',
 }
-# One schema whatever the day holds, so the days concatenate and write to Parquet alike. A null is NaN in
-# a float column and <NA> in the others.
+# One schema whatever the day holds, so the days concatenate and write to Parquet alike. A null is NaN in a
+# `float64` or `str` column and <NA> in an `Int64` or `boolean` one.
 FRAME_DTYPES = {
     **_FRAME_DTYPES,
     **{f'{rule}_{field}': _PRICE_DTYPES[field] for rule in PRICING_RULES for field in PRICE_FIELDS},

@@ -1565,6 +1565,36 @@ def test_streaming_anchor_stops_at_the_trigger_when_the_next_scan_is_far_off():
     assert (fire.trigger_ms, fire.cron_scan_end_ms, fire.mode) == (burst[-1], _t(14, 20, 16), 'B_multi_day_DTE1_3')
 
 
+@pytest.mark.parametrize(
+    ('bursts', 'triggers'),
+    [
+        (('first',), []),  # out of universe against its anchor: dropped
+        (('second',), [_t(14, 6, 30)]),  # alone, it is in play
+        (('first', 'second'), []),  # the dropped fire's cooldown (to 14:07:00) still blocks it
+    ],
+)
+def test_streaming_out_of_universe_fire_still_holds_the_detectors_cooldown(bursts, triggers):
+    # Streaming is one detector pass, so a fire that `classify_mode` then drops has already started the
+    # cooldown; the windowed walk drops it before it can seed anything. A Mode B call struck at 45. The
+    # first burst (14:00:00 to 14:02:00, 30 s apart) opens on a spot of 40, which is where the emitting
+    # window (from 13:55:16) starts, so the call is 12.5% out and the 14:02:00 fire is dropped. The second
+    # (14:05:30 to 14:06:30, 15 s apart) triggers at 14:06:30, inside the 5 minutes to 14:07:00; its window
+    # (from 14:00:16) starts on a 45, so alone it is in play. Both together give no fire: were the dropped
+    # fire to leave no cooldown, 14:06:30 would fire.
+    times: list[int] = []
+    spot: list[float] = []
+    if 'first' in bursts:
+        times += _burst(_t(14, 0), 5)
+        spot += [40.0, *[45.0] * 4]
+    if 'second' in bursts:
+        times += _burst(_t(14, 5, 30), 5, 15_000)
+        spot += [45.0] * 5
+    day = _frame(_chain_day(times, root='META', dte=2, strike=45.0, size=25, spot=spot))
+    found = streaming_fires(day, DAY_SCANS)
+    assert [f.trigger_ms for f in found] == triggers
+    assert {f.mode for f in found} <= {'B_multi_day_DTE1_3'}
+
+
 def test_streaming_fires_come_by_cron_scan_then_by_chain():
     late = _chain_day(_tick_burst(_t(11, 5)), strike=600.0, size=25)
     early = _chain_day(_tick_burst(_t(11, 0)), strike=601.0, size=25)
