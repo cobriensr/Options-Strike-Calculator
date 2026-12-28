@@ -59,14 +59,18 @@ The three windowed versions see the same 7-minute tick array, so all their other
 | `gate=window7` | the 7-minute scan, each minute | sum of `size` over the scan's ticks up to *i* | live today |
 | `gate=uw-volume` | the 7-minute scan, each minute | UW's `volume` on print *i* (the contract's cumulative session volume) | what a live fix would most cheaply read |
 | `gate=day-sum` | the 7-minute scan, each minute | sum of `size` over the chain's kept prints so far that day, up to *i* | the research definition |
-| `gate=streaming` (owner question 2) | the chain's whole day-to-date stream, once per chain-day | the same running day sum | a detector with no clipped window: the original spec's design and the owner's streaming direction |
+| `gate=streaming` (owner decision, question 2) | the chain's whole day-to-date stream, once per chain-day | the same running day sum | a detector with no clipped window: the original spec's design and the owner's streaming direction |
 
 **Notes:**
 - **Pre-market prints count.** `day-sum` counts the day's kept prints from the first one, pre-market included. SPY and QQQ options print before the open from 2026-10-19 on (`tape-facts.md` §3.3). Live's 8:25 CT scans include those prints, so a count from 08:30 would sit below `window7` there.
   - With the whole day counted, `day-sum` ≥ `window7` at every tick, so it can only add contract-days, apart from cooldown timing.
   - p14 clipped at 08:30 CT, but no pre-market SPY/QQQ prints existed then, so the two definitions agree on p14's data.
 - **UW's counter.** `uw-volume` likely counts prints the detector drops (canceled ones). Whether it includes the current print is undocumented; that changes the gate by one print at most.
-- **The streaming version** runs `detect_chain_fires` once over each chain's day of ticks, with its own cooldown, as p14 did. Its known-at time is the trigger plus 5 s.
+- **The streaming version** runs `detect_chain_fires` once over each chain's day of ticks, with its own cooldown, as p14 did.
+  - **Bounds:** only triggers inside the cron's reach count, from the first scan's window start (9:25 ET + 16 s − 7 min) through the last `scanEnd`. So no pre-market fire and no fire after the close + 5 minutes. Earlier ticks still count toward its windows and its day sum.
+  - **Spot:** the detector returns nothing when the first tick has no spot. So streaming feeds each chain's ticks from its first tick with a usable `underlying_price`. Its `cum_volume` is still the day sum over every kept print, so the cut doesn't change the count.
+  - **No day-level print floor.** p14's `MIN_PRINTS = 100` is not applied. The detector's own 5-print window gate is.
+  - **Entry:** priced at the trigger + 5 s, which is what a streaming detector would deliver. Also priced at the next cron `scanEnd` after the trigger + 5 s, so the report can separate the gate's effect from earlier entry.
 
 ## Approach (chosen)
 
@@ -94,14 +98,25 @@ A Python study script in `scripts/`, recorded in the research ledger. It walks e
 
 ### Phase 2: the study script
 
-New `scripts/lottery_cumvol_gate_study.py`, ledger slug `lottery-cumvol-gate`, with four subcommands. Each one is one ledger run.
+New `scripts/lottery_cumvol_gate_study.py`, ledger slug `lottery-cumvol-gate`, with five subcommands. Each one is one ledger run.
 
-#### `ws-check`: reads Neon, 05:00–18:00 CT only
+#### `ws-check`: reads Neon, 15:00–18:00 CT, Tuesday to Friday only
 
-Before anything else, it checks two facts on the latest session that is both in `ws_option_trades` (2-day retention) and on the tape. It joins rows by trade id.
+Before anything else, it checks the tape against the websocket on a small sample.
+- **When:** the sample comes from the latest session that is both in `ws_option_trades` (2-day retention) and on the tape. The tape lands Tue–Sat at 07:15 UTC, and Friday's rows are purged before Monday, so on a Monday no session qualifies.
+- **What it reads:** one 15-minute slice for about 20 SPY and QQQ chains, joined by trade id. It stays bounded, because a full session is about 8.5M rows and uw-stream is still writing (`api/cron/cleanup-ws-option-trades.ts`).
+- **Refusals:** it refuses outside its window itself, and when no session qualifies.
 
+It checks:
 - **(a) Does the websocket send `volume`?** It compares `raw_payload->>'volume'` with the tape's `volume`. If the websocket lacks it, `uw-volume` still runs, but the report says a live fix can't read it.
-- **(b) Do the ids match?** It checks whether the tape's `id` equals `ws_trade_id`. If they match, the replay orders prints as live does (below). If not, it falls back to time and then UW's counter, and says so.
+- **(b) Do the ids match?** It checks whether the tape's `id` equals `ws_trade_id`.
+- **(c) The other detector inputs,** on the joined rows: `executed_at` (and whether live truncates or rounds to the millisecond), price, size, side (the tape's `tags` mapping against live's `side`), IV, delta, OI and `underlying_price`. Mismatch rates go in the report, so a fidelity gap can be explained.
+
+#### `port-parity`: local files only
+
+`docs/tmp/lottery-tapes/tape-2026-10-2{6,7,8}.jsonl.gz` are saved `ws_option_trades` tapes, with the TypeScript replay's results beside them (`replay-2026-10-2{6,7,8}.json`).
+- **What it does:** runs the port's `window7` over those tapes and compares with the TypeScript results.
+- **Why:** it measures port error on its own, separate from the gap between the tape and the websocket. They are the same ticks, so any difference is the port.
 
 #### `replay`: tape only, any hour
 
@@ -111,18 +126,23 @@ Before anything else, it checks two facts on the latest session that is both in 
      - Mode A: `LOTTERY_V3_TICKERS` at DTE 0.
      - Mode B: `LOTTERY_EXTENDED_TICKERS` minus SPY and IWM, at DTE 1–3 (`classify_mode`).
      - DTE is per chain per day, so a chain outside both can never produce an in-universe fire.
-   - **Index roots:** SPXW and NDXP form a separate group (owner question 3). They are priced from the tape's own `underlying_price`. RUTW is out.
+   - **Keying on the OCC root:** every chain's ticker is its OCC root, `left(option_chain_id, length(option_chain_id) − 15)` (`tape-facts.md` §3.4), not `underlying_symbol`. Live labels SPXW and NDXP by root, and the tape's NDXP label is unmeasured.
+   - **Index roots:** SPXW and NDXP form a separate group (owner decision, question 3). RUTW is out.
+     - Their spot is the tape's own UW `underlying_price`.
+     - After the index spec's Phase 1, live will use Schwab SPX/NDX bars, with no fill in a minute that has no bar. So early-morning scans may fire in the study but not live. The report says so.
+     - The report also says if either group comes out empty.
    - **Drops:** canceled rows and prices ≤ 0 are dropped. Live keeps the original print of a later-canceled trade, because the cancel conflicts on `ws_trade_id`; canceled rows are under 0.002% of the tape.
    - **Side** comes from `tags`, with the mapping uw-stream's `_derive_side` uses (`uw-stream/src/handlers/option_trades.py`). A test pins the mapping.
    - **Order and time:**
-     - With matching ids, times are truncated to the millisecond, as live stores them, and order is (that time, `id`), which is live's `ORDER BY executed_at, id`.
-     - Without them, order is the full time, then UW's counter.
-     - Window bounds use the same truncated time.
+     - **Live's order:** live orders by (`executed_at`, `id`), where `id` is the table's BIGSERIAL, so ties go by insert order. uw-stream sorts each batch by `ws_trade_id` before inserting (`OptionTradesHandler._flush`), with two batches in flight at once.
+     - **The best available match:** times at live's millisecond precision (truncated or rounded, per `ws-check` (c)), then the tape `id` when it equals `ws_trade_id`. Otherwise the full time, then UW's counter.
+     - Neither reproduces live's tie order exactly. The next print in the array can be a same-millisecond sibling, so this moves the detector entry. `fidelity` reports the entry-price match rate.
+     - Window bounds use the same millisecond time.
 2. **Walk the cron's minutes** with `scanEnd` = each minute + 16 s.
    - The minutes run from 9:25 ET to the close + 5 minutes. That is `isMarketHours()` in `api/_lib/cron-helpers.ts`, with the close from `getMarketCloseHourET`, so half days end early.
    - The 16 s: Vercel starts this cron 15–16 s after each minute (Axiom run reports land at a median 21.0 s past the minute, `fire-insert-lag-results-2026-11-12.md`). `replay-day.ts` used 17 s.
 3. **Copy each minute from `detect-lottery-fires`:**
-   - ticks in `[scanEnd − 7 min, scanEnd]`, grouped by chain;
+   - ticks in `[scanEnd − 7 min, scanEnd]`, grouped by chain. Live's last slice is open-ended, and a print can land in it late. The replay models zero ingest lag, so ingest delays (once up to 62 s at the open) show up as fidelity gaps;
    - `PER_CHAIN_MIN_PRINTS` (5) and `oi > 0`, with OI the chain's max `open_interest` in the window;
    - `dte` from the ET date of the chain's first tick;
    - a cooldown seed from the replay's own stored-universe fires within `PRIOR_FIRE_LOOKBACK_MIN` (10), kept per version;
@@ -131,10 +151,13 @@ Before anything else, it checks two facts on the latest session that is both in 
 4. **Fill `cum_volume`** per version, as in the table. The streaming version runs once per chain-day after the walk.
 5. **Price, then write one file per day,** with each fire per version.
    - **Fields:** emitting `scanEnd`, lag (`scanEnd` − trigger), trigger and entry index, time and price, and mode.
-   - **The full-window re-check:** whether each fire passes the gates over its full 5-minute window of the day's ticks.
-   - **Prices** for each first fire under both entry rules (below).
+   - **The full-window re-check:** does the fire still pass with nothing clipped?
+     - It re-runs `detect_chain_fires` on the chain's day ticks from the trigger − 5 minutes through the trigger, with no cooldown seed and the version's own `cum_volume`.
+     - It records whether a fire lands on that trigger tick. Every v4 gate then sees the full window: window vol/OI, print count, IV, delta and ask share.
+   - **Prices** for each first fire under each of its entry rules (below).
    - Pricing happens here, while the day's tape is in memory.
    - Files go under `docs/tmp/lottery-cumvol-gate/`, resumable by day, and are not attached to the ledger (wiring rule 5).
+   - **Version stamps:** each file is stamped with the git sha and the `replay` run id. `report` refuses files with mixed stamps.
 
 #### `fidelity`: reads Neon, 05:00–18:00 CT only
 
@@ -143,8 +166,11 @@ The comparison is trusted only if `window7` reproduces live.
 - **What it compares, against `window7`:**
   - the Jaccard of the sets of (date, chain) with a fire, overall and per day;
   - the fire-key Jaccard on `(option_chain_id, trigger_time_ct)` within ±1 ms;
-  - live `inserted_at` minus the replay's `scanEnd`, on matched fires (expected about 5 s; a drift points at the offset).
-- **Bad days:** days on which live runs failed or timed out are listed from Sentry's `detect-lottery-fires` cron check-ins and Axiom, and left out of the Jaccard.
+  - live `inserted_at` minus the replay's `scanEnd`, on matched fires (expected about 5 s; a drift points at the offset);
+  - on matched contract-days, the share whose first fire was emitted within one minute of live's, and the entry-price match rate.
+- **Bad days:** a list of days on which live runs failed, timed out or were missed.
+  - It is pulled by hand from Sentry's `detect-lottery-fires` cron check-ins into `docs/tmp/lottery-cumvol-gate/bad-runs.csv`, which `fidelity` takes as an argument. No Axiom client.
+  - Those days are left out of the Jaccard, and their dates are observed in the ledger.
 - **Bar:** contract-day Jaccard ≥ 0.95 overall.
   - Pass or fail, the result is recorded.
   - On a fail, the report runs under a "low fidelity" heading, with the largest per-day gaps explained, and the owner decides whether to trust it.
@@ -152,10 +178,12 @@ The comparison is trusted only if `window7` reproduces live.
 
 #### `report`: no new reads
 
-It refuses to run until a `fidelity` result exists for its sessions, and it prints that result first.
+It refuses to run until a `fidelity` run exists over the declared fidelity window, 12-01 → 12-24. It prints that result first.
 
-**Entry and exit (owner's pick, plus owner question 1 on the entry time):**
-- **Known-at entry, deciding by default.** The first print at or after the emitting `scanEnd` + 5 s, at that print's `nbbo_ask`. This is when the alert could have been seen; live `inserted_at` lands about 5 s after the run starts. For the streaming version it is the trigger + 5 s.
+**Entry and exit (owner's picks: the exit rule, and question 1 on the entry time):**
+- **Known-at entry, deciding (owner decision).** The first print at or after the emitting `scanEnd` + 5 s, at that print's `nbbo_ask`. This is when the alert could have been seen; live `inserted_at` lands about 5 s after the run starts.
+  - For streaming, it is the trigger + 5 s, plus a cron-cadence entry (see the streaming notes).
+  - **Wait cap:** a fire with no print within 5 minutes of its known-at time is unpriced ("no timely entry"). The report shows the distribution of entry delays.
 - **Detector entry, secondary.** The entry print at its `nbbo_ask`, as the 11-06 payoff study priced it. It overstates late fires.
 - **The path** is the contract's kept prints from the entry print, included, through 16:15 ET. Including it matches `docs/tmp/multileg-gap/stop_check.py`, so a wide spread can stop a fire at once. For example, ask 0.15 and a print at 0.10 is −33%, stopped. The report counts these.
 - **Exit:** at the first print where either the trail is armed (the running max return is ≥ +30%) and the return is ≤ running max − 10 points, or the return is ≤ −30% (the stop). Otherwise it is the last print. The exit is at that print's price, so a gap through the stop counts at its real price.
@@ -165,6 +193,7 @@ It refuses to run until a `fidelity` result exists for its sessions, and it prin
 **Unit:**
 - First filter fires to entry print price ≥ `MIN_ALERT_ENTRY_PRICE` (0.10), as the feed does (`feed_rows`), then take the earliest `trigger_time_ct` per contract-day. That order avoids a false "dropped" when a looser version's earlier fire is under 0.10.
 - Re-fires are counted per version but not priced.
+- **This is not the feed's default view.** The app's feed, unless `showAll` is set (`api/lottery-finder.ts`), also hides fires below the `minTier` floor from `feed_cutoffs` and Q1/Q2-suppressed tickers (`keptSuppressionSql`). The study counts every first fire in the stored universe with an entry ≥ 0.10. A tiered view needs score inputs (flow, macro) that are out of scope here.
 
 **Cohorts, for each other version X against `window7`:**
 - **kept:** a first fire under both. Reports the timing shift and the return difference.
@@ -175,9 +204,15 @@ It refuses to run until a `fidelity` result exists for its sessions, and it prin
 1. **Whole feed (the decision number):** the day-paired difference in mean known-at return over all first fires, X − `window7`. This is what switching live would change, kept cohort included.
 2. **Added fires (the explanation):** the day-paired difference of X's added first fires against `window7`'s first fires, on days that have both.
 
-- **Interval:** a bootstrap over days, 10,000 resamples, fixed seed. It is Bonferroni-adjusted over the versions compared: 97.5% for two, 98.33% for three.
-- **The smallest detectable effect:** the report also gives the minimum difference the data could detect at that level, so an interval spanning 0 isn't read as a match.
-- **Reading** (margin M, owner question 2; default 1 percentage point per trade):
+- **The statistic,** as the 11-06 payoff study computed it:
+  - for each day *d*, *m*ₓ(*d*) is the mean known-at return over that version's priced first fires that day;
+  - *D*(*d*) = *m*ₓ(*d*) − *m*_window7(*d*), on days where both have at least one priced first fire;
+  - the decision number is the mean of *D*(*d*) over those days, every day weighted equally.
+  - The pooled per-trade difference, with a day-block bootstrap, is reported beside it. The two differ when fire counts vary a lot by day, for example on the 11-27 and 12-24 half days.
+- **Unpriced fires** are left out of each version's means. Each version's unpriced share is reported, and the report flags any two versions whose shares differ by more than 2 points.
+- **Interval:** a bootstrap over days, 10,000 resamples, fixed seed. It is Bonferroni-adjusted over the three versions compared with `window7`, so 98.33%.
+- **The smallest detectable effect:** the report gives the smallest difference the data could detect at 80% power at that level, so an interval spanning 0 isn't read as a match.
+- **Reading** (margin M = 1 percentage point per trade, owner decision, question 2):
   - X is **no worse** if the whole-feed interval's lower bound is above −M;
   - X is **better** if it is above 0;
   - X is **worse** if the upper bound is below −M;
@@ -197,7 +232,7 @@ This follows `docs/superpowers/plans/2026-12-22-research-ledger-run-log.md`, "Wi
 - **Registration:** one `Study` in `STUDIES` (`ml/src/research_ledger/registry.py`), in the same commit as the script and tests.
 - **Window:** `declared_window` = (first session, last session) from the arguments. `run.observe_dates` is called on each tape day and on the dates of each Neon read.
 - **Variants, declared before scoring** (rule 4 counts candidates, cohorts compared and hypothesis tests):
-  - each version × each entry rule;
+  - each version × each of its entry rules: the windowed versions × {known-at, detector entry}; streaming × {trigger + 5 s, cron cadence, detector entry};
   - each primary comparison: `test=<version>-vs-window7-feed` and `test=<version>-vs-window7-added`.
 - **Seed:** the bootstrap seed, recorded.
 - **Metrics:** the headline numbers the report already computes.
@@ -205,7 +240,7 @@ This follows `docs/superpowers/plans/2026-12-22-research-ledger-run-log.md`, "Wi
 
 ### Phase 3: run and report
 
-1. `ws-check`, in the daytime on a weekday.
+1. `ws-check`, 15:00–18:00 CT on a Tuesday to Friday, and `port-parity`, at any time.
 2. `replay` on 12-01 → 12-24, then `fidelity` on those days, in the daytime.
 3. `replay` on the remaining sessions, then `report` on all of them, under the heading the fidelity result calls for.
 4. The report goes to the owner with its ledger run ids.
@@ -215,7 +250,7 @@ This follows `docs/superpowers/plans/2026-12-22-research-ledger-run-log.md`, "Wi
 - **Sessions:** 2026-09-08 → 2026-12-24, about 75 sessions.
   - Tape layout S1+ throughout. `trading_hours` exists only from 09-21, so hours come from time, not that column.
   - No detector change between 12-01 and 12-24, per the git log.
-- **Tickers:** the live universe, cut to chains that can produce a stored fire. SPXW and NDXP go in a separate group if the owner agrees (question 3).
+- **Tickers:** the live universe, keyed on the OCC root and cut to chains that can produce a stored fire. SPXW and NDXP form a separate group (owner decision, question 3).
 - **Runtime:**
   - The cost is pure-Python detection across about 400 minutes a day and three windowed versions. Even after the DTE cut it may be 10–20 minutes a day, so over 15 single-core hours.
   - The plan profiles one day first. If the window is impractical, it shares the per-tick gate math across versions before cutting sessions.
@@ -235,10 +270,12 @@ This follows `docs/superpowers/plans/2026-12-22-research-ledger-run-log.md`, "Wi
 ## Data dependencies
 
 - **R2:** `fulltape/{date}-fulltape.parquet` per session, read with `TapeReader.from_env`, with about 2 GB of free cache headroom.
-- **Neon, read-only, 05:00–18:00 CT:**
-  - `ws-check`: `ws_option_trades`;
-  - `fidelity`: `lottery_finder_fires`.
-- **Sentry and Axiom, read-only:** `fidelity`'s list of bad days.
+- **Neon, read-only:**
+  - `ws-check`: a bounded sample of `ws_option_trades`, 15:00–18:00 CT, Tue–Fri;
+  - `fidelity`: `lottery_finder_fires`, 05:00–18:00 CT.
+- **Local files:**
+  - `docs/tmp/lottery-tapes/` for `port-parity`;
+  - `docs/tmp/lottery-cumvol-gate/bad-runs.csv`, pulled by hand from Sentry cron check-ins.
 - No migrations, no new env vars, and no writes outside `docs/tmp/` and the ledger.
 
 ## Owner reads
@@ -260,24 +297,28 @@ This follows `docs/superpowers/plans/2026-12-22-research-ledger-run-log.md`, "Wi
 
 ### The owner's to decide
 
-1. **The deciding entry time.**
+1. **The deciding entry time.** **Decided 2026-12-27: known-at.**
    - Default: known-at, the first print at or after the scan that emitted the fire plus 5 s, at the ask.
    - Alternative: the detector's entry print at the ask, as the 11-06 study priced it. That would credit a late fire with a price from minutes before anyone could have seen it.
-2. **The streaming version, and what result moves live.**
+2. **The streaming version, and what result moves live.** **Decided 2026-12-27: include streaming; M = 1 percentage point per trade.**
    - Default: include `gate=streaming`, and use the whole-feed margin M = 1 percentage point per trade.
    - Alternatives: leave out streaming; a different M; also cap extra alerts per day.
-3. **SPXW and NDXP.**
+3. **SPXW and NDXP.** **Decided 2026-12-27: a separate, descriptive group.**
    - Default: replay them as a separate, descriptive group, using the tape's spot, outside the primary comparison, with no fidelity check, since they never fired live. SPXW is the owner's main chain, and the decision will apply to it once the index spec's Phase 1 ships.
    - Alternative: leave them out.
 
 ### The author's calls, open to correction
 
 4. **`scanEnd` = minute + 16 s,** from the 11-12 measurement. `fidelity` checks it through `inserted_at` − `scanEnd`.
-5. **Live's ordering (ms time, then id) when `ws-check` confirms the ids match.** Otherwise, time then UW's counter.
+5. **The best available print order:** millisecond time, then the tape `id` when it equals `ws_trade_id`. Otherwise the full time, then UW's counter. Live's BIGSERIAL insert order can't be rebuilt, and `fidelity` reports the entry-price match rate.
 6. **`day-sum` counts the day's prints from the first one,** pre-market included.
 7. **The fidelity bar:** contract-day Jaccard ≥ 0.95, with bad-run days left out.
 8. **The universe cut by ticker list and DTE** before the walk.
 9. **The 0.10 floor applied before the first fire is chosen.**
+10. **Streaming is bounded to the cron's reach** and starts at each chain's first tick with a usable spot. It has no day-level print floor.
+11. **A 5-minute cap on the wait for a known-at entry.**
+12. **The decision number weights every day equally,** as the 11-06 study did. The pooled per-trade difference is reported beside it.
+13. **The bad-days list is pulled by hand** from Sentry cron check-ins.
 
 ## Review log
 
@@ -298,3 +339,34 @@ This follows `docs/superpowers/plans/2026-12-22-research-ledger-run-log.md`, "Wi
   - the Python-only extras named in the port's header;
   - the DTE cut and the runtime estimate;
   - the claim about the index rebuild's bar narrowed.
+
+**Owner decisions, 2026-12-27:** questions 1–3, each on its default.
+
+**Second adversarial review, 2026-12-27 (verdict "revise").** This is the last review the rule allows. Changes:
+
+- **Streaming:**
+  - bounded to the cron's reach;
+  - starts at each chain's first tick with a usable spot;
+  - no day-level print floor;
+  - a cron-cadence entry added, so earlier entry isn't credited to the gate.
+- **`report`'s fidelity gate** names the fidelity window (12-01 → 12-24), matching the run order.
+- **`ws-check`** now:
+  - takes a bounded sample;
+  - runs 15:00–18:00 CT, Tue–Fri (no session qualifies on a Monday);
+  - compares every detector input, not just `volume` and ids.
+- **Print order:** live's tie order is BIGSERIAL insert order, so the replay's order is called the best available match, and `fidelity` reports the entry-price match rate.
+- **The statistic is defined:**
+  - day-weighted, with the pooled version beside it;
+  - unpriced fires handled;
+  - the smallest detectable effect at 80% power;
+  - Bonferroni over three comparisons.
+- **The "whole feed"** is stated to be all stored-universe first fires, not the tiered default view.
+- **The index group** is keyed on the OCC root, and its spot difference from live's is stated.
+- **Smaller fixes:**
+  - the bad-days list comes from a hand-pulled Sentry file;
+  - fidelity reports first-fire timing;
+  - zero ingest lag is stated;
+  - a 5-minute wait cap;
+  - the full-window re-check is defined;
+  - per-day files are stamped with a version;
+  - a `port-parity` step on the saved websocket tapes.
