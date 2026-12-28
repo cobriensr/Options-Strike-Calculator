@@ -176,8 +176,9 @@ const printed = (spy: MockInstance<typeof console.log>): string =>
   spy.mock.calls.map((call) => String(call[0])).join('\n');
 
 describe('repair-stale-opening-range CLI', () => {
-  // Each case imports the CLI afresh. Keep this file to 10 CLI imports or fewer:
-  // past 10 fresh imports in one file Node warns about a listener leak.
+  // Each case imports the CLI afresh. The db.js stub above keeps the Sentry
+  // client out of every fresh import, so the number of cases adds no process
+  // 'beforeExit' listeners.
 
   it('is a dry run with no arguments: needs no APP_URL or OWNER_SECRET of its own, prints the database host and the plan file, never a credential', async () => {
     // Only a run that plans a date with candles reads the cookie settings, and
