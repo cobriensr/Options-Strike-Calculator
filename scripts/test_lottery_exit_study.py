@@ -1439,6 +1439,35 @@ def keep_the_loader_state(monkeypatch):
         monkeypatch.setattr(enrich, name, getattr(enrich, name))
 
 
+@pytest.fixture(autouse=True, scope='module')
+def resample_each_chain_once():
+    """Let `study.resample_minute_mid` work out each distinct chain once.
+
+    Every `check` and `replay` test reads the same few written days, and the
+    function (about 6 ms a call, a few hundred calls a run) is a pure function
+    of the prints it is given: it filters them into new frames and keeps none.
+    So the real one runs for the first chain of each kind, and later calls with
+    the same prints, column for column and row for row, get a copy of its
+    answer. A test that changes one print gives another key, so the real
+    function reads it."""
+    resample = study.resample_minute_mid
+    answers: dict[tuple, list] = {}
+
+    def resample_once(chain_df):
+        key = (
+            tuple(chain_df.columns),
+            tuple(str(dtype) for dtype in chain_df.dtypes),
+            pd.util.hash_pandas_object(chain_df, index=False).to_numpy().tobytes(),
+        )
+        if key not in answers:
+            answers[key] = resample(chain_df)
+        return list(answers[key])
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(study, 'resample_minute_mid', resample_once)
+        yield
+
+
 def ct(day: str, hour: int, minute_: int = 0, second: int = 0) -> datetime:
     """A Central wall-clock time on `day`, as an aware UTC datetime."""
     year, month, dom = (int(part) for part in day.split('-'))
