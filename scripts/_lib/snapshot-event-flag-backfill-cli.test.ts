@@ -4,9 +4,9 @@
  * The thin CLI, scripts/backfill-snapshot-event-flags.ts: it runs `main()` on
  * import, so each case sets argv, imports it fresh and waits for its
  * `process.exit`. The module boundaries are mocked with `vi.mock` (dotenv, the
- * env-file lookup and `runBackfill`), so no env file is read and no database,
- * FRED or Finnhub is reached. The real `parseArgs`, `dbHost`, `USAGE` and
- * `formatReport` run.
+ * env-file lookup, the database and market-events modules, and `runBackfill`),
+ * so no env file is read and no database, FRED or Finnhub is reached. The real
+ * `parseArgs`, `dbHost`, `USAGE` and `formatReport` run.
  */
 
 import {
@@ -27,6 +27,14 @@ const { config, resolveEnvFile, runBackfill } = vi.hoisted(() => ({
 
 vi.mock('dotenv', () => ({ config }));
 vi.mock('./anchor-backfill.js', () => ({ resolveEnvFile }));
+// The run is mocked, so nothing here reads the DB. The real module would
+// start a Sentry client in every fresh import, and each client adds three
+// process 'beforeExit' listeners (logs, metrics, client reports), so the
+// fourth import in a file passes Node's limit of 10 and Node warns of a leak.
+vi.mock('../../api/_lib/db.js', () => ({
+  getDb: vi.fn(),
+  withDbRetry: vi.fn(),
+}));
 // `runBackfill` is mocked, so nothing here fetches. The stub keeps the real
 // module, with its Sentry and Redis clients, out of every fresh import.
 vi.mock('../../api/_lib/market-events.js', () => ({
@@ -109,9 +117,11 @@ const printed = (spy: MockInstance<typeof console.log>): string =>
 const UNDO_DIR = 'docs/tmp/snapshot-event-flags';
 
 describe('backfill-snapshot-event-flags CLI', () => {
-  // Each case imports the CLI afresh, and every fresh import adds a process
-  // 'beforeExit' listener (the logger). Past 10 imports in one file Node warns
-  // about a leak, so related checks share a case. The static import of the lib at the top counts too, so keep this file to 9 CLI imports.
+  // Each case imports the CLI afresh. With the real db.js, each import started
+  // a Sentry client, and each client adds three process 'beforeExit' listeners
+  // (logs, metrics, client reports), so the fourth import passed Node's limit
+  // of 10 and Node warned of a leak. The stub above keeps the client out, so a
+  // new case adds no listener.
 
   it('is a dry run when no flag is given, and prints the host and report, never the credentials', async () => {
     expect(await runCli()).toBe(0);

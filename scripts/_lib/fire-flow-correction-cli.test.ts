@@ -4,11 +4,11 @@
  * The thin CLI, scripts/correct-doubled-fire-flow.ts: it runs `main()` on
  * import, so each case sets argv, imports it fresh and waits for its
  * `process.exit`. The module boundaries are mocked with `vi.mock` (dotenv, the
- * env-file lookup, the weights loader, `runCorrection` and `runUndo`), so no
- * env file is read and no database or weights store is reached. The real
- * `parseArgs`, `USAGE`, `dbHost`, `formatReport` and `formatUndoReport` run.
- * The pure and SQL behaviour is in fire-flow-correction.test.ts and
- * fire-flow-correction-pglite.test.ts.
+ * env-file lookup, the database module, the weights loader, `runCorrection`
+ * and `runUndo`), so no env file is read and no database or weights store is
+ * reached. The real `parseArgs`, `USAGE`, `dbHost`, `formatReport` and
+ * `formatUndoReport` run. The pure and SQL behaviour is in
+ * fire-flow-correction.test.ts and fire-flow-correction-pglite.test.ts.
  */
 
 import {
@@ -33,6 +33,14 @@ const { config, resolveEnvFile, runCorrection, runUndo } = vi.hoisted(() => ({
 
 vi.mock('dotenv', () => ({ config }));
 vi.mock('./anchor-backfill.js', () => ({ resolveEnvFile }));
+// The runs are mocked, so nothing here reads the DB. The real module would
+// start a Sentry client in every fresh import, and each client adds three
+// process 'beforeExit' listeners (logs, metrics, client reports), so the
+// fourth import in a file passes Node's limit of 10 and Node warns of a leak.
+vi.mock('../../api/_lib/db.js', () => ({
+  getDb: vi.fn(),
+  withDbRetry: vi.fn(),
+}));
 // The run is mocked, so nothing here loads weights. The stub keeps the loader,
 // with its logger and Sentry client, out of every fresh import.
 vi.mock('../../api/_lib/lottery-weights-loader.js', () => ({
@@ -149,9 +157,14 @@ const printed = (spy: MockInstance<typeof console.log>): string =>
 
 describe('correct-doubled-fire-flow CLI', () => {
   // Each case imports the CLI afresh, and so does the beforeAll warm import.
-  // This file makes 10 fresh imports (9 cases and the warm one): past 10 in one
-  // file Node warns about a listener leak, so a new case needs an existing one
-  // folded into another first.
+  // With the real db.js, each of those imports started a Sentry client, and
+  // each client adds three process 'beforeExit' listeners (logs, metrics,
+  // client reports), so the fourth import passed Node's limit of 10 and Node
+  // warned of a leak. The stub above keeps the client out of every fresh
+  // import. One client still loads once, in the warm import: `importOriginal`
+  // of fire-flow-correction.js reaches uw-fetch.js, which loads sentry.ts. It
+  // holds three listeners for the whole file, and a new case adds none,
+  // because Vitest keeps `mock:` modules on `resetModules`.
 
   it('is a dry run when only --since is given, and prints the host and report, never the credentials', async () => {
     expect(await runCli('--since', '2026-10-29')).toBe(0);

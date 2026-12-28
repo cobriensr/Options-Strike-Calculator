@@ -4,10 +4,11 @@
  * The thin CLI, scripts/rescore-lottery-v2-after-flow-backfill.ts: it runs
  * `main()` on import, so each case sets argv, imports it fresh and waits for
  * its `process.exit`. The module boundaries are mocked with `vi.mock` (dotenv,
- * the env-file lookup, the weights loader and `runRescore`), so no env file is
- * read and no database or weights store is reached. The real `parseArgs`,
- * `USAGE`, `dbHost` and `formatReport` run. The pure and SQL behaviour is in
- * lottery-v2-rescore.test.ts and lottery-v2-rescore-pglite.test.ts.
+ * the env-file lookup, the database module, the weights loader and
+ * `runRescore`), so no env file is read and no database or weights store is
+ * reached. The real `parseArgs`, `USAGE`, `dbHost` and `formatReport` run. The
+ * pure and SQL behaviour is in lottery-v2-rescore.test.ts and
+ * lottery-v2-rescore-pglite.test.ts.
  */
 
 import {
@@ -31,6 +32,14 @@ const { config, resolveEnvFile, runRescore } = vi.hoisted(() => ({
 
 vi.mock('dotenv', () => ({ config }));
 vi.mock('./anchor-backfill.js', () => ({ resolveEnvFile }));
+// The run is mocked, so nothing here reads the DB. The real module would
+// start a Sentry client in every fresh import, and each client adds three
+// process 'beforeExit' listeners (logs, metrics, client reports), so the
+// fourth import in a file passes Node's limit of 10 and Node warns of a leak.
+vi.mock('../../api/_lib/db.js', () => ({
+  getDb: vi.fn(),
+  withDbRetry: vi.fn(),
+}));
 // `runRescore` is mocked, so nothing here loads weights. The stub keeps the
 // loader, with its logger and Sentry client, out of every fresh import.
 vi.mock('../../api/_lib/lottery-weights-loader.js', () => ({
@@ -120,8 +129,11 @@ const printed = (spy: MockInstance<typeof console.log>): string =>
 
 describe('rescore-lottery-v2-after-flow-backfill CLI', () => {
   // Each case imports the CLI afresh, and so does the beforeAll warm import.
-  // This file makes 9 fresh imports (8 cases and the warm one): past 10 in one
-  // file Node warns about a listener leak, so one more case still fits.
+  // With the real db.js, each of those imports started a Sentry client, and
+  // each client adds three process 'beforeExit' listeners (logs, metrics,
+  // client reports), so the fourth import passed Node's limit of 10 and Node
+  // warned of a leak. The stub above keeps the client out, so a new case adds
+  // no listener.
 
   it('is a dry run when only --since is given, and prints the host and report, never the credentials', async () => {
     expect(await runCli('--since', '2026-10-29')).toBe(0);
