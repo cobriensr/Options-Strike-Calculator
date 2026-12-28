@@ -34,6 +34,7 @@ that module.
 from __future__ import annotations
 
 import fnmatch
+import functools
 import hashlib
 import io
 import json
@@ -339,16 +340,22 @@ def remember_repo_modules(
     Every run's finish record scans `sys.modules`: it resolves the path of each module
     to see whether it lies in the repo. Once pandas, scikit-learn and matplotlib are
     loaded that is some thousands of paths, 0.1 to 0.4 s of every run, and a suite makes
-    some thousand runs. The scan reads only `constants.REPO_ROOT`, each module's
-    `__file__` and the bytes of those files, so the answer is kept under the first two.
-    A test run edits no repo file (the conftest's tracked-file guard fails the session
-    if one does), so the third cannot change between two scans of one key. A test that
-    points REPO_ROOT elsewhere, or puts a made-up module in `sys.modules`, changes the
-    key and gets a fresh scan. The answer is copied on the way out, so a caller cannot
-    change what the next one gets.
+    some thousand runs. The scan reads `constants.REPO_ROOT`, each module's `__file__`
+    (a relative one is resolved against the current folder), the ledger's
+    `_EXCLUDED_MODULE_FOLDERS` and the bytes of the files it finds. The answer is kept
+    under the first two, with every module's name. The excluded folders are a constant,
+    and no test edits a module that is loaded, so neither changes between two scans of
+    one key. A test that points REPO_ROOT elsewhere, or puts a made-up module in
+    `sys.modules`, changes the key and gets a fresh scan. A test that changes folder
+    while a module with a relative `__file__` is loaded is served the answer of the
+    folder it was first scanned from, and so puts `ledger._repo_modules.__wrapped__`,
+    the real scan, in its place, as
+    `test_records_resolve_from_the_package_checkout_not_the_cwd` does. The answer is
+    copied on the way out, so a caller cannot change what the next one gets.
     """
     scans: dict[Any, dict[str, str]] = {}
 
+    @functools.wraps(scan)
     def remembered() -> dict[str, str]:
         files: list[tuple[str, str | None]] = []
         for name, module in list(sys.modules.items()):
@@ -367,15 +374,20 @@ def remember_git(git: Callable[..., str | None]) -> Callable[..., str | None]:
 
     Every run's start record asks git for HEAD and for the status of the checkout: two
     processes, 30 to 100 ms of every run. The answer depends on the arguments,
-    `constants.REPO_ROOT` and the `GIT_*` variables git reads (`GIT_DIR` and the like),
-    and those are the key. A test that patches `subprocess.run` to see or fake what git
-    is sent gets the real `git` function and nothing kept, so the tests of the git
-    arguments and of a git that fails run as they are written. The status of the
-    checkout is the one it had when the question was first asked: no test reads it.
+    `constants.REPO_ROOT`, the `GIT_*` variables git reads (`GIT_DIR` and the like) and
+    `PATH`, which decides which git runs (the real `_git` hands git all of
+    `os.environ`); those are the key. A test that patches `subprocess.run` to see or
+    fake what git is sent gets the real `git` function and nothing kept, so the tests
+    of the git arguments and of a git that fails run as they are written, and so does
+    a test that wraps the real `subprocess.run` to make git run from where the test
+    stands. The status of the checkout is the one it had when the question was first
+    asked: no test reads it. The real function stays reachable as
+    `ledger._git.__wrapped__`.
     """
     answers: dict[Any, str | None] = {}
     genuine_run = ledger.subprocess.run
 
+    @functools.wraps(git)
     def remembered(*args: str) -> str | None:
         if ledger.subprocess.run is not genuine_run:
             return git(*args)
@@ -383,7 +395,9 @@ def remember_git(git: Callable[..., str | None]) -> Callable[..., str | None]:
             sorted((k, v) for k, v in os.environ.items() if k.startswith("GIT_"))
         )
         return _kept(
-            answers, (constants.REPO_ROOT, args, variables), lambda: git(*args)
+            answers,
+            (constants.REPO_ROOT, args, variables, os.environ.get("PATH")),
+            lambda: git(*args),
         )
 
     return remembered
@@ -395,8 +409,9 @@ class Holder:
 
     `current` is the store of the running test, or the fallback between tests.
     `fallback` takes everything written outside a test's own fixture, such as a
-    module-scoped fixture's run. `originals` keeps the real `open_store` and
-    `read_env_files`, for the tests that carry `real_ledger_store`.
+    module-scoped fixture's run unless the fixture wraps the run in `own_ledger`.
+    `originals` keeps the real `open_store` and `read_env_files`, for the tests that
+    carry `real_ledger_store`.
     """
 
     current: store.LedgerStore | None = None

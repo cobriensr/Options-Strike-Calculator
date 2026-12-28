@@ -440,6 +440,27 @@ def test_git_is_asked_again_for_another_repo_root_or_other_git_variables(
     assert len(git.calls) == 3
 
 
+def test_git_is_asked_again_when_path_changes_or_goes(monkeypatch, tmp_path):
+    """PATH decides which git runs, and the real `_git` hands git all of os.environ."""
+    git = Counted("x")
+    remembered = ledger_fakes.remember_git(git)
+    remembered("status")
+
+    monkeypatch.setenv("PATH", str(tmp_path))
+    remembered("status")
+    remembered("status")
+    assert len(git.calls) == 2
+
+    monkeypatch.delenv("PATH")
+    remembered("status")
+    remembered("status")
+    assert len(git.calls) == 3
+
+    monkeypatch.setenv("PATH", str(tmp_path))  # back to an answer it already holds
+    remembered("status")
+    assert len(git.calls) == 3
+
+
 def test_a_patched_subprocess_run_gets_every_question_and_nothing_is_kept(
     monkeypatch,
 ):
@@ -462,6 +483,9 @@ def test_offline_ledger_keeps_the_scans_and_puts_the_ledgers_own_back():
     with ledger_fakes.offline_ledger():
         assert ledger._repo_modules is not scan
         assert ledger._git is not git
+        # The real functions stay reachable, for a test that must run them as they are
+        assert ledger._repo_modules.__wrapped__ is scan
+        assert ledger._git.__wrapped__ is git
 
     assert (ledger._repo_modules, ledger._git) == (scan, git)
 

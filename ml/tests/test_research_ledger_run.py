@@ -2100,11 +2100,38 @@ def test_records_resolve_from_the_package_checkout_not_the_cwd(
     # that name from blanking git.head.
     monkeypatch.setenv("GITHUB_SHA", head)
     monkeypatch.setattr("research_ledger.redact.secret_values", REAL_SECRET_VALUES)
+    # The session keeps the answers to the module scan and to git across runs
+    # (ledger_fakes.offline_ledger), and none of them was asked from the folder
+    # this test moves to. So the real scan goes back, and `subprocess.run`
+    # becomes a wrapper of the real one, which makes `_git` ask git for real.
+    scans: list[str] = []
+    real_scan = ledger._repo_modules.__wrapped__
+
+    def scan_and_count() -> dict[str, str]:
+        scans.append("scan")
+        return real_scan()
+
+    monkeypatch.setattr(ledger, "_repo_modules", scan_and_count)
+    asked: list[list[str]] = []
+    real_run = subprocess.run
+
+    def run_and_note(command, *args, **kwargs):
+        asked.append(list(command))
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run_and_note)
     monkeypatch.chdir(tmp_path)
 
     with run_block():
         pass
 
+    # Else what follows is an answer from some other test's folder
+    root = str(constants.REPO_ROOT)
+    assert [call for call in asked if call[:1] == ["git"]] == [
+        ["git", "-C", root, "rev-parse", "HEAD"],
+        ["git", "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    ]
+    assert scans == ["scan"]
     assert start_of(fake)["git"]["head"] == head
     modules = finish_of(fake)["modules"]
     path = "ml/src/research_ledger/ledger.py"
