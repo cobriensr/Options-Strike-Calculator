@@ -112,6 +112,7 @@ python -m research_ledger init
 python -m research_ledger verify-lock
 python -m research_ledger note <study> <run_id> --text "..." --author-kind {owner,claude,other}
 python -m research_ledger list [--study SLUG] [--since YYYY-MM-DD]
+python -m research_ledger report <study>
 ```
 
 Exit codes: `0` ok, `1` a check failed, `2` the ledger was unavailable or the usage was wrong. A usage error reads and writes nothing: every argument is checked before the store is opened. R2 credentials come from the environment, then from the repo's `.env` and `.env.local` files (a worktree reads the main checkout's files first).
@@ -133,6 +134,25 @@ Exit codes: `0` ok, `1` a check failed, `2` the ledger was unavailable or the us
   - **`list` checks key names only.** A forgery that fits a name the helper writes is not flagged: a `files/<plain name>` that `finish.json` does not list, or a `notes/<run id>.json` the CLI did not write. The spec gives those to Plan 3's audit, which detects them and does not prevent them. A key outside `runs/` is out of scope until Plan 2 adds `plans/`.
   - **An unfiltered `list` reads up to two records per run** (`start.json`, and `finish.json` when the run has one). `--study` and `--since` bound the reads, so use them once the log is long.
   - The command name is the one value that is not fixed by a pattern, so it is printed as ASCII with a backslash escape (`caf\xe9.py`). A redirected Windows console then cannot fail on it. Every other printed field is an ASCII slug, a word, a yes or no, a time or a number.
+  - `list` and `report` read the ledger through one module, `records.py`: `list_runs` pages the listing once and reads no body, then `read_run` reads one run's records as that run is shown. `list`'s output, order of reads and exit codes are as they were before `report` existed.
+- **`report <study>`** prints every run behind a study, from the ledger alone, to stdout as UTF-8 bytes (a character UTF-8 cannot encode, such as a lone surrogate, is written as a backslash escape). The study must be in the registry (exit 2 otherwise, and nothing is read). **This is the interim check the owner asked for on 2026-12-27:** before any finding is traded, its study's `report` shows every run behind it and how many candidates they tried. Read the Summary first, then the runs.
+
+  ```text
+  # Research ledger report: <study>
+  Built <YYYY-MM-DD HH:MM> CT from ledger objects only, by checkout <HEAD 12 chars>.
+
+  ## Summary         runs by mode and status; distinct candidates tried; runs that need a note;
+                     runs whose lock check failed; objects the helper never writes
+  ## Candidates tried   | Variant | Runs that tried it | Distinct params | First run | Last run |
+  ## Runs
+  ### Run <i> of <n>: <run_id>      oldest first by the start object's time
+  ```
+
+  - **A run's section** lists its mode, status, start time (Chicago) and `lock_verified`; its argv; the git head with the modified and untracked counts; the declared window and the observed window (`all history up to the run's start` when the finish says `null`); seeds; the variants (count, then names); the metrics, under the label `display only: no verdict reads these`; the attachments with their sizes; the error type and message; and every note in full, with its author kind and time.
+  - **A run that needs a note** is one that ended `error` or `interrupted`, or was `abandoned`, and has no note. A run with no finish is `running` for 24 hours and `abandoned` after (the same rule as `list`), and its finish-fed fields read `no finish record`. A candidate is a variant name: the Summary counts each distinct name once, however many runs tried it, and the table gives the runs and the distinct sets of params behind each.
+  - **Text from a record is untrusted, because whoever held the R2 key wrote it.** Notes, error messages, argv, variant names, metric keys and values and attachment names are all printed so they cannot forge a report line: every control character (an ESC or a carriage return included), format character (a bidi override) and line or paragraph separator is written as `\xNN` (`\uNNNN` past 0xFF); a field on one line escapes the newline too; a note or an error message is printed with every line after a `>` and a space, so it can never start a heading or a field; and a code fence (used for plan text by a later task) is one backtick longer than the longest run of backticks in its body. The argv is also escaped to ASCII, as `list` escapes a command name.
+  - **`unreadable` and the exit code.** A record that fails its integrity check, is not JSON, or holds a field the helper never writes shows `unreadable` in each field it feeds; the run still gets its section, and one bad record hides no other run. The exit is 1 when any run has an unreadable record or field, or when the listing holds an object that belongs to no run (the same strays `list` counts, within this study's prefix). The report is printed first. A status or a mode the helper never writes (`done`, `weird`) is `unreadable` too. If R2 cannot be read part-way (exit 2), nothing is printed, because the summary needs every run.
+  - **It reads one run at a time.** One listing pass, then each run's `start.json`, `finish.json` and notes are read, rendered and dropped, so memory holds one run's bodies plus the Summary's counts.
 
 ## Child mode (the nightly parent)
 

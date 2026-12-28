@@ -1,4 +1,5 @@
-"""The research ledger's command line: `init`, `verify-lock`, `note` and `list`.
+"""The research ledger's command line: `init`, `verify-lock`, `note`, `list` and
+`report`.
 
 Run it from `ml/src`: `../.venv/Scripts/python -m research_ledger <command>`
 (`../.venv/bin/python` off Windows).
@@ -34,45 +35,47 @@ CLI did not write) is not flagged: the spec leaves it to Plan 3's audit, which
 detects it and does not prevent it. A key outside `runs/` is out of scope until
 Plan 2 adds `plans/`.
 
+`report <study>` prints the study report (`report.study_report`) to stdout as
+UTF-8 bytes: every run behind the study, and how many candidates they tried. It
+lists once, then reads one run at a time, builds the whole text, and only then
+prints it, so a ledger that fails part-way (exit 2) prints nothing. It exits 1
+when a record or field could not be read or an object belongs to no run, after
+printing the report. The study must be in the registry.
+
+`list` and `report` read the ledger through `records`: one listing pass, then each
+run's records as that run is shown.
+
 Every argument is checked before the store is opened, so a usage error (exit 2)
-reads and writes nothing. `list` reads the clock only through `_now`, so a test
-can set it. Times shown are America/Chicago; records store UTC. The one record
-text `list` prints that is not ASCII already is a command name, which it escapes:
-a narrow stdout (a cp1252 pipe) would otherwise fail in the middle of a listing.
+reads and writes nothing. `list` and `report` read the clock only through `_now`,
+so a test can set it. Times shown are America/Chicago; records store UTC. The one
+record text `list` prints that is not ASCII already is a command name, which it
+escapes: a narrow stdout (a cp1252 pipe) would otherwise fail in the middle of a
+listing. `report` writes UTF-8 bytes whatever the console's encoding, and escapes
+only a character UTF-8 cannot encode (a lone surrogate).
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import ntpath
 import os
 import re
 import socket
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import constants, ledger, redact, store
+from . import constants, ledger, records, redact, registry, report, store
 
 _AUTHOR_KINDS = ("owner", "claude", "other")
-_UNREADABLE = "unreadable"
-# A mode or a status is one lowercase word. A value of any other shape would let a
-# record that was edited into the store break the line it is printed on.
-_WORD_RE = re.compile(r"[a-z][a-z-]*")
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 def _now() -> datetime:
-    """The current time, tz-aware UTC. `list` reads the clock only here."""
+    """The current time, tz-aware UTC. `list` and `report` read the clock only here."""
     return datetime.now(UTC)
-
-
-def _run_key(study: str, run_id: str, name: str) -> str:
-    return f"{constants.RUNS_PREFIX}{study}/{run_id}/{name}"
 
 
 # ── arguments: each is checked before the store is opened ───────────────────
@@ -84,6 +87,17 @@ def _study_slug(value: str) -> str:
             f"{value[:60]!r} is not a study slug "
             f"(it must match {constants.STUDY_SLUG_RE.pattern})"
         )
+    return value
+
+
+def _registered_study(value: str) -> str:
+    """A study slug that is in the registry: `report` shows a study the helper has
+    run, and an unknown one is a usage error that reads nothing."""
+    _study_slug(value)
+    try:
+        registry.require_registered(value)
+    except store.LedgerError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
     return value
 
 
@@ -200,7 +214,10 @@ def _note(args: argparse.Namespace) -> int:
         )
         return 2
     ledger_store = store.open_store()
-    if ledger_store.head(_run_key(args.study, args.run_id, "start.json")) is None:
+    if (
+        ledger_store.head(records.run_key(args.study, args.run_id, "start.json"))
+        is None
+    ):
         print(
             f"research-ledger: run {args.run_id} of {args.study} has no start.json "
             "in the ledger",
@@ -209,7 +226,9 @@ def _note(args: argparse.Namespace) -> int:
         return 1
     moment = _now()
     # The name has a run id's shape: UTC to the millisecond, then four random bytes.
-    key = _run_key(args.study, args.run_id, f"notes/{ledger.mint_run_id(moment)}.json")
+    key = records.run_key(
+        args.study, args.run_id, f"notes/{ledger.mint_run_id(moment)}.json"
+    )
     record: dict[str, redact.JsonValue] = {
         "schema": constants.SCHEMA_VERSION,
         "study": args.study,
@@ -228,133 +247,6 @@ def _note(args: argparse.Namespace) -> int:
 # ── list ────────────────────────────────────────────────────────────────────
 
 
-@dataclass
-class _Seen:
-    """What a listing alone says about one run: no record has been read."""
-
-    study: str
-    run_id: str
-    started: datetime | None = None  # the start.json object's LastModified
-    finished: bool = False
-    notes: int = 0
-    objects: int = 0  # every object of the run folder, whatever its name
-    strays: int = 0  # the objects whose name the helper never writes
-
-
-def _helpers_own(name: str) -> bool:
-    """Whether `name`, under `runs/{study}/{run_id}/`, is one the helper writes.
-
-    `start.json`, `finish.json`, `files/{name}` with a name `attach` takes (or
-    the daily file's) and `notes/{id}.json` with an id of a run id's shape. It is
-    the key's grammar only: a forgery that fits it (a `files/` name finish.json
-    does not list, a note the CLI did not write) passes here, and is for the
-    later audit to find.
-    """
-    if name in ("start.json", "finish.json"):
-        return True
-    folder, _, leaf = name.partition("/")
-    if folder == "files":
-        return (
-            leaf == constants.DAILY_NAME
-            or constants.ATTACHMENT_NAME_RE.fullmatch(leaf) is not None
-        )
-    if folder == "notes":
-        return (
-            leaf.endswith(".json")
-            and constants.RUN_ID_RE.fullmatch(leaf.removesuffix(".json")) is not None
-        )
-    return False
-
-
-def _run_parts(key: str) -> tuple[str, str, str] | None:
-    """(study, run id, name under the run) of `runs/{study}/{run_id}/{name}`.
-
-    None for any other key: a loose object, or a folder whose parts are not a
-    study slug and a run id, so a key with a `_` segment (`runs/_x/finish.json`)
-    is one of these. (The canary beside the runs never gets here: the store does
-    not list the three canary keys, and lists everything else.)
-    """
-    parts = key.removeprefix(constants.RUNS_PREFIX).split("/", 2)
-    if len(parts) != 3:
-        return None
-    study, run_id, name = parts
-    if (
-        constants.STUDY_SLUG_RE.fullmatch(study) is None
-        or constants.RUN_ID_RE.fullmatch(run_id) is None
-    ):
-        return None
-    return study, run_id, name
-
-
-def _seen_runs(
-    ledger_store: store.LedgerStore, prefix: str
-) -> tuple[dict[tuple[str, str], _Seen], int]:
-    """Every run in the listing under `prefix`, by (study, run id), a page at a
-    time, and the number of loose objects that belong to no run folder.
-
-    The state kept is a few fields a run, never a record's body.
-    """
-    found: dict[tuple[str, str], _Seen] = {}
-    loose = 0
-    for info in ledger_store.list(prefix):
-        parts = _run_parts(info.key)
-        if parts is None:
-            loose += 1
-            continue
-        run_study, run_id, name = parts
-        seen = found.setdefault((run_study, run_id), _Seen(run_study, run_id))
-        seen.objects += 1
-        if not _helpers_own(name):
-            seen.strays += 1  # not a note, whatever its folder says
-        elif name == "start.json":
-            seen.started = info.last_modified
-        elif name == "finish.json":
-            seen.finished = True
-        elif name.startswith("notes/"):
-            seen.notes += 1
-    return found, loose
-
-
-def _read_record(
-    ledger_store: store.LedgerStore, seen: _Seen, name: str
-) -> dict[str, Any] | None:
-    """A run's start or finish record, or None when it cannot be trusted.
-
-    None when the store's integrity check refuses it, when the store refuses the
-    key (a second guard: the patterns a key passes should keep that from
-    happening), or when it is not a JSON object. A record that cannot be read at
-    all (R2 failing) is none of these: the error propagates and ends the command.
-    """
-    try:
-        body = ledger_store.get(_run_key(seen.study, seen.run_id, name))
-    except (store.LedgerIntegrityError, store.LedgerKeyError):
-        return None
-    try:
-        record = json.loads(body)
-    except (ValueError, RecursionError):  # not JSON, not UTF-8, or nested too deep
-        return None
-    return record if isinstance(record, dict) else None
-
-
-def _field(record: dict[str, Any] | None, name: str) -> Any:
-    return None if record is None else record.get(name)
-
-
-def _word(record: dict[str, Any] | None, name: str) -> str | None:
-    """A mode or a status; None (unreadable) unless it is one lowercase word."""
-    value = _field(record, name)
-    if isinstance(value, str) and _WORD_RE.fullmatch(value):
-        return value
-    return None
-
-
-def _lock(start: dict[str, Any] | None) -> str | None:
-    value = _field(start, "lock_verified")
-    if isinstance(value, bool):
-        return "yes" if value else "no"
-    return None
-
-
 def _argv0(start: dict[str, Any] | None) -> str | None:
     """The basename of the command's first word, as a Windows or a POSIX path.
 
@@ -364,7 +256,7 @@ def _argv0(start: dict[str, Any] | None) -> str | None:
     record's text is the one thing `list` prints that may not be ASCII, and a
     narrow stdout would raise in the middle of the listing.
     """
-    argv = _field(start, "argv")
+    argv = records.field_of(start, "argv")
     if not isinstance(argv, list) or not argv or not isinstance(argv[0], str):
         return None
     name = ntpath.basename(argv[0])
@@ -373,105 +265,109 @@ def _argv0(start: dict[str, Any] | None) -> str | None:
     return (name or "-").encode("ascii", "backslashreplace").decode("ascii")
 
 
-def _status(
-    seen: _Seen, started: datetime, finish: dict[str, Any] | None, now: datetime
-) -> str | None:
-    """The finish record's status; with no finish, `running`, then `abandoned`.
-
-    A run is abandoned once its start is `ABANDONED_AFTER` old, exactly at the
-    mark included. None (unreadable) when a finish exists and its status is not.
-    """
-    if seen.finished:
-        return _word(finish, "status")
-    if now - started >= constants.ABANDONED_AFTER:
-        return "abandoned"
-    return "running"
-
-
 def _list(args: argparse.Namespace) -> int:
     """One line per run, newest first, from the listing and then each record.
 
     The order and the `--since` filter come from the listing alone (the start
     object's time). The start and finish records are read one run at a time, as
-    their lines are printed, so no body waits in memory: an unfiltered `list`
-    reads up to two records per run, and `--study` and `--since` bound the reads.
+    their lines are printed (`records.read_run`), so no body waits in memory: an
+    unfiltered `list` reads up to two records per run, and `--study` and `--since`
+    bound the reads.
 
     An object that belongs to no run (a loose key, a folder that is not a study
     and a run id, a run folder with no start.json, or a name in a run folder that
-    the helper never writes: `_helpers_own`) is counted, in the listed prefix
+    the helper never writes: `records.list_runs`) is counted, in the listed prefix
     only; `--since` never hides one. After every line, one stderr line gives the
     count, and the exit is 1.
     """
     ledger_store = store.open_store()
     now = _now()
     central = ZoneInfo("America/Chicago")
-    prefix = (
-        constants.RUNS_PREFIX
-        if args.study is None
-        else f"{constants.RUNS_PREFIX}{args.study}/"
-    )
-    found, loose = _seen_runs(ledger_store, prefix)
-    # A folder with no start.json counts every object it holds; one with a start
-    # counts only the names the helper never writes, so nothing is counted twice.
-    stray = loose + sum(
-        seen.objects if seen.started is None else seen.strays for seen in found.values()
-    )
-    shown: list[tuple[datetime, _Seen]] = []
-    for seen in found.values():
-        if seen.started is None:
+    prefix = records.runs_prefix(args.study)
+    listing = records.list_runs(ledger_store, study=args.study)
+    shown: list[tuple[datetime, records.RunKeys]] = []
+    for keys in listing.runs:
+        if keys.started is None:
             continue
         if (
             args.since is not None
-            and seen.started.astimezone(central).date() < args.since
+            and keys.started.astimezone(central).date() < args.since
         ):
             continue
-        shown.append((seen.started, seen))
+        shown.append((keys.started, keys))
+    # Newest first; runs that tie keep the listing's order.
     shown.sort(key=lambda item: (item[0], item[1].run_id), reverse=True)
 
     unreadable = 0
-    for started, seen in shown:
-        start = _read_record(ledger_store, seen, "start.json")
-        finish = (
-            _read_record(ledger_store, seen, "finish.json") if seen.finished else None
-        )
-        mode = _word(start, "mode")
-        status = _status(seen, started, finish, now)
-        lock = _lock(start)
-        argv0 = _argv0(start)
+    for started, keys in shown:
+        view = records.read_run(ledger_store, keys)
+        mode = records.word(view.start, "mode")
+        status = records.run_status(view, now)
+        lock = records.lock_state(view.start)
+        argv0 = _argv0(view.start)
         print(
             "  ".join(
                 (
-                    seen.run_id,
-                    seen.study,
-                    mode or _UNREADABLE,
-                    status or _UNREADABLE,
-                    f"lock={lock or _UNREADABLE}",
+                    keys.run_id,
+                    keys.study,
+                    mode or records.UNREADABLE,
+                    status,
+                    f"lock={lock or records.UNREADABLE}",
                     f"{started.astimezone(central):%Y-%m-%d %H:%M} CT",
-                    f"notes={seen.notes}",
-                    argv0 or _UNREADABLE,
+                    f"notes={view.note_count}",
+                    argv0 or records.UNREADABLE,
                 )
             )
         )
-        # A field is unreadable where `_word`, `_lock` or `_argv0` says None; the
-        # text it prints is a different thing (a script can be named `unreadable`).
-        unreadable += None in (mode, status, lock, argv0)
+        # A field is unreadable where `word`, `lock_state` or `_argv0` says None,
+        # or `run_status` says so; the text a field prints is a different thing (a
+        # script can be named `unreadable`).
+        unreadable += None in (mode, lock, argv0) or status == records.UNREADABLE
     if unreadable:
         print(
             f"research-ledger: {unreadable} run(s) have a record that could not be "
-            f"read (shown as {_UNREADABLE})",
+            f"read (shown as {records.UNREADABLE})",
             file=sys.stderr,
         )
-    if stray:
+    if listing.strays:
         print(
-            f"research-ledger: {stray} object(s) under {prefix} belong to no run: "
-            "a run folder with no start.json, or a key the helper never writes. "
-            "That is tampering or a bug; look in the bucket (the keys are not shown). "
-            "list checks key names only: a forgery under a name the helper does "
-            "write is for the later audit, and a key outside runs/ is out of scope "
-            "until plans/ exists",
+            f"research-ledger: {listing.strays} object(s) under {prefix} belong to "
+            "no run: a run folder with no start.json, or a key the helper never "
+            "writes. That is tampering or a bug; look in the bucket (the keys are "
+            "not shown). list checks key names only: a forgery under a name the "
+            "helper does write is for the later audit, and a key outside runs/ is "
+            "out of scope until plans/ exists",
             file=sys.stderr,
         )
-    return 1 if unreadable or stray else 0
+    return 1 if unreadable or listing.strays else 0
+
+
+# ── report ──────────────────────────────────────────────────────────────────
+
+
+def _study_report(args: argparse.Namespace) -> int:
+    """Print the study report as UTF-8 bytes, then exit 1 if it found a problem.
+
+    The whole text is built before a byte is written, so a ledger that fails part-way
+    (`LedgerUnavailable`, exit 2) prints nothing. The bytes go to `stdout.buffer`
+    and are not encoded by the console: a console in cp1252 would fail in the
+    middle of the text. Only a character UTF-8 cannot encode (a lone surrogate in a
+    record) is written as a backslash escape.
+    """
+    ledger_store = store.open_store()
+    result = report.study_report(ledger_store, args.study, now=_now())
+    sys.stdout.flush()
+    sys.stdout.buffer.write(result.text.encode("utf-8", errors="backslashreplace"))
+    sys.stdout.buffer.flush()
+    if result.problems:
+        print(
+            f"research-ledger: the report found {result.problems} problem(s): runs "
+            "with a record or field that could not be read (shown as "
+            f"{records.UNREADABLE}) and objects the helper never writes (counted "
+            "under Summary, their keys not shown)",
+            file=sys.stderr,
+        )
+    return 1 if result.problems else 0
 
 
 # ── the parser and main ─────────────────────────────────────────────────────
@@ -536,6 +432,21 @@ def _parser() -> argparse.ArgumentParser:
         help="only runs that started on this Chicago date or later",
     )
     runs.set_defaults(run=_list)
+
+    study_report = commands.add_parser(
+        "report",
+        help="every run behind a study, from the ledger alone",
+        description=(
+            "Print the study report: every run behind a study, its candidates, "
+            "notes and metrics, and how many variants the runs tried in all. It "
+            "reads the ledger only, one run at a time. Exit 1 when a record could "
+            "not be read or an object belongs to no run."
+        ),
+    )
+    study_report.add_argument(
+        "study", type=_registered_study, help="a study slug in the registry"
+    )
+    study_report.set_defaults(run=_study_report)
     return parser
 
 
