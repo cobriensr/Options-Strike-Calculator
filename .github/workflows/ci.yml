@@ -264,11 +264,12 @@ jobs:
               - 'ml/tests/test_takeit_drift_monitor.py'
               - 'ml/tests/test_score_components.py'
               - 'ml/tests/test_lottery_ticker_quality.py'
-              # The research ledger's six test files, which the "ml module tests"
+              # The research ledger's seven test files, which the "ml module tests"
               # step runs, and every other repo file that run imports or starts under
               # the job's Python 3.12: the in-memory fake, the path helper, the two
-              # empty package markers, and cli.py and __main__.py, which the image
-              # leaves out (one test imports cli and another starts the package with
+              # empty package markers, and cli.py, records.py, report.py and
+              # __main__.py, which the image leaves out (one test imports cli, which
+              # imports records.py and report.py, and another starts the package with
               # `python -m research_ledger --help`). An edit to one must run this job,
               # because the ml job's Python 3.13 would pass what 3.12 refuses.
               - 'ml/tests/ledger_fakes.py'
@@ -277,6 +278,8 @@ jobs:
               - 'ml/tests/__init__.py'
               - 'ml/src/__init__.py'
               - 'ml/src/research_ledger/cli.py'
+              - 'ml/src/research_ledger/records.py'
+              - 'ml/src/research_ledger/report.py'
               - 'ml/src/research_ledger/__main__.py'
               - 'ml/conftest.py'
               - 'ml/pyproject.toml'
@@ -909,9 +912,9 @@ jobs:
       # conftest ([tool.pytest.ini_options] in ml/pyproject.toml). Two tests run in
       # the ml job only, because this environment has no scipy and no scikit-learn:
       # ml/tests/test_lottery_refit_gates_scipy.py and
-      # ml/tests/test_takeit_drift_auc_sklearn.py. The six research ledger test files run
+      # ml/tests/test_takeit_drift_auc_sklearn.py. The seven research ledger test files run
       # here too, on Python 3.12 and nightly's pins like the image: they import the whole
-      # package, cli.py included, which the image leaves out.
+      # package, cli.py, records.py and report.py included, which the image leaves out.
       - name: ml module tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         working-directory: .
@@ -928,6 +931,7 @@ jobs:
           ml/tests/test_research_ledger_fixture.py
           ml/tests/test_research_ledger_redact.py
           ml/tests/test_research_ledger_registry.py
+          ml/tests/test_research_ledger_report.py
           ml/tests/test_research_ledger_run.py
           ml/tests/test_research_ledger_store.py
 
