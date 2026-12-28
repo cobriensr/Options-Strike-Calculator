@@ -433,7 +433,7 @@ def test_load_drops_a_duplicate_id_and_counts_it(tmp_path):
 
 def test_load_keys_on_occ_root_not_underlying_symbol(tmp_path):
     rows = [
-        _row(root='SPXW', underlying_symbol='SPX', id='a-1'),  # the ws labels SPXW prints SPX
+        _row(root='SPXW', underlying_symbol='SPX', id='a-1'),  # underlying_symbol is a label that can differ from the root
         _row(root='SPY', strike=600.0, id='a-2'),
         _row(root='NDXP', strike=21000.0, id='a-3'),
         _row(root='QQQ', strike=500.0, id='a-4', underlying_symbol='QQQ'),

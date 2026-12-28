@@ -100,8 +100,9 @@ _session_bounds = _load_session_bounds()
 class ChainDay:
     """One contract's kept prints of a session, ascending in the replay's order.
 
-    Each array is a view into one day-sized sorted array per column; the chains' views are
-    disjoint. A consumer must not resize or reorder them in place.
+    `t_ms` through `ask` are views into one day-sized sorted array per column (the chains'
+    views are disjoint); `day_cum` and `uw_cum` are per-chain arrays. A consumer must not
+    resize or reorder any of them in place.
     """
 
     chain: str
