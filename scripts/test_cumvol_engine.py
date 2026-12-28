@@ -58,6 +58,7 @@ from _cumvol_engine import (  # noqa: E402
     load_ws_jsonl_day,
     ms_time,
     occ_root,
+    read_tape_sample,
     replay_day,
     side_from_tags,
     streaming_fires,
@@ -617,6 +618,139 @@ def test_load_raises_for_a_missing_tape_and_for_a_missing_column(tmp_path):
     pq.write_table(table, path)
     with pytest.raises(duckdb.Error):
         load_tape_day(path, DAY, ms_mode='truncate', ids_match=True)
+
+
+# ── read_tape_sample ─────────────────────────────────────────────────────────
+
+SAMPLE_LO, SAMPLE_HI = _us(_et(10, 0)), _us(_et(10, 15))  # 10:00 to 10:15 ET
+SAMPLE_COLUMNS = ['id', 'chain', 't_us', 'price', 'size', 'tags', 'iv', 'delta', 'oi', 'spot', 'volume']
+
+
+def _sample(tmp_path, rows, roots=('SPY', 'QQQ'), lo=SAMPLE_LO, hi=SAMPLE_HI, **kw) -> pd.DataFrame:
+    return read_tape_sample(_write_tape(tmp_path, rows, **kw), DAY, lo, hi, roots)
+
+
+def test_read_tape_sample_maps_the_columns(tmp_path):
+    when = _et(10, 5, 0, 700)
+    row = _row(
+        root='SPY', strike=600.0, id='aaaaaaaa-0000-4000-8000-000000000001', executed_at=when, price=1.25, size=3,
+        underlying_price=601.5, tags='{bid_side,bearish}', implied_volatility=0.31, delta=0.42,
+        open_interest=1234, volume=77,
+    )  # fmt: skip
+
+    sample = _sample(tmp_path, [row])
+
+    assert list(sample.columns) == SAMPLE_COLUMNS
+    assert sample.to_dict('records') == [
+        {
+            'id': 'aaaaaaaa-0000-4000-8000-000000000001',
+            'chain': _occ('SPY', DAY, 'C', 600.0),
+            't_us': _us(when),
+            'price': 1.25,
+            'size': 3.0,
+            'tags': '{bid_side,bearish}',
+            'iv': 0.31,
+            'delta': 0.42,
+            'oi': 1234.0,
+            'spot': 601.5,
+            'volume': 77.0,
+        }
+    ]
+    assert [str(kind) for kind in sample.dtypes] == ['str', 'str', 'int64', *['float64'] * 2, 'str', *['float64'] * 5]
+
+
+def test_read_tape_sample_keeps_the_roots_it_is_given_by_the_contract_not_the_label(tmp_path):
+    rows = [
+        _row(root='SPY', strike=600.0),
+        _row(root='QQQ', strike=500.0),
+        _row(root='IWM', strike=200.0),
+        _row(root='SPXW', strike=6000.0),
+        _row(root='IWM', strike=201.0, underlying_symbol='SPY'),  # the label says SPY, the contract is IWM's
+    ]
+
+    both = _sample(tmp_path, rows)
+    only_iwm = _sample(tmp_path, rows, roots=('IWM',))
+
+    assert sorted(both['chain']) == sorted([_occ('SPY', DAY, 'C', 600.0), _occ('QQQ', DAY, 'C', 500.0)])
+    assert sorted(only_iwm['chain']) == sorted([_occ('IWM', DAY, 'C', 200.0), _occ('IWM', DAY, 'C', 201.0)])
+
+
+@pytest.mark.parametrize(
+    ('canceled_type', 'canceled', 'live'),
+    [(pa.bool_(), True, False), (pa.string(), 't', 'f')],
+    ids=['boolean', 'text'],
+)
+def test_read_tape_sample_drops_canceled_unpriced_and_other_day_expiries(tmp_path, canceled_type, canceled, live):
+    def spy(**over):
+        return _row(root='SPY', strike=600.0, **{'canceled': live, **over})
+
+    rows = [
+        spy(id='keep-1', price=3.0),
+        spy(id='drop-canceled', canceled=canceled),
+        spy(id='drop-zero-price', price=0.0),
+        spy(id='drop-negative-price', price=-1.0),
+        spy(id='drop-1dte', expiry=DAY + timedelta(days=1)),
+        spy(id='drop-expired', expiry=DAY - timedelta(days=1)),
+    ]
+
+    sample = _sample(tmp_path, rows, canceled_type=canceled_type)
+
+    assert list(sample['id']) == ['keep-1']
+
+
+def test_read_tape_sample_reaches_one_second_either_side_of_the_window(tmp_path):
+    # A time another source cut to the millisecond can sit in the window while its print sits just outside.
+    second, microsecond = timedelta(seconds=1), timedelta(microseconds=1)
+    start, end = _et(10, 0), _et(10, 15)
+    edges = {
+        'before-out': start - second - microsecond,
+        'before-in': start - second,
+        'start': start,
+        'end-in': end - microsecond,
+        'after-in': end + second - microsecond,
+        'after-out': end + second,
+    }
+    rows = [_row(root='SPY', strike=600.0, id=f'edge-{name}', executed_at=when) for name, when in edges.items()]
+
+    sample = _sample(tmp_path, rows)
+
+    assert sorted(sample['id']) == ['edge-after-in', 'edge-before-in', 'edge-end-in', 'edge-start']
+
+
+def test_read_tape_sample_of_a_day_with_no_such_print_is_empty_with_its_columns(tmp_path):
+    sample = _sample(tmp_path, [_row(root='IWM', strike=200.0)])
+
+    assert list(sample.columns) == SAMPLE_COLUMNS
+    assert len(sample) == 0
+
+
+def test_read_tape_sample_spills_beside_the_tape_and_closes_its_connection(tmp_path, monkeypatch):
+    opened = []
+    real = _tape_connection
+
+    def spy(temp_dir):
+        con = real(temp_dir)
+        opened.append((temp_dir, con))
+        return con
+
+    monkeypatch.setattr('_cumvol_engine._tape_connection', spy)
+
+    _sample(tmp_path, [_row(root='SPY', strike=600.0)])
+
+    [(temp_dir, con)] = opened
+    assert temp_dir == tmp_path / '.duckdb-tmp'
+    with pytest.raises(duckdb.ConnectionException):  # closed: nothing can be run on it
+        con.execute('SELECT 1')
+
+
+def test_read_tape_sample_raises_for_a_missing_tape_and_for_a_corrupt_one(tmp_path):
+    """A tape that cannot be read is an error, never an empty sample the caller would count as quiet."""
+    with pytest.raises(duckdb.Error):
+        read_tape_sample(tmp_path / 'absent.parquet', DAY, SAMPLE_LO, SAMPLE_HI, ('SPY',))
+    corrupt = tmp_path / 'corrupt.parquet'
+    corrupt.write_bytes(b'this is not a parquet file')
+    with pytest.raises(duckdb.Error):
+        read_tape_sample(corrupt, DAY, SAMPLE_LO, SAMPLE_HI, ('SPY',))
 
 
 # ── load_ws_jsonl_day ────────────────────────────────────────────────────────

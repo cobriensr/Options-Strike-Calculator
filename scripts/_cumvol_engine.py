@@ -11,6 +11,9 @@ Two sources fill the same frame:
   - `load_ws_jsonl_day`: one saved websocket tape (`replay-day.ts`'s jsonl.gz),
     the source of the port-parity check.
 
+`read_tape_sample` is apart from the frame: a small, timed slice of one tape day (a few roots, 0 DTE) for
+a caller that compares the tape with another source (`ws-check`).
+
 A print is kept when it is in the universe (`in_cut`), has a price above 0, is
 not canceled, has a size above 0, is the first row of its trade id, and falls on
 `day` in America/New_York. Pre-market prints are kept: `day_cum` counts them.
@@ -426,6 +429,58 @@ WHERE {_ROOT_SQL} IN ({roots})
   AND price > 0
 ORDER BY frn
 """
+
+
+# A caller that compares the tape with a source that cuts times to the millisecond needs the prints a
+# second either side of its window: a time rounded up can sit just inside the window while its print sits
+# just outside.
+TAPE_SAMPLE_PAD_US = 1_000_000
+
+
+def _tape_sample_sql(roots: Sequence[str]) -> str:
+    roots_sql = ', '.join(_literal(root) for root in roots)
+    return f"""
+SELECT
+    CAST(id AS VARCHAR) AS id,
+    option_chain_id AS chain,
+    epoch_us(executed_at) AS t_us,
+    CAST(price AS DOUBLE) AS price,
+    CAST(size AS DOUBLE) AS size,
+    tags,
+    CAST(implied_volatility AS DOUBLE) AS iv,
+    CAST(delta AS DOUBLE) AS delta,
+    CAST(open_interest AS DOUBLE) AS oi,
+    CAST(underlying_price AS DOUBLE) AS spot,
+    CAST(volume AS DOUBLE) AS volume
+FROM read_parquet($tape)
+WHERE {_ROOT_SQL} IN ({roots_sql})
+  AND date_diff('day', CAST($day AS DATE), CAST(expiry AS DATE)) = 0
+  AND price > 0
+  AND NOT coalesce(try_cast(canceled AS BOOLEAN), false)
+  AND epoch_us(executed_at) >= $lo
+  AND epoch_us(executed_at) < $hi
+"""
+
+
+def read_tape_sample(parquet: Path, day: date, lo_us: int, hi_us: int, roots: Sequence[str]) -> pd.DataFrame:
+    """A sample of one Full Tape day: the prints of the contracts of `roots` (the OCC root, not the
+    label) that expire on `day`, priced above 0 and not canceled, with a time in
+    [lo_us - TAPE_SAMPLE_PAD_US, hi_us + TAPE_SAMPLE_PAD_US) (epoch microseconds). One row each: id,
+    chain, t_us, price, size, tags, iv, delta, oi, spot, volume. An unreadable tape raises (a DuckDB
+    error); it is never an empty sample."""
+    con = _tape_connection(parquet.parent / _TAPE_SPILL_DIR)
+    try:
+        return con.execute(
+            _tape_sample_sql(roots),
+            {
+                'tape': str(parquet),
+                'day': day.isoformat(),
+                'lo': lo_us - TAPE_SAMPLE_PAD_US,
+                'hi': hi_us + TAPE_SAMPLE_PAD_US,
+            },
+        ).df()
+    finally:
+        con.close()
 
 
 def _plain(column: np.ndarray) -> np.ndarray:
