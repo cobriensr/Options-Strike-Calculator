@@ -363,11 +363,11 @@ A seen holdout's historical verdict is labelled `capped-pass` or `capped-fail`. 
 
 The verdict library (`verdict.py`) is pure functions over the `daily` file. Each rule declares its threshold keys and returns a verdict together with every number behind it, including a one-sided p-value. Nothing is stored; the gate and the report call these functions at the locked commit.
 
-| Rule                | Test (one-sided, day-level)                                                                                             | Keys                                     |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
-| `rate_above`        | Exact binomial test of day hits against `min_rate`; Wilson 95% interval shown                                           | `min_rate`, `min_n`                      |
-| `mean_return_above` | Moving-block bootstrap test of mean day return against `min_mean`: B = 10,000, block length `block_days`, seed recorded | `min_mean`, `min_n`, `block_days`        |
-| `beats_rival`       | Same bootstrap test on paired same-day differences against the named rival variant, with `margin`                       | `rival`, `margin`, `min_n`, `block_days` |
+| Rule                | Test (one-sided, day-level)                                                                                                                                                  | Keys                                     |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `rate_above`        | Exact binomial test of day hits against `min_rate`; Wilson 95% interval shown                                                                                                | `min_rate`, `min_n`                      |
+| `mean_return_above` | Moving-block bootstrap test of mean day return against `min_mean`: B = 10,000, block length `block_days`, seed recorded, spread scaled by √(n / (n − b)) (owner, 2026-12-28) | `min_mean`, `min_n`, `block_days`        |
+| `beats_rival`       | Same bootstrap test on paired same-day differences against the named rival variant, with `margin`                                                                            | `rival`, `margin`, `min_n`, `block_days` |
 
 **Which data each verdict uses:**
 

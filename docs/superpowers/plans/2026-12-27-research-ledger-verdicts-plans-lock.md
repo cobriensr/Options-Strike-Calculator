@@ -338,7 +338,8 @@ Its lock time is the object's R2 `LastModified`, read by `records.scan_plans`, n
   2. Seed `rng = numpy.random.default_rng(seed)`, a fresh one for each `evaluate` call, so results don't depend on the order variants are evaluated in.
   3. Draw `starts = rng.integers(0, n, size=(B, k))` with `B = BOOTSTRAP_RESAMPLES`.
   4. Each start `s` gives the block `shifted[(s + j) mod n]` for `j = 0 … b − 1`. A resample is its k blocks, concatenated in draw order and cut to n.
-  5. `p = (1 + count(resample_mean >= x.mean() − 1e-12)) / (B + 1)`.
+  5. **Scale correction (plan decision P9, owner, 2026-12-28).** Each resample mean becomes `null_mean + (resample_mean − null_mean) × sqrt(n / (n − b))`, and `numbers` records the factor as `scale`. Why: the circular block bootstrap's variance of the mean averages about `(1 − b/n)` of the true one, so uncorrected, a no-edge series passed at p ≤ 0.05 about 12% of the time at n = 2b, 10% at 3b and 6% at 6b (implementer probe, 300 made-up i.i.d. series per size, 2026-12-28). The floor keeps `n − b ≥ b`, so the factor is at most √2.
+  6. `p = (1 + count(scaled_resample_mean >= x.mean() − 1e-12)) / (B + 1)`.
   - **Why circular, a methodology call for read A.** Every value of `shifted` is equally likely to be drawn, so the resample mean is centred exactly on `null_mean`. With blocks that may not wrap, values near the ends are drawn less often. The resample mean then drifts off the null by an amount that depends on the series, so p can come out too small or too large. On one made-up 40-day series with b = 10, the non-wrapping resample means averaged 0.14 against a null of 0, and p was 0.80 against 0.49 circular (`ml/.venv`, 2026-12-27). `ml/src/spread_regime/report_stats.py` (`block_resamples`) already uses the circular form.
 - **`survivors(results, correction)`:**
   - `none` (only for one candidate): p ≤ `HISTORICAL_ALPHA`.
@@ -350,7 +351,7 @@ Its lock time is the object's R2 `LastModified`, read by `records.scan_plans`, n
 - **`historical_verdict`:**
   - `holdout_sessions=None` means the plan has no holdout, and gives `n/a`. An empty list means a holdout with no trading session in it, and raises `DailyIncomplete("the holdout holds no trading session")`. So a plan can't escape the holdout rule with a weekend holdout.
   - Every holdout session needs a `Day` for every name in `candidates` and `rivals`, else `DailyIncomplete` naming the variant and the first missing date. Rows outside the holdout are ignored.
-  - A `days` key in neither list raises `DailyIncomplete` ("a variant the run did not record").
+  - A `days` key in neither list raises `DailyIncomplete` ("which is neither a candidate nor a rival"; as built, Ruling R2).
   - An empty `candidates` (with a non-empty holdout) raises `DailyIncomplete("no candidate variant")`: a run that recorded only rivals has nothing to judge.
   - Rivals are evaluated only through `beats_rival` and are never in m.
   - The label is `pass` when the survivors are non-empty, else `fail`. With `seen`, it becomes `capped-pass` or `capped-fail`.
@@ -858,9 +859,9 @@ Built <YYYY-MM-DD HH:MM> CT from ledger objects only, by checkout <HEAD 12 chars
 
 ---
 
-## Plan decisions P1–P8 (2026-12-27)
+## Plan decisions P1–P9 (2026-12-27, P9 2026-12-28)
 
-P1 and P3–P8 were put to the owner on 2026-12-27, who took the default each time. P2 is a builder call, listed for the owner's read. "Owner decision N" elsewhere in this plan means the spec's numbered decisions.
+P1 and P3–P9 were put to the owner, who took the default each time. P2 is a builder call, listed for the owner's read. "Owner decision N" elsewhere in this plan means the spec's numbered decisions.
 
 1. **`beats_rival` on a day only one side traded (P1, owner).** The day counts, and the side with no trades scores 0%. A filter's value is the bad days it skips, and pairing only days both sides traded would score a filter against itself. Rejected: pair only days both traded.
 2. **The historical level without a correction (P2, builder call).** One-sided 0.05 for a single-candidate plan, and 0.05 / m for `bonferroni`. The spec names q only for BH.
@@ -880,6 +881,7 @@ P1 and P3–P8 were put to the owner on 2026-12-27, who took the default each ti
 6. **Which stored plans count (P6, owner).** Only a plan whose signature verifies against the stored signer counts toward m and links families, as spec owner decision 7 says. A `FAILED` or `not checked` object is listed as a problem and blocks nothing. A verified plan this code can't read blocks every new lock until the code is fixed. Why: the R2 key is shared with the nightly and uw-stream services, so anything holding it could write a fake plan object; counting it would move a family's bar for good. Rejected: counting every object, which an earlier draft of this plan did.
 7. **The locked-code check at finish (P7, owner).** A confirmatory run ends `error` (`CodeNotLocked`) unless every repo module it loaded is in the locked commit with the same hash, and no module came from outside its checkout and the interpreter's install (Task 8). Why: a clean checkout at the locked commit does not stop Python loading an edited copy of a module from the main folder. The spec says no rule compares `modules`; this decision adds one, for confirmatory runs only. Rejected: recording `modules` for review only.
 8. **A confirmatory run with no finish (P8, owner, 2026-12-27).** A run whose process is killed outright (VS Code restarting while the run is in its terminal, Task Manager, a power cut, or R2 down at the final write) leaves no finish, so its code check never runs. Decided: confirmatory runs also refuse to start when a module already loaded comes from outside the checkout and the interpreter's install (Task 8), and a plan's own accountable run with no finish then does not make its holdout seen (Task 4). The remaining gap is deliberate only: importing outside code midway through a run, then killing it. Rejected: treating a run with no finish as a look, which would burn a plan's holdout for good on an accidental kill; and adding an import guard for the whole run, which closes that gap at the cost of fiddly import-hook code in owner-read files.
+9. **The bootstrap's scale (P9, owner, 2026-12-28).** Task 1's implementer measured the block bootstrap passing a no-edge series too often on short series: about 12% at p ≤ 0.05 when n = 2 × `block_days`, 10% at 3×, 6% at 6×. That matches the known shortfall of its variance, about `(1 − b/n)`. Decided: widen each resample's distance from the null by `sqrt(n / (n − b))` (Task 1, step 5), keeping the 2× floor. It is exact for independent days; days that move together keep some shortfall. Rejected: raising the floor to 6× (rules out short holdouts and still leaves about 6%), both, and keeping the uncorrected form.
 
 ## After this plan
 
