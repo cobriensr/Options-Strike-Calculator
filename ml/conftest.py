@@ -392,9 +392,10 @@ def _tests_never_reach_a_database():
 # `_ledger_session` patches for the whole session, ahead of every module-scoped
 # fixture, so a module fixture that calls a study's `main()` writes to a fake as
 # well: `ledger_fakes.HOLDER.fallback`. `ledger_store` gives each test its own
-# fresh store. A test can read the records of a module fixture's run only when
-# the fixture wraps the run in `ledger_fakes.own_ledger`, which gives it a store
-# of its own; otherwise they are in the shared fallback, which no test reads. A
+# fresh store. A test can find the records of a module fixture's run when the
+# fixture wraps the run in `ledger_fakes.own_ledger`, which gives it a store of
+# its own; otherwise they land in the shared fallback, together with every other
+# module fixture's, so a study's test cannot tell its own runs from the rest. A
 # test that needs the real `open_store` or `read_env_files` carries
 # `@pytest.mark.real_ledger_store`.
 #

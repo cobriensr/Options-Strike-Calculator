@@ -25,10 +25,10 @@ test that needs the real `open_store` or `read_env_files` carries
 calls a study makes to declare its load undated, and `spy_on_observe_dates` lists
 the values it observed. `offline_ledger` also keeps the ledger's scan of loaded
 modules (`remember_repo_modules`) and its two questions to git (`remember_git`),
-which every run repeats at a cost of 0.1 s or more, until REPO_ROOT, a module's file
-or what git is asked changes. A test module takes the fixture as a parameter and
-never imports it: an imported one would override the conftest's autouse fixture in
-that module.
+which every run repeats at a cost of 0.1 s or more, until REPO_ROOT, a module's file,
+what git is asked, the `GIT_*` variables or `PATH` changes. A test module takes the
+fixture as a parameter and never imports it: an imported one would override the
+conftest's autouse fixture in that module.
 """
 
 from __future__ import annotations
@@ -456,7 +456,7 @@ def offline_ledger(extra_roots: Sequence[Path] = ()) -> Iterator[Holder]:
     - `ledger._repo_modules`, the scan of loaded modules that every finish record
       holds, and `ledger._git`, the two questions every start record asks git, are
       `remember_repo_modules` and `remember_git` of the real ones: a speed-up that
-      changes no record;
+      changes no record a test reads;
     - `HOLDER.current` and `HOLDER.fallback` are one new store, and
       `HOLDER.originals` holds the `open_store` and `read_env_files` it replaced.
     """
