@@ -34,6 +34,7 @@ from _cumvol_engine import (  # noqa: E402
     SCAN_WINDOW_MS,
     ChainDay,
     DayFrame,
+    _tape_connection,
     cron_scan_ends,
     in_cut,
     load_tape_day,
@@ -41,7 +42,6 @@ from _cumvol_engine import (  # noqa: E402
     ms_time,
     occ_root,
     side_from_tags,
-    tape_connection,
 )
 
 ET = ZoneInfo('America/New_York')
@@ -290,7 +290,7 @@ def test_ms_time_rejects_an_unknown_mode():
 
 def test_tape_connection_session_settings(tmp_path):
     spill = tmp_path / 'spill'
-    con = tape_connection(spill)
+    con = _tape_connection(spill)
     try:
         assert con.execute("SELECT current_setting('threads')").fetchone()[0] == 4
         assert con.execute("SELECT current_setting('memory_limit')").fetchone()[0] == '3.7 GiB'
@@ -306,13 +306,13 @@ def test_tape_connection_session_settings(tmp_path):
 def test_load_spills_beside_the_tape(tmp_path, monkeypatch):
     """The day's DuckDB spill directory is `.duckdb-tmp` in the tape's own folder (the study's out dir)."""
     seen = []
-    real = tape_connection
+    real = _tape_connection
 
     def spy(temp_dir):
         seen.append(temp_dir)
         return real(temp_dir)
 
-    monkeypatch.setattr('_cumvol_engine.tape_connection', spy)
+    monkeypatch.setattr('_cumvol_engine._tape_connection', spy)
     path = _write_tape(tmp_path, [_row()])
     load_tape_day(path, DAY, ms_mode='truncate', ids_match=True)
     assert seen == [tmp_path / '.duckdb-tmp']
@@ -570,6 +570,17 @@ def test_load_an_empty_day_has_no_chains(tmp_path):
     frame = _load(tmp_path, [_row(price=0.0)])
     assert frame.chains == {}
     assert (frame.rows_read, frame.rows_kept) == (0, 0)
+
+
+@pytest.mark.parametrize('bad', ['straddle', None, ''], ids=['unknown', 'null', 'empty'])
+def test_load_raises_for_an_option_type_that_is_not_call_or_put(tmp_path, bad):
+    """A kept row's option_type must be call or put: anything else would read as a put."""
+    junk_chain = _row(strike=6100.0, option_type=bad, canceled=True)  # a chain with no kept row is not read
+    frame = _load(tmp_path, [_row(price=1.0), junk_chain])
+    assert [c.option_type for c in frame.chains.values()] == ['C']
+    with pytest.raises(ValueError, match='option_type') as raised:
+        _load(tmp_path, [_row(option_type=bad)])
+    assert 'straddle' not in str(raised.value)
 
 
 def test_load_raises_for_a_missing_tape_and_for_a_missing_column(tmp_path):

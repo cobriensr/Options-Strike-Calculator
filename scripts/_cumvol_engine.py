@@ -14,7 +14,8 @@ A print is kept when it is in the universe (`in_cut`), has a price above 0, is
 not canceled, has a size above 0, is the first row of its trade id, and falls on
 `day` in America/New_York. Pre-market prints are kept: `day_cum` counts them.
 The study keys a print on its OCC root (the chain id less its last 15
-characters), never on `underlying_symbol`: the websocket labels SPXW prints SPX.
+characters), never on `underlying_symbol`: the tape's `underlying_symbol` is a
+label that can differ from the contract's root.
 
 Counters on `DayFrame`:
 
@@ -26,8 +27,9 @@ Counters on `DayFrame`:
   off_date_rows kept so far, but not on `day` in New York
   null_volume   kept rows whose UW `volume` is null
 
-A row is counted at the first stage that drops it, in the order canceled, size,
-duplicate id, date. A row the cut drops is not counted.
+A row the cut drops, and a canceled row, are dropped without being counted. Of
+the rest, each row is counted at the first stage that drops it, in this order:
+size, duplicate id, date.
 
 Reads files and nothing else: the only state is the constants below.
 """
@@ -96,7 +98,11 @@ _session_bounds = _load_session_bounds()
 
 @dataclass
 class ChainDay:
-    """One contract's kept prints of a session, ascending in the replay's order."""
+    """One contract's kept prints of a session, ascending in the replay's order.
+
+    Each array is a view into one day-sized sorted array per column; the chains' views are
+    disjoint. A consumer must not resize or reorder them in place.
+    """
 
     chain: str
     root: str
@@ -305,7 +311,7 @@ def _literal(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
-def tape_connection(temp_dir: Path) -> duckdb.DuckDBPyConnection:
+def _tape_connection(temp_dir: Path) -> duckdb.DuckDBPyConnection:
     """An in-memory DuckDB connection for one tape day: UTC, 4 threads, a 4 GB memory limit
     and `temp_dir` to spill to (a 1.7 GB day must not take the machine's memory)."""
     con = duckdb.connect()
@@ -321,8 +327,7 @@ def tape_connection(temp_dir: Path) -> duckdb.DuckDBPyConnection:
 
 
 # `left(x, length(x) - 15)` is the root. DuckDB's `x[:-15]` slice is inclusive and keeps one
-# character too many (`SPXW3`), so it would match no root. `canceled` is a BOOLEAN, or 't' / 'f'
-# text on some days; an empty or NULL one counts as not canceled.
+# character too many (`SPXW3`), so it would match no root.
 _ROOT_SQL = f'left(option_chain_id, length(option_chain_id) - {OCC_SUFFIX_LEN})'
 
 
@@ -346,6 +351,7 @@ SELECT
     CAST(open_interest AS DOUBLE) AS oi,
     CAST(volume AS DOUBLE) AS volume,
     CAST(nbbo_ask AS DOUBLE) AS ask,
+    -- canceled is a BOOLEAN, or 't' / 'f' text on some days; an empty or NULL one is not canceled
     coalesce(try_cast(canceled AS BOOLEAN), false) AS canceled,
     file_row_number AS frn
 FROM read_parquet($tape, file_row_number = true)
@@ -368,9 +374,21 @@ def _plain(column: np.ndarray) -> np.ndarray:
     return data
 
 
+_OPTION_TYPE = {'call': 'C', 'put': 'P'}
+
+
+def _option_type(value: str | None) -> str:
+    """The tape's `option_type` (`call` / `put`) as `C` / `P`. Anything else raises: it would
+    otherwise read as a put. The message names no row content."""
+    code = _OPTION_TYPE.get(value)  # type: ignore[arg-type]
+    if code is None:
+        raise ValueError('tape option_type is not call or put')
+    return code
+
+
 def _fetch_tape(parquet: Path, day: date) -> dict[str, np.ndarray]:
     """The query's rows as plain arrays in file order, a column each."""
-    con = tape_connection(parquet.parent / _TAPE_SPILL_DIR)
+    con = _tape_connection(parquet.parent / _TAPE_SPILL_DIR)
     try:
         fetched = con.execute(_tape_sql(day), {'tape': str(parquet)}).fetchnumpy()
     finally:
@@ -445,12 +463,18 @@ def load_tape_day(parquet: Path, day: date, *, ms_mode: Literal['truncate', 'rou
     tag_codes, tag_uniques = pd.factorize(cols['tags'])  # a NULL gets code -1: the last entry
     side_of_code = np.array([*(side_from_tags(str(tags)) for tags in tag_uniques), 'no_side'], dtype=object)
 
+    # A chain's option type is read from its first kept row; a chain with no kept row is not built.
+    option_type = [''] * len(names)
+    kept_chains, first_kept = np.unique(chain_codes[alive], return_index=True)
+    for code, row in zip(kept_chains.tolist(), alive[first_kept].tolist(), strict=True):
+        option_type[code] = _option_type(cols['option_type'][row])
+
     frame.chains = _assemble(
         day,
         codes=chain_codes[alive],
         names=names,
         root=chain_root,
-        option_type=['C' if option == 'call' else 'P' for option in cols['option_type'][first_row]],
+        option_type=option_type,
         strike=cols['strike'][first_row].tolist(),
         dte=chain_dte,
         tiebreak=tiebreak,
