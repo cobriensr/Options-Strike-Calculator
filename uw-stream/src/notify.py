@@ -212,10 +212,10 @@ def build_payload(
     Title and body shapes mirror the frontend formatters in
     ``src/hooks/useIntervalBAAlerts.ts``:
 
-      title  → "SPXW 7360C 71% ASK"           (solo)
-              "SPXW 7360C 71% ASK +SPY"        (one partner)
-              "SPXW 7360C 71% ASK +SPY +QQQ"   (two partners)
-      body   → "$1.33M premium / 5 trades — top: $408K sweep"
+      title  → "SPXW 7360C 68% ASK"           (solo)
+              "SPXW 7360C 68% ASK +SPY"        (one partner)
+              "SPXW 7360C 68% ASK +SPY +QQQ"   (two partners)
+      body   → "$1.21M premium / 4 trades — top: $395K sweep"
 
     The frontend can re-derive richer detail from the alert row on click
     (the URL field points back into the app).

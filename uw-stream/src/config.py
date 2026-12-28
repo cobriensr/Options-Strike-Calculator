@@ -236,9 +236,9 @@ class Settings(BaseSettings):
     # #146): UW's ``trade_code`` field carries the OPRA multi-leg sale
     # condition codes (mlat/mlet/mlft/masl/mesl/mfsl/mlct/cbmo/mctp; the
     # list lives in api/_lib/multileg-codes.ts), and spread-leg-dominated
-    # buckets carry no directional thesis. The
-    # 2026-05-13 SPXW 6850 false fire was a single $1.14M ``mlet``
-    # print → 100% ask, 100% multi-leg; this gate rejects that case.
+    # buckets carry no directional thesis. A single large ``mlet``
+    # print is 100% ask and 100% multi-leg and would otherwise fire;
+    # this gate rejects that case.
     # Distribution of ML share across surviving fires is bimodal at ~0%
     # and ~100%, so 0.5 is a clean separator.
     interval_ba_multi_leg_share_max: float = 0.5

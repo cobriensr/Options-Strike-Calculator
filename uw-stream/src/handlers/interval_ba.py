@@ -523,9 +523,9 @@ class IntervalBAHandler(OptionTradesHandler):
             return
         # Multi-leg gate: spread-leg-dominated buckets carry no
         # directional thesis (see _MULTI_LEG_CODES + silent-boom's
-        # SILENT_BOOM_SPEC_V1.multiLegShareMax). The 2026-05-13 SPXW
-        # 6850 false fire was a single $1.14M ``mlet`` print → 100%
-        # ask, 100% multi-leg; this gate rejects that case.
+        # SILENT_BOOM_SPEC_V1.multiLegShareMax). A single large
+        # ``mlet`` print is 100% ask and 100% multi-leg and would
+        # otherwise fire; this gate rejects that case.
         if multi_leg_premium / total_premium >= self._multi_leg_share_max:
             log.info(
                 "interval_ba alert suppressed by multi-leg gate",

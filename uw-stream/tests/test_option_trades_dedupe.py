@@ -35,8 +35,8 @@ from state import state
 
 _FIXTURES = Path(__file__).parent / "fixtures"
 
-# 12:06:23 CT on 2026-05-12, inside the 17:05:00Z bucket (the 0DTE expiry
-# of the SPXW fixture chain).
+# The 12:05-12:10 CT bucket (17:05:00Z) on 2026-05-12, the 0DTE expiry
+# date of the SPXW fixture chain.
 _BUCKET_START_EPOCH = 1778605500
 
 
@@ -526,9 +526,9 @@ class TestDedupeKeysGauge:
 def spxw_payload() -> dict:
     with open(_FIXTURES / "interval_ba_sample.json") as f:
         base = json.load(f)
-    # $149,960 of ask-side premium: under the $250K floor on its own, over it
+    # $135,290 of ask-side premium: under the $250K floor on its own, over it
     # (and 100% ask) if the same print were counted twice.
-    base.update(price="4.60", size=326, tags=["ask_side"])
+    base.update(price="4.15", size=326, tags=["ask_side"])
     return base
 
 

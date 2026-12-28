@@ -141,24 +141,24 @@ class TestAlertEmission:
         handler,
         base_payload,
     ):
-        """Today's event: the $408K ASK print on SPXW 7360c fires on its own.
+        """A single ASK print above the floor fires on its own.
 
         Single trade is already 100% ask-side and well over $250K, so the
         ratio threshold and premium floor are both satisfied by trade #1.
-        Dedupe then blocks the $366K follow-up in the same bucket.
+        Dedupe then blocks the $357K follow-up in the same bucket.
         """
         p1 = _payload(
             base_payload,
-            executed_at_ms=_BUCKET_ANCHOR_MS + 83_000,  # 12:06:23
-            price="4.60",
-            size=888,  # → $408,480 premium
+            executed_at_ms=_BUCKET_ANCHOR_MS + 84_000,  # 12:06:24
+            price="4.15",
+            size=952,  # → $395,080 premium
             report_flags=["intermarket_sweep"],
         )
         p2 = _payload(
             base_payload,
-            executed_at_ms=_BUCKET_ANCHOR_MS + 83_000,
-            price="4.60",
-            size=796,  # → $366,160 premium
+            executed_at_ms=_BUCKET_ANCHOR_MS + 84_000,
+            price="4.15",
+            size=861,  # → $357,315 premium
         )
         handler._transform(p1)
         assert len(handler._pending_alerts) == 1
@@ -172,11 +172,11 @@ class TestAlertEmission:
         assert alert[_AI["option_type"]] == "C"
         assert alert[_AI["ratio_pct"]] == Decimal("100.00")
         # Alert reflects bucket state AT FIRE TIME (only trade 1).
-        assert alert[_AI["total_premium"]] == Decimal("408480.00")
-        assert alert[_AI["ask_premium"]] == Decimal("408480.00")
+        assert alert[_AI["total_premium"]] == Decimal("395080.00")
+        assert alert[_AI["ask_premium"]] == Decimal("395080.00")
         assert alert[_AI["trade_count"]] == 1
-        assert alert[_AI["top_trade_premium"]] == Decimal("408480.00")
-        assert alert[_AI["top_trade_size"]] == 888
+        assert alert[_AI["top_trade_premium"]] == Decimal("395080.00")
+        assert alert[_AI["top_trade_size"]] == 952
         assert alert[_AI["top_trade_is_sweep"]] is True
         bucket_start = alert[_AI["bucket_start"]]
         assert isinstance(bucket_start, datetime)
@@ -284,9 +284,9 @@ class TestAlertEmission:
 
 class TestMultiLegGate:
     """Reject buckets dominated by spread-leg routing (trade_code in
-    mlat/mlet/mlft/masl/mesl/mfsl/mlct/cbmo/mctp). The 2026-05-13 SPXW 6850
-    false fire was a single $1.14M ``mlet`` print → 100% ask, 100%
-    multi-leg; the gate at multi_leg_share ≥ 0.5 rejects exactly that.
+    mlat/mlet/mlft/masl/mesl/mfsl/mlct/cbmo/mctp). A single large ``mlet``
+    print at 100% ask, 100% multi-leg would otherwise fire; the gate at
+    multi_leg_share ≥ 0.5 rejects exactly that.
     """
 
     def test_no_alert_when_single_multi_leg_print_dominates_bucket(
@@ -294,12 +294,12 @@ class TestMultiLegGate:
         handler,
         base_payload,
     ):
-        """The 2026-05-13 SPXW 6850 false fire: 1 print, 100% ask, mlet."""
+        """One large multi-leg print, 100% ask, ``mlet``: no alert."""
         p = _payload(
             base_payload,
             executed_at_ms=_BUCKET_ANCHOR_MS + 38_000,
-            price="569.11",
-            size=20,  # → $1,138,220 premium (matches prod incident)
+            price="487.25",
+            size=24,  # → $1,169,400 premium
         )
         p["trade_code"] = "mlet"
         handler._transform(p)
@@ -336,8 +336,8 @@ class TestMultiLegGate:
         p = _payload(
             base_payload,
             executed_at_ms=_BUCKET_ANCHOR_MS + 50_000,
-            price="4.60",
-            size=888,  # $408K — would otherwise fire on the ratio/floor
+            price="4.15",
+            size=952,  # $395K — would otherwise fire on the ratio/floor
         )
         p["trade_code"] = code
         handler._transform(p)
@@ -354,8 +354,8 @@ class TestMultiLegGate:
         p = _payload(
             base_payload,
             executed_at_ms=_BUCKET_ANCHOR_MS + 50_000,
-            price="4.60",
-            size=888,
+            price="4.15",
+            size=952,
         )
         p["trade_code"] = code
         handler._transform(p)
@@ -366,8 +366,8 @@ class TestMultiLegGate:
         p = _payload(
             base_payload,
             executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-            price="4.60",
-            size=888,
+            price="4.15",
+            size=952,
         )
         p["trade_code"] = "MLET"
         handler._transform(p)
@@ -379,23 +379,23 @@ class TestMultiLegGate:
         base_payload,
     ):
         """≥50% single-leg → alert still fires (multi-leg < 50% share)."""
-        # Single-leg ask: $408K
+        # Single-leg ask: $395K
         single = _payload(
             base_payload,
             executed_at_ms=_BUCKET_ANCHOR_MS + 65_000,
-            price="4.60",
-            size=888,
+            price="4.15",
+            size=952,
         )
-        # Multi-leg ask: $138K (24% share of $546K total)
+        # Multi-leg ask: $124.5K (24% share of $519.6K total)
         multi = _payload(
             base_payload,
             executed_at_ms=_BUCKET_ANCHOR_MS + 70_000,
-            price="4.60",
+            price="4.15",
             size=300,
         )
         multi["trade_code"] = "mlat"
         handler._transform(single)
-        # First print already fires on its own (100% ask, $408K > floor) —
+        # First print already fires on its own (100% ask, $395K > floor) —
         # the multi-leg follow-up just confirms dedupe doesn't reverse it.
         assert len(handler._pending_alerts) == 1
         handler._transform(multi)
@@ -412,8 +412,8 @@ class TestMultiLegGate:
         p = _payload(
             base_payload,
             executed_at_ms=_BUCKET_ANCHOR_MS + 75_000,
-            price="4.60",
-            size=888,
+            price="4.15",
+            size=952,
         )
         assert "trade_code" not in p
         handler._transform(p)
@@ -433,16 +433,16 @@ class TestDedupe:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 80_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         handler._transform(
             _payload(
                 base_payload,
-                executed_at_ms=_BUCKET_ANCHOR_MS + 83_000,
-                price="4.60",
-                size=796,
+                executed_at_ms=_BUCKET_ANCHOR_MS + 84_000,
+                price="4.15",
+                size=861,
             ),
         )
         assert len(handler._pending_alerts) == 1
@@ -452,7 +452,7 @@ class TestDedupe:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 120_000,
-                price="4.60",
+                price="4.15",
                 size=500,
             ),
         )
@@ -465,16 +465,16 @@ class TestDedupe:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         handler._transform(
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 90_000,
-                price="4.60",
-                size=796,
+                price="4.15",
+                size=861,
             ),
         )
         assert len(handler._pending_alerts) == 1
@@ -555,8 +555,8 @@ class TestFilters:
             base_payload,
             underlying_symbol="SPX",  # cash index, NOT the contract root
             executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-            price="4.60",
-            size=888,  # ~$408K ask — clears the $250K floor and 75% ratio
+            price="4.15",
+            size=952,  # ~$395K ask — clears the $250K floor and 75% ratio
         )
         handler._transform(p)
         assert len(handler._pending_alerts) == 1, (
@@ -614,7 +614,7 @@ class TestRejectedStamp:
     def test_a_stamp_past_the_future_bound_leaves_no_row_no_tick_and_no_alert(
         self, handler, base_payload, _clock, lead_ms, stored
     ):
-        """Same 0DTE contract and the same CT date as its stamp, and a $408K
+        """Same 0DTE contract and the same CT date as its stamp, and a $395K
         ask print: accepted, it is bucketed and fires. One ms past the bound it
         is rejected before ``_observe``, so nothing of it reaches the buckets.
         """
@@ -860,16 +860,16 @@ class TestAlertRowShape:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         handler._transform(
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 70_000,
-                price="4.60",
-                size=796,
+                price="4.15",
+                size=861,
             ),
         )
         assert len(handler._pending_alerts) == 1
@@ -881,8 +881,8 @@ class TestAlertRowShape:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
                 tags=["ask_side", "bullish"],
                 report_flags=["intermarket_sweep", "futures_floor"],
             ),
@@ -891,8 +891,8 @@ class TestAlertRowShape:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 70_000,
-                price="4.60",
-                size=796,
+                price="4.15",
+                size=861,
                 tags=["ask_side", "bullish"],
                 report_flags=[],
             ),
@@ -908,8 +908,8 @@ class TestAlertRowShape:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
                 tags=["ask_side", "bullish"],
                 report_flags=["intermarket_sweep"],
             ),
@@ -925,8 +925,8 @@ class TestAlertRowShape:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
                 tags=["ask_side", "bullish", "sweep", "floor"],
                 report_flags=[],
             ),
@@ -942,8 +942,8 @@ class TestAlertRowShape:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
                 tags=["ask_side", "bullish"],
                 report_flags=["intermarket_sweep", "futures_floor"],
             ),
@@ -959,8 +959,8 @@ class TestAlertRowShape:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
                 tags=["ask_side", "bullish"],
                 report_flags=["futures_floor"],
             ),
@@ -980,8 +980,8 @@ class TestAlertRowShape:
         payload = _payload(
             base_payload,
             executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-            price="4.60",
-            size=888,
+            price="4.15",
+            size=952,
             tags=["ask_side", "bullish"],
         )
         payload["report_flags"] = bad
@@ -996,16 +996,16 @@ class TestAlertRowShape:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         handler._transform(
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 70_000,
-                price="4.60",
-                size=796,
+                price="4.15",
+                size=861,
             ),
         )
         assert handler._pending_alerts[0][_AI["underlying_price"]] == Decimal(
@@ -1029,14 +1029,14 @@ _VALID_ALERT: dict[str, object] = {
     "expiry": date(2026, 5, 12),
     "bucket_start": datetime(2026, 5, 12, 17, 5, tzinfo=UTC),
     "bucket_end": datetime(2026, 5, 12, 17, 10, tzinfo=UTC),
-    "fired_at": datetime(2026, 5, 12, 17, 6, 23, tzinfo=UTC),
+    "fired_at": datetime(2026, 5, 12, 17, 6, 24, tzinfo=UTC),
     "ratio_pct": Decimal("100.00"),
-    "ask_premium": Decimal("408480.00"),
-    "total_premium": Decimal("408480.00"),
+    "ask_premium": Decimal("395080.00"),
+    "total_premium": Decimal("395080.00"),
     "trade_count": 1,
-    "top_trade_premium": Decimal("408480.00"),
-    "top_trade_size": 888,
-    "top_trade_executed_at": datetime(2026, 5, 12, 17, 6, 23, tzinfo=UTC),
+    "top_trade_premium": Decimal("395080.00"),
+    "top_trade_size": 952,
+    "top_trade_executed_at": datetime(2026, 5, 12, 17, 6, 24, tzinfo=UTC),
     "top_trade_is_sweep": True,
     "top_trade_is_floor": False,
     "underlying_price": Decimal("7355.00"),
@@ -1633,16 +1633,16 @@ class TestFlush:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         handler._transform(
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 70_000,
-                price="4.60",
-                size=796,
+                price="4.15",
+                size=861,
             ),
         )
         assert len(handler._pending_alerts) == 1
@@ -1702,8 +1702,8 @@ class TestFlush:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         assert len(handler._pending_alerts) == 1
@@ -1752,8 +1752,8 @@ class TestFlush:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         chain = "SPXW260512C07360000"
@@ -1809,8 +1809,8 @@ class TestFlush:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         staged = list(handler._pending_alerts)
@@ -1851,8 +1851,8 @@ class TestFlush:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         staged = list(handler._pending_alerts)
@@ -3039,8 +3039,8 @@ class TestLiveSettingsRecord:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         assert len(handler._pending_alerts) == 1
@@ -3183,8 +3183,8 @@ class TestLiveSettingsRecord:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         staged = list(handler._pending_alerts)
@@ -3231,8 +3231,8 @@ class TestPushConfluenceOnlyGate:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         assert len(handler._pending_alerts) == 1
@@ -3298,8 +3298,8 @@ class TestPushConfluenceOnlyGate:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         assert len(handler._pending_alerts) == 1
@@ -3349,8 +3349,8 @@ class TestPushConfluenceOnlyGate:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         assert len(handler._pending_alerts) == 1
@@ -3530,8 +3530,8 @@ class TestOutOfOrderTicks:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         assert len(handler._pending_alerts) == 1
@@ -3556,13 +3556,13 @@ class TestOutOfOrderTicks:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 90_000,  # bucket A
-                price="4.60",
+                price="4.15",
                 size=200,
             ),
         )
 
         # Bucket B aggregate must still only see the one $130K tick,
-        # not be contaminated by the late bucket-A $92K.
+        # not be contaminated by the late bucket-A $83K.
         chain = "SPXW260512C07360000"
         bucket_b_epoch = bucket_b // 1000
         bucket_b_deque = handler._ticks[chain][bucket_b_epoch]
@@ -3968,8 +3968,8 @@ class TestObserveSwallow:
             _payload(
                 base_payload,
                 executed_at_ms=_BUCKET_ANCHOR_MS + 60_000,
-                price="4.60",
-                size=888,
+                price="4.15",
+                size=952,
             ),
         )
         assert row is not None
@@ -3990,7 +3990,7 @@ class TestObserveSwallow:
 
         monkeypatch.setattr(SPXWIntervalBAHandler, "_observe", boom)
         payload = _payload(
-            base_payload, executed_at_ms=_BUCKET_ANCHOR_MS + 60_000, price="4.60", size=888
+            base_payload, executed_at_ms=_BUCKET_ANCHOR_MS + 60_000, price="4.15", size=952
         )
 
         rows = [handler._transform(payload) for _ in range(100)]
@@ -4027,7 +4027,7 @@ class TestObserveSwallow:
             raise ValueError("simulated raw transform bug")
 
         payload = _payload(
-            base_payload, executed_at_ms=_BUCKET_ANCHOR_MS + 60_000, price="4.60", size=888
+            base_payload, executed_at_ms=_BUCKET_ANCHOR_MS + 60_000, price="4.15", size=952
         )
         monkeypatch.setattr(SPXWIntervalBAHandler, "_observe", boom)
         for _ in range(15):

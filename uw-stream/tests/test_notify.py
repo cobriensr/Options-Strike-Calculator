@@ -50,14 +50,14 @@ _FIXTURE_ROW = (
     date(2026, 5, 12),  # expiry
     datetime(2026, 5, 12, 17, 5, tzinfo=UTC),  # bucket_start
     datetime(2026, 5, 12, 17, 10, tzinfo=UTC),  # bucket_end
-    datetime(2026, 5, 12, 17, 6, 24, tzinfo=UTC),  # fired_at
-    Decimal("71.23"),  # ratio_pct
-    Decimal("950000.00"),  # ask_premium
-    Decimal("1330000.00"),  # total_premium
-    5,  # trade_count
-    Decimal("408480.00"),  # top_trade_premium
-    888,  # top_trade_size
-    datetime(2026, 5, 12, 17, 6, 23, tzinfo=UTC),  # top_trade_executed_at
+    datetime(2026, 5, 12, 17, 6, 25, tzinfo=UTC),  # fired_at
+    Decimal("68.37"),  # ratio_pct
+    Decimal("830000.00"),  # ask_premium
+    Decimal("1214000.00"),  # total_premium
+    4,  # trade_count
+    Decimal("395080.00"),  # top_trade_premium
+    952,  # top_trade_size
+    datetime(2026, 5, 12, 17, 6, 24, tzinfo=UTC),  # top_trade_executed_at
     True,  # top_trade_is_sweep
     False,  # top_trade_is_floor
     Decimal("7355.00"),  # underlying_price
@@ -68,22 +68,22 @@ _FIXTURE_ROW = (
 class TestBuildPayload:
     def test_title_format(self):
         payload = build_payload(_FIXTURE_ROW, _ALERT_COLUMNS)
-        assert payload["title"] == "SPXW 7360C 71% ASK"
+        assert payload["title"] == "SPXW 7360C 68% ASK"
 
     def test_body_format_with_million_premium(self):
         payload = build_payload(_FIXTURE_ROW, _ALERT_COLUMNS)
-        assert payload["body"] == "$1.33M premium / 5 trades — top: $408K sweep"
+        assert payload["body"] == "$1.21M premium / 4 trades — top: $395K sweep"
 
     def test_body_format_with_sub_million_premium(self):
-        # Mutate a copy: total $408K, single ASK trade.
+        # Mutate a copy: total $395K, single ASK trade.
         row = list(_FIXTURE_ROW)
         idx = {n: i for i, n in enumerate(_ALERT_COLUMNS)}
-        row[idx["total_premium"]] = Decimal("408480.00")
+        row[idx["total_premium"]] = Decimal("395080.00")
         row[idx["trade_count"]] = 1
         row[idx["top_trade_is_sweep"]] = True
         row[idx["top_trade_is_floor"]] = False
         payload = build_payload(tuple(row), _ALERT_COLUMNS)
-        assert payload["body"] == "$408K premium / 1 trade — top: $408K sweep"
+        assert payload["body"] == "$395K premium / 1 trade — top: $395K sweep"
 
     def test_body_omits_top_trade_clause_when_null(self):
         row = list(_FIXTURE_ROW)
@@ -94,7 +94,7 @@ class TestBuildPayload:
         row[idx["top_trade_is_floor"]] = None
         payload = build_payload(tuple(row), _ALERT_COLUMNS)
         assert "top:" not in payload["body"]
-        assert "$1.33M premium / 5 trades" in payload["body"]
+        assert "$1.21M premium / 4 trades" in payload["body"]
 
     def test_body_renders_floor_flag(self):
         row = list(_FIXTURE_ROW)
@@ -110,7 +110,7 @@ class TestBuildPayload:
         assert payload["tag"] == "interval-ba-SPXW260512C07360000"
 
     def test_require_interaction_true_for_extreme(self):
-        # $1.33M total → severity 'extreme' → requireInteraction True.
+        # $1.21M total → severity 'extreme' → requireInteraction True.
         payload = build_payload(_FIXTURE_ROW, _ALERT_COLUMNS)
         assert payload["requireInteraction"] is True
 
@@ -136,7 +136,7 @@ class TestBuildPayload:
         row[idx["option_type"]] = "P"
         row[idx["strike"]] = Decimal("7350.000")
         payload = build_payload(tuple(row), _ALERT_COLUMNS)
-        assert payload["title"] == "SPXW 7350P 71% ASK"
+        assert payload["title"] == "SPXW 7350P 68% ASK"
 
     def test_fractional_strike_preserved_in_title(self):
         """Half-dollar strikes must show the fraction, not round to the
@@ -145,7 +145,7 @@ class TestBuildPayload:
         idx = {n: i for i, n in enumerate(_ALERT_COLUMNS)}
         row[idx["strike"]] = Decimal("7360.500")
         payload = build_payload(tuple(row), _ALERT_COLUMNS)
-        assert payload["title"] == "SPXW 7360.5C 71% ASK"
+        assert payload["title"] == "SPXW 7360.5C 68% ASK"
 
 
 class TestConfluenceDecoration:
@@ -157,7 +157,7 @@ class TestConfluenceDecoration:
         # Fixture defaults confluence_tickers=[] — pure solo.
         payload = build_payload(_FIXTURE_ROW, _ALERT_COLUMNS)
         assert payload is not None
-        assert payload["title"] == "SPXW 7360C 71% ASK"
+        assert payload["title"] == "SPXW 7360C 68% ASK"
         assert "+" not in payload["title"]
 
     def test_one_partner_appends_single_suffix(self):
@@ -166,7 +166,7 @@ class TestConfluenceDecoration:
         row[idx["confluence_tickers"]] = ["SPY"]
         payload = build_payload(tuple(row), _ALERT_COLUMNS)
         assert payload is not None
-        assert payload["title"] == "SPXW 7360C 71% ASK +SPY"
+        assert payload["title"] == "SPXW 7360C 68% ASK +SPY"
 
     def test_two_partners_append_both_suffixes_sorted(self):
         row = list(_FIXTURE_ROW)
@@ -176,7 +176,7 @@ class TestConfluenceDecoration:
         payload = build_payload(tuple(row), _ALERT_COLUMNS)
         assert payload is not None
         # QQQ sorts before SPY alphabetically.
-        assert payload["title"] == "SPXW 7360C 71% ASK +QQQ +SPY"
+        assert payload["title"] == "SPXW 7360C 68% ASK +QQQ +SPY"
 
     def test_none_value_treated_as_solo(self):
         """Legacy rows (pre-migration #147) may have NULL → Python None."""
@@ -185,7 +185,7 @@ class TestConfluenceDecoration:
         row[idx["confluence_tickers"]] = None
         payload = build_payload(tuple(row), _ALERT_COLUMNS)
         assert payload is not None
-        assert payload["title"] == "SPXW 7360C 71% ASK"
+        assert payload["title"] == "SPXW 7360C 68% ASK"
 
     def test_confluence_only_true_returns_none_for_solo(self):
         payload = build_payload(
@@ -215,7 +215,7 @@ class TestConfluenceDecoration:
             confluence_only=False,
         )
         assert payload is not None
-        assert payload["title"] == "SPXW 7360C 71% ASK"
+        assert payload["title"] == "SPXW 7360C 68% ASK"
 
 
 class TestNotifyAlertDormantState:
@@ -272,7 +272,7 @@ class TestNotifyAlertHttpPath:
 
         with patch("aiohttp.ClientSession", return_value=mock_session):
             await notify_alert(
-                {"title": "SPXW 7360C 71% ASK", "body": "$1.33M premium"},
+                {"title": "SPXW 7360C 68% ASK", "body": "$1.21M premium"},
             )
 
         mock_session.post.assert_called_once()
@@ -284,8 +284,8 @@ class TestNotifyAlertHttpPath:
         assert headers["x-internal-notify-secret"] == "my-secret"
         # JSON body.
         assert call_kwargs.kwargs["json"] == {
-            "title": "SPXW 7360C 71% ASK",
-            "body": "$1.33M premium",
+            "title": "SPXW 7360C 68% ASK",
+            "body": "$1.21M premium",
         }
 
     @pytest.mark.asyncio
@@ -421,7 +421,7 @@ class TestVercelColdStart:
         monkeypatch,
         service_log_records,
     ):
-        payload = {"title": "SPXW 7360C 71% ASK", "body": "$1.33M premium"}
+        payload = {"title": "SPXW 7360C 68% ASK", "body": "$1.21M premium"}
         async with _local_notify_server(self._COLD_START_RESPONSE_S) as (url, received):
             monkeypatch.setattr("notify.settings.vercel_notify_url", url)
             monkeypatch.setattr("notify.settings.internal_notify_secret", "s")
@@ -445,7 +445,7 @@ class TestVercelColdStart:
         creates the session, and the autouse fixture above leaves none."""
         monkeypatch.setattr(notify, "_TIMEOUT_S", 0.2)
         server_delay_s = 1.0
-        payload = {"title": "SPXW 7360C 71% ASK", "body": "$1.33M premium"}
+        payload = {"title": "SPXW 7360C 68% ASK", "body": "$1.21M premium"}
         async with _local_notify_server(server_delay_s) as (url, received):
             monkeypatch.setattr("notify.settings.vercel_notify_url", url)
             monkeypatch.setattr("notify.settings.internal_notify_secret", "s")
