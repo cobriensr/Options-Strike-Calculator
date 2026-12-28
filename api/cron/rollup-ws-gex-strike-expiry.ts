@@ -25,6 +25,14 @@
  * repeated param) throws before the DB is touched, and the wrapper
  * answers 500. Re-running a date is safe: the copy is idempotent.
  *
+ * Zero ladders: the rollup leaves out a (ticker, minute) group of 10 or more
+ * rows whose call and put gamma OI are all zero or NULL (UW's zeros before
+ * open interest loads; see the rollup module). The run reports how many
+ * source rows it left out, in total (`zeroLadderRowsSkipped`) and per ticker
+ * (`zeroLadderSkippedByTicker`), in the response and Axiom `meta`. Skipping
+ * rows never changes the status: a run that skips some rows and inserts
+ * others is 'success', and so is a day that skips every row.
+ *
  * Status (deriveCronStatus over the source tickers): 'success' only when
  * every ticker was copied. A failed ticker (already captured to Sentry by
  * the rollup, tagged with the ticker) or a deferred one makes the run
@@ -98,12 +106,22 @@ export default withCronInstrumentation(
       date,
       ctx.startTimeMs + RUN_BUDGET_MS,
     );
-    const { tickers, failed, deferred, inserted } = result;
+    const { tickers, failed, deferred, inserted, zeroLadderRowsSkipped } =
+      result;
+    // Reaches Axiom `meta` and the response: neither key is a top-level
+    // Axiom column. Only tickers that skipped rows are listed.
+    const zeroLadderSkippedByTicker = Object.fromEntries(
+      result.copied
+        .filter((c) => c.zeroLadderRowsSkipped > 0)
+        .map((c) => [c.ticker, c.zeroLadderRowsSkipped]),
+    );
     const metadata = {
       date,
       tickerCount: tickers.length,
       failedTickers: failed,
       deferredTickers: deferred,
+      zeroLadderRowsSkipped,
+      zeroLadderSkippedByTicker,
     };
 
     if (tickers.length === 0 && isTradingDay(date)) {

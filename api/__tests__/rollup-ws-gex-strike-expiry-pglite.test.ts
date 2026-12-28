@@ -36,6 +36,7 @@
 
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -377,6 +378,10 @@ describe.each(SESSION_TIME_ZONES)(
         ]);
         for (const c of result.copied) expect(c.inserted).toBe(included.length);
         expect(result.inserted).toBe(newRows.length);
+        // One strike per minute with non-zero gamma OI: the zero-ladder guard
+        // (10+ strikes, all zero) never applies to this fixture.
+        for (const c of result.copied) expect(c.zeroLadderRowsSkipped).toBe(0);
+        expect(result.zeroLadderRowsSkipped).toBe(0);
         expect(result.failed).toEqual([]);
         expect(result.deferred).toEqual([]);
         expect(Sentry.captureException).not.toHaveBeenCalled();
@@ -410,5 +415,318 @@ describe('rollup-ws-gex-strike-expiry against Postgres (pglite)', () => {
       deferred: [],
     });
     expect(await targetRows()).toEqual([]);
+  });
+});
+
+/**
+ * Zero-ladder guard (owner decision 2026-12-28). UW sometimes pushes a whole
+ * ladder of zero gamma OI before open interest loads. The rollup skips every
+ * row of a (ticker, ts_minute) group that has 10 or more rows to copy AND
+ * whose rows all have call_gamma_oi and put_gamma_oi equal to zero or NULL.
+ * A smaller group stays: a single-strike frame whose strike has no open
+ * interest is a real zero. The statements run for real here.
+ */
+describe('rollup-ws-gex-strike-expiry zero-ladder guard against Postgres (pglite)', () => {
+  // An EDT weekday; every minute below falls inside its ET day.
+  const GUARD_DATE = '2026-10-28';
+  const GUARD_MIN = Date.parse('2026-10-28T14:30:00.000Z');
+
+  /** `offset` minutes after 10:30 ET on GUARD_DATE, as a UTC instant. */
+  function minuteAt(offset: number): string {
+    return new Date(GUARD_MIN + offset * MINUTE).toISOString();
+  }
+
+  /** [call_gamma_oi, put_gamma_oi] for one strike; null is SQL NULL. */
+  type GammaPair = [number | null, number | null];
+
+  function zeroLadder(strikes: number): GammaPair[] {
+    return Array.from({ length: strikes }, () => [0, 0]);
+  }
+
+  /** A ladder of `strikes` rows whose strike number `at` carries `pair`. */
+  function ladderWith(strikes: number, at: number, pair: GammaPair) {
+    const ladder = zeroLadder(strikes);
+    ladder[at] = pair;
+    return ladder;
+  }
+
+  /**
+   * One minute of one ticker: a row per entry, strikes 5005, 5010, ... Every
+   * column other than the two gamma OI columns is NON-zero, so a guard that
+   * looked at charm, vanna or the volume columns would copy the zero ladders
+   * below instead of skipping them.
+   */
+  async function seedMinute(
+    ticker: string,
+    ts: string,
+    ladder: GammaPair[],
+    expiry = GUARD_DATE,
+  ): Promise<void> {
+    await pg.query(
+      `INSERT INTO ws_gex_strike_expiry (
+         ticker, expiry, strike, ts_minute, price,
+         call_gamma_oi, put_gamma_oi,
+         call_gamma_ask_vol, call_gamma_bid_vol, put_gamma_ask_vol, put_gamma_bid_vol,
+         call_charm_oi, put_charm_oi, call_vanna_oi, put_vanna_oi
+       )
+       SELECT $1, $2::date, 5000 + 5 * t.n, $3::timestamptz, 5000,
+              t.call::numeric, t.put::numeric,
+              3.5, 3.5, 3.5, 3.5,
+              1.5, -1.5, 2.5, -2.5
+         FROM unnest($4::text[], $5::text[]) WITH ORDINALITY AS t(call, put, n)`,
+      [
+        ticker,
+        expiry,
+        ts,
+        ladder.map(([call]) => (call == null ? null : String(call))),
+        ladder.map(([, put]) => (put == null ? null : String(put))),
+      ],
+    );
+  }
+
+  /** What landed in strike_exposures: rows per (stored ticker, minute). */
+  async function storedMinutes(): Promise<
+    { ticker: string; timestamp: string; rows: number }[]
+  > {
+    const res = await pg.query<{
+      ticker: string;
+      timestamp: Date;
+      rows: number;
+    }>(
+      `SELECT ticker, timestamp, count(*)::int AS rows
+         FROM strike_exposures
+        GROUP BY ticker, timestamp
+        ORDER BY ticker, timestamp`,
+    );
+    return res.rows.map((r) => ({
+      ticker: r.ticker,
+      timestamp: r.timestamp.toISOString(),
+      rows: r.rows,
+    }));
+  }
+
+  function rollup() {
+    return rollupWsGexToStrikeExposures(db, GUARD_DATE, farDeadline());
+  }
+
+  async function clearGuardSource(): Promise<void> {
+    await pg.query(
+      'DELETE FROM ws_gex_strike_expiry WHERE expiry IN ($1::date, $2::date)',
+      [GUARD_DATE, addDays(GUARD_DATE, 1)],
+    );
+  }
+
+  beforeEach(clearGuardSource);
+  afterEach(clearGuardSource);
+
+  it('skips a 10-strike minute whose gamma OI is all zero, and counts the skipped rows', async () => {
+    await seedMinute('TLT', minuteAt(0), zeroLadder(10));
+
+    const result = await rollup();
+
+    expect(await storedMinutes()).toEqual([]);
+    expect(result.copied).toEqual([
+      { ticker: 'TLT', inserted: 0, zeroLadderRowsSkipped: 10 },
+    ]);
+    expect(result).toMatchObject({
+      inserted: 0,
+      zeroLadderRowsSkipped: 10,
+      failed: [],
+      deferred: [],
+    });
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [9, false],
+    [10, true],
+    [11, true],
+    [200, true],
+  ])('a %i-strike all-zero minute is skipped: %s', async (strikes, skipped) => {
+    await seedMinute('TLT', minuteAt(0), zeroLadder(strikes));
+
+    const result = await rollup();
+
+    expect(result.copied).toEqual([
+      {
+        ticker: 'TLT',
+        inserted: skipped ? 0 : strikes,
+        zeroLadderRowsSkipped: skipped ? strikes : 0,
+      },
+    ]);
+    expect(await storedMinutes()).toEqual(
+      skipped ? [] : [{ ticker: 'TLT', timestamp: minuteAt(0), rows: strikes }],
+    );
+  });
+
+  it('copies a 9-strike all-zero minute: a strike with no open interest is a real zero', async () => {
+    await seedMinute('TLT', minuteAt(0), zeroLadder(9));
+
+    const result = await rollup();
+
+    expect(await storedMinutes()).toEqual([
+      { ticker: 'TLT', timestamp: minuteAt(0), rows: 9 },
+    ]);
+    expect(result.copied).toEqual([
+      { ticker: 'TLT', inserted: 9, zeroLadderRowsSkipped: 0 },
+    ]);
+    expect(result.zeroLadderRowsSkipped).toBe(0);
+  });
+
+  it.each([
+    ['call gamma OI', [5, 0]],
+    ['put gamma OI', [0, -3]],
+    ['a negative call gamma OI', [-1, 0]],
+    ['a tiny call gamma OI', [0.0001, 0]],
+  ] as [string, GammaPair][])(
+    'copies the whole 10-strike minute when one strike has non-zero %s',
+    async (_label, pair) => {
+      await seedMinute('TLT', minuteAt(0), ladderWith(10, 4, pair));
+
+      const result = await rollup();
+
+      // All 10 rows land, the nine zero strikes with the one that is not.
+      expect(await storedMinutes()).toEqual([
+        { ticker: 'TLT', timestamp: minuteAt(0), rows: 10 },
+      ]);
+      expect(result.copied).toEqual([
+        { ticker: 'TLT', inserted: 10, zeroLadderRowsSkipped: 0 },
+      ]);
+    },
+  );
+
+  it.each([
+    [
+      'every call and put gamma OI NULL',
+      zeroLadder(10).map(() => [null, null]),
+    ],
+    [
+      'NULL and zero mixed across the ladder',
+      zeroLadder(10).map((_, i) => (i % 2 === 0 ? [null, 0] : [0, null])),
+    ],
+  ] as [string, GammaPair[]][])(
+    'counts NULL gamma OI as zero: %s',
+    async (_label, ladder) => {
+      await seedMinute('TLT', minuteAt(0), ladder);
+
+      const result = await rollup();
+
+      expect(await storedMinutes()).toEqual([]);
+      expect(result.copied).toEqual([
+        { ticker: 'TLT', inserted: 0, zeroLadderRowsSkipped: 10 },
+      ]);
+    },
+  );
+
+  it('does not read a NULL beside a non-zero value as zero', async () => {
+    // Nine strikes with NULL on both sides and one with call NULL and put 7:
+    // that strike is not zero, so the minute is real data.
+    const ladder: GammaPair[] = Array.from({ length: 10 }, () => [null, null]);
+    ladder[3] = [null, 7];
+    await seedMinute('TLT', minuteAt(0), ladder);
+
+    const result = await rollup();
+
+    expect(result.copied).toEqual([
+      { ticker: 'TLT', inserted: 10, zeroLadderRowsSkipped: 0 },
+    ]);
+  });
+
+  it('decides per (ticker, minute): one ticker is skipped, the other copied at the same minute', async () => {
+    await seedMinute('TLT', minuteAt(0), zeroLadder(10));
+    await seedMinute('NDX', minuteAt(0), ladderWith(10, 2, [12, 0]));
+
+    const result = await rollup();
+
+    expect(await storedMinutes()).toEqual([
+      { ticker: 'NDX', timestamp: minuteAt(0), rows: 10 },
+    ]);
+    // NDX before TLT: alphabetical after SPX.
+    expect(result.copied).toEqual([
+      { ticker: 'NDX', inserted: 10, zeroLadderRowsSkipped: 0 },
+      { ticker: 'TLT', inserted: 0, zeroLadderRowsSkipped: 10 },
+    ]);
+    expect(result).toMatchObject({ inserted: 10, zeroLadderRowsSkipped: 10 });
+  });
+
+  it('does not pool two tickers into one group: 6 zero strikes each is under 10 for each', async () => {
+    await seedMinute('TLT', minuteAt(0), zeroLadder(6));
+    await seedMinute('NDX', minuteAt(0), zeroLadder(6));
+
+    const result = await rollup();
+
+    expect(await storedMinutes()).toEqual([
+      { ticker: 'NDX', timestamp: minuteAt(0), rows: 6 },
+      { ticker: 'TLT', timestamp: minuteAt(0), rows: 6 },
+    ]);
+    expect(result.zeroLadderRowsSkipped).toBe(0);
+  });
+
+  it('counts only the rows it would copy: another expiry at the same minute is not part of the 10', async () => {
+    // 6 rows of the rolled-up expiry plus 6 of the next day's expiry, all
+    // zero. 12 rows share the minute, but only 6 are candidates for the
+    // archive (0DTE only), so the group is under 10.
+    await seedMinute('TLT', minuteAt(0), zeroLadder(6));
+    await seedMinute('TLT', minuteAt(0), zeroLadder(6), addDays(GUARD_DATE, 1));
+
+    const result = await rollup();
+
+    expect(await storedMinutes()).toEqual([
+      { ticker: 'TLT', timestamp: minuteAt(0), rows: 6 },
+    ]);
+    expect(result.copied).toEqual([
+      { ticker: 'TLT', inserted: 6, zeroLadderRowsSkipped: 0 },
+    ]);
+  });
+
+  it('on a mixed day skips only the zero minute and copies the rest, with the right counts', async () => {
+    // SPX lands as SPXW. Minute 0: a zero ladder before OI loads (skipped).
+    // Minutes 1 and 2: normal ladders. Minute 3: a 3-strike frame, all zero
+    // (kept, under 10 rows).
+    await seedMinute('SPX', minuteAt(0), zeroLadder(10));
+    await seedMinute('SPX', minuteAt(1), ladderWith(10, 0, [4, -4]));
+    await seedMinute('SPX', minuteAt(2), ladderWith(12, 7, [0, -9]));
+    await seedMinute('SPX', minuteAt(3), zeroLadder(3));
+
+    const result = await rollup();
+
+    expect(await storedMinutes()).toEqual([
+      { ticker: 'SPXW', timestamp: minuteAt(1), rows: 10 },
+      { ticker: 'SPXW', timestamp: minuteAt(2), rows: 12 },
+      { ticker: 'SPXW', timestamp: minuteAt(3), rows: 3 },
+    ]);
+    expect(result.copied).toEqual([
+      { ticker: 'SPX', inserted: 25, zeroLadderRowsSkipped: 10 },
+    ]);
+    expect(result).toMatchObject({
+      inserted: 25,
+      zeroLadderRowsSkipped: 10,
+      failed: [],
+    });
+
+    // A re-run copies nothing new and reports the same skipped source rows.
+    const again = await rollup();
+    expect(again.copied).toEqual([
+      { ticker: 'SPX', inserted: 0, zeroLadderRowsSkipped: 10 },
+    ]);
+    expect(await storedMinutes()).toHaveLength(3);
+  });
+
+  it('keeps a restated minute whole once any strike has OI: the skip is decided on the stored rows', async () => {
+    // Minute 0 first lands as a zero ladder, then UW restates one strike with
+    // OI (the source row is overwritten, last write wins). The rollup runs
+    // after the day, so it sees the restated minute and copies all of it.
+    await seedMinute('TLT', minuteAt(0), zeroLadder(10));
+    await pg.query(
+      `UPDATE ws_gex_strike_expiry SET call_gamma_oi = 8
+        WHERE ticker = 'TLT' AND expiry = $1::date AND strike = 5005`,
+      [GUARD_DATE],
+    );
+
+    const result = await rollup();
+
+    expect(result.copied).toEqual([
+      { ticker: 'TLT', inserted: 10, zeroLadderRowsSkipped: 0 },
+    ]);
   });
 });

@@ -12,14 +12,18 @@ import {
   mockResponse,
 } from './helpers';
 
-const { mockSql, mockQuery } = vi.hoisted(() => {
+const { mockSql, mockQuery, mockReport } = vi.hoisted(() => {
   const queryFn = vi.fn();
   const fn = vi.fn() as ReturnType<typeof vi.fn> & {
     query: typeof queryFn;
   };
   fn.query = queryFn;
-  return { mockSql: fn, mockQuery: queryFn };
+  return { mockSql: fn, mockQuery: queryFn, mockReport: vi.fn() };
 });
+
+// The cron's run report (the Axiom event). Mocked so a test can read the
+// payload the wrapper sends.
+vi.mock('../_lib/axiom.js', () => ({ reportCronRun: mockReport }));
 
 // The real withDbRetry, so the rollup's retry of transient errors is
 // exercised; only the connection is replaced.
@@ -54,6 +58,7 @@ vi.mock('../_lib/sentry.js', () => ({
 import handler, { config } from '../cron/rollup-ws-gex-strike-expiry.js';
 import logger from '../_lib/logger.js';
 import { Sentry } from '../_lib/sentry.js';
+import { AXIOM_TOP_LEVEL_KEYS } from '../_lib/axiom-fields.js';
 import { SCHEDULE_MAP } from '../_lib/cron-schedules.js';
 
 // Monday 22:30 UTC = 6:30 PM EDT — the scheduled cron firing time.
@@ -97,13 +102,15 @@ function isInsert(text: string): boolean {
 /**
  * Route mockQuery by statement. The ticker list comes back in the order
  * given (deliberately not SPX-first, so the handler's ordering is tested).
- * Each ticker's INSERT returns its server-side count. `onInsert` runs
- * before the count is returned, so a test can move the clock or return an
- * Error to reject that ticker's statement.
+ * Each ticker's INSERT returns its server-side counts: rows inserted and
+ * zero-ladder source rows skipped (0 unless `skips` names the ticker).
+ * `onInsert` runs before the counts are returned, so a test can move the
+ * clock or return an Error to reject that ticker's statement.
  */
 function routeQuery(opts: {
   tickers: string[] | Error;
   counts?: Record<string, number>;
+  skips?: Record<string, number>;
   onInsert?: (ticker: string) => Error | undefined;
 }) {
   mockQuery.mockImplementation((text: string, params: unknown[] = []) => {
@@ -116,7 +123,12 @@ function routeQuery(opts: {
       const ticker = params[1] as string;
       const err = opts.onInsert?.(ticker);
       if (err) return Promise.reject(err);
-      return Promise.resolve([{ inserted: opts.counts?.[ticker] ?? 0 }]);
+      return Promise.resolve([
+        {
+          inserted: opts.counts?.[ticker] ?? 0,
+          skipped: opts.skips?.[ticker] ?? 0,
+        },
+      ]);
     }
     return Promise.reject(new Error(`unexpected SQL: ${text}`));
   });
@@ -199,6 +211,8 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
         tickerCount: 3,
         failedTickers: [],
         deferredTickers: [],
+        zeroLadderRowsSkipped: 0,
+        zeroLadderSkippedByTicker: {},
       });
       expect(Sentry.captureException).not.toHaveBeenCalled();
       expect(Sentry.captureMessage).not.toHaveBeenCalled();
@@ -256,7 +270,7 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
       const calls = insertCalls();
       expect(calls).toHaveLength(2);
       for (const [sqlText, params] of calls) {
-        expect(sqlText).toContain('WITH ins AS (');
+        expect(sqlText).toContain('ins AS (');
         expect(sqlText).toContain('INSERT INTO strike_exposures');
         expect(sqlText).toContain('FROM ws_gex_strike_expiry');
         expect(sqlText).toContain('ticker = $2');
@@ -273,6 +287,19 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
         expect(sqlText).toContain('RETURNING 1');
         expect(sqlText).toContain('count(*)::int');
         expect(sqlText).not.toContain('RETURNING id');
+        // Zero-ladder guard, in the same statement: the real behaviour is
+        // proved against Postgres in the pglite test; this pins the shape.
+        expect(sqlText).toContain('WITH zero_ladders AS (');
+        expect(sqlText).toContain('HAVING count(*) >= 10');
+        expect(sqlText).toContain('coalesce(call_gamma_oi, 0) = 0');
+        expect(sqlText).toContain('coalesce(put_gamma_oi, 0) = 0');
+        expect(sqlText).toContain('NOT EXISTS');
+        expect(sqlText).toContain('AS inserted');
+        expect(sqlText).toContain('AS skipped');
+        // The ticker and ET-day filter is on both the zero-ladder scan and
+        // the copy, so a ladder is never judged on another ticker's rows.
+        expect(sqlText.split('ticker = $2')).toHaveLength(3);
+        expect(sqlText.split('expiry = $1::date')).toHaveLength(3);
         // WS payload doesn't carry delta — rolled-up rows must NULL it.
         expect(sqlText).toContain('NULL::numeric AS call_delta_oi');
         expect(sqlText).toContain('NULL::numeric AS put_delta_oi');
@@ -337,12 +364,88 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
     );
   });
 
+  describe('zero-ladder skips', () => {
+    it('reports the rows skipped per ticker and in total, and the run is still a success', async () => {
+      routeQuery({
+        tickers: ['TLT', 'SPX', 'NDX'],
+        counts: { SPX: 100, TLT: 0, NDX: 5 },
+        skips: { TLT: 10, NDX: 20 },
+      });
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        job: JOB,
+        status: 'success',
+        rows: 105,
+        failedTickers: [],
+        deferredTickers: [],
+        zeroLadderRowsSkipped: 30,
+      });
+      // Only tickers that skipped rows are listed: SPX skipped none.
+      expect(
+        (res._json as Record<string, unknown>).zeroLadderSkippedByTicker,
+      ).toEqual({ NDX: 20, TLT: 10 });
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('stays a success when the day skips every row it holds', async () => {
+      // A day of nothing but zero ladders inserts 0 rows. The skips are
+      // reported, and the status is the same as for any copied ticker.
+      routeQuery({
+        tickers: ['SPX', 'TLT'],
+        skips: { SPX: 40, TLT: 10 },
+      });
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(res._json).toMatchObject({
+        status: 'success',
+        rows: 0,
+        tickerCount: 2,
+        zeroLadderRowsSkipped: 50,
+        zeroLadderSkippedByTicker: { SPX: 40, TLT: 10 },
+      });
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('hands the skip counts to the Axiom run report, outside the top-level columns', async () => {
+      routeQuery({
+        tickers: ['SPX', 'NDX'],
+        counts: { SPX: 7, NDX: 3 },
+        skips: { NDX: 12 },
+      });
+
+      const res = mockResponse();
+      await handler(authedReq(), res);
+
+      expect(mockReport).toHaveBeenCalledWith(
+        JOB,
+        expect.objectContaining({
+          status: 'success',
+          rows: 10,
+          zeroLadderRowsSkipped: 12,
+          zeroLadderSkippedByTicker: { NDX: 12 },
+        }),
+      );
+      // Not an Axiom top-level column (the dataset is at its column cap):
+      // both keys land in `meta`.
+      expect(AXIOM_TOP_LEVEL_KEYS.has('zeroLadderRowsSkipped')).toBe(false);
+      expect(AXIOM_TOP_LEVEL_KEYS.has('zeroLadderSkippedByTicker')).toBe(false);
+    });
+  });
+
   describe('failure isolation', () => {
     it('keeps copying after a ticker fails and reports partial with the failure surfaced', async () => {
       const overflow = new Error('numeric field overflow');
       routeQuery({
         tickers: ['SPX', 'AAPL', 'SPY'],
         counts: { AAPL: 10, SPY: 20 },
+        skips: { AAPL: 3, SPY: 4 },
         onInsert: (t) => (t === 'SPX' ? overflow : undefined),
       });
 
@@ -356,6 +459,9 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
         rows: 30,
         failedTickers: ['SPX'],
         deferredTickers: [],
+        // The failed ticker adds nothing; the copied ones keep their skips.
+        zeroLadderRowsSkipped: 7,
+        zeroLadderSkippedByTicker: { AAPL: 3, SPY: 4 },
       });
       expect(Sentry.captureException).toHaveBeenCalledTimes(1);
       expect(Sentry.captureException).toHaveBeenCalledWith(
@@ -397,7 +503,9 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
           return Promise.resolve([{ ticker: 'SPX' }, { ticker: 'SPY' }]);
         }
         // SPX's count row is missing; SPY's is fine.
-        return Promise.resolve(params[1] === 'SPX' ? [] : [{ inserted: 4 }]);
+        return Promise.resolve(
+          params[1] === 'SPX' ? [] : [{ inserted: 4, skipped: 0 }],
+        );
       });
 
       const res = mockResponse();
@@ -419,6 +527,46 @@ describe('rollup-ws-gex-strike-expiry handler', () => {
         }),
       );
     });
+
+    it.each([
+      ['has no skipped count', { inserted: 4 }],
+      ['has a non-numeric skipped count', { inserted: 4, skipped: '3' }],
+      ['has no inserted count', { skipped: 3 }],
+    ])(
+      'fails a ticker whose count row %s instead of reporting 0 skipped',
+      async (_label, row) => {
+        mockQuery.mockImplementation((text: string, params: unknown[] = []) => {
+          if (isTickerList(text)) {
+            return Promise.resolve([{ ticker: 'SPX' }, { ticker: 'SPY' }]);
+          }
+          // SPX's row is malformed; SPY's is fine.
+          return Promise.resolve(
+            params[1] === 'SPX' ? [row] : [{ inserted: 4, skipped: 2 }],
+          );
+        });
+
+        const res = mockResponse();
+        await handler(authedReq(), res);
+
+        expect(res._json).toMatchObject({
+          status: 'partial',
+          rows: 4,
+          failedTickers: ['SPX'],
+          // Only the ticker that reported cleanly counts toward the totals.
+          zeroLadderRowsSkipped: 2,
+          zeroLadderSkippedByTicker: { SPY: 2 },
+        });
+        expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+        expect(Sentry.captureException).toHaveBeenCalledWith(
+          expect.objectContaining({
+            message: expect.stringContaining('no row count'),
+          }),
+          expect.objectContaining({
+            tags: expect.objectContaining({ 'rollup.ticker': 'SPX' }),
+          }),
+        );
+      },
+    );
 
     it('retries a transient error on a ticker and lands it', async () => {
       // withDbRetry backs off 1 s before the retry; fake it.
