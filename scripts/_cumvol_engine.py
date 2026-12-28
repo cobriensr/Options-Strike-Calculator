@@ -21,7 +21,9 @@ label that can differ from the contract's root.
 `walk_windowed` replays the live cron over a frame for the three versions that read only its
 7-minute slice (`WINDOWED`): at each cron minute it hands each chain's slice to the Python port of
 the detector, seeds the cooldown the way the cron's seed query does, and stores what the cron would
-have stored.
+have stored. `streaming_fires` runs the detector once over each chain's whole day instead (no
+clipped window), `full_window_recheck` asks whether a fire survives with nothing clipped, and
+`replay_day` puts the versions together: one row per fire, each chain's first fire priced.
 
 Counters on `DayFrame`:
 
@@ -42,6 +44,7 @@ Reads files and nothing else: the only state is the constants below.
 
 from __future__ import annotations
 
+import bisect
 import gzip
 import importlib.util
 import itertools
@@ -59,9 +62,18 @@ from zoneinfo import ZoneInfo
 import duckdb
 import numpy as np
 import pandas as pd
+from _cumvol_pricing import (
+    KNOWN_AT_DELAY_MS,
+    Priced,
+    path_end_ms,
+    price_at_index,
+    price_known_at,
+)
 from lottery_detector_py import (
     LOTTERY_EXTENDED_TICKERS,
     LOTTERY_V3_TICKERS,
+    LOTTERY_WINDOW_MIN,
+    VOL_TO_OI_CUM_MIN,
     VOL_TO_OI_WINDOW_MIN,
     OptionTradeTick,
     SideLit,
@@ -743,6 +755,20 @@ def _can_pass_window_gate(chain: ChainDay, lo: int, hi: int, oi: int) -> bool:
 _COUNTER_FIELD = {'window7': 'day_cum', 'uw-volume': 'uw_cum', 'day-sum': 'day_cum'}
 
 
+def _require_ascending(scan_ends: list[int]) -> None:
+    if any(later <= earlier for earlier, later in itertools.pairwise(scan_ends)):
+        raise ValueError('scan_ends must ascend')
+
+
+def _require_finite(day: DayFrame, fields: list[str]) -> None:
+    """Raise ValueError, naming the field and no chain, when a counter holds NaN or an infinity: NaN
+    passes the detector's `is not None` check and then its cumulative gate."""
+    for chain in day.chains.values():
+        for field in fields:
+            if not np.isfinite(getattr(chain, field)).all():
+                raise ValueError(f'{field} holds a non-finite value')
+
+
 def _counter_values(chain: ChainDay, version: str, lo: int, hi: int) -> list[int] | None:
     """The `cum_volume` of each print `lo` up to `hi` for `version`, whole numbers; None for window7."""
     if version == 'window7':
@@ -773,13 +799,8 @@ def walk_windowed(
     for version in versions:
         if version not in WINDOWED:
             raise ValueError(f'not a windowed version: {version!r}')
-    if any(later <= earlier for earlier, later in itertools.pairwise(scan_ends)):
-        raise ValueError('scan_ends must ascend')
-    fields = sorted({_COUNTER_FIELD[version] for version in versions})
-    for chain in day.chains.values():
-        for field in fields:
-            if not np.isfinite(getattr(chain, field)).all():
-                raise ValueError(f'{field} holds a non-finite value')
+    _require_ascending(scan_ends)
+    _require_finite(day, sorted({_COUNTER_FIELD[version] for version in versions}))
 
     ends = np.asarray(scan_ends, dtype=np.int64)
     found: dict[str, list[tuple[int, Fire]]] = {version: [] for version in versions}
@@ -845,3 +866,266 @@ def walk_windowed(
         version: [fire for _, fire in sorted(fires, key=operator.itemgetter(0))]
         for version, fires in found.items()
     }
+
+
+# ── streaming, the full-window re-check and a priced day ─────────────────────
+
+STREAMING = 'streaming'
+ALL_VERSIONS = (*WINDOWED, STREAMING)
+# The entry rules each version is priced under. `known_at` is the first print at or after the moment the
+# alert could have been seen, plus KNOWN_AT_DELAY_MS: the emitting scan for a windowed version, the trigger
+# for streaming. `cron` (streaming only) is the same wait from the first scan at or after the trigger.
+# `detector` is the print the detector names as its entry.
+RULES = {
+    'window7': ('known_at', 'detector'),
+    'uw-volume': ('known_at', 'detector'),
+    'day-sum': ('known_at', 'detector'),
+    'streaming': ('known_at', 'cron', 'detector'),
+}
+PRICING_RULES = ('known_at', 'cron', 'detector')  # the frame's column order; the rules RULES names
+# What a priced fire records under each rule, as `{rule}_{field}`. `ask` is `Priced.entry_ask`; the rest
+# are the `Priced` fields of the same name.
+PRICE_FIELDS = ('status', 'entry_ms', 'ask', 'delay_ms', 'ret_pct', 'stopped', 'stopped_on_entry', 'peak_pct')
+# The feed shows no alert whose entry is priced under this: MIN_ALERT_ENTRY_PRICE in
+# api/_lib/constants.ts (a test reads that file).
+MIN_ALERT_ENTRY_PRICE = 0.1
+_RECHECK_WINDOW_MS = LOTTERY_WINDOW_MIN * 60_000
+
+_FRAME_DTYPES = {
+    'version': 'str',
+    'group': 'str',
+    'date': 'str',
+    'root': 'str',
+    'option_chain_id': 'str',
+    'option_type': 'str',
+    'strike': 'float64',
+    'expiry': 'str',
+    'dte': 'int64',
+    'mode': 'str',
+    'trigger_ms': 'int64',
+    'trigger_idx': 'int64',
+    'entry_idx': 'int64',
+    'entry_ms': 'int64',
+    'entry_price': 'float64',
+    'open_interest': 'int64',
+    'cum_used': 'float64',
+    'vol_to_oi_cum': 'float64',
+    'scan_end_ms': 'Int64',
+    'cron_scan_end_ms': 'Int64',
+    'lag_s': 'float64',
+    'recheck': 'boolean',
+    'is_first': 'bool',
+    'n_fires_contract_day': 'int64',
+}
+_PRICE_DTYPES = {
+    'status': 'str',
+    'entry_ms': 'Int64',
+    'ask': 'float64',
+    'delay_ms': 'Int64',
+    'ret_pct': 'float64',
+    'stopped': 'boolean',
+    'stopped_on_entry': 'boolean',
+    'peak_pct': 'float64',
+}
+# One schema whatever the day holds, so the days concatenate and write to Parquet alike. A null is NaN in
+# a float column and <NA> in the others.
+FRAME_DTYPES = {
+    **_FRAME_DTYPES,
+    **{f'{rule}_{field}': _PRICE_DTYPES[field] for rule in PRICING_RULES for field in PRICE_FIELDS},
+}
+
+
+def _can_pass_cum_gate(top: int, oi: int) -> bool:
+    """False when the largest count the detector will be handed is under the cumulative gate, so no tick
+    can clear it and the detector would find nothing. Exact, so skipping changes no fire."""
+    return top / oi >= VOL_TO_OI_CUM_MIN
+
+
+def streaming_fires(day: DayFrame, scan_ends: list[int]) -> list[Fire]:
+    """The fires a streaming detector would give over `day`: one `detect_chain_fires` pass over each chain's
+    day of prints, with its own cooldown and no seed.
+
+    The array runs from the chain's first print with a spot above 0 to the end of the day. A tick's
+    `cum_volume` is the day's count so far when the tick lies in the cron's reach, `scan_ends[0]` less
+    `SCAN_WINDOW_MS` through `scan_ends[-1]`, else 0: a trigger outside the reach fails the cumulative gate,
+    so it cannot fire or start a cooldown, while its size still counts in every window and in the day's
+    count. The open interest is the chain-day's largest (a chain with none above 0 gives no fire). A fire's
+    `cron_scan_end_ms` is the first scan at or after its trigger and `lag_ms` the wait to it;
+    `scan_end_ms` is None. Its mode is classified against the spot of the chain's first print at or after
+    `cron_scan_end_ms - SCAN_WINDOW_MS` with a usable spot, which is what live's first tick of the emitting
+    slice is (never past the trigger tick); a fire out of the universe is dropped, though in this one pass
+    it has already held the detector's cooldown (the windowed walk drops it before it can seed anything).
+
+    The fires come ordered by `cron_scan_end_ms`, then by chain. Indexes are the chain-day's. Raises
+    ValueError for `scan_ends` that do not ascend and for a day count that holds NaN or an infinity.
+    """
+    _require_ascending(scan_ends)
+    _require_finite(day, ['day_cum'])
+    if not scan_ends:
+        return []
+    reach_lo, reach_hi = scan_ends[0] - SCAN_WINDOW_MS, scan_ends[-1]
+    found: list[tuple[int, Fire]] = []
+    for chain in day.chains.values():
+        usable = np.flatnonzero(chain.spot > 0)  # NaN compares false
+        if len(usable) == 0:
+            continue
+        oi = _slice_open_interest(chain, 0, len(chain.t_ms))
+        if oi <= 0:
+            continue
+        first = int(usable[0])
+        t_ms = chain.t_ms[first:]
+        cum = np.where((t_ms >= reach_lo) & (t_ms <= reach_hi), chain.day_cum[first:], 0)
+        if not _can_pass_cum_gate(int(cum.max()), oi):
+            continue
+        ticks = ticks_for(chain, first, len(chain.t_ms))
+        for tick, count in zip(ticks, cum.tolist(), strict=True):
+            tick.cum_volume = int(count)
+        for f in detect_chain_fires(ticks, oi, chain.dte, None):
+            trigger_idx, entry_idx = first + f.trigger_index, first + f.entry_index
+            trigger_ms = int(chain.t_ms[trigger_idx])
+            cron_scan_end = int(scan_ends[bisect.bisect_left(scan_ends, trigger_ms)])
+            # The anchor never runs past the trigger tick, which has a usable spot of its own.
+            start = min(int(np.searchsorted(chain.t_ms, cron_scan_end - SCAN_WINDOW_MS, side='left')), trigger_idx)
+            anchor = float(chain.spot[usable[np.searchsorted(usable, start, side='left')]])
+            mode = classify_mode(chain.root, chain.dte, f.trigger_ask_pct, chain.strike, anchor)
+            if mode == 'OUT_OF_UNIVERSE':
+                continue
+            fire = Fire(
+                version=STREAMING,
+                chain=chain.chain,
+                trigger_idx=trigger_idx,
+                entry_idx=entry_idx,
+                trigger_ms=trigger_ms,
+                entry_ms=int(chain.t_ms[entry_idx]),
+                entry_price=f.entry_price,
+                oi=f.open_interest,
+                dte=chain.dte,
+                mode=mode,
+                cum_used=float(cum[f.trigger_index]),
+                vol_to_oi_cum=f.trigger_vol_to_oi_cum,
+                scan_end_ms=None,
+                cron_scan_end_ms=cron_scan_end,
+                lag_ms=cron_scan_end - trigger_ms,
+            )
+            found.append((cron_scan_end, fire))
+    # Stable by scan: the chains were walked in chain order, so a scan's fires keep it.
+    return [fire for _, fire in sorted(found, key=operator.itemgetter(0))]
+
+
+def full_window_recheck(chain: ChainDay, fire: Fire) -> bool | None:
+    """Whether `fire` still fires with nothing clipped: True when the detector, run over the chain's prints
+    in (trigger - 5 minutes, trigger], up to the trigger's own index, fires on the trigger tick.
+
+    The run has no cooldown seed and the fire's own `oi` and `dte`. Only the last tick carries a
+    cumulative count (the fire's `cum_used`; the rest 0), so an earlier tick cannot fire and block it with a
+    cooldown. None when the array's first tick has no spot above 0 (the detector would refuse it, which
+    says nothing about the fire). Raises ValueError for a `cum_used` that is NaN or an infinity.
+    """
+    if not math.isfinite(fire.cum_used):
+        raise ValueError('cum_used is not finite')
+    lo = int(np.searchsorted(chain.t_ms, fire.trigger_ms - _RECHECK_WINDOW_MS, side='right'))
+    if not chain.spot[lo] > 0:  # NaN, or 0 or below
+        return None
+    ticks = ticks_for(chain, lo, fire.trigger_idx + 1)
+    for tick in ticks[:-1]:
+        tick.cum_volume = 0
+    ticks[-1].cum_volume = int(fire.cum_used)
+    return any(f.trigger_index == len(ticks) - 1 for f in detect_chain_fires(ticks, fire.oi, fire.dte, None))
+
+
+def _alert_seen_ms(fire: Fire, rule: str) -> int:
+    """The moment a `known_at` or `cron` entry waits from: the first scan at or after the trigger for
+    `cron`; for `known_at` the trigger itself when streaming, else the scan that stored the fire."""
+    if rule == 'cron':
+        return fire.cron_scan_end_ms  # type: ignore[return-value]
+    return fire.trigger_ms if fire.version == STREAMING else fire.scan_end_ms  # type: ignore[return-value]
+
+
+def _price_first(chain: ChainDay, fire: Fire, end_ms: int) -> dict[str, Priced]:
+    """A first fire priced under each of its version's rules, to the path end `end_ms`."""
+    priced: dict[str, Priced] = {}
+    for rule in RULES[fire.version]:
+        if rule == 'detector':
+            priced[rule] = price_at_index(chain.t_ms, chain.price, chain.ask, fire.entry_idx, end_ms)
+        else:
+            known_ms = _alert_seen_ms(fire, rule) + KNOWN_AT_DELAY_MS
+            priced[rule] = price_known_at(chain.t_ms, chain.price, chain.ask, known_ms, end_ms)
+    return priced
+
+
+def _version_rows(day: DayFrame, fires: list[Fire], end_ms: int) -> list[dict]:
+    """One row per fire of one version. Each fire's re-check is filled in here, re-fires too. The first
+    fire of a chain is its earliest trigger among those whose entry price clears MIN_ALERT_ENTRY_PRICE
+    (none, when none does); it alone is priced. Every fire carries the chain's count of this version's fires."""
+    for fire in fires:
+        fire.recheck = full_window_recheck(day.chains[fire.chain], fire)
+    count: dict[str, int] = {}
+    first_of: dict[str, Fire] = {}
+    for fire in fires:
+        count[fire.chain] = count.get(fire.chain, 0) + 1
+        if fire.entry_price >= MIN_ALERT_ENTRY_PRICE:
+            best = first_of.get(fire.chain)
+            if best is None or (fire.trigger_ms, fire.trigger_idx) < (best.trigger_ms, best.trigger_idx):
+                first_of[fire.chain] = fire
+    rows = []
+    for fire in fires:
+        chain = day.chains[fire.chain]
+        is_first = first_of.get(fire.chain) is fire
+        priced = _price_first(chain, fire, end_ms) if is_first else {}
+        row = {
+            'version': fire.version,
+            'group': chain.group,
+            'date': day.day.isoformat(),
+            'root': chain.root,
+            'option_chain_id': fire.chain,
+            'option_type': chain.option_type,
+            'strike': chain.strike,
+            'expiry': chain.expiry.isoformat(),
+            'dte': fire.dte,
+            'mode': fire.mode,
+            'trigger_ms': fire.trigger_ms,
+            'trigger_idx': fire.trigger_idx,
+            'entry_idx': fire.entry_idx,
+            'entry_ms': fire.entry_ms,
+            'entry_price': fire.entry_price,
+            'open_interest': fire.oi,
+            'cum_used': fire.cum_used,
+            'vol_to_oi_cum': fire.vol_to_oi_cum,
+            'scan_end_ms': fire.scan_end_ms,
+            'cron_scan_end_ms': fire.cron_scan_end_ms,
+            'lag_s': fire.lag_ms / 1000,
+            'recheck': fire.recheck,
+            'is_first': is_first,
+            'n_fires_contract_day': count[fire.chain],
+        }
+        for rule in PRICING_RULES:
+            result = priced.get(rule)
+            for field in PRICE_FIELDS:
+                row[f'{rule}_{field}'] = None if result is None else getattr(result, 'entry_ask' if field == 'ask' else field)
+        rows.append(row)
+    return rows
+
+
+def replay_day(day: DayFrame, scan_ends: list[int], versions: Sequence[str] = ALL_VERSIONS) -> pd.DataFrame:
+    """Replay one day for `versions` and price its first fires: a frame with one row per fire.
+
+    The windowed versions among `versions` go through `walk_windowed`, and streaming runs only when it is
+    named. Each fire gets its full-window re-check. A chain's first fire in a version is its earliest
+    trigger among the fires whose entry price clears MIN_ALERT_ENTRY_PRICE; it alone is priced, under each
+    of its version's RULES, to 16:15 ET on the day. `n_fires_contract_day` counts every fire of the version
+    on the chain, at any entry price. The rows come in `versions` order, then in each version's fire order.
+    Every column holds one dtype whatever the day holds (`FRAME_DTYPES`); a rule the version does not use
+    and a row that is not a first fire hold null. Raises ValueError for a version not in `ALL_VERSIONS`
+    and for one named twice.
+    """
+    unknown = [version for version in versions if version not in ALL_VERSIONS]
+    if unknown or len(set(versions)) != len(versions):
+        raise ValueError(f'versions must be distinct members of {ALL_VERSIONS}')
+    windowed = [version for version in versions if version in WINDOWED]
+    walked = walk_windowed(day, scan_ends, windowed) if windowed else {}
+    streamed = streaming_fires(day, scan_ends) if STREAMING in versions else []
+    end_ms = path_end_ms(day.day)
+    rows: list[dict] = []
+    for version in versions:
+        rows.extend(_version_rows(day, streamed if version == STREAMING else walked[version], end_ms))
+    return pd.DataFrame(rows, columns=list(FRAME_DTYPES)).astype(FRAME_DTYPES)

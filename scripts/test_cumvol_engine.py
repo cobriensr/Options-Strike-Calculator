@@ -1,11 +1,11 @@
-"""Tests for _cumvol_engine, parts 1 and 2: the day frame and the cron's scan minutes,
-then the cron walk of the windowed versions.
+"""Tests for _cumvol_engine: the day frame and the cron's scan minutes, the cron walk of the
+windowed versions, then the streaming version, the full-window re-check and `replay_day`.
 
 Every Parquet day is built here with pyarrow, in tmp_path, with the S1+ tape's
 column types (TIMESTAMPTZ in microseconds, DOUBLE prices, INTEGER sizes, brace
 tags, a DATE expiry). Every websocket tape is a few synthetic lines, gzipped.
-The walk's tests (the last section) build their `DayFrame`s by hand: no Parquet,
-no DuckDB. No row is a real print and nothing leaves the machine. Run:
+The tests of the walk and after it (the last sections) build their `DayFrame`s by hand: no
+Parquet, no DuckDB. No row is a real print and nothing leaves the machine. Run:
 
     ml/.venv/Scripts/pytest scripts/test_cumvol_engine.py -q
 """
@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 
 import duckdb
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -34,27 +35,36 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _cumvol_engine as engine  # noqa: E402
 from _cumvol_engine import (  # noqa: E402
+    ALL_VERSIONS,
     EXCLUDED_ROOTS,
     INDEX_ROOTS,
+    MIN_ALERT_ENTRY_PRICE,
     PER_CHAIN_MIN_PRINTS,
+    PRICE_FIELDS,
     PRIOR_FIRE_LOOKBACK_MS,
+    RULES,
     SCAN_OFFSET_MS,
     SCAN_WINDOW_MS,
+    STREAMING,
     WINDOWED,
     ChainDay,
     DayFrame,
     Fire,
     _tape_connection,
     cron_scan_ends,
+    full_window_recheck,
     in_cut,
     load_tape_day,
     load_ws_jsonl_day,
     ms_time,
     occ_root,
+    replay_day,
     side_from_tags,
+    streaming_fires,
     ticks_for,
     walk_windowed,
 )
+from _cumvol_pricing import path_end_ms, price_at_index, price_known_at  # noqa: E402
 from lottery_detector_py import classify_mode, detect_chain_fires  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1329,3 +1339,624 @@ def test_two_chains_that_trigger_in_the_same_millisecond_both_fire():
             (first.chain, burst[-1], scans[0]),
             (second.chain, burst[-1], scans[0]),
         ]
+
+
+# ── streaming, the full-window re-check and a priced day ─────────────────────
+# The same hand-built frames. `DAY_SCANS` are the day's real cron minutes (09:25:16 through 16:05:16 ET,
+# one a minute); a test that cares about one scan hands in its own. At OI 1,000 a burst of five 25-lots
+# clears the window gate (125 >= 50) and the cumulative gate (125 >= 100).
+
+DAY_SCANS = cron_scan_ends(DAY)
+
+
+def _tick_burst(end_ms: int, count: int = 5, gap_ms: int = 10_000) -> list[int]:
+    """`count` print times `gap_ms` apart, the last at `end_ms`."""
+    return [end_ms - (count - 1 - k) * gap_ms for k in range(count)]
+
+
+def _with_ask(chain: ChainDay, ask) -> ChainDay:
+    return dataclasses.replace(chain, ask=_column(ask, len(chain.t_ms), np.float64))
+
+
+def _fire_of(chain: ChainDay, trigger_idx: int, **over) -> Fire:
+    """A windowed `Fire` built by hand, with the fields the re-check reads at their natural values."""
+    trigger_ms = int(chain.t_ms[trigger_idx])
+    fields = {
+        'version': 'day-sum',
+        'chain': chain.chain,
+        'trigger_idx': trigger_idx,
+        'entry_idx': trigger_idx,
+        'trigger_ms': trigger_ms,
+        'entry_ms': trigger_ms,
+        'entry_price': 1.5,
+        'oi': 1000,
+        'dte': chain.dte,
+        'mode': 'A_intraday_0DTE',
+        'cum_used': float(chain.day_cum[trigger_idx]),
+        'vol_to_oi_cum': 0.0,
+        'scan_end_ms': trigger_ms + 16_000,
+        'cron_scan_end_ms': None,
+        'lag_ms': 16_000,
+    }
+    fields.update(over)
+    return Fire(**fields)
+
+
+def test_streaming_and_pricing_constants():
+    assert STREAMING == 'streaming'
+    assert ALL_VERSIONS == ('window7', 'uw-volume', 'day-sum', 'streaming')
+    assert RULES == {
+        'window7': ('known_at', 'detector'),
+        'uw-volume': ('known_at', 'detector'),
+        'day-sum': ('known_at', 'detector'),
+        'streaming': ('known_at', 'cron', 'detector'),
+    }
+    assert engine.PRICING_RULES == ('known_at', 'cron', 'detector')
+    assert set(engine.PRICING_RULES) == {rule for rules in RULES.values() for rule in rules}
+    assert PRICE_FIELDS == (
+        'status',
+        'entry_ms',
+        'ask',
+        'delay_ms',
+        'ret_pct',
+        'stopped',
+        'stopped_on_entry',
+        'peak_pct',
+    )
+    assert MIN_ALERT_ENTRY_PRICE == 0.1
+
+
+def test_min_alert_entry_price_matches_constants_ts():
+    constants = (REPO_ROOT / 'api' / '_lib' / 'constants.ts').read_text(encoding='utf-8')
+    assert f'export const MIN_ALERT_ENTRY_PRICE = {MIN_ALERT_ENTRY_PRICE:g};' in constants
+
+
+# streaming_fires
+
+
+def test_streaming_fires_where_the_clipped_window_cannot():
+    # Five 25-lots whose 5-minute window holds two prints from before the scan's 7-minute edge. The only
+    # scan comes 150 s after the trigger, so it reads from 270 s before it and sees three of the five.
+    trigger = _t(11, 0)
+    times = [trigger - 290_000, trigger - 280_000, trigger - 100_000, trigger - 50_000, trigger]
+    scan = trigger + 150_000
+    day = _frame(_chain_day(times, size=25))
+    assert walk_windowed(day, [scan]) == {version: [] for version in WINDOWED}
+    (fire,) = streaming_fires(day, [scan])
+    assert (fire.trigger_ms, fire.trigger_idx, fire.entry_idx, fire.entry_ms) == (trigger, 4, 4, trigger)
+    assert (fire.scan_end_ms, fire.cron_scan_end_ms, fire.lag_ms) == (None, scan, 150_000)
+    assert (fire.version, fire.mode, fire.oi, fire.dte) == ('streaming', 'A_intraday_0DTE', 1000, 0)
+    assert (fire.cum_used, fire.vol_to_oi_cum, fire.entry_price, fire.recheck) == (125.0, 0.125, 1.5, None)
+    assert all(type(v) is int for v in (fire.trigger_ms, fire.trigger_idx, fire.entry_idx, fire.entry_ms, fire.oi))
+    assert type(fire.lag_ms) is int
+    assert type(fire.cron_scan_end_ms) is int
+
+
+def test_streaming_ignores_triggers_outside_the_cron_reach_and_they_start_no_cooldown():
+    # Five 25-lots trigger at 09:16:00 ET, before the reach starts (the first scan, 09:25:16, less 7 minutes
+    # is 09:18:16). The one print inside the reach, at 09:19:30, sees those five in its window and fires by
+    # itself. Were the 09:16 trigger allowed to fire, its cooldown (to 09:21:00) would block that print.
+    first = [_t(9, 15, 20), _t(9, 15, 30), _t(9, 15, 40), _t(9, 15, 50), _t(9, 16)]
+    day = _frame(_chain_day([*first, _t(9, 19, 30)], size=25))
+    (fire,) = streaming_fires(day, DAY_SCANS)
+    assert (fire.trigger_ms, fire.trigger_idx) == (_t(9, 19, 30), 5)
+    assert fire.cum_used == 150  # the earlier prints still count
+    assert fire.cron_scan_end_ms == _t(9, 25, 16)
+
+
+@pytest.mark.parametrize(
+    ('trigger_offset_ms', 'fires'),
+    [(-SCAN_WINDOW_MS - 1, 0), (-SCAN_WINDOW_MS, 1), (0, 1), (1, 0)],
+)
+def test_the_streaming_reach_is_closed_at_both_ends(trigger_offset_ms, fires):
+    # One scan. A trigger exactly 7 minutes before it, or exactly at it, is in reach; 1 ms outside is not.
+    scan = _t(11, 0, 16)
+    day = _frame(_chain_day(_tick_burst(scan + trigger_offset_ms), size=25))
+    assert len(streaming_fires(day, [scan])) == fires
+
+
+@pytest.mark.parametrize('leading_spot', [NAN, 0.0, -1.0])
+def test_streaming_starts_at_first_usable_spot_but_counts_earlier_size(leading_spot):
+    # A 300-lot print with no spot, then five 10-lots from 11:00. The detector would refuse an array that
+    # opens on the null spot, so the array starts at print 1; the 300 still counts toward the day's sum
+    # (350 here; the burst alone is 50, under the cumulative gate's 100).
+    chain = _chain_day([_t(10, 0), *_burst(_t(11, 0), 5)], size=[300, *[10] * 5], spot=[leading_spot, *[601.0] * 5])
+    assert detect_chain_fires(ticks_for(chain, 0, 6), 1000, 0, None) == []
+    (fire,) = streaming_fires(_frame(chain), DAY_SCANS)
+    assert (fire.trigger_idx, fire.entry_idx) == (5, 5)  # indexes of the chain's day, not of the array
+    assert (fire.cum_used, fire.vol_to_oi_cum) == (350.0, 0.35)
+
+
+@pytest.mark.parametrize('spot', [NAN, 0.0, -1.0])
+def test_streaming_chain_with_no_usable_spot_gives_no_fire(spot):
+    day = _frame(_chain_day(_tick_burst(_t(11, 0)), size=25, spot=spot))
+    assert streaming_fires(day, DAY_SCANS) == []
+
+
+def test_streaming_a_day_count_exactly_at_the_gate_still_fires():
+    # Five 20-lots: 100 contracts at OI 1,000 is 0.10, which clears the cumulative gate (`< 0.10` skips).
+    chain = _chain_day(_tick_burst(_t(11, 0)), size=20)
+    (fire,) = streaming_fires(_frame(chain), DAY_SCANS)
+    assert fire.vol_to_oi_cum == 0.1
+
+
+@pytest.mark.parametrize(
+    ('trigger_ms', 'cron_scan_end_ms'),
+    [
+        (_t(11, 3, 16), _t(11, 3, 16)),  # a trigger at a scan's `now` belongs to that scan
+        (_t(11, 3, 16) + 1, _t(11, 4, 16)),
+        (_t(11, 3, 16) - 1, _t(11, 3, 16)),
+        (_t(11, 3, 40), _t(11, 4, 16)),
+    ],
+)
+def test_streaming_cron_scan_end_is_first_scan_end_at_or_after_trigger(trigger_ms, cron_scan_end_ms):
+    scans = [_t(11, m, 16) for m in range(8)]
+    day = _frame(_chain_day(_tick_burst(trigger_ms), size=25))
+    (fire,) = streaming_fires(day, scans)
+    assert fire.trigger_ms == trigger_ms
+    assert fire.cron_scan_end_ms == cron_scan_end_ms
+    assert fire.lag_ms == cron_scan_end_ms - trigger_ms
+
+
+@pytest.mark.parametrize(('oi', 'fires'), [(1000.0, 1), (NAN, 0), (0.0, 0), (-5.0, 0)])
+def test_streaming_skips_a_chain_day_with_no_open_interest(oi, fires):
+    # With a NaN OI the detector alone would fire: NaN passes `oi <= 0` and both volume gates.
+    chain = _chain_day(_tick_burst(_t(11, 0)), size=25, oi=oi)
+    if oi != oi:
+        assert detect_chain_fires(ticks_for(chain, 0, 5), oi, 0, None)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')  # an all-NaN max must not warn either
+        assert len(streaming_fires(_frame(chain), DAY_SCANS)) == fires
+
+
+def test_streaming_open_interest_is_the_chain_day_maximum_even_after_the_trigger():
+    chain = _chain_day(_burst(_t(11, 0), 6), size=25, oi=[500.0, NAN, 700.0, NAN, 600.0, 1000.0])
+    (fire,) = streaming_fires(_frame(chain), DAY_SCANS)
+    assert (fire.oi, fire.trigger_idx, fire.entry_idx, fire.vol_to_oi_cum) == (1000, 4, 5, 0.125)
+
+
+def test_streaming_open_interest_counts_prints_before_the_first_usable_spot():
+    # The 4,000 sits on the print with no spot, outside the array, but is the chain-day's largest: the
+    # window gate then wants 200 contracts and the burst's 125 falls short.
+    chain = _chain_day(
+        [_t(10, 0), *_burst(_t(11, 0), 5)], size=[1, *[25] * 5], spot=[NAN, *[601.0] * 5], oi=[4000.0, *[1000.0] * 5]
+    )
+    assert streaming_fires(_frame(chain), DAY_SCANS) == []
+
+
+@pytest.mark.parametrize(
+    ('leading_print_ms', 'fires'),
+    [
+        (None, 1),
+        (_t(13, 58), 0),  # inside the window: its 40 is the anchor
+        (_t(13, 55, 16), 0),  # exactly at the window's start, which is inclusive
+        (_t(13, 55, 10), 1),  # 6 s before it (and 6:50 before the trigger): not the window's
+    ],
+)
+def test_streaming_mode_uses_the_emitting_window_anchor(leading_print_ms, fires):
+    # A Mode B call struck at 45 opens the day at a spot of 40 and bursts at 14:00 ET with the spot at 45;
+    # the trigger is the 5th burst print, 14:02:00 (the 4th, 14:01:30, when a print at 13:58 joins its
+    # window), so the emitting scan is 14:02:16 and its window opens at 13:55:16. The anchor is the first
+    # usable spot at or after that: the 45 of the burst, where the call is in play (the day's 40 would drop
+    # it as 12.5% out). A 1-lot print at 40 inside the window opens it instead, and the anchor goes back to 40.
+    burst = _burst(_t(14, 0), 5)
+    times, size, spot = [_t(9, 30), *burst], [1, *[25] * 5], [40.0, *[45.0] * 5]
+    if leading_print_ms is not None:
+        times, size, spot = [_t(9, 30), leading_print_ms, *burst], [1, 1, *[25] * 5], [40.0, 40.0, *[45.0] * 5]
+    day = _frame(_chain_day(times, root='META', dte=2, strike=45.0, size=size, spot=spot))
+    found = streaming_fires(day, DAY_SCANS)
+    assert [f.mode for f in found] == ['B_multi_day_DTE1_3'] * fires
+
+
+def test_streaming_anchor_stops_at_the_trigger_when_the_next_scan_is_far_off():
+    # Scans 20 minutes apart: the trigger (14:02:00) falls between them, so the first scan at or after it is
+    # 14:20:16, whose window starts at 14:13:16, after the trigger. The anchor does not run past the trigger
+    # tick (a 45), onto the 14:15 print at 40 that would drop the call.
+    burst = _burst(_t(14, 0), 5)
+    chain = _chain_day(
+        [_t(9, 30), *burst, _t(14, 15)],
+        root='META',
+        dte=2,
+        strike=45.0,
+        size=[1, *[25] * 5, 1],
+        spot=[40.0, *[45.0] * 5, 40.0],
+    )
+    (fire,) = streaming_fires(_frame(chain), [_t(14, 0, 16), _t(14, 20, 16)])
+    assert (fire.trigger_ms, fire.cron_scan_end_ms, fire.mode) == (burst[-1], _t(14, 20, 16), 'B_multi_day_DTE1_3')
+
+
+def test_streaming_fires_come_by_cron_scan_then_by_chain():
+    late = _chain_day(_tick_burst(_t(11, 5)), strike=600.0, size=25)
+    early = _chain_day(_tick_burst(_t(11, 0)), strike=601.0, size=25)
+    same_scan = _chain_day(_tick_burst(_t(11, 0, 10)), strike=602.0, size=25)
+    scans = [_t(11, m, 16) for m in range(8)]
+    found = streaming_fires(_frame(late, early, same_scan), scans)
+    assert [f.chain for f in found] == [early.chain, same_scan.chain, late.chain]
+    assert [f.cron_scan_end_ms for f in found] == [_t(11, 0, 16), _t(11, 0, 16), _t(11, 5, 16)]
+
+
+@pytest.mark.parametrize('bad', [NAN, math.inf])
+def test_streaming_a_non_finite_day_count_fails_loudly(bad):
+    chain = _chain_day(_tick_burst(_t(11, 0)), size=25)
+    column = chain.day_cum.astype(np.float64)
+    column[2] = bad
+    chain = dataclasses.replace(chain, day_cum=column)
+    with pytest.raises(ValueError, match='day_cum holds a non-finite value') as raised:
+        streaming_fires(_frame(chain), DAY_SCANS)
+    assert chain.chain not in str(raised.value)
+
+
+@pytest.mark.parametrize('scans', [[_t(11, 3), _t(11, 2)], [_t(11, 2), _t(11, 2)]])
+def test_streaming_refuses_scan_ends_that_do_not_ascend(scans):
+    with pytest.raises(ValueError, match='ascend'):
+        streaming_fires(_frame(_morning_chain()), scans)
+
+
+def test_streaming_of_no_scans_gives_no_fire():
+    assert streaming_fires(_frame(_morning_chain()), []) == []
+
+
+def test_the_streaming_cum_prefilter_changes_no_fire(monkeypatch):
+    day = _random_day()
+    skipped = 0
+    real = engine._can_pass_cum_gate
+
+    def counting(*args):
+        nonlocal skipped
+        allowed = real(*args)
+        skipped += not allowed
+        return allowed
+
+    monkeypatch.setattr(engine, '_can_pass_cum_gate', counting)
+    with_prefilter = streaming_fires(day, RANDOM_SCANS)
+    assert skipped > 0  # the day does exercise the skip
+    assert len(with_prefilter) > 0
+
+    monkeypatch.setattr(engine, '_can_pass_cum_gate', lambda *_: True)
+    assert streaming_fires(day, RANDOM_SCANS) == with_prefilter
+
+
+# full_window_recheck
+
+
+def _recheck_chain(**over) -> ChainDay:
+    """Eight 25-lot ask prints, 10 s apart from 11:00:00 ET. On their sizes alone the detector fires on the 5th."""
+    return _chain_day(_burst(_t(11, 0), 8, 10_000), size=25, **over)
+
+
+def _clipped_bid_chain() -> tuple[ChainDay, int, int]:
+    """The spec's clipped-window example: (chain, trigger, scan). Five bid 25-lots from 290 s to 250 s before
+    the trigger, then five ask 25-lots from 240 s before it to it, one a minute. A scan 180 s after the trigger
+    reads from 240 s before it, inclusive, so it never sees the bids: its ask share is 5/5. Over the full
+    window (trigger - 5 min, trigger] it is 5/10, under 0.52."""
+    trigger = _t(11, 0)
+    bids = [trigger - 290_000 + k * 10_000 for k in range(5)]
+    asks = [trigger - 240_000 + k * 60_000 for k in range(5)]
+    chain = _chain_day([*bids, *asks], size=25, side=['bid'] * 5 + ['ask'] * 5)
+    return chain, trigger, trigger + 180_000
+
+
+def test_recheck_true_when_full_window_passes():
+    chain = _morning_chain()  # the 300-lot at 09:00 is out of the 5 minutes; a print follows the trigger
+    (fire,) = walk_windowed(_frame(chain), MORNING_SCANS, ('day-sum',))['day-sum']
+    assert fire.trigger_idx == 5
+    assert full_window_recheck(chain, fire) is True
+
+
+def test_recheck_false_when_bid_prints_before_the_scan_window_sink_the_ask_share():
+    chain, trigger, scan = _clipped_bid_chain()
+    day = _frame(chain)
+    (fire,) = walk_windowed(day, [scan], ('day-sum',))['day-sum']
+    assert (fire.trigger_ms, fire.lag_ms) == (trigger, 180_000)
+    assert full_window_recheck(chain, fire) is False
+    assert streaming_fires(day, [scan]) == []  # nothing is clipped there, so it does not fire
+
+
+def test_recheck_earlier_tick_cannot_block_the_trigger():
+    # Eight 25-lots. On their own sizes the detector fires on the 5th and its cooldown covers the 8th,
+    # which is the trigger being re-checked. Only the trigger tick carries a cumulative count, so no
+    # earlier tick can fire.
+    chain = _recheck_chain()
+    assert [f.trigger_index for f in detect_chain_fires(ticks_for(chain, 0, 8), 1000, 0, None)] == [4]
+    assert full_window_recheck(chain, _fire_of(chain, 7)) is True
+
+
+def test_recheck_array_ends_at_the_trigger_index_not_the_trigger_millisecond():
+    # A print in the trigger's own millisecond comes after it, with no spot: it is not part of the array.
+    times = [*_burst(_t(11, 0), 5, 10_000), _t(11, 0, 40)]
+    chain = _chain_day(times, size=25, spot=[*[601.0] * 5, NAN])
+    assert full_window_recheck(chain, _fire_of(chain, 4)) is True
+
+
+@pytest.mark.parametrize('spot', [NAN, 0.0, -1.0])
+def test_recheck_none_when_first_tick_has_no_spot(spot):
+    chain = _recheck_chain(spot=[spot, *[601.0] * 7])
+    assert full_window_recheck(chain, _fire_of(chain, 7)) is None
+
+
+@pytest.mark.parametrize(('offset_ms', 'expected'), [(300_000, True), (299_999, None)])
+def test_recheck_reads_back_to_but_not_including_five_minutes_before_the_trigger(offset_ms, expected):
+    # A print with no spot sits `offset_ms` before the trigger, then five 25-lots end at it. At exactly five
+    # minutes the print is outside (trigger - 5 min, trigger]; a millisecond later it opens the array.
+    trigger = _t(11, 0)
+    chain = _chain_day([trigger - offset_ms, *_tick_burst(trigger)], size=25, spot=[NAN, *[601.0] * 5])
+    assert full_window_recheck(chain, _fire_of(chain, 5)) is expected
+
+
+@pytest.mark.parametrize(
+    ('field', 'value', 'expected'),
+    [
+        ('cum_used', 400.0, True),
+        ('cum_used', 50.0, False),
+        ('oi', 1000, True),
+        ('oi', 8000, False),
+        ('dte', 0, True),
+        ('dte', 8, False),
+    ],
+)
+def test_recheck_runs_on_the_fires_own_cum_used_oi_and_dte(field, value, expected):
+    # The chain-day's largest OI (4,000) and its dte (0) are not what the re-check reads.
+    chain = _recheck_chain(oi=[4000.0, *[1000.0] * 7])
+    fire = dataclasses.replace(_fire_of(chain, 7), **{field: value})
+    assert full_window_recheck(chain, fire) is expected
+
+
+@pytest.mark.parametrize('bad', [NAN, math.inf])
+def test_recheck_refuses_a_non_finite_cum_used(bad):
+    chain = _recheck_chain()
+    with pytest.raises(ValueError, match='cum_used is not finite') as raised:
+        full_window_recheck(chain, _fire_of(chain, 7, cum_used=bad))
+    assert chain.chain not in str(raised.value)
+
+
+def test_streaming_and_recheck_hand_the_detector_whole_python_ints(monkeypatch):
+    # The day's count may be a float array holding whole numbers; the detector is handed ints either way.
+    seen: list[list[type]] = []
+    real = engine.detect_chain_fires
+
+    def spy(ticks, oi, dte, prior_last_fire_ms=None):
+        seen.append([type(tick.cum_volume) for tick in ticks])
+        return real(ticks, oi, dte, prior_last_fire_ms)
+
+    monkeypatch.setattr(engine, 'detect_chain_fires', spy)
+    chain = _chain_day(_tick_burst(_t(11, 0)), size=25)
+    chain = dataclasses.replace(chain, day_cum=chain.day_cum.astype(np.float64))
+    (fire,) = streaming_fires(_frame(chain), DAY_SCANS)
+    assert type(fire.cum_used) is float
+    assert full_window_recheck(chain, fire) is True
+    assert seen == [[int] * 5, [int] * 5]
+
+
+# replay_day
+
+
+def _two_burst_chain(first_entry: float, second_entry: float) -> ChainDay:
+    """A SPY 0DTE chain of 25-lots with a burst that triggers at 10:00:00 ET and another at 10:06:30, outside
+    the first's cooldown. The trigger print and the print after it carry each burst's entry price (the
+    second burst's has one more print after it, at 10:08:00); every ask is its price + 0.05."""
+    times = [
+        *_tick_burst(_t(10, 0), gap_ms=15_000),
+        _t(10, 0, 30),
+        *_tick_burst(_t(10, 6, 30), gap_ms=15_000),
+        _t(10, 7),
+        _t(10, 8),
+    ]
+    price = [1.0] * 4 + [first_entry] * 2 + [1.0] * 4 + [second_entry] * 3
+    return _with_ask(_chain_day(times, size=25, price=price), [p + 0.05 for p in price])
+
+
+def _pricing_chain() -> ChainDay:
+    """Five 25-lots ending at 11:00:00 ET (the trigger), then prints 3 s, 6 s, 30 s, 60 s and 90 s after it,
+    so that each entry rule lands on a different print."""
+    trigger = _t(11, 0)
+    times = [*_tick_burst(trigger), *(trigger + s * 1000 for s in (3, 6, 30, 60, 90))]
+    price = [1.0] * 5 + [1.1, 1.2, 1.3, 2.0, 1.5]
+    return _with_ask(_chain_day(times, size=25, price=price), [p + 0.1 for p in price])
+
+
+def _row_of(frame: pd.DataFrame, version: str, n: int = 0) -> pd.Series:
+    return frame[frame['version'] == version].iloc[n]
+
+
+@pytest.mark.parametrize(
+    ('first_entry', 'second_entry', 'is_first'),
+    [
+        (0.08, 0.20, [False, True]),  # the floor is applied before the earliest is chosen
+        (0.1, 0.20, [True, False]),  # an entry of exactly 0.10 clears it
+        (0.0999, 0.20, [False, True]),
+    ],
+)
+def test_first_fire_filters_entry_floor_before_choosing(first_entry, second_entry, is_first):
+    frame = replay_day(_frame(_two_burst_chain(first_entry, second_entry)), DAY_SCANS, ('day-sum', 'streaming'))
+    assert frame['version'].tolist() == ['day-sum', 'day-sum', 'streaming', 'streaming']
+    for version in ('day-sum', 'streaming'):
+        rows = frame[frame['version'] == version]
+        assert rows['trigger_ms'].tolist() == [_t(10, 0), _t(10, 6, 30)]
+        assert rows['entry_price'].tolist() == [first_entry, second_entry]
+        assert rows['is_first'].tolist() == is_first
+        assert rows['n_fires_contract_day'].tolist() == [2, 2]  # every fire counts, whatever its entry
+        priced = rows['known_at_status'].eq('priced').tolist()
+        assert priced == is_first  # only the first fire is priced
+
+
+def test_no_first_fire_when_no_entry_clears_the_floor():
+    frame = replay_day(_frame(_two_burst_chain(0.05, 0.08)), DAY_SCANS, ('day-sum', 'streaming'))
+    assert len(frame) == 4
+    assert frame['is_first'].tolist() == [False] * 4
+    assert frame['n_fires_contract_day'].tolist() == [2] * 4
+    priced_columns = [f'{rule}_{field}' for rule in ('known_at', 'cron', 'detector') for field in PRICE_FIELDS]
+    assert frame[priced_columns].isna().all().all()
+
+
+def test_refires_are_counted_not_priced():
+    frame = replay_day(_frame(_two_burst_chain(0.20, 0.30)), DAY_SCANS, ('day-sum', 'streaming'))
+    for version, rules in (('day-sum', ('known_at', 'detector')), ('streaming', ('known_at', 'cron', 'detector'))):
+        first, refire = _row_of(frame, version, 0), _row_of(frame, version, 1)
+        assert (first['is_first'], refire['is_first']) == (True, False)
+        assert (first['n_fires_contract_day'], refire['n_fires_contract_day']) == (2, 2)
+        for rule in rules:
+            assert first[f'{rule}_status'] == 'priced'
+            assert pd.isna(refire[f'{rule}_status'])
+            assert refire[[f'{rule}_{field}' for field in PRICE_FIELDS]].isna().all()
+
+
+def test_a_chain_of_another_version_or_contract_does_not_add_to_the_count():
+    other = _chain_day(_tick_burst(_t(11, 0)), strike=601.0, size=25)
+    frame = replay_day(_frame(_two_burst_chain(0.20, 0.30), other), DAY_SCANS, ('day-sum', 'streaming'))
+    counts = frame.groupby(['version', 'option_chain_id'])['n_fires_contract_day'].agg(['min', 'max', 'size'])
+    assert (counts['min'] == counts['max']).all()
+    assert counts['size'].tolist() == counts['min'].tolist()
+    assert sorted(counts['size'].tolist()) == [1, 1, 2, 2]
+
+
+def test_replay_day_columns_and_rule_nulls():
+    chain = _two_burst_chain(0.20, 0.30)
+    frame = replay_day(_frame(chain), DAY_SCANS)
+    base = [
+        'version', 'group', 'date', 'root', 'option_chain_id', 'option_type', 'strike', 'expiry', 'dte', 'mode',
+        'trigger_ms', 'trigger_idx', 'entry_idx', 'entry_ms', 'entry_price', 'open_interest', 'cum_used',
+        'vol_to_oi_cum', 'scan_end_ms', 'cron_scan_end_ms', 'lag_s', 'recheck', 'is_first', 'n_fires_contract_day',
+    ]  # fmt: skip
+    rules = ('known_at', 'cron', 'detector')
+    assert list(frame.columns) == base + [f'{rule}_{field}' for rule in rules for field in PRICE_FIELDS]
+    assert frame['version'].tolist() == [v for v in ALL_VERSIONS for _ in range(2)]
+    cron_columns = ['cron_scan_end_ms'] + [f'cron_{field}' for field in PRICE_FIELDS]
+    for version in WINDOWED:
+        rows = frame[frame['version'] == version]
+        assert rows[cron_columns].isna().all().all()  # a windowed version has no cron cadence
+        assert rows['scan_end_ms'].tolist() == [_t(10, 0, 16), _t(10, 7, 16)]
+        assert rows['lag_s'].tolist() == [16.0, 46.0]
+        assert rows['trigger_idx'].tolist() == [4, 10]
+        assert rows['entry_idx'].tolist() == [4, 11]  # the first scan holds nothing after the trigger
+        assert rows['known_at_status'].tolist()[0] == 'priced'
+    rows = frame[frame['version'] == STREAMING]
+    assert rows['scan_end_ms'].isna().all()
+    assert rows['cron_scan_end_ms'].tolist() == [_t(10, 0, 16), _t(10, 7, 16)]
+    assert rows['lag_s'].tolist() == [16.0, 46.0]
+    assert (rows['trigger_idx'].tolist(), rows['entry_idx'].tolist()) == ([4, 10], [5, 11])
+    first = rows.iloc[0]
+    assert [first[f'{rule}_status'] for rule in rules] == ['priced'] * 3
+    # What a row says about its contract and the day.
+    assert set(frame['date']) == {'2026-10-30'}
+    assert set(frame['expiry']) == {'2026-10-30'}
+    assert set(frame['option_chain_id']) == {chain.chain}
+    assert (set(frame['group']), set(frame['root']), set(frame['option_type'])) == ({'main'}, {'SPY'}, {'C'})
+    assert (set(frame['strike']), set(frame['dte']), set(frame['open_interest'])) == ({600.0}, {0}, {1000})
+    assert set(frame['mode']) == {'A_intraday_0DTE'}
+    assert frame['is_first'].tolist() == [True, False] * 4
+    # The non-first rows hold no price at all.
+    priced_columns = [f'{rule}_{field}' for rule in rules for field in PRICE_FIELDS]
+    assert frame.loc[~frame['is_first'], priced_columns].isna().all().all()
+    # A windowed row holds nothing for the rule it does not use; a streaming one holds all three.
+    assert frame.loc[frame['is_first'] & (frame['version'] != STREAMING), cron_columns].isna().all().all()
+
+
+def test_replay_day_prices_each_rule_from_its_own_time():
+    chain = _pricing_chain()
+    trigger = int(chain.t_ms[4])
+    frame = replay_day(_frame(chain), DAY_SCANS, ('day-sum', 'streaming'))
+    end = path_end_ms(DAY)
+    t, p, a = chain.t_ms, chain.price, chain.ask
+    # The scan that stores a fire is 11:00:16; the cron-cadence and windowed entries wait to 11:00:21.
+    expected = {
+        ('day-sum', 'known_at'): price_known_at(t, p, a, _t(11, 0, 21), end),
+        ('day-sum', 'detector'): price_at_index(t, p, a, 5, end),
+        ('streaming', 'known_at'): price_known_at(t, p, a, trigger + 5_000, end),
+        ('streaming', 'cron'): price_known_at(t, p, a, _t(11, 0, 21), end),
+        ('streaming', 'detector'): price_at_index(t, p, a, 5, end),
+    }
+    assert {k: v.entry_idx for k, v in expected.items()} == {
+        ('day-sum', 'known_at'): 7,  # the print at +30 s
+        ('day-sum', 'detector'): 5,  # the print at +3 s
+        ('streaming', 'known_at'): 6,  # +6 s
+        ('streaming', 'cron'): 7,
+        ('streaming', 'detector'): 5,
+    }
+    assert len({v.ret_pct for v in expected.values()}) > 1  # the rules do not all price alike
+    for (version, rule), priced in expected.items():
+        assert priced.status == 'priced'
+        row = _row_of(frame, version)
+        for field in PRICE_FIELDS:
+            want = getattr(priced, 'entry_ask' if field == 'ask' else field)
+            got = row[f'{rule}_{field}']
+            if want is None:
+                assert pd.isna(got), (version, rule, field)
+            else:
+                assert got == want, (version, rule, field)
+    assert _row_of(frame, 'streaming')['known_at_delay_ms'] == 1_000
+    assert _row_of(frame, 'streaming')['detector_delay_ms'] is pd.NA
+
+
+@pytest.mark.parametrize(('late_by_ms', 'status'), [(0, 'priced'), (1, 'no_print')])
+def test_pricing_ends_the_path_at_the_days_16_15_et(late_by_ms, status):
+    # The trigger at 16:04:30 is the last print before one at 16:15:00 (or 1 ms after it), which is its
+    # detector entry. The path ends at 16:15 ET, so a print after it is not one.
+    trigger = _t(16, 4, 30)
+    late = _t(16, 15) + late_by_ms
+    chain = _with_ask(_chain_day([*_tick_burst(trigger), late], size=25), 1.6)
+    frame = replay_day(_frame(chain), DAY_SCANS, (STREAMING,))
+    assert frame['detector_status'].tolist() == [status]
+
+
+def test_replay_day_records_the_recheck_of_every_fire_re_fires_included():
+    frame = replay_day(_frame(_two_burst_chain(0.20, 0.30)), DAY_SCANS)
+    assert frame['recheck'].tolist() == [True] * 8
+
+
+def test_replay_day_carries_a_failed_recheck():
+    chain, _, scan = _clipped_bid_chain()
+    frame = replay_day(_frame(chain), [scan], ('day-sum', 'streaming'))
+    assert frame['version'].tolist() == ['day-sum']
+    assert frame['recheck'].tolist() == [False]
+
+
+def test_replay_day_runs_only_the_versions_asked_for(monkeypatch):
+    walked: list[tuple[str, ...]] = []
+    streamed: list[int] = []
+    real_walk, real_stream = engine.walk_windowed, engine.streaming_fires
+
+    def walk(day, scans, versions=WINDOWED):
+        walked.append(tuple(versions))
+        return real_walk(day, scans, versions)
+
+    def stream(day, scans):
+        streamed.append(1)
+        return real_stream(day, scans)
+
+    monkeypatch.setattr(engine, 'walk_windowed', walk)
+    monkeypatch.setattr(engine, 'streaming_fires', stream)
+    day = _frame(_two_burst_chain(0.20, 0.30))
+
+    assert set(replay_day(day, DAY_SCANS, (STREAMING,))['version']) == {STREAMING}
+    assert (walked, len(streamed)) == ([], 1)
+    assert set(replay_day(day, DAY_SCANS, ('day-sum',))['version']) == {'day-sum'}
+    assert (walked, len(streamed)) == ([('day-sum',)], 1)
+    order = replay_day(day, DAY_SCANS, ('uw-volume', STREAMING, 'window7'))['version'].tolist()
+    assert order == ['uw-volume'] * 2 + [STREAMING] * 2 + ['window7'] * 2  # in `versions` order
+    assert (walked[1:], len(streamed)) == ([('uw-volume', 'window7')], 2)
+
+
+@pytest.mark.parametrize('versions', [('window7', 'nope'), ('streaming', 'streaming'), ('day-sum', 'day-sum')])
+def test_replay_day_refuses_an_unknown_or_repeated_version(versions):
+    with pytest.raises(ValueError, match='version'):
+        replay_day(_frame(_morning_chain()), MORNING_SCANS, versions)
+
+
+def test_replay_day_frame_types_do_not_depend_on_the_rows():
+    # A day with no fire, one with unpriced fires and one with priced ones give one schema, so the days
+    # concatenate and write to Parquet alike.
+    empty = replay_day(_frame(), DAY_SCANS)
+    unpriced = replay_day(_frame(_two_burst_chain(0.05, 0.08)), DAY_SCANS)
+    priced = replay_day(_frame(_two_burst_chain(0.20, 0.30)), DAY_SCANS)
+    assert len(empty) == 0
+    assert list(empty.columns) == list(priced.columns)
+    assert empty.dtypes.astype(str).tolist() == priced.dtypes.astype(str).tolist()
+    assert unpriced.dtypes.astype(str).tolist() == priced.dtypes.astype(str).tolist()
+    kinds = dict(zip(priced.columns, priced.dtypes.astype(str), strict=True))
+    assert kinds['trigger_ms'] == 'int64'
+    assert kinds['scan_end_ms'] == 'Int64'
+    assert kinds['recheck'] == 'boolean'
+    assert kinds['is_first'] == 'bool'
+    assert kinds['lag_s'] == 'float64'
+    assert kinds['known_at_ret_pct'] == 'float64'
+    assert kinds['known_at_stopped'] == 'boolean'
