@@ -74,6 +74,14 @@ def _unique_matches(ws_keys: list[tuple], tape_keys: list[tuple]) -> list[tuple[
     ]
 
 
+def _split(pairs: Sequence[tuple[int, int]]) -> tuple[np.ndarray, np.ndarray]:
+    """The websocket rows and the tape rows of (websocket row, tape row) pairs, as two index arrays."""
+    return (
+        np.array([row for row, _ in pairs], dtype='int64'),
+        np.array([position for _, position in pairs], dtype='int64'),
+    )
+
+
 def _fallback_keys(chain: Any, ms: np.ndarray, price: np.ndarray, size: np.ndarray) -> list[tuple]:
     """Each row's (chain, millisecond, price in hundredths of a cent, size)."""
     return list(zip(chain, ms.tolist(), np.rint(price * 1e4).astype('int64').tolist(), size.tolist(), strict=True))
@@ -82,13 +90,14 @@ def _fallback_keys(chain: Any, ms: np.ndarray, price: np.ndarray, size: np.ndarr
 def measure_ws_check(ws: pd.DataFrame, tape: pd.DataFrame) -> dict[str, Any]:
     """How the websocket rows the live cron reads line up with the Full Tape's prints of the same contracts.
 
-    `ws` is the sample query's frame, `tape` the tape sample's (see _read_tape_sample). The websocket rows
-    kept are those the cron reads, `canceled = FALSE AND price > 0`. They are joined to the tape on the trade
-    id (compared in lower case) when at least IDS_MATCH_MIN of them are on the tape. Else they are joined on
-    (chain, millisecond, price, size), keeping only a key that is on exactly one row of each side, once with
-    the websocket time taken as the tape's time truncated to the millisecond and once as rounded: the mode
-    that pairs more rows is `ms_mode` (a tie is truncate). On the id join the shares of each mode are over the
-    joined rows; on the fallback they are over the websocket rows. Mismatch shares are over the joined rows."""
+    `ws` is the sample query's frame, `tape` the tape sample's (`read_tape_sample` in _cumvol_engine). The
+    websocket rows kept are those the cron reads, `canceled = FALSE AND price > 0`. They are joined to the tape
+    on the trade id (compared in lower case) when at least IDS_MATCH_MIN of them are on the tape. Else they
+    are joined on (chain, millisecond, price, size), keeping only a key that is on exactly one row of each
+    side, once with the websocket time taken as the tape's time truncated to the millisecond and once as
+    rounded: the mode that pairs more rows is `ms_mode` (a tie is truncate). On the id join the shares of each
+    mode are over the joined rows; on the fallback they are over the websocket rows. Mismatch shares are over
+    the joined rows."""
     ws = ws[ws['canceled'].eq(False).fillna(False).astype(bool) & (ws['price'] > 0)].reset_index(drop=True)
     tape = tape.reset_index(drop=True)
     n_ws = len(ws)
@@ -102,32 +111,35 @@ def measure_ws_check(ws: pd.DataFrame, tape: pd.DataFrame) -> dict[str, Any]:
     ids_match_share = _share(sum(trade_id in tape_position for trade_id in ws_ids), n_ws)
     ids_match = ids_match_share >= IDS_MATCH_MIN
 
-    # The (websocket row, tape row) pairs each time mode would join, and how many of them hold its millisecond.
+    # The websocket rows and tape rows each time mode would join (as two index arrays), and how many of those
+    # pairs hold the mode's millisecond.
     if ids_match:
         join = 'id'
-        by_id = [(row, tape_position[trade_id]) for row, trade_id in enumerate(ws_ids) if trade_id in tape_position]
-        left = np.array([row for row, _ in by_id], dtype='int64')
-        right = np.array([position for _, position in by_id], dtype='int64')
-        pairs_of = {mode: by_id for mode in _MS_MODES}
-        matches = {mode: int((ws_ms[left] == ms_time(tape_us[right], mode)).sum()) for mode in _MS_MODES}
-        denominator = len(by_id)
+        by_id = _split(
+            [(row, tape_position[trade_id]) for row, trade_id in enumerate(ws_ids) if trade_id in tape_position]
+        )
+        sides = dict.fromkeys(_MS_MODES, by_id)
+        matches = {mode: int((ws_ms[by_id[0]] == ms_time(tape_us[by_id[1]], mode)).sum()) for mode in _MS_MODES}
+        denominator = len(by_id[0])
     else:
         join = 'fallback'
         ws_keys = _fallback_keys(ws['option_chain'], ws_ms, _numbers(ws['price']), _numbers(ws['size']))
-        pairs_of = {
-            mode: _unique_matches(
-                ws_keys,
-                _fallback_keys(tape['chain'], ms_time(tape_us, mode), _numbers(tape['price']), _numbers(tape['size'])),
+        sides = {
+            mode: _split(
+                _unique_matches(
+                    ws_keys,
+                    _fallback_keys(
+                        tape['chain'], ms_time(tape_us, mode), _numbers(tape['price']), _numbers(tape['size'])
+                    ),
+                )
             )
             for mode in _MS_MODES
         }
-        matches = {mode: len(pairs) for mode, pairs in pairs_of.items()}
+        matches = {mode: len(rows) for mode, (rows, _) in sides.items()}
         denominator = n_ws
     ms_mode = 'truncate' if matches['truncate'] >= matches['round'] else 'round'
-    pairs = pairs_of[ms_mode]
-    left = np.array([row for row, _ in pairs], dtype='int64')
-    right = np.array([position for _, position in pairs], dtype='int64')
-    n_joined = len(pairs)
+    left, right = sides[ms_mode]
+    n_joined = len(left)
 
     mismatch = {}
     for field, (ws_column, tape_column) in _MISMATCH_COLUMNS.items():

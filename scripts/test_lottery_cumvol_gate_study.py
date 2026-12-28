@@ -1488,9 +1488,6 @@ def _us(moment: datetime) -> int:
     return (moment - EPOCH) // timedelta(microseconds=1)
 
 
-# ── the made-up Full Tape and websocket rows ────────────────────────────────
-
-
 # ── the window, the session and the chains ──────────────────────────────────
 
 
@@ -1551,9 +1548,6 @@ def test_pick_chains_takes_the_ten_busiest_of_each_root_in_the_window():
     assert study._pick_chains(pd.DataFrame([(qqq[0], hi)], columns=['chain', 't_us']), lo, hi) == []
     assert study._pick_chains(pd.DataFrame([(qqq[0], hi - 1)], columns=['chain', 't_us']), lo, hi) == [qqq[0]]
     assert study._pick_chains(pd.DataFrame([], columns=['chain', 't_us']), lo, hi) == []
-
-
-# ── measuring the websocket against the tape ────────────────────────────────
 
 
 # ── the two commands' Neon and clock stand-ins ──────────────────────────────
@@ -1794,6 +1788,22 @@ def test_ws_check_writes_shares_and_picks_truncate(checking):
     }
 
 
+def test_ws_check_joins_by_the_fallback_when_ids_differ_and_a_payload_has_no_volume(checking):
+    # What the real run may find: ids that are not the tape's, on payloads with no `volume` key (the column
+    # reads NULL). The file it writes is the one `replay` reads its two settings from.
+    rows = [_ws_tuple(r, trade_id=f'ffffffff-0000-4000-8000-{n:012d}') for n, r in enumerate(_sampled(SESSION))]
+    checking.db.ws_rows[:] = _edit(rows, range(N_WS_ROWS), 'volume', lambda _: None)
+
+    assert checking.ws_run() == 0
+
+    result = checking.ws_result()
+    assert (result['join'], result['ids_match'], result['ids_match_share']) == ('fallback', False, 0.0)
+    assert (result['volume_present_share'], result['n_joined']) == (0.0, N_WS_ROWS)
+    settings = study._read_ws_check(checking.out_dir)
+    assert settings is not None
+    assert (settings['ms_mode'], settings['ids_match']) == ('truncate', False)
+
+
 def test_ws_check_records_one_run_with_the_session_and_its_file(checking):
     assert checking.ws_run() == 0
 
@@ -1954,6 +1964,23 @@ def test_ws_check_neon_query_failure(checking, capsys, after):
     assert checking.released() == ([SESSION] if after else [])
 
 
+def test_ws_check_stops_when_the_clock_closes_while_the_tape_is_read(checking, capsys):
+    # The tape's download comes between the probe and the sample read, and may run past 18:00 CT.
+    checking.stop_at = (1, datetime(2026, 12, 30, 18, 0, tzinfo=CT))  # the clock reads 18:00 once the probe ran
+
+    assert checking.ws_run() == 2
+
+    err = capsys.readouterr().err
+    assert '15:00' in err
+    assert '18:00' in err
+    assert len(checking.db.statements) == 1  # the probe; the sample was not read
+    assert len(checking.db.connections) == 1
+    assert all(conn.closed for conn in checking.db.connections)
+    assert checking.released() == [SESSION]
+    checking.reader.close.assert_called_once_with()
+    _nothing_written(checking, 'ws_check.json')
+
+
 def test_ws_check_tape_fetch_failure(checking, capsys):
     checking.failures[SESSION] = TapeReadError('fulltape/2026-12-29-fulltape.parquet: R2 request failed (made-up)')
 
@@ -2028,7 +2055,9 @@ def test_fidelity_refuses_from_1800_ct(checking, capsys):
 
     assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 2
 
-    assert 'Neon sleeps' in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert 'Neon sleeps' in err
+    assert 'run fidelity from 05:00 to 18:00 CT' in err
     assert checking.db.connections == []
     checking.resolve.assert_not_called()
     _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
@@ -2040,7 +2069,9 @@ def test_fidelity_refuses_before_0500_ct(checking, capsys):
 
     assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 2
 
-    assert 'Neon sleeps' in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert 'Neon sleeps' in err
+    assert 'run fidelity from 05:00 to 18:00 CT' in err
     assert checking.db.connections == []
 
 
@@ -2266,7 +2297,7 @@ def test_fidelity_has_no_timing_or_entry_rate_when_no_fire_matches(checking):
     assert result['inserted_minus_scan_end_s'] == {'p10': None, 'median': None, 'p90': None}
 
 
-def test_fidelity_leaves_out_a_no_tape_day(checking):
+def test_fidelity_leaves_out_a_no_tape_day(checking, capsys):
     _populate(checking, DAY1, both='A')
     _populate(checking, DAY2, both='A', replay_only='B')
     study.no_tape_path(checking.out_dir, DAY3).write_text('{}', encoding='utf-8')
@@ -2274,6 +2305,7 @@ def test_fidelity_leaves_out_a_no_tape_day(checking):
 
     assert checking.fidelity_run(*WINDOW) == 0
 
+    assert f'1 day(s) have no tape and are left out: {DAY3}' in capsys.readouterr().out.splitlines()
     result = checking.fidelity_result()
     assert result['days'] == [DAY1, DAY2]
     assert result['no_tape_days'] == [DAY3]
@@ -2287,7 +2319,6 @@ def test_fidelity_ignores_a_bad_run_date_that_is_not_a_replayed_day_of_the_windo
     # Friday the 4th and Monday the 7th are replayed; the Saturday between them is not a trading day.
     _populate(checking, '2026-12-04', both='A')
     _populate(checking, '2026-12-07', both='A')
-    study.no_tape_path(checking.out_dir, '2026-12-07').unlink(missing_ok=True)
     bad = _bad_runs(tmp_path, '2026-11-30', '2026-12-05', '2026-12-30')  # before the window, a Saturday, after
 
     assert checking.fidelity_run('--from', '2026-12-04', '--to', '2026-12-07', '--bad-runs', str(bad)) == 0
@@ -2303,8 +2334,10 @@ def test_fidelity_without_a_bad_runs_file_counts_every_replayed_day(checking, ca
 
     assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 0
 
+    out = capsys.readouterr().out
     assert checking.fidelity_result()['bad_days'] == []
-    assert 'no --bad-runs' in capsys.readouterr().out
+    assert 'no --bad-runs' in out
+    assert 'have no tape' not in out  # said only when a day has none
 
 
 # ── fidelity: the run ───────────────────────────────────────────────────────
@@ -2431,3 +2464,32 @@ def test_fidelity_reports_a_day_file_it_cannot_read_by_class(checking, capsys):
     assert str(checking.out_dir) not in err
     assert checking.db.connections == []
     _nothing_written(checking, 'fidelity.json')
+
+
+def test_fidelity_reports_a_day_meta_with_no_date_by_class(checking, capsys):
+    # Each meta names its own day: that pairs it with the figures, not a recount of the calendar.
+    _populate(checking, DAY1, both='A')
+    study.meta_path(checking.out_dir, DAY1).write_text(json.dumps({'stamp': 's1', 'run_id': 'run-a'}), encoding='utf-8')
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 1
+
+    assert 'reading the replayed days failed: KeyError' in capsys.readouterr().err.splitlines()
+    assert checking.db.connections == []
+    _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
+
+
+def test_fidelity_writes_the_json_last_so_a_failed_csv_leaves_no_result(checking, capsys, monkeypatch):
+    _populate(checking, DAY1, both='A')
+
+    def full_disk(*_args, **_kwargs):
+        raise OSError(f'no space left on device: {checking.out_dir}')
+
+    monkeypatch.setattr(study, 'write_csv_atomic', full_disk)
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 1
+
+    captured = capsys.readouterr()
+    assert 'writing the fidelity files failed: OSError' in captured.err.splitlines()
+    assert str(checking.out_dir) not in captured.err + captured.out  # the class, not its text
+    _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
+    assert _last_run(checking.ledger_store)[1]['attachments'] == []  # nothing was attached

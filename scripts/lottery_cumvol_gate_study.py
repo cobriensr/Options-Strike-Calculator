@@ -603,6 +603,16 @@ _WS_SAMPLE_SQL = (
     "raw_payload->>'volume' AS volume "
     'FROM ws_option_trades WHERE executed_at >= %s AND executed_at < %s AND option_chain = ANY(%s)'
 )
+# The figures of `ws_check.json` that go to the ledger as the run's metrics.
+_WS_METRICS = (
+    'n_ws_rows',
+    'n_joined',
+    'ids_match_share',
+    'volume_present_share',
+    'volume_equal_share',
+    'ms_trunc_share',
+    'ms_round_share',
+)
 
 
 def _now_ct() -> datetime:
@@ -614,6 +624,15 @@ def _ws_check_open(now: datetime) -> bool:
     """Whether `ws-check` may run at `now` (an aware time): Tuesday to Friday, from 15:00 up to 18:00 CT."""
     local = now.astimezone(CT)
     return local.weekday() in WS_CHECK_WEEKDAYS and WS_CHECK_HOURS[0] <= local.hour < WS_CHECK_HOURS[1]
+
+
+def _say_ws_check_closed() -> int:
+    """Say when `ws-check` runs (to stderr) and return the refusal code."""
+    print(
+        f'ws-check runs Tuesday to Friday, from {WS_CHECK_HOURS[0]}:00 to {WS_CHECK_HOURS[1]}:00 CT',
+        file=sys.stderr,
+    )
+    return 2
 
 
 def _probe_days(landed: set[Date], today: Date) -> list[Date]:
@@ -722,6 +741,9 @@ def _ws_check_on_landed_days(
         return 2
     tape = tape[tape['chain'].isin(chains)]
 
+    # The tape's download came after the start check and may have run past the window's end.
+    if not _ws_check_open(_now_ct()):
+        return _say_ws_check_closed()
     try:
         ws = _read_ws_sample(helpers, env_file, start, end, chains)
     except Exception as exc:
@@ -745,29 +767,14 @@ def _ws_check_on_landed_days(
     return 0
 
 
-_WS_METRICS = (
-    'n_ws_rows',
-    'n_joined',
-    'ids_match_share',
-    'volume_present_share',
-    'volume_equal_share',
-    'ms_trunc_share',
-    'ms_round_share',
-)
-
-
 def run_ws_check(args: argparse.Namespace, run: Run) -> int:
     """Measure how the websocket rows live reads line up with the Full Tape, on the newest landed day with
     websocket rows, and write `ws_check.json` (`ms_mode` and `ids_match` are what `replay` reads from it).
-    Exit 2 outside the window (Tuesday to Friday, 15:00 to 18:00 CT), without an env file, R2 settings, a
-    landed day with websocket rows, SPY or QQQ 0 DTE prints in the sample or websocket rows for them; 1 when
-    a read fails or no websocket row joins the tape."""
+    Exit 2 outside the window (Tuesday to Friday, 15:00 to 18:00 CT, checked again before the websocket
+    sample is read), without an env file, R2 settings, a landed day with websocket rows, SPY or QQQ 0 DTE
+    prints in the sample or websocket rows for them; 1 when a read fails or no websocket row joins the tape."""
     if not _ws_check_open(_now_ct()):
-        print(
-            f'ws-check runs Tuesday to Friday, from {WS_CHECK_HOURS[0]}:00 to {WS_CHECK_HOURS[1]}:00 CT',
-            file=sys.stderr,
-        )
-        return 2
+        return _say_ws_check_closed()
     env = _open_env_file(args)
     if env is None:
         return 2
@@ -833,7 +840,11 @@ def _say_neon_asleep(stopped_before: str | None) -> int:
     """Say that Neon sleeps (to stderr) and return the refusal code."""
     asleep = f'Neon sleeps from {NEON_AWAKE_TO_HOUR}:00 CT'
     if stopped_before is None:
-        print(f'{asleep} to {NEON_AWAKE_FROM_HOUR:02d}:00 CT: run fidelity between them', file=sys.stderr)
+        print(
+            f'{asleep} to {NEON_AWAKE_FROM_HOUR:02d}:00 CT: run fidelity from {NEON_AWAKE_FROM_HOUR:02d}:00 '
+            f'to {NEON_AWAKE_TO_HOUR}:00 CT',
+            file=sys.stderr,
+        )
     else:
         print(f'{asleep}: stopped before {stopped_before}', file=sys.stderr)
     return 2
@@ -843,14 +854,30 @@ def _fidelity_figure(value: float | None) -> str:
     return 'none' if value is None else f'{value:.4f}'
 
 
+def _write_fidelity(out_dir: Path, payload: Mapping[str, Any], run: Run) -> bool:
+    """Write `fidelity_days.csv`, then `fidelity.json`, and attach both to `run`. The json goes last: it is
+    what marks the result as whole, so a write that fails leaves no `fidelity.json` of this run. False (said
+    on stderr, by class only: a write error's text can hold a path) when a write fails."""
+    csv_path, json_path = out_dir / 'fidelity_days.csv', out_dir / 'fidelity.json'
+    try:
+        write_csv_atomic(pd.DataFrame(payload['per_day'], columns=_FIDELITY_DAY_COLUMNS), csv_path)
+        write_json_atomic(payload, json_path)
+    except Exception as exc:
+        print(f'writing the fidelity files failed: {type(exc).__name__}', file=sys.stderr)
+        return False
+    run.attach(json_path)
+    run.attach(csv_path)
+    return True
+
+
 def run_fidelity(args: argparse.Namespace, run: Run) -> int:
     """Check that the replay's window7 version reproduces the fires live stored, over `--from` to `--to`,
     and write `fidelity.json` and `fidelity_days.csv`. It needs every trading day of the window replayed
     (or marked no tape) and a Neon that is awake: 05:00 to 18:00 CT, checked again before each day. A day
     in the `--bad-runs` file is read but left out of every figure. Exit 2 when it is refused (the clock,
     a bad-runs file it cannot use, mixed stamps, a day not replayed, no day left to compare, no env file);
-    1 when a day file or a Neon read fails, writing nothing; else 0, a figure under FIDELITY_BAR included
-    (`passed` says so)."""
+    1 when a day file or a Neon read fails, writing nothing, or a file cannot be written (the json goes
+    last, so it holds only a whole result); else 0, a figure under FIDELITY_BAR included (`passed` says so)."""
     if not neon_is_awake(_now_ct()):
         return _say_neon_asleep(None)
     bad_dates: set[str] = set()
@@ -866,6 +893,7 @@ def run_fidelity(args: argparse.Namespace, run: Run) -> int:
     window = (args.from_date, args.to_date)
     try:
         replayed_fires, metas, not_replayed, no_tape = read_days(args.out_dir, window)
+        replayed_days = [meta['date'] for meta in metas]  # each meta names its own day
     except MixedStamps as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -879,8 +907,8 @@ def run_fidelity(args: argparse.Namespace, run: Run) -> int:
             file=sys.stderr,
         )
         return 2
-    skipped = {*no_tape}
-    replayed_days = [day for day in _trading_days(*window) if day not in skipped]
+    if no_tape:
+        print(f'{len(no_tape)} day(s) have no tape and are left out: {", ".join(no_tape)}', flush=True)
     bad_days = sorted(bad_dates & set(replayed_days))
     if len(bad_dates) > len(bad_days):
         print(
@@ -911,7 +939,7 @@ def run_fidelity(args: argparse.Namespace, run: Run) -> int:
 
     main_window7 = replayed_fires[(replayed_fires['version'] == 'window7') & (replayed_fires['group'] == 'main')]
     figures = compare_fidelity(live_by_day, main_window7, compared)
-    day_metas = [meta for day, meta in zip(replayed_days, metas, strict=True) if day in compared]
+    day_metas = [meta for meta in metas if meta['date'] in compared]
     for entry in figures['per_day']:
         print(
             f'{entry["date"]} jaccard={entry["jaccard"]:.4f} live={entry["live"]} replay={entry["replay"]} '
@@ -929,11 +957,8 @@ def run_fidelity(args: argparse.Namespace, run: Run) -> int:
         **figures,
         'run_id': run.run_id,
     }
-    json_path, csv_path = args.out_dir / 'fidelity.json', args.out_dir / 'fidelity_days.csv'
-    write_json_atomic(payload, json_path)
-    write_csv_atomic(pd.DataFrame(figures['per_day'], columns=_FIDELITY_DAY_COLUMNS), csv_path)
-    run.attach(json_path)
-    run.attach(csv_path)
+    if not _write_fidelity(args.out_dir, payload, run):
+        return 1
     run.metrics(
         {
             'days_compared': len(compared),
