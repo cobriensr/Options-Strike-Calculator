@@ -216,7 +216,7 @@ cd <main checkout>/.worktrees/research.<study>.<plan_id>/ml
 
 The research checkout links no `ml/data/`, so a study that reads files there takes the folder as an argument, listed in the plan's `unpinned_params`.
 
-Run confirmatory studies with the repo venv. A Debian or Ubuntu system Python is refused, because its `sitecustomize` lives in `/etc/python3.X/`, outside the roots the code check accepts.
+Run confirmatory studies with the repo venv, built from a Python that is not the distribution's own. A Debian or Ubuntu system Python is refused, and so is a venv made from one, because its `sitecustomize` lives in `/etc/python3.X/`, outside the roots the code check accepts.
 
 **Before `start.json`**, each of these must hold, in this order. The first that does not raises `LedgerError`, and nothing is written:
 
