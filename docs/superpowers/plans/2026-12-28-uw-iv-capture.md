@@ -22,10 +22,12 @@ Checked on 2026-12-28 against `origin/main` 59b7d63de and `fix/uw-stream-tier2b`
 6. **One-reading days are recorded as full days.** With a single row, `engineerMonitorFeatures` stores `iv_range` 0 and `iv_spike_count` 0. The 11-26 morning-features spec counts 28 such dates, all backfilled. Tasks 1 and 2 fix the code and the stored values.
 7. **`volatility` is `NOT NULL` in both new tables**, as it is in `iv_monitor`. The handler drops a frame without a usable volatility, so a bad frame can't blank a good value from the same minute and no reader meets a NULL.
 
-## Decisions for the owner
+## Owner decisions (2026-12-28)
 
-1. **When does the day's first 0DTE reading start?** The 12-12 decision says "the first in-window row", and the write window opens at 08:00 CT, half an hour before the market. April's cron could write from 08:25 CT. **Default: the first reading at or after 08:30 CT**, a true opening value and within five minutes of April's. Storage still starts at 08:00.
-2. **What happens to the 28 one-reading days?** `scripts/backfill-iv-monitor.mjs` wrote one UW snapshot per date, stamped 08:31 CT, but nothing shows what time of day it was taken. After Task 11 those values would sit in the same columns as real 08:30 readings. And one more run of the script would replace a full live day with a single number, because `iv_monitor` wins on dates where it has rows. **Default: treat them as unusable.** Clear every IV feature on those days after a backup, have the reader skip an `iv_monitor` date with one reading, and delete the script. The table and its rows stay. This narrows the 12-12 decision ("use `iv_monitor` on dates where it has rows") to dates with two or more. If the owner says keep: Task 2 clears only the four full-day columns, and the reader and the script stay as they are.
+The owner took both defaults below and said to start the build.
+
+1. **When does the day's first 0DTE reading start?** The 12-12 decision says "the first in-window row", and the write window opens at 08:00 CT, half an hour before the market. April's cron could write from 08:25 CT. **Decided: the first reading at or after 08:30 CT**, a true opening value and within five minutes of April's. Storage still starts at 08:00.
+2. **What happens to the 28 one-reading days?** `scripts/backfill-iv-monitor.mjs` wrote one UW snapshot per date, stamped 08:31 CT, but nothing shows what time of day it was taken. After Task 11 those values would sit in the same columns as real 08:30 readings. And one more run of the script would replace a full live day with a single number, because `iv_monitor` wins on dates where it has rows. **Decided: treat them as unusable.** Clear every IV feature on those days after a backup, have the reader skip an `iv_monitor` date with one reading, and delete the script. The table and its rows stay. This narrows the 12-12 decision ("use `iv_monitor` on dates where it has rows") to dates with two or more.
 
 ## Global Constraints
 
@@ -125,7 +127,7 @@ Run: `npx vitest run api/__tests__/build-features-monitor.test.ts`
 
 - Produces: `findOneReadingDays(sql): Promise<{ oneReading: IvDay[]; partial: IvDay[] }>` and `clearIvDays(sql, days: IvDay[]): Promise<{ cleared: string[]; changed: string[] }>`. `IvDay` holds `date`, `readings` and the stored value of each column the repair clears.
 
-The repair clears a date only when `iv_monitor` holds exactly one row for it. Under Decision 2's default it sets nine columns to NULL: `iv_open`, `iv_max`, `iv_range`, `iv_crush_rate`, `iv_spike_count`, `iv_at_t2`, `iv_ts_spread`, `iv_ts_contango` and `iv_ts_slope_0d_30d`. Dates with two or more rows that fail `coversSession` are listed as `partial` and never changed: they are live April days, and the owner decides about them if there are any.
+The repair clears a date only when `iv_monitor` holds exactly one row for it. It sets nine columns to NULL: `iv_open`, `iv_max`, `iv_range`, `iv_crush_rate`, `iv_spike_count`, `iv_at_t2`, `iv_ts_spread`, `iv_ts_contango` and `iv_ts_slope_0d_30d`. Dates with two or more rows that fail `coversSession` are listed as `partial` and never changed: they are live April days, and the owner decides about them if there are any.
 
 - [ ] **Step 1: Write the failing pglite tests**
   - `finds a one-reading day and skips a full day, a day with no readings and an already-clear day`
@@ -346,7 +348,7 @@ It is one SQL statement, so the builder's query count and the mocks in `build-fe
 **Files:**
 
 - Modify: `api/_lib/day-iv.ts`, `api/_lib/build-features-phase2.ts`, `api/_lib/build-features-monitor.ts`, `docs/ARCHITECTURE.md`
-- Delete, under Decision 2's default: `scripts/backfill-iv-monitor.mjs` and its entry in `scripts/_lib/unchecked-writers-waivers.json`
+- Delete: `scripts/backfill-iv-monitor.mjs` and its entry in `scripts/_lib/unchecked-writers-waivers.json`
 - Test: `api/__tests__/day-iv-pglite.test.ts`, `api/__tests__/build-features-phase2.test.ts`, `api/__tests__/build-features-monitor.test.ts`, `api/__tests__/build-features.test.ts`
 
 **Interfaces:**
