@@ -247,7 +247,7 @@ def price_known_at(t_ms, price, ask, known_ms: int, end_ms: int) -> Priced      
   - no print at or after `known_ms` → `no_print`;
   - entry time > `known_ms + ENTRY_WAIT_CAP_MS` → `no_timely_entry`;
   - entry time > `end_ms` → `no_print`;
-  - ask NaN or ≤ 0 → `no_ask`;
+  - ask NaN, ≤ 0 or infinite → `no_ask` (as built: the infinite case was added);
   - otherwise priced on the path, from the entry index (included) through the last print at or before `end_ms`.
   - `stopped_on_entry = stopped and exit_offset == 0`.
   - `delay_ms` = entry time − `known_ms` (`None` for `price_at_index`).
@@ -868,6 +868,35 @@ Times are CT. One heavy command at a time; `replay` runs in the background and e
 7. **The other sessions:** `replay --from 2026-09-08 --to 2026-11-30`, in weekly batches.
 8. **`report`:** `report --from 2026-09-08 --to 2026-12-24`.
 9. **Hand-off:** send the owner the report's decision section and its ledger run ids. The owner decides.
+
+## As built (2026-12-28, branch `lottery-cumvol-gate-study`)
+
+Where the build departs from the tasks above, or adds to them. Full rulings and their costs are in the build ledger and the owner read.
+
+- **Task 2:** an infinite ask is also `no_ask`.
+- **Task 3:**
+  - The `WHERE` in `load_tape_day` keeps the root cut, the DTE range and `price > 0`, but not `size > 0`. Python drops a null or ≤ 0 size and counts it in `bad_size_rows`, as call 15 needs.
+  - DuckDB's `temp_directory` is `.duckdb-tmp` beside the Parquet (`_TAPE_SPILL_DIR`). `load_tape_day` takes no out-dir parameter, and the tape cache sits under the out dir.
+  - The `option_type` map (`_OPTION_TYPE`) is strict: anything but `call` or `put` raises.
+- **Task 7:**
+  - `measure_ws_check` and `compare_fidelity` live in a new `scripts/_cumvol_checks.py`, tested in `scripts/test_cumvol_checks.py`.
+  - The tape-sample read is `read_tape_sample` in `_cumvol_engine.py`.
+- **Task 8:** the report's builders live in a new `scripts/_cumvol_report.py`, tested in `scripts/test_cumvol_report.py`.
+- **Provenance:**
+  - `port_parity.json` carries `run_id` and `code_hash`. The hash is `replay_code_hash()`, taken over the `REPLAY_CODE` bytes alone; `replay_stamp` builds on it.
+  - Each day meta carries `code_hash`.
+  - `report` prints the port-parity run id and labels the run "same replay code as the days", "other replay code: rerun port-parity" or "unknown". It never refuses on it.
+  - `report` also prints the ws-check run id and `sub_ms_share`.
+- **Refusals added:**
+  - `read_days` raises `MisdatedMeta` (exit 2) when a meta names another day than its file.
+  - `replay` redoes such a day, because `_is_current` checks `meta['date']`.
+  - `report` refuses (exit 2) when `ws_check.json`'s `ms_mode` or `ids_match` differ from the replayed days'.
+  - An explicit `--env-file` that does not exist exits 2.
+- **The Neon clock:**
+  - Every Neon reader checks its window before it connects and again before each statement. The readers are ws-check's probe and sample read, and fidelity's day read; the window is ws-check's, or `neon_is_awake` for fidelity.
+  - A closed window raises `ClockWindowClosed`, which ends the run with exit 2.
+- **Constants:** `ET` lives in `_cumvol_pricing.py`, and `EPOCH` in `_cumvol_engine.py`.
+- **Test time:** the six study test files run in about 10.9 s on a loaded machine, against Task 8 Step 4's 10 s. Nothing was trimmed. The constant's reason, the CI ML job near its 20-minute limit, went stale with c36b1fe21.
 
 ## Review log
 
