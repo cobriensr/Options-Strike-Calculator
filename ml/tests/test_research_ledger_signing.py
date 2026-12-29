@@ -1,8 +1,9 @@
 """Signing a plan lock with ssh-keygen: the signed message, the signer line, sign and verify.
 
 Signing and verifying are real, with throwaway keys that have no passphrase, made in
-pytest's temp folder. A fake stands in for `subprocess.run` only for results that
-ssh-keygen cannot be made to give, such as an exit code and output that disagree.
+pytest's temp folder. A fake stands in for `subprocess.run` only where the real
+ssh-keygen cannot serve: for a result it cannot be made to give (an exit code and
+output that disagree, a hang), to see how it is called, or to show that it is not.
 Every name and hash is made up.
 
 Each real `ssh-keygen` call is a process, so the module shares two keys and one
@@ -24,6 +25,10 @@ PLAN_ID = "exit-rules-v1"
 PLAN_SHA256 = "a1" * 32
 LOCKED_SHA = "b2" * 20
 MADE_UP_KEY = "AAAAC3NzaC1lZDI1NTE5AAAAImade+up/key=="
+SIGNERS = (
+    'research-ledger-owner namespaces="research-ledger-lock" '
+    f"ssh-ed25519 {MADE_UP_KEY}\n"
+).encode()
 SIGNATURE_FILE = (
     b"-----BEGIN SSH SIGNATURE-----\nmade-up\n-----END SSH SIGNATURE-----\n"
 )
@@ -135,16 +140,11 @@ def test_lock_message_refuses_bad_hex_and_bad_names(field, value):
 
 
 def test_allowed_signers_line_drops_the_comment():
-    expected = (
-        'research-ledger-owner namespaces="research-ledger-lock" '
-        f"ssh-ed25519 {MADE_UP_KEY}\n"
-    ).encode()
-
     # The Windows build writes its .pub with a CRLF.
     public = f"ssh-ed25519 {MADE_UP_KEY} someone@example.test\r\n"
 
-    assert signing.allowed_signers_line(public) == expected
-    assert signing.allowed_signers_line(f"ssh-ed25519 {MADE_UP_KEY}") == expected
+    assert signing.allowed_signers_line(public) == SIGNERS
+    assert signing.allowed_signers_line(f"ssh-ed25519 {MADE_UP_KEY}") == SIGNERS
 
 
 @pytest.mark.parametrize(
@@ -212,11 +212,24 @@ def test_signing_twice_writes_two_fresh_signatures(key, signature):
     assert signing.verify(second_message, signature, _signers(key)) is False
 
 
+def test_a_second_signer_line_is_not_trusted(key, other_key, signature):
+    # ssh-keygen would take the signature from either line; `fingerprint` shows one.
+    signers = _signers(other_key) + _signers(key)
+
+    assert signing.verify(_message(), signature, signers) is False
+
+
+def test_a_signer_line_of_another_shape_is_not_trusted(key, signature):
+    signers = _signers(key).replace(b"\n", b" a-comment\n")
+
+    assert signing.verify(_message(), signature, signers) is False
+
+
 @pytest.mark.parametrize("returncode", [255, 4294967295])
 def test_a_nonzero_exit_fails_even_with_good_text(monkeypatch, returncode):
     calls = _fake_run(monkeypatch, returncode, GOOD)
 
-    assert signing.verify(b"made up", "made up", b"made up") is False
+    assert signing.verify(b"made up", "made up", SIGNERS) is False
     assert len(calls) == 1
 
 
@@ -224,16 +237,44 @@ def test_exit_0_without_the_good_line_fails(monkeypatch):
     unnamed = b'Good "research-ledger-lock" signature with ED25519 key SHA256:x\n'
     calls = _fake_run(monkeypatch, 0, unnamed)
 
-    assert signing.verify(b"made up", "made up", b"made up") is False
+    assert signing.verify(b"made up", "made up", SIGNERS) is False
     assert len(calls) == 1
 
 
-def test_a_signature_that_cannot_be_encoded_fails_without_raising(monkeypatch):
+def test_a_signature_that_is_not_ascii_fails(key, signature):
     # A stored plan object is JSON, which can hold a lone surrogate.
-    calls = _fake_run(monkeypatch, 255)
+    assert signing.verify(_message(), signature + "\ud800", _signers(key)) is False
 
-    assert signing.verify(b"made up", "\ud800", b"made up") is False
-    assert len(calls) == 1
+
+def test_verify_raises_when_ssh_keygen_is_missing(monkeypatch):
+    # False would read as a bad signature on a genuine plan.
+    monkeypatch.setattr(signing.shutil, "which", lambda name: None)
+
+    with pytest.raises(SigningError, match="ssh-keygen"):
+        signing.verify(b"made up", "made up", SIGNERS)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: signing.verify(b"made up", "made up", SIGNERS),
+        lambda: signing.fingerprint(SIGNERS),
+    ],
+    ids=["verify", "fingerprint"],
+)
+def test_a_hung_ssh_keygen_is_a_signing_error(monkeypatch, call):
+    calls: list[dict] = []
+
+    def hang(argv, **kwargs):
+        calls.append(kwargs)
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+    monkeypatch.setattr(signing.subprocess, "run", hang)
+
+    with pytest.raises(SigningError, match="ssh-keygen"):
+        call()
+    [kwargs] = calls
+    assert kwargs["timeout"] > 0
 
 
 def test_sign_leaves_the_terminal_to_ssh_keygen(monkeypatch, tmp_path):
@@ -241,9 +282,11 @@ def test_sign_leaves_the_terminal_to_ssh_keygen(monkeypatch, tmp_path):
 
     assert signing.sign(_message(), tmp_path / "k") == SIGNATURE_FILE.decode()
 
-    # Nothing redirects stdin, stdout or stderr, so the passphrase prompt is seen.
+    # Nothing redirects stdin, stdout or stderr, so the passphrase prompt is seen,
+    # and no timeout cuts the owner off while typing it.
     [(_, kwargs)] = calls
-    assert not {"stdin", "stdout", "stderr", "capture_output", "input"} & set(kwargs)
+    redirects = {"stdin", "stdout", "stderr", "capture_output", "input"}
+    assert not (redirects | {"timeout"}) & set(kwargs)
 
 
 @pytest.mark.parametrize(
@@ -283,8 +326,12 @@ def test_fingerprint_matches_ssh_keygen_on_the_pub_file(key):
     [
         b"",
         b"research-ledger-owner ssh-rsa AAAAmade-up\n",
-        f"a ssh-ed25519 {MADE_UP_KEY}\nb ssh-ed25519 {MADE_UP_KEY}\n".encode(),
+        SIGNERS + SIGNERS,
+        SIGNERS + b"research-ledger-owner ssh-rsa AAAAmade+up\n",
+        # ssh-keygen trusts a line's first key and reads the rest as a comment.
+        SIGNERS.replace(b"ssh-ed25519", b"ecdsa-sha2-nistp256 AAAAmade+up ssh-ed25519"),
     ],
+    ids=["empty", "rsa", "two-lines", "rsa-line-after", "other-key-first"],
 )
 def test_fingerprint_needs_exactly_one_key(monkeypatch, signers):
     calls = _fake_run(monkeypatch, 0, b"256 SHA256:made-up test (ED25519)\n")
@@ -295,7 +342,7 @@ def test_fingerprint_needs_exactly_one_key(monkeypatch, signers):
 
 
 def test_fingerprint_refuses_a_key_ssh_keygen_cannot_read():
-    signers = b"research-ledger-owner ssh-ed25519 AAAA\n"
+    signers = SIGNERS.replace(MADE_UP_KEY.encode(), b"AAAA")
 
     with pytest.raises(SigningError, match="exit"):
         signing.fingerprint(signers)

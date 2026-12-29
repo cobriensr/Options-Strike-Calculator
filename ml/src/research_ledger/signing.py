@@ -25,9 +25,16 @@ SIGNER_PRINCIPAL = "research-ledger-owner"
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
-_BASE64_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
-_KEY_IN_LINE_RE = re.compile(rb"(?<!\S)ssh-ed25519 ([A-Za-z0-9+/]+={0,2})(?!\S)")
+_BASE64 = r"[A-Za-z0-9+/]+={0,2}"
+_BASE64_RE = re.compile(_BASE64)
+# The one line `allowed_signers_line` writes, with any namespace, which ssh-keygen
+# judges. The stored line is write-once, so a later change must still accept it.
+_SIGNER_LINE_RE = re.compile(
+    rf'{SIGNER_PRINCIPAL} namespaces="[^"\s]*" ssh-ed25519 ({_BASE64})\r?\n?'.encode()
+)
 _SIGNATURE_HEADER = b"-----BEGIN SSH SIGNATURE-----"
+# For the calls that ask nothing of anyone, so only a hang lasts this long.
+_TIMEOUT_SECONDS = 60
 
 
 class SigningError(LedgerError):
@@ -40,6 +47,30 @@ def find_ssh_keygen() -> str:
     if path is None:
         raise SigningError("ssh-keygen is not on PATH: install OpenSSH")
     return path
+
+
+def _run_captured(
+    argv: list[str], *, input: bytes | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    """Run an `ssh-keygen` call that reads and answers, within the timeout."""
+    try:
+        return subprocess.run(
+            argv, input=input, capture_output=True, timeout=_TIMEOUT_SECONDS
+        )
+    except subprocess.TimeoutExpired as error:
+        raise SigningError(
+            f"ssh-keygen did not answer within {_TIMEOUT_SECONDS} s"
+        ) from error
+
+
+def _signer_key(allowed_signers: bytes) -> bytes | None:
+    """The key of `allowed_signers` when it is that one signer line, else None.
+
+    ssh-keygen trusts a key on every line of the file, and only the first key of a
+    line, so any other shape could trust a key that `fingerprint` does not show.
+    """
+    found = _SIGNER_LINE_RE.fullmatch(allowed_signers)
+    return found[1] if found else None
 
 
 def lock_message(study: str, plan_id: str, plan_sha256: str, locked_sha: str) -> bytes:
@@ -84,16 +115,17 @@ def fingerprint(allowed_signers: bytes) -> str:
     `ssh-keygen -lf` refuses that line, which starts with a principal, so the key is
     first written out as a plain public-key line.
     """
-    keys = _KEY_IN_LINE_RE.findall(allowed_signers)
-    if len(keys) != 1:
+    key = _signer_key(allowed_signers)
+    if key is None:
         raise SigningError(
-            f"the allowed-signers line must hold one ssh-ed25519 key, not {len(keys)}"
+            "the allowed-signers file must be the one line that "
+            "`allowed_signers_line` writes"
         )
     ssh_keygen = find_ssh_keygen()
     with tempfile.TemporaryDirectory() as folder:
         public = Path(folder, "signer.pub")
-        public.write_bytes(b"ssh-ed25519 " + keys[0] + b"\n")
-        done = subprocess.run([ssh_keygen, "-lf", str(public)], capture_output=True)
+        public.write_bytes(b"ssh-ed25519 " + key + b"\n")
+        done = _run_captured([ssh_keygen, "-lf", str(public)])
     token = re.search(rb"SHA256:\S+", done.stdout)
     if token is None:
         raise SigningError(
@@ -106,9 +138,10 @@ def sign(message: bytes, key_path: Path) -> str:
     """The armored signature of `message` by the private key at `key_path`.
 
     ssh-keygen asks for the key's passphrase, so it inherits stdin, stdout and
-    stderr: never capture them, and never pipe it a passphrase. The message goes into
-    a new folder, because over an existing `.sig` ssh-keygen asks before it
-    overwrites, and with no answer it exits 0 and leaves the old signature.
+    stderr: never capture them, and never pipe it a passphrase. It has no timeout,
+    because the owner is typing that passphrase. The message goes into a new folder,
+    because over an existing `.sig` ssh-keygen asks before it overwrites, and with no
+    answer it exits 0 and leaves the old signature.
     """
     ssh_keygen = find_ssh_keygen()
     with tempfile.TemporaryDirectory() as folder:
@@ -132,23 +165,24 @@ def verify(message: bytes, signature: str, allowed_signers: bytes) -> bool:
 
     True only when ssh-keygen exits 0 and names the signer. The exit code of a failed
     check differs by build (255, or 4294967295), so no failure code is compared.
+    A missing or hung ssh-keygen raises `SigningError`: that is no answer, and False
+    would read as a bad signature.
     """
     ssh_keygen = find_ssh_keygen()
+    if not signature.isascii() or _signer_key(allowed_signers) is None:
+        return False
     good = f'Good "{SIGN_NAMESPACE}" signature for {SIGNER_PRINCIPAL}'.encode("ascii")
     with tempfile.TemporaryDirectory() as folder:
         signers_file = Path(folder, "allowed_signers")
         signers_file.write_bytes(allowed_signers)
         signature_file = Path(folder, "message.sig")
-        # "replace": a stored signature can hold a lone surrogate, which then fails
-        # the check instead of raising here.
-        signature_file.write_bytes(signature.encode("utf-8", "replace"))
-        done = subprocess.run(
+        signature_file.write_bytes(signature.encode("ascii"))
+        done = _run_captured(
             [ssh_keygen, "-Y", "verify", "-f", str(signers_file)]
             + ["-I", SIGNER_PRINCIPAL, "-n", SIGN_NAMESPACE]
             + ["-s", str(signature_file)],
             # A pipe, always: on the null device the Windows build never sees the
             # end of the message and hangs.
             input=message,
-            capture_output=True,
         )
     return done.returncode == 0 and good in done.stdout
