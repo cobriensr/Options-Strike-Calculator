@@ -29,7 +29,7 @@ Run `mkdir .claude/state` first, from your own terminal: the spec-review guard d
 
 ## Running the tests
 
-CI runs the files in `hooks/tests/` on Linux: the `Hook Tests` job in `.github/workflows/ci.yml` runs every `*.test.mjs` there, one file at a time with plain `node`. That job is outside the Deploy Gate, so a failure shows on the commit and holds no deploy. Nothing else below runs in CI, and `package.json` runs none of it. Locally, run one command at a time. Several spawn many shells, and two have timing budgets.
+CI runs the files in `hooks/tests/` on Linux: the `Hook Tests` job in `.github/workflows/ci.yml` runs every `*.test.mjs` there, one file at a time with plain `node`. That job is outside the Deploy Gate, so a failure shows on the commit and holds no deploy. Nothing else below runs in CI, and `package.json` runs none of it. Locally, run one command at a time. Several spawn many shells, and three have timing budgets.
 
 The commit gate (`npm run review`) runs Prettier and a syntax check over the hooks, the scripts and `settings.json`, but none of their tests. Prettier reads the JavaScript. The syntax check runs `bash -n`, `node --check`, a Python compile or a JSON parse, by file type, and skips the `tests/` folders. So after changing one of those files, run the tests that read it, from Git Bash:
 
@@ -42,7 +42,7 @@ Three cases check Windows-only path rules and run only on Windows, so CI never r
 
 Run them from Git Bash. Most hook tests start `bash`, and from PowerShell that resolves to WSL; several test headers say so (for example `hooks/tests/market-hours.test.mjs`).
 
-37 test files import `node:test`: 30 in `scripts/weekly-review/tests/`, 6 in `hooks/tests/` and 1 in `scripts/tests/`. Five more files in `hooks/tests/` don't import it. They are plain scripts that print an `ok` or `FAIL` line per case, then `all N passed`, and exit 1 if any case failed.
+37 test files import `node:test`: 30 in `scripts/weekly-review/tests/`, 6 in `hooks/tests/` and 1 in `scripts/tests/`. Six more files in `hooks/tests/` don't import it. They are plain scripts that print an `ok` or `FAIL` line per case, then `all N passed`, and exit 1 if any case failed.
 
 Node 24 rejects a bare folder path (`node --test .claude/scripts/tests` fails with `Cannot find module`). Give it file paths, or a quoted glob so Node expands it on every shell.
 
@@ -56,6 +56,7 @@ node .claude/hooks/tests/env-shell-guard.test.mjs
 node .claude/hooks/tests/spec-review-gate.test.mjs
 node .claude/hooks/tests/spec-review-reminder.test.mjs
 node .claude/hooks/tests/no-verify-guard.test.mjs
+node .claude/hooks/tests/research-lock-guard.test.mjs
 ```
 
 When everything passes, a `node --test` command prints a summary with `fail 0` and exits 0. A plain script prints `all <N> passed` and exits 0; on a failure it prints a `FAIL` line per case, then `<n> of <N> failed`, and exits 1. On a quiet machine the combined hook command takes a couple of minutes and `spec-review-gate.test.mjs` about half a minute. `no-verify-guard.test.mjs` takes a minute and a half to two and a half minutes under Git Bash, the longer when the machine is busy.
@@ -84,9 +85,10 @@ Run these two alone, on a quiet machine, because both missed a timing budget und
 
 Once you accept Claude Code's folder trust prompt for a clone, `settings.json` runs these hooks in your sessions, as you, on your machine. Read `settings.json` and `hooks/` before you accept.
 
-- Before a shell command (Bash or PowerShell), five guards run:
+- Before a shell command (Bash or PowerShell), six guards run:
   - `env-shell-guard.sh` asks first when the command writes a `.env` file.
   - `no-verify-guard.sh` denies `--no-verify` and a one-command override of git's hook configuration, and asks first when a command sets a push-window override variable.
+  - `research-lock-guard.sh` denies the research ledger's `lock` and `init-signer` commands and signing with `ssh-keygen`, which are the owner's to run.
   - `pipe-exit-guard.sh` denies a piped git or gate step that is chained on with `&&`.
   - `spec-review-guard.sh` denies a command that names the spec-review log. It also runs before CronCreate, ScheduleWakeup, RemoteTrigger and SendMessage, and denies any of their inputs that holds the owner's review-waiver phrase, so a prompt that Claude wrote can't start with it.
   - `readonly-agent-guard.sh` denies shell writes from a read-only subagent. It also runs before Monitor and Agent calls: a read-only subagent's Monitor call is denied (as is its PowerShell, which the guard can't read), and so is dispatching a read-only agent with a `name`.
