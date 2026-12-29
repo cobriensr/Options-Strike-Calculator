@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import sys
 from dataclasses import asdict
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import numpy as np
@@ -48,7 +48,7 @@ def _day(*rows: tuple[int, float, float]):
 
 
 def _utc_ms(*args: int) -> int:
-    return int(datetime(*args, tzinfo=timezone.utc).timestamp()) * 1000
+    return int(datetime(*args, tzinfo=UTC).timestamp()) * 1000
 
 
 def _assert_unpriced(res: Priced, status: str) -> None:
