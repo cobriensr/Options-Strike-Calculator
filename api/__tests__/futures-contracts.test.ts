@@ -15,7 +15,9 @@ vi.mock('../_lib/api-helpers.js', () => ({
   withRetry: mockWithRetry,
 }));
 
+import { MARKET_CLOSED_DATES } from '../../src/data/marketHours.js';
 import {
+  CME_FULL_CLOSURE_DATES,
   CONTRACT_CYCLE,
   FUTURES_ROOTS,
   MONTH_CODES,
@@ -652,6 +654,18 @@ describe('cmeTradeDate', () => {
   it('throws, naming the input, on a timestamp that does not parse', () => {
     expect(() => cmeTradeDate('not a time')).toThrow(/not a time/);
     expect(() => cmeTradeDate('')).toThrow(/timestamp/);
+  });
+});
+
+describe('CME_FULL_CLOSURE_DATES', () => {
+  it('every CME full-closure date is an NYSE closure', () => {
+    const dates = [...CME_FULL_CLOSURE_DATES];
+    expect(dates.length).toBeGreaterThan(0);
+    expect(dates.filter((d) => !MARKET_CLOSED_DATES.has(d))).toEqual([]);
+  });
+
+  it('leaves out the jobs-report Good Friday', () => {
+    expect(CME_FULL_CLOSURE_DATES.has('2026-04-03')).toBe(false);
   });
 });
 

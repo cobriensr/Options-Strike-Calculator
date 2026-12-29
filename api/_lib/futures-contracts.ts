@@ -310,6 +310,30 @@ export function cmeTradeDate(tsIso: string): string {
   return getCTDateStr(new Date(ms + TRADE_DATE_OFFSET_MS));
 }
 
+/**
+ * The CME trade dates with no session at all: the Christmas, New Year's Day
+ * and Good Friday entries of `MARKET_CLOSED_DATES`, except 2026-04-03. That
+ * list is NYSE's and is the wrong one here: Thanksgiving and the other NYSE
+ * holidays have CME sessions, so they aren't on this one.
+ *
+ *   - 2026-04-03 is left out because it was a jobs-report Good Friday, and
+ *     CME traded a short morning session (unverified against CME's notice).
+ *     A Good Friday that falls on a jobs-report day comes off this list.
+ *   - Observed or future dates (2027-03-26, 2027-12-24, 2028-04-14) follow
+ *     NYSE: check them against CME's calendar when CME publishes it.
+ */
+export const CME_FULL_CLOSURE_DATES: ReadonlySet<string> = new Set([
+  '2025-04-18',
+  '2025-12-25',
+  '2026-01-01',
+  '2026-12-25',
+  '2027-01-01',
+  '2027-03-26',
+  '2027-12-24',
+  '2028-04-14',
+  '2028-12-25',
+]);
+
 /** A contract's total volume, with its expiry to order by. */
 interface Traded {
   name: string;

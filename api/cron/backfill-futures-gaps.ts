@@ -18,11 +18,12 @@
  * below apply to either window.
  *
  *   1. Gap detection (Postgres only): any CME Globex-open minute with no
- *      bar — a deploy or lease handoff typically drops 1–2. Halts and
- *      weekends don't count. A genuinely untraded minute also reads as a
- *      gap (ZN/RTY go quiet for up to ~4 minutes overnight), which only
- *      costs the UW calls: UW has no candle for it, so nothing is
- *      inserted. A run with no gaps makes no UW calls in this step.
+ *      bar — a deploy or lease handoff typically drops 1–2. Halts,
+ *      weekends and CME full-closure days (`CME_FULL_CLOSURE_DATES`) don't
+ *      count. A genuinely untraded minute also reads as a gap (ZN/RTY go
+ *      quiet for up to ~4 minutes overnight), which only costs the UW
+ *      calls: UW has no candle for it, so nothing is inserted. A run with
+ *      no gaps makes no UW calls in this step.
  *   2. Volume refresh, once per root, before a decision is made for it. The
  *      front month is one contract per root per CME trade date, decided
  *      once from the previous session's volume and kept in
@@ -150,6 +151,7 @@ import { isFuturesMarketOpen } from '../../src/utils/timezone.js';
 import { nightWindowEnd } from '../_lib/futures-night.js';
 import { insertFuturesBars, type FuturesBarRow } from '../_lib/futures-bars.js';
 import {
+  CME_FULL_CLOSURE_DATES,
   FUTURES_ROOTS,
   cmeTradeDate,
   parseContract,
@@ -326,6 +328,7 @@ interface FlowPassResult {
 /**
  * The Globex-open minutes strictly between two bars, and the CME trade dates
  * they fall on. A halt or weekend minute is no session's, so it adds no date.
+ * A CME full-closure day is no session's either.
  */
 function scanOpenMinutes(
   prevMs: number,
@@ -335,10 +338,11 @@ function scanOpenMinutes(
   const tradeDates = new Set<string>();
   for (let t = prevMs + MINUTE_MS; t < nextMs; t += MINUTE_MS) {
     const minute = new Date(t);
-    if (isFuturesMarketOpen(minute)) {
-      openMinutes += 1;
-      tradeDates.add(cmeTradeDate(minute.toISOString()));
-    }
+    if (!isFuturesMarketOpen(minute)) continue;
+    const tradeDate = cmeTradeDate(minute.toISOString());
+    if (CME_FULL_CLOSURE_DATES.has(tradeDate)) continue;
+    openMinutes += 1;
+    tradeDates.add(tradeDate);
   }
   return { openMinutes, tradeDates: [...tradeDates] };
 }

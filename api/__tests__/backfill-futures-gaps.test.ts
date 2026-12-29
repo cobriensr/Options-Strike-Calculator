@@ -692,6 +692,112 @@ describe('backfill-futures-gaps handler', () => {
     );
   });
 
+  // ── CME full-closure days ─────────────────────────────
+
+  /** Every trade date any schedule read asked about. */
+  const askedDates = () =>
+    mockFetchSchedule.mock.calls.flatMap((c) => c[1] as string[]);
+
+  it('asks the schedule for no Christmas trade date', async () => {
+    // Christmas is a Friday: the minutes from Thu 17:00 CST are dated 12-25.
+    vi.setSystemTime(new Date('2026-12-25T06:00:00Z'));
+    mockSql
+      .mockResolvedValueOnce([
+        gapRow('ES', '2026-12-24T18:15:00Z', '2026-12-27T23:01:00Z'),
+      ])
+      .mockResolvedValueOnce([]);
+    routeUw({
+      [candlesPath('ESZ6')]: [candle('2026-12-24T18:16:00Z', 7740, 10)],
+    });
+
+    await run();
+
+    expect(askedDates()).toContain('2026-12-24');
+    expect(askedDates()).not.toContain('2026-12-25');
+  });
+
+  it('repairs the real sessions on either side of a closure', async () => {
+    vi.setSystemTime(new Date('2026-12-28T16:00:00Z'));
+    mockSql
+      .mockResolvedValueOnce([
+        gapRow('ES', '2026-12-24T17:00:00Z', '2026-12-28T15:00:00Z'),
+      ])
+      .mockResolvedValueOnce([{}, {}]);
+    routeUw({
+      [candlesPath('ESZ6')]: [
+        candle('2026-12-24T17:30:00Z', 7740, 10),
+        // On the closed day: no session's, so not inserted.
+        candle('2026-12-25T00:00:00Z', 7741, 10),
+        candle('2026-12-28T14:00:00Z', 7742, 10),
+      ],
+    });
+
+    const res = await run();
+
+    expect(mockFetchSchedule).toHaveBeenCalledWith(
+      'ES',
+      ['2026-12-24', '2026-12-28'],
+      'cron',
+    );
+    // 299 open minutes on 12-24 and 960 on 12-28; none of 12-25's count.
+    expect(res._json).toMatchObject({
+      symbols: { ES: { gapMinutes: 1259, inserted: 2 } },
+    });
+    expect(insertedContracts(insertCalls()[0]!)).toEqual(['ESZ6', 'ESZ6']);
+  });
+
+  it('a gap wholly inside a closed day is no gap: no volume refresh, schedule read or UW call', async () => {
+    vi.setSystemTime(new Date('2026-12-26T06:00:00Z'));
+    mockSql.mockResolvedValueOnce([
+      gapRow('ES', '2026-12-25T00:00:00Z', '2026-12-25T06:00:00Z'),
+    ]);
+
+    const res = await run();
+
+    expect(mockFetchStored).not.toHaveBeenCalled();
+    expect(mockRefresh).not.toHaveBeenCalled();
+    expect(mockFetchSchedule).not.toHaveBeenCalled();
+    expect(mockUwFetch).not.toHaveBeenCalled();
+    expect(res._json).toMatchObject({ status: 'success', message: 'no gaps' });
+  });
+
+  it("the short-bar pass asks for no New Year's Day trade date", async () => {
+    // The window ends at 01-01 00:00 UTC: its last hour, from Thu 17:00 CST,
+    // is dated 01-01.
+    vi.setSystemTime(new Date('2027-01-01T06:00:00Z'));
+    shortBarRoots.push('ES');
+    mockSql.mockResolvedValueOnce([]);
+    routeUw({
+      [candlesPath('ESZ6')]: [candle('2026-12-31T15:05:00Z', 7745, 100)],
+    });
+
+    await run();
+
+    expect(askedDates()).toContain('2026-12-31');
+    expect(askedDates()).not.toContain('2027-01-01');
+  });
+
+  it('Thanksgiving morning still counts', async () => {
+    // NYSE is closed, CME trades: 11-26 is a real session.
+    vi.setSystemTime(new Date('2026-11-27T06:00:00Z'));
+    mockSql
+      .mockResolvedValueOnce([
+        gapRow('ES', '2026-11-26T14:58:00Z', '2026-11-26T15:02:00Z'),
+      ])
+      .mockResolvedValueOnce([]);
+    routeUw({
+      [candlesPath('ESZ6')]: [candle('2026-11-26T15:00:00Z', 7740, 10)],
+    });
+
+    await run();
+
+    expect(mockFetchSchedule).toHaveBeenCalledWith(
+      'ES',
+      ['2026-11-26'],
+      'cron',
+    );
+  });
+
   it('reads one schedule per root from the dates of all its gaps, each minute landing on its own date’s contract', async () => {
     mockSql
       .mockResolvedValueOnce([
