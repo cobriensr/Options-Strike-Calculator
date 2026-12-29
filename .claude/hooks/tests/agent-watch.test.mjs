@@ -19,11 +19,14 @@ import {
   copyFileSync,
   existsSync,
   ftruncateSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
   writeSync,
@@ -1252,6 +1255,110 @@ describe('watcher: the worktree and its commits', () => {
       `commit: ${gap2} and another`,
     ]);
     await w2.stop();
+  });
+
+  // The state file is read by a watcher that starts while an older one may still be saving it.
+  const stateDirOf = (tmpDir) => `${tmpDir}/claude-watch-agent`;
+  const stateFileOf = (tmpDir) => `${stateDirOf(tmpDir)}/${AGENT}.json`;
+
+  test('a save puts a new state file in place and leaves the old one whole for whoever is reading it', async () => {
+    const s = setup([
+      prompt(`Work in ${'F:/x'}/.worktrees/wt`),
+      say('ok', 1, 'tool_use'),
+    ]);
+    const repo = initRepo(worktree(s.root, 'wt'));
+    const w = startWatcher(s.transcript, s);
+    await w.until(() => w.state(), 'the baseline');
+    // A second name for the file a reader would have open now. A write in place changes it, and leaves it empty
+    // part way through; a rename over the state file does not touch it.
+    const held = `${stateFileOf(s.tmpDir)}.held`;
+    linkSync(stateFileOf(s.tmpDir), held);
+    const before = readFileSync(held, 'utf8');
+    const c = commit(repo, 'moves the state');
+    await w.until(() => w.state()?.head?.startsWith(c), 'the state to move');
+    assert.equal(
+      readFileSync(held, 'utf8'),
+      before,
+      'the old state file was rewritten in place',
+    );
+    await w.stop();
+  });
+
+  // A directory where the state file goes makes every save fail, on Windows and Linux alike. It goes there only
+  // once the baseline is saved: that file is the one sign the baseline was taken, and a commit made before then
+  // becomes the baseline, never reported. Returns once the save of one commit has failed.
+  async function blockedSave() {
+    const s = setup([
+      prompt(`Work in ${'F:/x'}/.worktrees/wt`),
+      say('ok', 1, 'tool_use'),
+    ]);
+    const repo = initRepo(worktree(s.root, 'wt'));
+    const w = startWatcher(s.transcript, s);
+    await w.until(() => w.state(), 'the baseline');
+    rmSync(stateFileOf(s.tmpDir));
+    mkdirSync(stateFileOf(s.tmpDir));
+    const c = commit(repo, 'while the save is blocked');
+    await w.waitFor(new RegExp(`commit: ${c} while the save is blocked$`));
+    // The commit line prints before the save it leads to. A line from a later tick shows that save has run.
+    append(s.transcript, bash('after', 'echo after-the-commit', 5));
+    await w.waitFor(/PENDING.*echo after-the-commit$/);
+    return { s, w, c };
+  }
+
+  // On Windows a rename over a file another process has open fails, and after the last commit no other HEAD
+  // change comes to save again.
+  test('a save that could not be put in place is tried again on a later tick, with no new commit', async () => {
+    const { s, w, c } = await blockedSave();
+    rmSync(stateFileOf(s.tmpDir), {
+      recursive: true,
+      maxRetries: 20,
+      retryDelay: 100,
+    });
+    await w.until(
+      () => w.state()?.head?.startsWith(c),
+      'the save to be redone',
+    );
+    const { mtimeMs } = statSync(stateFileOf(s.tmpDir));
+    await sleep(500);
+    assert.equal(
+      statSync(stateFileOf(s.tmpDir)).mtimeMs,
+      mtimeMs,
+      'a save that landed is not made again',
+    );
+    await w.stop();
+  });
+
+  test('a save that could not be put in place leaves no temp file behind', async () => {
+    const { s, w } = await blockedSave();
+    writeMeta(s.transcript, { finished: true });
+    await w.waitExit(); // once it has gone, no save is part way through
+    assert.equal(w.code, 0);
+    assert.deepEqual(readdirSync(stateDirOf(s.tmpDir)).sort(), [
+      `${AGENT}.json`,
+      `${AGENT}.owner`,
+    ]);
+  });
+
+  // A virus scanner can hold the temp file, so that it can be neither written nor removed. A directory at this
+  // watcher's temp path does both.
+  test('a temp file that can be neither written nor removed stops no commit report', async () => {
+    const s = setup([
+      prompt(`Work in ${'F:/x'}/.worktrees/wt`),
+      say('ok', 1, 'tool_use'),
+    ]);
+    const repo = initRepo(worktree(s.root, 'wt'));
+    const w = startWatcher(s.transcript, s);
+    await w.until(() => w.state(), 'the baseline');
+    const baseline = w.state();
+    mkdirSync(`${stateFileOf(s.tmpDir)}.${w.proc.pid}.tmp`); // where this watcher's next temp file goes
+    // Two commits: the second is reported only if the failed save of the first let the ticks go on.
+    for (const subject of ['first', 'second']) {
+      const c = commit(repo, subject);
+      await w.waitFor(new RegExp(`commit: ${c} ${subject}$`));
+    }
+    assert.deepEqual(w.state(), baseline, 'the premise: no later save landed');
+    assert.equal(w.count(/watcher error/), 0, JSON.stringify(w.lines));
+    await w.stop();
   });
 });
 

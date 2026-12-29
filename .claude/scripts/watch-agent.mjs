@@ -35,6 +35,8 @@ import {
   openSync,
   readFileSync,
   readSync,
+  renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -241,15 +243,30 @@ try {
   // first run for this agent
 }
 
+// The last save did not land, so the next tick makes it again: after the last commit no HEAD change comes to do
+// it. On Windows a rename over a file another process has open fails (EPERM), a reader of the state included.
+let unsaved = false;
+
+// Written beside the state file and renamed over it, so a reader finds the old state or the new one, never part
+// of a file. The temp name holds the process id: two watchers can briefly run for one agent.
 function persist() {
+  const tmpPath = `${statePath}.${process.pid}.tmp`;
   try {
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(
-      statePath,
+      tmpPath,
       JSON.stringify({ worktree: worktreeName, head: lastHead }),
     );
+    renameSync(tmpPath, statePath);
+    unsaved = false;
   } catch {
     // losing the state only costs a re-armed watcher its catch-up
+    unsaved = true;
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // it can't be removed: the next save writes over it
+    }
   }
 }
 
@@ -438,6 +455,7 @@ function tickBody() {
     );
   }
 
+  if (unsaved) persist();
   checkCommits(); // before DONE, so the last commit is not lost to the exit
 
   doneTicks = finished ? doneTicks + 1 : 0;
