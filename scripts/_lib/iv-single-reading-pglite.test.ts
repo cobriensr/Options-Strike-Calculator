@@ -403,6 +403,7 @@ describe('repair-iv-single-reading CLI', () => {
   let workDir: string;
   let log: MockInstance<typeof console.log>;
   let error: MockInstance<typeof console.error>;
+  let stderr: MockInstance<typeof process.stderr.write>;
 
   beforeAll(async () => {
     await warmCliImport(() => import('../repair-iv-single-reading.js'));
@@ -416,6 +417,7 @@ describe('repair-iv-single-reading CLI', () => {
     resolveEnvFile.mockReset().mockReturnValue('/resolved/.env.local');
     log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   });
 
   afterEach(() => {
@@ -502,7 +504,7 @@ describe('repair-iv-single-reading CLI', () => {
     expect(out).toContain('Database: ep-plan.neon.tech/neondb');
     expect(out).toContain('IV values to clear: 1');
     expect(out).toContain(`  ${ONE_EST}: iv_open 0.1523, iv_max 0.1523`);
-    expect(out).toContain('never changed): 1');
+    expect(out).toContain('with a whole-day value stored; never changed): 1');
     expect(out).toContain(`  ${GAP_DAY} (2 readings): iv_open`);
     expect(out).toContain(`--apply --plan "${file}"`);
     expect(out).not.toContain('pw@');
@@ -715,6 +717,25 @@ describe('repair-iv-single-reading CLI', () => {
     );
     expect(updates()).toEqual([]);
     expect((await stored(ONE_EST)).iv_open).toBe('0.1523');
+  });
+
+  it('names the backup on stderr before the UPDATE runs', async () => {
+    await oneReadingDay(ONE_EST);
+    const file = await plan();
+    statements = [];
+    // The line joins the list of statements, so the list holds their order.
+    stderr.mockImplementation((chunk) => {
+      const text = String(chunk);
+      if (text.startsWith('backup written: ')) statements.push(text);
+      return true;
+    });
+
+    expect(await runCli('--apply', '--plan', file)).toBe(0);
+
+    expect(statements).toEqual([
+      `backup written: ${pathAfter('Backup')}\n`,
+      expect.stringMatching(/^\s*UPDATE/),
+    ]);
   });
 
   it('says that nothing or everything was cleared when the UPDATE fails part way, and names the backup', async () => {

@@ -273,6 +273,8 @@ export async function applyPlan(
       { cause: err },
     );
   }
+  // Named before the write: an interrupted run prints no report.
+  process.stderr.write(`backup written: ${backupFile}\n`);
   try {
     return { ...run, ...(await clearIvDays(getDb(), days)), backupFile };
   } catch (err) {
@@ -330,7 +332,7 @@ export function formatDryRun(run: DryRun): string {
   const lines = [
     `Days with one iv_monitor reading and IV values to clear: ${run.oneReading.length}`,
     ...run.oneReading.map((day) => `  ${day.date}: ${valuesOf(day)}`),
-    `Partial days (two or more readings that do not cover the session; never changed): ${run.partial.length}`,
+    `Partial days (two or more readings that do not cover the session, with a whole-day value stored; never changed): ${run.partial.length}`,
     ...run.partial.map(
       (day) => `  ${day.date} (${day.readings} readings): ${valuesOf(day)}`,
     ),

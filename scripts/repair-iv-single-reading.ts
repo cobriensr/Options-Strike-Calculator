@@ -14,8 +14,7 @@
  * .env.local) and writes a plan file under docs/tmp/iv-single-reading/. An apply
  * or an undo also WRITES it. The URL is read inside the process and is not
  * printed; the database is named, `host/name`, in a "Database:" line (see
- * scripts/_lib/db-host.ts). A "Redis not configured" log line at start is
- * expected: the env file loads after the imports.
+ * scripts/_lib/db-host.ts).
  *
  * Options: see --help. Exit codes: 0 done (or nothing to change; a date listed
  * as partial is reported and is not an error), 1 any error (a bad argument, no
