@@ -366,6 +366,17 @@ describe('engineerMonitorFeatures', () => {
       expect(features.iv_at_t2).toBeCloseTo(0.195, 4);
     });
 
+    it('takes iv_at_t2 from no reading of another date', async () => {
+      // 10:25 to 10:35 ET, the day before the one being built.
+      const ivRows = minutes(625, 635, 0.2, 6600, '2026-04-01');
+      const mockSql = mockMonitorSql(ivRows, []);
+
+      const features: FeatureRow = {};
+      await engineerMonitorFeatures(mockSql as never, DATE_STR, features);
+
+      expect(features.iv_at_t2).toBeNull();
+    });
+
     it('sets iv_at_t2 to null when no reading near T2', async () => {
       // All readings far from 630 min (more than 5 min away)
       const ivRows = [
