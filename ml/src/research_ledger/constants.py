@@ -28,8 +28,14 @@ CANARY_KEYS = (
     "research-ledger/plans/_lockcheck.json",
     "research-ledger/runs/_lockcheck.json",
 )
+# A locked plan is plans/{study}/{plan_id}.json, written once.
+PLANS_PREFIX = "research-ledger/plans/"
+# The owner's lock-signing public key, in ssh-keygen allowed-signers format.
+SIGNER_KEY = "research-ledger/_signer/allowed_signers"
 
 STUDY_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+# No dot: the frozen checkout of a plan is .worktrees/research.{study}.{plan_id}.
+PLAN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 # 20261222T231500123Z-1a2b3c4d: UTC to the millisecond, then four random bytes.
 # `[0-9]`, not `\d`, which also matches full-width and other Unicode digits: the
 # store refuses those in a key segment, so an id that took them would pass a shape
@@ -50,6 +56,26 @@ ATTACHMENT_ROOTS: tuple[Path, ...] = (
 )
 TEXT_SUFFIXES = frozenset(
     {".md", ".txt", ".json", ".csv", ".tsv", ".html", ".yaml", ".yml", ".log"}
+)
+
+# Shared plumbing, as repo-relative paths (a folder ends in /). A plan's `code` may
+# not name it, because sharing it would join unrelated studies into one family.
+# Once a plan is locked this list may only shrink: families are computed by the
+# checkout that runs, so an added path could split one after results are known and
+# lower its m.
+INFRA_MODULES: tuple[str, ...] = (
+    "ml/src/utils/",
+    "ml/src/research_ledger/",
+    "ml/src/__init__.py",
+    "scripts/_cli_paths.py",
+    "nightly/src/calendar_nyse.py",
+)
+# Where studies write their outputs, which a clean-tree check ignores.
+OUTPUT_PATHS: tuple[str, ...] = (
+    "ml/plots/",
+    "ml/findings.json",
+    "ml/experiments/",
+    "docs/tmp/",
 )
 
 # A run with a start record and no finish record is `running`, then `abandoned`

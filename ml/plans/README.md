@@ -1,0 +1,95 @@
+# Study plans
+
+A plan fixes what a study's test depends on, before the results that count are
+computed. It is a YAML file at `ml/plans/{study}/{plan_id}.yaml`. The owner signs
+it and locks it into the research ledger, where it can never be changed or removed.
+
+Why: a study that tries 14 exit rules on 40 trades each can report one that won 29
+of 40 (72%). If every rule's true win rate is 50%, luck alone gives at least one of
+14 rules that many wins only 4.4% of the time. At a true 60% it happens 64% of the
+time. Nobody can judge the 72% without knowing both the 14 and the base rate, so the
+plan writes both down first.
+
+[`_template.yaml`](_template.yaml) is a complete, valid plan for a made-up study. It
+tries 14 new exit rules against the rule in use. Copy it, then change every value.
+
+## What a plan's text may hold
+
+The file is read strictly, so that it says what it looks like it says.
+
+- Every key is written once. No anchors (`&a`), aliases (`*a`), merge keys (`<<`) or
+  tags (`!!str`).
+- Numbers are plain decimals: `40`, `-0.5`, `1.0e+5`. Not `010` (YAML reads it as 8),
+  `1:30` (90), `1_000`, `.5`, `.nan` or `.inf`. `1e5` and `1.0e5` are refused
+  too, because YAML reads them as text. Quote a number to make it text on purpose.
+- `true` and `false` are written exactly so. `yes`, `no`, `on` and `off` are refused.
+- A date is `2026-03-31`, not quoted and with no time. Inside `params` a date is text,
+  so quote it there.
+
+## Fields
+
+Every field is required unless it says otherwise, and no other field is accepted.
+
+| Field                  | What to write                                                                                                                                               |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `study`                | The study's slug, as registered in `research_ledger/registry.py`.                                                                                           |
+| `plan_id`              | This plan's id: lower-case letters, digits and hyphens, at most 64. It is also the file's name.                                                             |
+| `supersedes`           | The `plan_id` this plan replaces, or `null`.                                                                                                                |
+| `why_superseded`       | Why it is replaced. Give it when, and only when, `supersedes` is set.                                                                                       |
+| `related_studies`      | Slugs of studies that search the same ground. `[]` if none.                                                                                                 |
+| `question`             | The question in plain words.                                                                                                                                |
+| `hypothesis`           | `statement` in plain words, and `direction: above`. Every verdict rule tests "above", so restate a downward claim, for example as a win rate.               |
+| `population`           | `description`: the data source and filter. `code_ref`: where the code picks them.                                                                           |
+| `windows.tune`         | `start` and `end` of the in-sample dates, both included.                                                                                                    |
+| `windows.holdout`      | `start` and `end`, after `tune.end`, or `null`.                                                                                                             |
+| `windows.forward`      | `n_sessions`: sessions with trades, at least 40. `min_trades`: at least 30. `fill_check`: a name from the list below.                                       |
+| `outcome`              | `definition` (see below), `exit_policy` (the policy's name), and `threshold_pct` only for `realized-above`.                                                 |
+| `variants`             | `space`: the search space. `max_variants`: every variant a run records, rivals included.                                                                    |
+| `forward_candidates`   | Optional, 1 if left out. How many candidates go to the forward test, at most `max_variants` minus the number of rivals. With no holdout, all of them.       |
+| `rivals`               | The baselines, each as `variant` and `tuning_budget` (how many settings were tried on it). `[]` if none.                                                    |
+| `budget_asymmetry`     | Required when a `tuning_budget` differs from the number of candidates: say how the tuning was uneven.                                                       |
+| `seeds`                | Whole numbers from 0. A rule that bootstraps needs one; the verdict uses the first.                                                                         |
+| `verdict`              | `rule` and exactly that rule's `thresholds` (see below).                                                                                                    |
+| `multiple_comparisons` | `{method: bh}` with an optional `q` between 0 and 1, or `{method: bonferroni}`. Required with more than one candidate; left out means none.                 |
+| `params`               | The run parameters the plan pins, `{}` if none. A confirmatory run must pass each with an equal value.                                                      |
+| `unpinned_params`      | Optional. Names of params a confirmatory run may pass with any value, such as a data folder. None may also be in `params`. They show in the lock summary.   |
+| `code`                 | The repo paths that define the study; a folder ends in `/`. Not the shared plumbing in `INFRA_MODULES` (`constants.py`), nor a folder that holds any of it. |
+
+`tune` and `holdout` must both end before the day of the lock (New York date).
+
+## Outcomes
+
+| `definition`           | Meaning                                        | Verdicts accept it |
+| ---------------------- | ---------------------------------------------- | ------------------ |
+| `peak-above-entry`     | peak above entry                               | no                 |
+| `peak-multiple`        | peak ≥ N×                                      | no                 |
+| `realized-nonnegative` | realized exit ≥ 0% under a stated policy       | yes                |
+| `realized-above`       | realized exit ≥ +N%, with N as `threshold_pct` | yes                |
+
+A day is a hit when its mean return per trade reaches the outcome's threshold.
+
+## Verdict rules
+
+| `rule`              | Passes when                                                                    | `thresholds`                                              |
+| ------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------- |
+| `rate_above`        | the share of days that are hits beats `min_rate`                               | `min_rate` (between 0 and 1), `min_n`                     |
+| `mean_return_above` | the mean day return beats `min_mean`                                           | `min_mean`, `min_n`, `block_days`                         |
+| `beats_rival`       | the mean, day by day, of the variant's return minus the rival's beats `margin` | `rival` (a listed rival), `margin`, `min_n`, `block_days` |
+
+`min_n` is the fewest days a variant needs. `block_days` is the length of the blocks
+the bootstrap resamples, and `min_n` must be at least twice it. Set it at least as
+long as the runs of days you expect to move together: the resampling breaks up a
+longer run, and a rule with no edge can then pass more often than the test says.
+
+## Fill checks
+
+| `fill_check`                  | A forward session is complete when                                                              |
+| ----------------------------- | ----------------------------------------------------------------------------------------------- |
+| `lottery-fire-outcome-filled` | every `lottery_finder_fires` row that session has a non-null value in the plan's outcome column |
+
+A new fill check is a change to `research_ledger/plan.py`.
+
+## Changing a plan
+
+A locked plan never changes. Write a new plan with a new `plan_id`, set `supersedes`
+to the old id and say why. The old plan stays in the family and still counts.

@@ -1,0 +1,65 @@
+# A complete, valid plan for a made-up study. Copy it to
+# ml/plans/{study}/{plan_id}.yaml and change every value. Each field is explained
+# in ml/plans/README.md. The example: 14 new exit rules tried against the one in use.
+study: example-study
+plan_id: exit-rules-v1
+supersedes: null
+why_superseded: null
+related_studies: []
+
+question: Does one of 14 new exit rules return more per day than the rule in use?
+hypothesis:
+  statement: The best new exit rule beats the rule in use.
+  direction: above
+population:
+  description: Made-up alerts that fired between 08:30 and 15:00 CT.
+  code_ref: ml/src/example_study/load.py:load_alerts
+
+windows:
+  tune:
+    start: 2026-01-05
+    end: 2026-03-31
+  holdout:
+    start: 2026-04-01
+    end: 2026-06-30
+  forward:
+    n_sessions: 40
+    min_trades: 30
+    fill_check: lottery-fire-outcome-filled
+
+outcome:
+  definition: realized-nonnegative
+  exit_policy: the exit rule under test, filled at the bid
+
+variants:
+  space:
+    trail_pct: [10, 15, 20, 25, 30, 35, 40]
+    activation_pct: [10, 20]
+  max_variants: 15 # 7 x 2 = 14 new rules, plus the rival
+forward_candidates: 1
+rivals:
+  - variant: current-rule
+    tuning_budget: 0
+budget_asymmetry: >-
+  current-rule is the rule in use and is not tuned; the other rules are 14 tries.
+seeds: [20260105]
+
+verdict:
+  rule: beats_rival
+  thresholds:
+    rival: current-rule
+    margin: 0.0
+    min_n: 40
+    block_days: 5
+multiple_comparisons:
+  method: bh
+  q: 0.1
+
+params:
+  min_premium: 100000
+  include_puts: true
+  exit_fill: bid
+unpinned_params: [data_dir, out_dir]
+
+code:
+  - ml/src/example_study/
