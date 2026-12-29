@@ -174,7 +174,7 @@ The inputs most likely to bite the owner. Each item names the task whose tests o
 | `src/hooks/useStocksRoute.ts`, `useStockLookup.ts`, `useStockQuote.ts`, `useStockMetrics.ts`, `stock-lookup-schema.ts`                  | Fetching and route state                                                                                                    | 27              |
 | `src/hooks/useStockSettings.ts`                                                                                                         | The settings hook                                                                                                           | 27b             |
 | `src/hooks/useRecentLookups.ts`, `src/utils/stocks/recent-history.ts`                                                                   | The lookup history's hook and helpers                                                                                       | 28b             |
-| `src/components/Stocks/RecentList.tsx`, `src/components/Stocks/HistoryPanel.tsx`                                                        | The Recent row and the History panel                                                                                        | 28c             |
+| `src/components/Stocks/RecentList.tsx`, `src/components/Stocks/HistoryPanel.tsx`, `src/hooks/useFocusTrap.ts`                           | The Recent row, the History panel and the focus trap's container case                                                       | 28c             |
 | `src/components/Stocks/*`                                                                                                               | The view                                                                                                                    | 28–31           |
 | `e2e/stocks.spec.ts`                                                                                                                    | Owner-path E2E                                                                                                              | 32              |
 
@@ -3872,7 +3872,8 @@ Spec: "The Recent list" (decisions 16 and 28).
 **Files:**
 
 - Create `src/components/Stocks/RecentList.tsx` and `src/components/Stocks/HistoryPanel.tsx`
-- Test: `src/__tests__/stocks/recent-list.test.tsx`
+- Modify `src/hooks/useFocusTrap.ts`: focus on the container itself counts as outside it, so Tab goes to its first element and Shift+Tab to its last
+- Test: `src/__tests__/stocks/recent-list.test.tsx` and `src/__tests__/useFocusTrap.test.tsx`
 
 **Interfaces:**
 
@@ -3912,6 +3913,7 @@ export function HistoryPanel(props: {
   - Each entry: a button with the ticker, the name and `formatLookupAge` that calls `onPick` and then `onClose(true)`; and a ✕ button labelled "Remove {ticker} from history" that calls `onRemove`. After a remove, focus moves to the pick button of the entry that takes its place, which may come up from the next page; when the removed entry was the last match, to the entry before it; and when none is left, to the search box (owner, 2026-12-23).
   - No match reads "No past lookups match '{query}'". `removeError` shows "Couldn't remove {symbol}" in the panel, and in the row when the panel is closed.
   - Escape or a Close button calls `onClose(true)`, and `RecentList` returns focus to the History button. A click outside calls `onClose(false)` and leaves focus where the click put it, so a click in the lookup box lands there.
+  - The panel has `tabIndex={-1}`, with no focus ring of its own, and catches Escape in its own `onKeyDown`. A click on its text, which can't take focus, then focuses the panel, so Escape and `useFocusTrap`'s Tab cycle still hear the key. Without it the click leaves focus on the page: Escape does nothing, and after a click on text below the last control, Tab leaves the panel. Checked in Chromium, 2026-12-28; the mockup had this bug until then.
   - Below 640 px wide it is a full-width sheet fixed to the bottom of the screen, at most 88% of the screen's height, with its list scrolling inside. So it opens in view however tall the row above it has wrapped: with five saved calls (Phase 5) the row reaches about 280 px on a 390 × 844 phone, and a panel opened under it would start below the fold (owner, 2026-12-23).
   - `'error'` shows the entries it has, then "Recent lookups unavailable".
 
@@ -3923,6 +3925,8 @@ export function HistoryPanel(props: {
   - `row: an error with this visit's KO shows KO, then "Recent lookups unavailable"`.
   - `row: no entries and no error renders nothing, and no History button`.
   - `panel: opens from the History button as an aria-modal dialog with focus in the search box; Escape closes it and focus returns to the button`.
+  - `panel: after a click on its heading, focus is on the panel and Escape still closes it, returning focus to the button; after a click on text below its last control, Tab goes to its first control and Shift+Tab to its last` (user-event, whose click focuses the nearest focusable ancestor as a browser does).
+  - `useFocusTrap: with focus on the container itself, Tab goes to the first element and Shift+Tab to the last` (in `src/__tests__/useFocusTrap.test.tsx`).
   - `panel: a click in the lookup box closes it and leaves focus in the box`.
   - `panel: 45 entries show 20, "Show 20 more" shows 40 with focus on the 21st, then 45 with focus on the 41st and no button`.
   - `panel: closed after searching "coca" and paging on, it reopens with an empty query on the first page`.
@@ -3933,7 +3937,7 @@ export function HistoryPanel(props: {
   - `panel: the ✕ "Remove KO from history" calls onRemove('KO'), and focus moves to the entry that takes KO's place`.
   - `panel: removing the 20th of 45 moves focus to the entry that came up from the next page; removing the last match moves it to the one before; removing the only match moves it to the search box`.
   - `panel: removeError 'KO' shows "Couldn't remove KO", and the row shows it when the panel is closed`.
-- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/recent-list.test.tsx`. Expected: FAIL.
+- [ ] **Step 2: Run them.** `npx vitest run src/__tests__/stocks/recent-list.test.tsx src/__tests__/useFocusTrap.test.tsx`. Expected: FAIL.
 - [ ] **Step 3: Implement them.**
 - [ ] **Step 4: Run them again.** Expected: PASS.
 - [ ] **Step 5: Gate and commit:** `feat(stocks): Add the Recent row and the History panel`.
@@ -3954,7 +3958,7 @@ export function HistoryPanel(props: {
     - `guard` with `heldOn: 'other'`: "The fit fails on the figures used and holds on the {form} filed {filed}'s ({the figure labels})".
     - When an entry is `guard` with `heldOn: 'picked'`, the row shows the first such rerun's result (Task 15), so its value line ends "on the {form} filed {filed}'s figures", naming that entry's filings: 7.27's median payout is that rerun's, and can differ from 7.8's.
     - A guard line never shows the fit's numbers. The drawer lists the same lines, each figure with its value used and its other value (B18's inputs).
-- **`MetricDrawer`** is a dialog built on `useFocusTrap`. It shows:
+- **`MetricDrawer`** is a dialog built on `useFocusTrap`, with `tabIndex={-1}` and Escape in its own `onKeyDown`, as `HistoryPanel` has (Task 28c), so a click on its text keeps Escape and Tab inside it. It shows:
   - the formula (`catalogRow(id).formula`);
   - each input with its source and as-of date;
   - for each of the row's figure keys that 1.16's or 1.17's `ranks` holds: the own-history sparkline, as hand-rolled SVG, and the peer percentile, as a `PercentileBar` with "vs N peers" and the label. Under the bar, each ranked peer's symbol and value for the rank's `basisKey` (from `PeerFigures`), sorted, with the subject's place marked at its own value for that key, so the percentile traces to its inputs;
@@ -3973,7 +3977,7 @@ export function HistoryPanel(props: {
   - `each state renders its badge and reason`.
   - `not_built reads "arrives in P3"`.
   - `a row whose partPhases is ['P5'] shows "part in P5" beside its value, and beside a missing badge; a not_built row with partPhases shows none; an na row (10.19 for a bank) shows none; with `SHIPPED_PHASE` mocked to 'P2', 5.1's ['P2'] shows none` (spec decision 44).
-  - `Enter opens the drawer; Escape closes it and returns focus`.
+  - `Enter opens the drawer; Escape closes it and returns focus, also after a click on the drawer's formula text`.
   - `drawer lists inputs with sources and dates`.
   - `a changed entry shows the other answer under the row's value, naming the filing and its figures`.
   - `a changed entry whose only move is a figure names that figure and its other value, never the row's unchanged headline`.
