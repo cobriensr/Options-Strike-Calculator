@@ -1,6 +1,6 @@
 # Capture UW's intraday IV term structure; read GEXBot's archived per-strike profile
 
-**Status:** draft, revised after adversarial review (rounds 1–3, the last allowed); awaiting the owner's go-ahead. Starts after the credit-spread backtest (`2026-12-11-credit-spread-regime-backtest.md`).
+**Status:** Part A approved by the owner on 2026-12-28, to be built ahead of the stocks work; its plan is `docs/superpowers/plans/2026-12-28-uw-iv-capture.md`, which also lists what changed since this spec was written. Part B still awaits the owner's go-ahead. Revised after adversarial review (rounds 1–3, the last allowed).
 **Owner decisions (2026-12-11):** after a data-coverage audit of UW, GEXBot and Schwab, the owner chose two items to act on next: UW's intraday IV term structure and implied move, and GEXBot's classic per-strike GEX profile. The owner's Schwab fills are out of scope for now ("don't worry about my fills for the moment").
 
 ## Goal
