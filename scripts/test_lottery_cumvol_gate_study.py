@@ -1907,6 +1907,40 @@ def test_ws_check_does_not_print_a_tiny_sub_ms_share_as_zero(checking, capsys, m
     assert checking.ws_result()['sub_ms_share'] == 1e-5  # the file keeps the figure itself
 
 
+@pytest.mark.parametrize(
+    ('figures', 'said'),
+    [
+        (
+            {'join': 'fallback', 'ids_match': False, 'ids_match_share': 0.98996},
+            'joined by fallback; ids matching under 0.9900, bar 0.9900; ',
+        ),
+        (
+            {'join': 'fallback', 'ids_match': False, 'ids_match_share': 0.98994},
+            'joined by fallback; ids matching 0.9899, bar 0.9900; ',
+        ),
+        ({'ids_match_share': 0.99}, 'joined by id; ids matching 0.9900, bar 0.9900; '),
+        (
+            {'ms_mode': 'round', 'ms_trunc_share': 0.499999, 'ms_round_share': 0.500001},
+            'time round (truncated 0.5000, rounded over 0.5000); ',
+        ),
+        (
+            {'ms_mode': 'truncate', 'ms_trunc_share': 0.500001, 'ms_round_share': 0.499999},
+            'time truncate (truncated 0.5000, rounded 0.5000); ',
+        ),
+    ],
+)
+def test_ws_check_prints_its_shares_on_the_side_its_words_read(checking, capsys, monkeypatch, figures, said):
+    # Shares that close to a threshold need more rows than a made-up sample holds, so they are put into the
+    # measured result.
+    measure = study.measure_ws_check
+    monkeypatch.setattr(study, 'measure_ws_check', lambda ws, tape: {**measure(ws, tape), **figures})
+
+    assert checking.ws_run() == 0
+
+    [line] = [line for line in capsys.readouterr().out.splitlines() if line.startswith(f'ws-check {SESSION}: ')]
+    assert said in line
+
+
 def test_ws_check_joins_by_the_fallback_when_ids_differ_and_a_payload_has_no_volume(checking):
     # What the real run may find: ids that are not the tape's, on payloads with no `volume` key (the column
     # reads NULL). The file it writes is the one `replay` reads its two settings from.

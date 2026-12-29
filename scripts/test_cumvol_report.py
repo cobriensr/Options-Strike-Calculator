@@ -32,7 +32,7 @@ from _cumvol_engine import (  # noqa: E402
     cron_scan_ends,
     replay_day,
 )
-from _cumvol_stats import cohorts, compare, first_fires  # noqa: E402
+from _cumvol_stats import Comparison, cohorts, compare, first_fires, reading  # noqa: E402
 
 ET = ZoneInfo('America/New_York')
 EPOCH = datetime(1970, 1, 1, tzinfo=ZoneInfo('UTC'))
@@ -437,6 +437,35 @@ def test_every_line_that_reads_a_test_carries_its_n_days(text):
     assert all('n_days ' in line for line in readings)
 
 
+@pytest.mark.parametrize(
+    ('lo', 'hi', 'bounds', 'word'),
+    [
+        (-0.997, 2.0, 'over -1.00 to +2.00', 'no worse'),  # two decimals would say the margin itself
+        (-0.994, 2.0, '-0.99 to +2.00', 'no worse'),
+        (-3.0, -1.003, '-3.00 to under -1.00', 'worse'),
+        (-3.0, -1.006, '-3.00 to -1.01', 'worse'),
+        (0.003, 2.0, 'over +0.00 to +2.00', 'better'),
+        (0.006, 2.0, '+0.01 to +2.00', 'better'),
+        (-1.003, -0.997, '-1.00 to -1.00', 'inconclusive'),  # neither bound is past the margin: -1.00 says so
+        # Halfway as written, but not as a float: what the figure prints as decides, not a window on the raw bound.
+        (-0.995, 2.0, '-0.99 to +2.00', 'no worse'),
+        (-3.0, -1.005, '-3.00 to under -1.00', 'worse'),
+        (0.005, 2.0, '+0.01 to +2.00', 'better'),
+    ],
+)
+def test_a_decision_bound_prints_on_the_side_of_the_threshold_its_reading_reads(lo, hi, bounds, word):
+    # The pooled bounds sit at the same edges, and have no reading to disagree with.
+    c = Comparison(
+        n_days=5, diff=0.1, lo=lo, hi=hi, se=0.2, mde=1.0, reading=reading(lo, hi),
+        pooled_diff=0.1, pooled_lo=-0.997, pooled_hi=0.003,
+    )  # fmt: skip
+
+    assert report._decision_line('uw-volume', c) == (
+        f'- **uw-volume**: {word}, n_days 5. Difference +0.10 ({bounds}), smallest detectable 1.00. Pooled per '
+        'trade +0.10 (-1.00 to +0.00).'
+    )
+
+
 def test_report_gives_no_reading_for_added_fires(text):
     added = _section(text, 4)
     assert not re.search(r'better|worse|inconclusive|reading', added, re.IGNORECASE)
@@ -620,7 +649,7 @@ def test_the_print_order_limit_says_what_the_replay_used(ids_match, ms_mode, sai
 def test_the_ws_check_figures_are_shown(text):
     ws = _sub(_section(text, 2), 'ws-check')
     assert '- session 2026-12-29: 139 of 140 websocket rows joined to the tape by id' in ws
-    assert 'millisecond mode truncate' in ws
+    assert '- `ids_match` true: ids matching 100.00%, bar 99.00%; millisecond mode truncate' in ws
     assert "- `volume`: on 100.00% of the websocket rows, equal to the tape's on 99.28% of the joined rows" in ws
     assert '- mismatching shares of the joined rows: price 0.00%, side 0.72%' in ws
     assert 'could not read' not in ws
@@ -678,6 +707,54 @@ def test_a_volume_share_under_one_is_never_printed_as_every_row(present, shown, 
 
     assert _line(ws, '- `volume`:').startswith(f'- `volume`: on {shown} of the websocket rows, ')
     assert ('The websocket does not send `volume` on every row, so a live counter would have holes.' in ws) is holes
+
+
+@pytest.mark.parametrize(
+    ('share', 'matched', 'shown'),
+    [
+        (0.98996, False, 'under 99.00%'),  # two decimals would say the bar itself, beside false
+        (0.98994, False, '98.99%'),
+        (0.99, True, '99.00%'),  # at the bar: a share that passes never prints under it
+    ],
+)
+def test_an_ids_share_prints_on_the_side_of_the_bar_its_verdict_reads(share, matched, shown):
+    ws = _sub(_data(ws_check=ws_check_result(ids_match_share=share, ids_match=matched)), 'ws-check')
+
+    start = f'- `ids_match` {str(matched).lower()}: ids matching {shown}, bar 99.00%; millisecond mode '
+    assert _line(ws, '- `ids_match`').startswith(start)
+
+
+@pytest.mark.parametrize(
+    ('mode', 'truncated', 'rounded', 'shown'),
+    [
+        # Round is picked only for a strictly larger share, which two decimals can hide.
+        ('round', 0.499999, 0.500001, '(truncated 50.00%, rounded over 50.00%)'),
+        ('round', 0.25, 0.75, '(truncated 25.00%, rounded 75.00%)'),
+        # A tie is truncate, so equal printed shares agree with it.
+        ('truncate', 0.500001, 0.499999, '(truncated 50.00%, rounded 50.00%)'),
+    ],
+)
+def test_the_rounded_share_never_prints_level_with_truncated_under_round_mode(mode, truncated, rounded, shown):
+    result = ws_check_result(ms_mode=mode, ms_trunc_share=truncated, ms_round_share=rounded)
+
+    line = _line(_sub(_data(ws_check=result), 'ws-check'), '- `ids_match`')
+
+    assert line.endswith(f'millisecond mode {mode} {shown}')
+
+
+@pytest.mark.parametrize(
+    ('jaccard', 'shown'),
+    [
+        (1 - 1 / 30_000, 'under 1.0000'),  # listed as a gap: four decimals would say there is none
+        (1 - 1 / 10_000, '0.9999'),
+    ],
+)
+def test_a_listed_low_fidelity_gap_never_prints_as_a_full_match(jaccard, shown):
+    day = {'date': REPORT_DAYS[0], 'jaccard': jaccard, 'live': 30_000, 'replay': 29_999, 'both': 29_999}
+
+    gaps = '\n'.join(report._low_fidelity(fidelity_result(passed=False, per_day=[day])))
+
+    assert _rows(gaps, REPORT_DAYS[0]) == [[REPORT_DAYS[0], shown, '30000', '29999', '29999']]
 
 
 def test_report_says_port_parity_not_run_when_absent():
@@ -778,6 +855,24 @@ def test_an_unpriced_flag_gives_a_gap_that_reads_over_the_limit(monkeypatch, sha
     lines = report._unpriced_lines(report_fires())
 
     assert f'- FLAG: window7 (10.0%) and uw-volume (12.0%) differ by {gap} points, more than 2.' in lines
+
+
+@pytest.mark.parametrize(
+    ('low', 'high', 'shown', 'said'),
+    [
+        # 15 and 23 of 400 unpriced: exactly 2 points, so no flag, but one decimal prints them 2.1 apart.
+        (1.0 - 385 / 400, 1.0 - 377 / 400, ('3.7%', '5.8%'), ': the widest gap is 2.00.'),
+        (0.037, 0.057, ('3.7%', '5.7%'), '.'),
+    ],
+)
+def test_no_unpriced_flag_says_the_gap_when_the_table_reads_past_the_limit(monkeypatch, low, high, shown, said):
+    shares = {'window7': low, 'uw-volume': high, 'day-sum': low, 'streaming': low}
+    monkeypatch.setattr(report, 'unpriced_share', lambda first, rule: shares[first['version'].iloc[0]])
+
+    block = '\n'.join(report._unpriced_lines(report_fires()))
+
+    assert (_rows(block, 'window7')[0][2], _rows(block, 'uw-volume')[0][2]) == shown
+    assert f'No two versions differ by more than 2 points{said}' in block.splitlines()
 
 
 def test_no_flag_when_every_first_fire_is_priced(text):

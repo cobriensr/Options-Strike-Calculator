@@ -50,7 +50,13 @@ ML_SRC = REPO_ROOT / 'ml' / 'src'
 if str(ML_SRC) not in sys.path:
     sys.path.append(str(ML_SRC))
 
-from _cumvol_checks import FIDELITY_BAR, SUB_MS_NOTE, compare_fidelity, measure_ws_check  # noqa: E402
+from _cumvol_checks import (  # noqa: E402
+    FIDELITY_BAR,
+    IDS_MATCH_MIN,
+    SUB_MS_NOTE,
+    compare_fidelity,
+    measure_ws_check,
+)
 from _cumvol_engine import (  # noqa: E402
     ALL_VERSIONS,
     EPOCH,
@@ -74,6 +80,7 @@ from _cumvol_report import (  # noqa: E402
     PLANNED,
     ReportInputs,
     build_report,
+    past_limit,
     report_metrics,
     run_tests,
     shown_jaccard,
@@ -776,10 +783,16 @@ def _read_ws_sample(
 
 
 def _print_ws_check(session: str, result: Mapping[str, Any]) -> None:
+    ids_shown, ids_bar = f'{result["ids_match_share"]:.4f}', f'{IDS_MATCH_MIN:.4f}'
+    if not result['ids_match']:  # and so joined by the fallback
+        ids_shown = past_limit(ids_shown, ids_bar, 'under')
+    truncated, rounded = f'{result["ms_trunc_share"]:.4f}', f'{result["ms_round_share"]:.4f}'
+    if result['ms_mode'] == 'round':  # picked only for a strictly larger share
+        rounded = past_limit(rounded, truncated, 'over')
     print(
         f'ws-check {session}: {result["n_ws_rows"]} websocket rows, {result["n_joined"]} joined by '
-        f'{result["join"]}; ids matching {result["ids_match_share"]:.4f}; time {result["ms_mode"]} '
-        f'(truncated {result["ms_trunc_share"]:.4f}, rounded {result["ms_round_share"]:.4f}); volume present '
+        f'{result["join"]}; ids matching {ids_shown}, bar {ids_bar}; time {result["ms_mode"]} '
+        f'(truncated {truncated}, rounded {rounded}); volume present '
         f'{result["volume_present_share"]:.4f}, equal {result["volume_equal_share"]:.4f}',
         flush=True,
     )

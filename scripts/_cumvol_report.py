@@ -23,6 +23,7 @@ from _cumvol_checks import (
     FIDELITY_BAR,
     FIRE_KEY_TOLERANCE_MS,
     FIRST_FIRE_TOLERANCE_MIN,
+    IDS_MATCH_MIN,
     SUB_MS_NOTE,
 )
 from _cumvol_engine import ALL_VERSIONS, INDEX_ROOTS, MIN_ALERT_ENTRY_PRICE, RULES, STREAMING
@@ -183,12 +184,17 @@ def _share(value: Any, digits: int = 1) -> str:
     return 'none' if value is None or pd.isna(value) else f'{100 * value:.{digits}f}%'
 
 
+def past_limit(shown: str, limit: str, side: str) -> str:
+    """A figure whose raw value was judged strictly `side` ('over' or 'under') a threshold, as it is to be printed:
+    `shown`, with `side` before it when it prints as `limit`, the threshold itself."""
+    return f'{side} {shown}' if shown == limit else shown
+
+
 def shown_jaccard(value: Any) -> str:
-    """The contract-day Jaccard as the report and the console print it beside the verdict. One under the bar that
-    four decimals would round up to the bar is printed as under it."""
+    """The contract-day Jaccard as the report and the console print it beside the verdict."""
     shown = _number(value, '.4f')
-    if shown == f'{FIDELITY_BAR:.4f}' and value < FIDELITY_BAR:
-        return f'under {shown}'
+    if value is not None and value < FIDELITY_BAR:
+        return past_limit(shown, f'{FIDELITY_BAR:.4f}', 'under')
     return shown
 
 
@@ -265,7 +271,13 @@ def _low_fidelity(fidelity: Mapping[str, Any]) -> list[str]:
         key=lambda day: (day['jaccard'], day['date']),
     )
     rows = [
-        [day['date'], f'{day["jaccard"]:.4f}', str(day['live']), str(day['replay']), str(day['both'])]
+        [
+            day['date'],
+            past_limit(f'{day["jaccard"]:.4f}', f'{1:.4f}', 'under'),
+            str(day['live']),
+            str(day['replay']),
+            str(day['both']),
+        ]
         for day in gaps[:LISTED_GAPS]
     ]
     return [
@@ -292,14 +304,19 @@ def _ws_lines(ws: Mapping[str, Any]) -> list[str]:
     present_shown = _share(present, 2)
     if present_shown == _share(1, 2) and present < 1:
         present_shown = 'over 99.99%'  # some rows lack it, and the note below says so
+    ids_shown, ids_bar = _share(ws.get('ids_match_share'), 2), _share(IDS_MATCH_MIN, 2)
+    if not ws.get('ids_match'):
+        ids_shown = past_limit(ids_shown, ids_bar, 'under')
+    truncated, rounded = _share(ws.get('ms_trunc_share'), 2), _share(ws.get('ms_round_share'), 2)
+    if ws.get('ms_mode') == 'round':  # picked only for a strictly larger share
+        rounded = past_limit(rounded, truncated, 'over')
     lines = [
         '### ws-check',
         '',
         f'- session {ws.get("session")}: {ws.get("n_joined")} of {ws.get("n_ws_rows")} websocket rows joined to '
         f'the tape by {ws.get("join")}',
-        f'- `ids_match` {ids_match}: ids matching {_share(ws.get("ids_match_share"), 2)}; millisecond mode '
-        f'{ws.get("ms_mode")} (truncated {_share(ws.get("ms_trunc_share"), 2)}, rounded '
-        f'{_share(ws.get("ms_round_share"), 2)})',
+        f'- `ids_match` {ids_match}: ids matching {ids_shown}, bar {ids_bar}; millisecond mode '
+        f'{ws.get("ms_mode")} (truncated {truncated}, rounded {rounded})',
         f'- `volume`: on {present_shown} of the websocket rows, equal to the tape\'s on '
         f'{_share(ws.get("volume_equal_share"), 2)} of the joined rows',
         '- mismatching shares of the joined rows: '
@@ -417,10 +434,18 @@ def _data_section(inputs: ReportInputs) -> list[str]:
 def _decision_line(version: str, c: Comparison) -> str:
     # One paired day resamples to itself: a spread of 0, which says nothing about what could be detected.
     detectable = _number(c.mde) if c.n_days >= 2 else 'none'
+    lo, hi = _points(c.lo), _points(c.hi)
+    # The bound the reading turned on is strictly past its threshold. The pooled bounds have no reading.
+    if c.reading == 'better':
+        lo = past_limit(lo, _points(0), 'over')
+    elif c.reading == 'no worse':
+        lo = past_limit(lo, _points(-MARGIN_PP), 'over')
+    elif c.reading == 'worse':
+        hi = past_limit(hi, _points(-MARGIN_PP), 'under')
     return (
-        f'- **{version}**: {c.reading}, n_days {c.n_days}. Difference {_points(c.diff)} ({_points(c.lo)} to '
-        f'{_points(c.hi)}), smallest detectable {detectable}. Pooled per trade {_points(c.pooled_diff)} '
-        f'({_points(c.pooled_lo)} to {_points(c.pooled_hi)}).'
+        f'- **{version}**: {c.reading}, n_days {c.n_days}. Difference {_points(c.diff)} ({lo} to {hi}), smallest '
+        f'detectable {detectable}. Pooled per trade {_points(c.pooled_diff)} ({_points(c.pooled_lo)} to '
+        f'{_points(c.pooled_hi)}).'
     )
 
 
@@ -436,16 +461,20 @@ def _unpriced_lines(fires: pd.DataFrame) -> list[str]:
         gap = abs(shares[a] - shares[b]) * 100
         # Rounded before the comparison, so that a gap of exactly the limit is not flagged by float noise.
         if round(gap, 9) > UNPRICED_FLAG_PP:
-            shown = f'{gap:.2f}'
-            if shown == f'{UNPRICED_FLAG_PP:.2f}':
-                shown = f'over {shown}'  # two decimals would read as not more than the limit
+            shown = past_limit(f'{gap:.2f}', f'{UNPRICED_FLAG_PP:.2f}', 'over')
             notes.append(
                 f'- FLAG: {a} ({_share(shares[a])}) and {b} ({_share(shares[b])}) differ by {shown} points, '
                 f'more than {UNPRICED_FLAG_PP:g}.'
             )
     if not notes and len(compared) > 1:
         others = 'of the other ' if empty else ''
-        notes = [f'No two {others}versions differ by more than {UNPRICED_FLAG_PP:g} points.']
+        # One decimal can print two shares further apart than the limit when their gap is not over it.
+        printed = [float(_share(shares[version]).rstrip('%')) for version in compared]
+        widest = ''
+        if round(max(printed) - min(printed), 9) > UNPRICED_FLAG_PP:
+            raw = [shares[version] for version in compared]
+            widest = f': the widest gap is {(max(raw) - min(raw)) * 100:.2f}'
+        notes = [f'No two {others}versions differ by more than {UNPRICED_FLAG_PP:g} points{widest}.']
     return [
         '### Unpriced first fires (known-at entry)',
         '',
