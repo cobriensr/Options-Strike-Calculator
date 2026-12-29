@@ -319,6 +319,64 @@ const cases = [
     'deny',
   ],
 
+  // ---- denied: quoted option words ----
+  [
+    'a quoted -c',
+    'Bash',
+    `python "-c" "from research_ledger import cli; cli.main(['lock'])"`,
+    'deny',
+  ],
+  [
+    'a single-quoted -c after &',
+    'PowerShell',
+    `& python '-c' "from research_ledger import cli; cli.main(['lock'])"`,
+    'deny',
+  ],
+  [
+    'quoted options before -c',
+    'Bash',
+    `python "-X" "utf8" -c "from research_ledger import cli; cli.main(['lock'])"`,
+    'deny',
+  ],
+  [
+    'Start-Process with a list of arguments',
+    'PowerShell',
+    `Start-Process python -ArgumentList '-c', "from research_ledger import cli; cli.main(['lock'])"`,
+    'deny',
+  ],
+  [
+    'Start-Process with an unquoted list of arguments',
+    'PowerShell',
+    `Start-Process python -ArgumentList -c,"from research_ledger import cli; cli.main(['lock'])"`,
+    'deny',
+  ],
+  [
+    'Start-Process with -c and its code in one string',
+    'PowerShell',
+    `Start-Process python -ArgumentList '-c "from research_ledger import cli; cli.main([''lock''])"'`,
+    'deny',
+  ],
+  [
+    'sixteen options before -c',
+    'Bash',
+    `python ${'-B '.repeat(16)}-c "from research_ledger import cli; cli.main(['lock'])"`,
+    'deny',
+  ],
+
+  // ---- denied: a doubled quote in the code, before a space ----
+  [
+    'doubled single quotes before a space',
+    'PowerShell',
+    `python -c 'from research_ledger import cli; x = '' ''; cli.main([''lock''])'`,
+    'deny',
+  ],
+  [
+    'doubled double quotes before a space',
+    'PowerShell',
+    `python -c "from research_ledger import cli; x = "" ""; cli.main([""lock""])"`,
+    'deny',
+  ],
+
   // ---- denied: a quoted word inside another shell's quotes ----
   [
     'a subcommand quoted inside bash -c',
@@ -540,6 +598,18 @@ const cases = [
     'silent',
   ],
   [
+    'a quoted -c, then a grep for lock',
+    'Bash',
+    'python "-c" "print(1)" && grep -rn lock ml/src/research_ledger/',
+    'silent',
+  ],
+  [
+    'a list of arguments, then a search for lock',
+    'PowerShell',
+    `Start-Process python -ArgumentList '-c', "print(1)"; rg -w lock ml/src/research_ledger`,
+    'silent',
+  ],
+  [
     'an argument after -c code that only starts with lock',
     'Bash',
     'python -c "import research_ledger" lock-notes.txt',
@@ -719,6 +789,12 @@ const cases = [
     '1 MB of small -c calls',
     'Bash',
     `${'python -c "print(1)"\n'.repeat(50 * 1024)}ls ml/src/research_ledger`,
+    'silent',
+  ],
+  [
+    '256 KB of interpreter names in one option chain, after a -c call',
+    'Bash',
+    `python -c "import research_ledger" && echo ${'python -x '.repeat(26 * 1024)}`,
     'silent',
   ],
 ];

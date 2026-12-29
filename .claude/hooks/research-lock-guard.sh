@@ -5,8 +5,9 @@
 #     `.cli` or `.__main__` included) or after the path `research_ledger/__main__.py` or `cli.py`;
 #   - `python -c` code that names research_ledger and holds lock, init-signer or init_signer as a whole
 #     word, or is followed by lock or init-signer as its first argument. The code is the quoted word after
-#     `-c`. When it is not one quoted word (no quotes, a PowerShell here-string, quotes with more glued to
-#     them, another shell's quotes), the hook reads from `-c` to the end of the payload instead;
+#     `-c`. When it is not one quoted word (no quotes, a PowerShell here-string, a doubled quote, quotes
+#     with more glued to them, another shell's quotes), the hook reads from `-c` to the end of the payload
+#     instead. At most 16 options before `-c` are read;
 #   - `ssh-keygen` with `-Y sign` or `-Ysign`, with any key. The program name may be in any case, since
 #     Windows runs SSH-KEYGEN.EXE as the same file.
 # Configured in .claude/settings.json with "onFailure": "continue":
@@ -72,9 +73,10 @@ printf '%s\n' "$TEXT" | grep -qE -e "$BY_MODULE" -e "$BY_PATH" -e "$SIGNING" && 
 
 # A quote as the payload writes it: backslash and quote, or a single quote.
 QUOTE="(\\\\\"|')"
-# `python` or `py` (its path may be quoted), then any options (each with at most one value), then `-c`. A
-# `;`, `&` or `|` ends the command, so the `-c` of a later `grep -c` is not python's.
-PYTHON_C="(python[0-9.]*(\.exe)?|(^|[^[:alnum:]_.-])py(\.exe)?)${QUOTE}?( -[^ ;&|]+( [^- ;&|][^ ;&|]*)?)* -[A-Za-z]*c"
+# `python` or `py`, then options (each with at most one value), then `-c`. The path, an option and `-c`
+# may be quoted, and `-c` may share its quotes with the code. A `;`, `&` or `|` ends the command, so the
+# `-c` of a later `grep -c` is not python's. At most 16 options are read: `grep -o` below needs the bound.
+PYTHON_C="(python[0-9.]*(\.exe)?|(^|[^[:alnum:]_.-])py(\.exe)?)${QUOTE}?( ${QUOTE}?-[^ ;&|]+( [^- ;&|][^ ;&|]*)?){0,16} (-[A-Za-z]*c|${QUOTE}-[A-Za-z]*c(${QUOTE}| ))"
 printf '%s\n' "$TEXT" | grep -qE -e "${PYTHON_C}.*research_ledger" || exit 0
 
 # The second copy keeps the quotes. A quote escaped inside python's code would end the code early, so those
@@ -94,13 +96,16 @@ CODE="(\\\\\"[^\"]*\"|'[^']*')"
 ARGUMENT="( +${QUOTE}?${SUBCOMMAND}${END})?"
 # What shows that the word goes on after its closing quote.
 GLUED="([^ ;&|<>)}\"'\\\\]|${QUOTE}[^ ;&|<>)}\"])"
-# Code that is not one quoted word: all of the rest.
-OTHER="([^ '\\\\]|${CODE}${GLUED}).*"
-# Each piece of code is a line, so the name and the word must be in the same one. One pattern, not two
-# `-e`: grep searches for each to the end of the line after every match, which is quadratic (8000 calls of
-# `python -c` took 8 s instead of 0.03 s).
+# Code that is not one quoted word: all of the rest. A doubled quote (PowerShell's quote inside a string)
+# counts, whatever follows it. It starts at no space or comma: those part `-c` from its code, the comma in
+# a PowerShell argument list, and `grep -o` would take the longer match.
+OTHER="([^ ,'\\\\]|'[^']*''|\\\\\"[^\"]*\"\\\\\"|${CODE}${GLUED}).*"
+# Each piece of code is a line, so the name and the word must be in the same one. `grep -o` tries the
+# pattern again from every interpreter name, so each try has to be short. Hence the bound on options
+# (without it, 256 KB of `python -x` took 9 s), and one pattern: grep searches for a second `-e` to the end
+# of the line after every match (8000 calls of `python -c` took 8 s instead of 0.03 s).
 printf '%s\n' "$QUOTED" |
-  grep -oE -e "${PYTHON_C} ?(${CODE}${ARGUMENT}|${OTHER})" |
+  grep -oE -e "${PYTHON_C}[ ,]*(${CODE}${ARGUMENT}|${OTHER})" |
   grep -E -e research_ledger |
   grep -qE -e "(^|${NOT_WORD})(lock|init-signer|init_signer)${END}" && deny
 exit 0
