@@ -202,8 +202,15 @@ SHARED = "ml/src/shared/load.py"
         pytest.param(
             {}, {"study": STUDY, "code": ("ml/src/second_try/",)}, 1, id="study"
         ),
-        pytest.param({}, {"supersedes": PLAN_ID}, 1, id="supersedes"),
-        pytest.param({"supersedes": "v9"}, {}, 1, id="superseded"),
+        pytest.param(
+            {},
+            {"study": STUDY, "supersedes": PLAN_ID, "code": ("ml/src/second_try/",)},
+            1,
+            id="supersedes",
+        ),
+        # `supersedes` is study-local: the same id in another study is another plan.
+        pytest.param({}, {"supersedes": PLAN_ID}, 2, id="supersedes-another-studys-id"),
+        pytest.param({"supersedes": "v9"}, {}, 2, id="superseded-by-another-studys-id"),
         pytest.param({"related_studies": (OTHER,)}, {}, 1, id="related"),
         pytest.param({}, {"related_studies": (STUDY,)}, 1, id="related-back"),
         pytest.param({"code": (SHARED,)}, {"code": (SHARED,)}, 1, id="same-file"),
@@ -226,16 +233,6 @@ def test_families_link_by_study_supersedes_related_and_code(first, second, count
     other = a_plan(**{"study": OTHER, "plan_id": "v9", **second})
 
     assert len(families_of(one, other)) == count
-
-
-def test_a_supersedes_chain_is_one_family():
-    plans = [
-        a_plan("a-study", "v1"),
-        a_plan("b-study", "v2", supersedes="v1"),
-        a_plan("c-study", "v3", supersedes="v2"),
-    ]
-
-    assert len(families_of(*plans)) == 1
 
 
 def test_a_later_plan_can_join_two_families():

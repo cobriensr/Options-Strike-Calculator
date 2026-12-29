@@ -1,10 +1,10 @@
 """Families of plans, their shared threshold, and the holdout register.
 
-Plans that share a search are one family: the same study, one superseding another,
-one naming the other's study as related, or code in common. A forward candidate
-passes at Bonferroni 0.05 / m over the family's candidates, so each try costs the
-whole family. The register is derived from the run records, with no extra write: a
-plan's holdout is seen once a look at it is on record.
+Plans that share a search are one family: the same study (so a plan and those it
+supersedes), one naming the other's study as related, or code in common. A forward
+candidate passes at Bonferroni 0.05 / m over the family's candidates, so each try
+costs the whole family. The register is derived from the run records, with no extra
+write: a plan's holdout is seen once a look at it is on record.
 
 Families are computed by whatever checkout runs, not at each plan's locked commit.
 So once a plan is locked these link rules may only gain links (and
@@ -196,15 +196,15 @@ def _code_of(plan: Plan, runs: Sequence[RunFacts]) -> frozenset[str]:
 
 
 def _linked_by_name(a: Plan, b: Plan) -> bool:
-    """Whether a study slug or a plan id links the two plans, code aside.
+    """Whether a study slug links the two plans, code aside.
 
-    `supersedes` is a bare plan id and is matched in any study: a match that is
-    only a reused name makes a family larger, never smaller.
+    `supersedes` needs no clause of its own. It is study-local: it names the
+    earlier plan of the same study, whose object is plans/{study}/{plan_id}.json,
+    so the shared study already links the two, and a chain of them. The same id
+    in another study is another plan.
     """
     return (
         a.study == b.study
-        or a.supersedes == b.plan_id
-        or b.supersedes == a.plan_id
         or a.study in b.related_studies
         or b.study in a.related_studies
     )
