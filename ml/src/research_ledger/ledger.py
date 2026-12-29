@@ -17,9 +17,10 @@ A run lives in the module-level `_active`. One run at a time per process: a nest
 
 A run is `exploratory`, unless `research_run` is given `plan=`: then it is
 `confirmatory`, a run under a locked, signed plan. It starts only from the locked
-commit with the plan's settings (`_confirm`), and it ends `error` unless the code
-it loaded was that commit's (`_locked_code_problem`) and its daily rows cover
-every variant and holdout session a verdict needs.
+commit, with that commit's code loaded and the plan's settings (`_confirm`), and
+it ends `error` unless the code it loaded by the finish was still that commit's
+(`_locked_code_problem`) and its daily rows cover every variant and holdout
+session a verdict needs.
 
 Reports and results go in as files under the run's own key prefix. `Run.attach`
 reads a report's bytes at the call and scans a text file's bytes, and every file's
@@ -520,33 +521,65 @@ def _git_state() -> dict[str, JsonValue]:
     }
 
 
+def _module_file(module: object) -> str | None:
+    """The file `module` says it was loaded from, or None: a built-in or frozen
+    module has none, or a name that is not a path."""
+    try:
+        file = getattr(module, "__file__", None)
+    except Exception:  # a lazy module can raise on any attribute
+        return None
+    if isinstance(file, str) and (os.path.isabs(file) or os.path.exists(file)):
+        return file
+    return None
+
+
+def _repo_files() -> Iterator[tuple[str, Path]]:
+    """(repo-relative posix path, file) of each loaded module whose file lies under
+    `REPO_ROOT`, and not under a `.venv` or `site-packages` folder, whether or not
+    the file can still be read."""
+    root = constants.REPO_ROOT.resolve()
+    for module in list(sys.modules.values()):
+        file = _module_file(module)
+        if file is None:
+            continue
+        try:
+            path = Path(file).resolve()
+            relative = path.relative_to(root)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if not _EXCLUDED_MODULE_FOLDERS & set(relative.parts):
+            yield relative.as_posix(), path
+
+
 def _repo_modules() -> dict[str, str]:
     """Every repo file loaded as a module, by repo-relative path, with its git blob sha1.
 
-    A file under `REPO_ROOT` and not under a `.venv` or `site-packages` folder
-    counts. The hash is of the bytes on disk, as `git hash-object --no-filters`
-    gives: for review only, no rule compares it.
+    The files are `_repo_files`, less the ones that cannot be read. The hash is of
+    the bytes on disk, as `git hash-object --no-filters` gives. The finish record
+    keeps it for review, and a confirmatory run's code check compares it with the
+    locked commit's.
     """
-    root = constants.REPO_ROOT.resolve()
     found: dict[str, str] = {}
-    for module in list(sys.modules.values()):
+    for relative, path in _repo_files():
         try:
-            file = module.__file__
-        except Exception:  # a lazy module can raise on any attribute
-            continue
-        if not isinstance(file, str):
-            continue
-        try:
-            path = Path(file).resolve(strict=True)
-            relative = path.relative_to(root)
-            if _EXCLUDED_MODULE_FOLDERS & set(relative.parts):
-                continue
             data = path.read_bytes()
-        except (OSError, ValueError):
+        except OSError:
             continue
         blob = hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False)
-        found[relative.as_posix()] = blob.hexdigest()
+        found[relative] = blob.hexdigest()
     return dict(sorted(found.items()))
+
+
+def _unread_repo_files() -> tuple[str, ...]:
+    """The loaded repo files that cannot be read, such as one removed after its
+    import. `_repo_modules` leaves them out, so the code check asks for them."""
+    unread: set[str] = set()
+    for relative, path in _repo_files():
+        try:
+            path.read_bytes()
+        except OSError:
+            unread.add(relative)
+    return tuple(sorted(unread))
 
 
 # ── writing a record ────────────────────────────────────────────────────────
@@ -983,8 +1016,12 @@ def _confirm(
 ) -> _Confirmation:
     """Every check a confirmatory run passes before its start record, in order: the
     plan object, its signature, the checkout's plan file, HEAD, the loaded modules,
-    a clean tree, then the run's window, seeds and params. Any failure raises a
-    `LedgerError`, with nothing written.
+    a clean tree, the loaded code against the locked commit, then the run's window,
+    seeds and params. Any failure raises a `LedgerError`, with nothing written.
+
+    The code is compared here as well as at the finish, because by then the study
+    has read its holdout: a checkout with CRLF line endings, a gitignored module or
+    one from a nested worktree would use the holdout up.
 
     The holdout's sessions are read last, once HEAD is the locked commit and the
     tree is clean, so the calendar they come from is that commit's own copy.
@@ -1036,6 +1073,11 @@ def _confirm(
             f"the tree is not clean outside {', '.join(constants.OUTPUT_PATHS)} "
             "(see git status), or git could not say"
         )
+    problem = _locked_code_problem(locked.locked_sha)
+    if problem is not None:
+        raise _refusal(
+            f"{problem} (files must match byte for byte, so CRLF line endings differ)"
+        )
 
     plan = locked.plan
     holdout = plan.holdout
@@ -1080,8 +1122,7 @@ def _foreign_modules() -> tuple[str, ...]:
 
     A study's own edited code reached through `PYTHONPATH`, `sys.path` or a `.pth`
     file shows here and nowhere else, because `_repo_modules` drops what is outside
-    `REPO_ROOT` without a word. A built-in or frozen module has no file, or one
-    that is not a path.
+    `REPO_ROOT` without a word.
     """
     paths = sysconfig.get_paths()
     roots = tuple(
@@ -1097,13 +1138,8 @@ def _foreign_modules() -> tuple[str, ...]:
     )
     found: list[str] = []
     for name, module in list(sys.modules.items()):
-        try:
-            file = module.__file__
-        except Exception:  # a lazy module can raise on any attribute
-            continue
-        if not isinstance(file, str):
-            continue
-        if not (os.path.isabs(file) or os.path.exists(file)):
+        file = _module_file(module)
+        if file is None:
             continue
         try:
             inside = _inside_a_root(Path(file).resolve(), roots)
@@ -1118,12 +1154,15 @@ def _locked_code_problem(locked_sha: str) -> str | None:
     """Why the code this process loaded is not the locked commit's, or None (plan
     decision P7).
 
-    Every repo file loaded as a module must be in `locked_sha` as the same blob,
-    and no module may come from outside (`_foreign_modules`). A git that fails or
-    hangs raises, so the check never passes by default.
+    Every repo file loaded as a module must be readable and in `locked_sha` as the
+    same blob, and no module may come from outside (`_foreign_modules`). A git that
+    fails or hangs raises, so the check never passes by default.
     """
     from . import cli
 
+    unread = _unread_repo_files()
+    if unread:
+        return f"cannot be read: {', '.join(unread)}"
     loaded = _repo_modules()
     listed = cli._git_run(
         "ls-tree", "-z", locked_sha, "--", *loaded, timeout=cli._GIT_SECONDS
@@ -1142,13 +1181,24 @@ def _locked_code_problem(locked_sha: str) -> str | None:
     return None
 
 
-def _code_check(locked_sha: str) -> tuple[str, BaseException | None]:
+def _code_check(
+    locked_sha: str, known: Mapping[str, str]
+) -> tuple[str, BaseException | None]:
     """A finish record's `code_check`, and the interrupt to raise once the record
     is written (None almost always). Nothing the check raises may cost the finish.
+
+    The record names only the type of what stopped a check. The words of a
+    `LedgerError`, such as git's, go to stderr, quoted so that they cannot put a
+    control character on the terminal, and left out when they hold one of the
+    `known` secrets.
     """
     try:
         problem = _locked_code_problem(locked_sha)
     except BaseException as failure:
+        if isinstance(failure, LedgerError):
+            with suppress(Exception):  # the line must not cost the finish
+                why = _quoted(str(failure), _MESSAGE_LIMIT, known)
+                _say(f"the code check could not run: {why}")
         stopped = None if isinstance(failure, Exception) else failure
         return f"could not check: {type(failure).__name__}", stopped
     return ("passed" if problem is None else f"failed: {problem}"), None
@@ -1798,7 +1848,7 @@ class Run:
         if self._confirmation is None:
             self._write_finish(error, None)
             return
-        code_check, stopped = _code_check(self._confirmation.locked_sha)
+        code_check, stopped = _code_check(self._confirmation.locked_sha, self._secrets)
         try:
             self._write_finish(error, code_check)
         finally:
@@ -2155,6 +2205,10 @@ def research_run(
     then the body's exception, if any, is raised again. If that write fails the
     body's exception still propagates, with a note; a clean body, a
     `sys.exit(0)` included, raises the failure instead.
+
+    A confirmatory run differs in two places: a failed lock check refuses it, and
+    when its code check does not pass at the finish, `daily.parquet` is not
+    uploaded.
 
     Inside the nightly parent's child process (`PARENT_RUN_ENV` holds the
     parent's run id) nothing is recorded: see `_child_run`. Only the nightly

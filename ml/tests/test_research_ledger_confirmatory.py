@@ -4,8 +4,8 @@ Every test runs the real `research_run` and the real `LedgerStore` against the
 in-memory `FakeS3` of the conftest's autouse `ledger_store` fixture, so nothing
 reaches R2. `constants.REPO_ROOT` points into pytest's temp folder, with the plan
 file and a copy of the session calendar, and `ledger._git` answers for git, except
-in the four tests of the code check's helpers, which call them over the real
-checkout with a canned `ls-tree`. No test of this file runs git.
+in the tests of the code check's helpers, which call them over the real checkout
+with a canned `ls-tree`. No test of this file runs git.
 
 Signing is real in two tests only, with one key and one signature made once for
 the module; the others answer `signing.verify` themselves. The file makes at most
@@ -26,7 +26,7 @@ from typing import Any
 
 import pytest
 import yaml
-from ledger_fakes import FakeS3, runs
+from ledger_fakes import FakeS3, client_error, runs
 
 from research_ledger import (
     cli,
@@ -41,7 +41,7 @@ from research_ledger import (
     verdict,
 )
 from research_ledger import plan as plan_module
-from research_ledger.store import LedgerError
+from research_ledger.store import LedgerError, LedgerUnavailable
 
 STUDY = "confirm-demo"
 PLAN_ID = "exit-v1"
@@ -92,7 +92,7 @@ FINISH_FIELDS = {
 
 # The real ones, for the tests that undo the `checkout` fixture's stand-ins.
 REAL_VERIFY = signing.verify
-REAL_PROBLEM = getattr(ledger, "_locked_code_problem", None)
+REAL_PROBLEM = ledger._locked_code_problem
 
 
 # ── the made-up plan, its signature and the checkout ────────────────────────
@@ -282,11 +282,13 @@ def uploaded_daily(fake: FakeS3) -> bool:
     return any(key.endswith("/files/daily.parquet") for key in fake.objects)
 
 
-def refused(fake: FakeS3, match: str, **changes: Any) -> str:
+def refused(
+    fake: FakeS3, match: str, kind: type[LedgerError] = LedgerError, **changes: Any
+) -> str:
     """The message of a start that is refused: the body never ran and the ledger
     holds no new object."""
     before = set(fake.objects)
-    with pytest.raises(LedgerError, match=match) as caught:
+    with pytest.raises(kind, match=match) as caught:
         with confirm(**changes):
             raise AssertionError("the body ran")
     assert set(fake.objects) == before
@@ -299,6 +301,19 @@ def raising(error: BaseException):
         raise error
 
     return stub
+
+
+def from_the_finish(monkeypatch: pytest.MonkeyPatch, check: Any) -> list[str]:
+    """The start's code comparison passes and the finish's is `check`; the list
+    holds the commit each of the two was asked about."""
+    asked: list[str] = []
+
+    def problem(locked_sha: str) -> str | None:
+        asked.append(locked_sha)
+        return None if len(asked) == 1 else check(locked_sha)
+
+    monkeypatch.setattr(ledger, "_locked_code_problem", problem)
+    return asked
 
 
 # ── the start ───────────────────────────────────────────────────────────────
@@ -389,7 +404,11 @@ def test_refuses_a_plan_file_that_hashes_differently(locked, text, match):
 def test_refuses_head_other_than_the_locked_sha(locked, head, monkeypatch):
     locked.head = head
     # R24: the calendar is read from the checkout, so only once HEAD is the lock's.
+    # Nor are the loaded files compared with a commit the checkout is not at.
     monkeypatch.setattr(sessions, "trading_days", raising(AssertionError("read")))
+    monkeypatch.setattr(
+        ledger, "_locked_code_problem", raising(AssertionError("compared"))
+    )
 
     refused(locked.fake, "not the locked commit")
 
@@ -405,8 +424,12 @@ def test_refuses_head_other_than_the_locked_sha(locked, head, monkeypatch):
 )
 def test_refuses_a_dirty_tree_but_not_output_paths(locked, status, monkeypatch):
     with monkeypatch.context() as patches:
-        # R24: nor is the calendar read from a tree that is not clean.
+        # R24: nor is the calendar read, or a file compared, in a tree that is not
+        # clean.
         patches.setattr(sessions, "trading_days", raising(AssertionError("read")))
+        patches.setattr(
+            ledger, "_locked_code_problem", raising(AssertionError("compared"))
+        )
         locked.status = status
 
         refused(locked.fake, "not clean")
@@ -425,6 +448,36 @@ def test_refuses_to_start_with_a_module_from_outside_the_checkout(locked, monkey
     monkeypatch.setattr(ledger, "_foreign_modules", lambda: ("lottery_scoring",))
 
     refused(locked.fake, "lottery_scoring")
+
+
+def test_refuses_a_loaded_module_that_is_not_the_locked_code(locked, monkeypatch):
+    monkeypatch.setattr(ledger, "_locked_code_problem", REAL_PROBLEM)
+    monkeypatch.setattr(ledger, "_repo_modules", lambda: {"ml/a.py": "a" * 40})
+    monkeypatch.setattr(cli, "_git_run", lambda *a, **k: ls_tree({"ml/a.py": "b" * 40}))
+    # The comparison is made before the calendar is read.
+    monkeypatch.setattr(sessions, "trading_days", raising(AssertionError("read")))
+
+    message = refused(locked.fake, "not the locked commit's copy: ml/a.py")
+
+    assert "CRLF" in message
+
+
+def test_refuses_when_the_code_cannot_be_compared_at_the_start(locked, monkeypatch):
+    monkeypatch.setattr(ledger, "_locked_code_problem", REAL_PROBLEM)
+    monkeypatch.setattr(cli, "_git_run", raising(cli._GitFailed("git ls-tree failed")))
+
+    refused(locked.fake, "git ls-tree failed")
+
+
+@pytest.mark.parametrize("operation", ["head_object", "get_object"])
+@pytest.mark.parametrize(
+    "key", [PLAN_KEY, constants.SIGNER_KEY], ids=["plan", "signer"]
+)
+def test_a_failed_read_at_the_start_runs_nothing(locked, operation, key):
+    error = client_error(500, "InternalError", operation)
+    locked.fake.fail_next(operation, error, key=key)
+
+    refused(locked.fake, "R2 (lookup|read) of", kind=LedgerUnavailable)
 
 
 @pytest.mark.parametrize(
@@ -495,12 +548,13 @@ def test_refuses_a_holdout_past_the_calendar(locked):
     tune = (date(2023, 10, 2), date(2023, 12, 29))
     holdout = (date(2024, 1, 8), date(2024, 1, 12))
     locked.lock(plan_text(windows=windows(tune, holdout)))
+    before = set(locked.fake.objects)
 
     with pytest.raises(sessions.CalendarOutOfRange):
         with confirm(declared_window=(tune[0], holdout[1])):
             raise AssertionError("the body ran")
 
-    assert not runs(locked.fake, STUDY)
+    assert set(locked.fake.objects) == before
 
 
 def test_child_mode_refuses_a_plan(locked, monkeypatch):
@@ -675,12 +729,13 @@ def test_the_image_modules_do_not_import_plan_or_yaml():
 def test_a_failed_code_check_ends_the_run_error_code_not_locked(
     locked, rows, monkeypatch
 ):
-    monkeypatch.setattr(ledger, "_locked_code_problem", lambda sha: "made-up reason")
+    asked = from_the_finish(monkeypatch, lambda sha: "made-up reason")
 
     with confirm() as run:
         if rows:
             record_days(run)
 
+    assert asked == [SHA, SHA]  # once at the start, once at the finish
     finish = the_records(locked.fake)[1]
     assert (finish["status"], finish["error"]["type"]) == ("error", "CodeNotLocked")
     assert finish["code_check"] == "failed: made-up reason"
@@ -694,9 +749,9 @@ def test_a_failed_code_check_ends_the_run_error_code_not_locked(
     ids=["git", "os", "type"],
 )
 def test_a_code_check_that_cannot_run_still_writes_the_finish(
-    locked, error, monkeypatch
+    locked, error, monkeypatch, capsys
 ):
-    monkeypatch.setattr(ledger, "_locked_code_problem", REAL_PROBLEM)
+    from_the_finish(monkeypatch, REAL_PROBLEM)
     monkeypatch.setattr(cli, "_git_run", raising(error))
 
     with confirm() as run:
@@ -706,12 +761,61 @@ def test_a_code_check_that_cannot_run_still_writes_the_finish(
     assert (finish["status"], finish["error"]["type"]) == ("error", "CodeNotLocked")
     assert finish["code_check"] == f"could not check: {type(error).__name__}"
     assert not uploaded_daily(locked.fake)
+    # The record names only the type; a ledger error's own words reach the terminal.
+    printed = capsys.readouterr().err
+    assert ("the code check could not run" in printed) == isinstance(error, LedgerError)
+    said = "the code check could not run: 'git ls-tree failed'"
+    assert (said in printed) == isinstance(error, LedgerError)
+
+
+def test_the_reason_reaches_the_terminal_on_one_safe_line(locked, monkeypatch, capsys):
+    # git's words are outside text: a colour code, a new line and a bidi override.
+    error = cli._GitFailed("fatal: \x1b[31mmade\nup\u202e words")
+    from_the_finish(monkeypatch, raising(error))
+
+    with confirm() as run:
+        record_days(run)
+
+    printed = capsys.readouterr().err
+    [line] = [row for row in printed.split("\n") if "could not run" in row]
+    assert line.endswith(r"'fatal: \x1b[31mmade\nup\u202e words'")
+    assert "\x1b" not in printed and "\u202e" not in printed
+
+
+def test_the_reason_never_prints_a_secret(locked, monkeypatch, capsys):
+    secret = "made-up-secret-value-0123"
+    known = {secret: "MADE_UP_TOKEN"}  # the value, then the variable that held it
+    monkeypatch.setattr("research_ledger.redact.secret_values", lambda: known)
+    from_the_finish(monkeypatch, raising(cli._GitFailed(f"git said {secret}")))
+
+    with confirm() as run:
+        record_days(run)
+
+    printed = capsys.readouterr().err
+    assert secret not in printed and "MADE_UP_TOKEN" in printed
+
+
+def test_a_reason_that_cannot_be_printed_costs_no_finish(locked, monkeypatch):
+    real_say = ledger._say
+
+    def say(text: str) -> None:
+        if "could not run" in text:
+            raise OSError("made-up closed stream")
+        real_say(text)
+
+    monkeypatch.setattr(ledger, "_say", say)
+    from_the_finish(monkeypatch, raising(cli._GitFailed("git ls-tree failed")))
+
+    with confirm() as run:
+        record_days(run)
+
+    assert the_records(locked.fake)[1]["code_check"] == "could not check: _GitFailed"
 
 
 def test_an_interrupt_during_the_code_check_still_writes_the_finish(
     locked, monkeypatch
 ):
-    monkeypatch.setattr(ledger, "_locked_code_problem", raising(KeyboardInterrupt()))
+    from_the_finish(monkeypatch, raising(KeyboardInterrupt()))
 
     with pytest.raises(KeyboardInterrupt):
         with confirm() as run:
@@ -796,6 +900,23 @@ def test_a_module_from_outside_the_checkout_is_named(monkeypatch, tmp_path):
 
     assert problem is not None and "made_up_outside" in problem
     assert str(tmp_path) not in problem and tmp_path.name not in problem
+
+
+def test_a_loaded_module_whose_file_is_gone_is_named(monkeypatch):
+    gone = types.ModuleType("made_up_gone")
+    gone.__file__ = str(constants.REPO_ROOT / "ml" / "src" / "made_up_gone.py")
+    monkeypatch.setitem(sys.modules, "made_up_gone", gone)
+    # A name that is not a path is no missing file, even read from in the checkout.
+    frozen = types.ModuleType("made_up_frozen")
+    frozen.__file__ = "<frozen made_up_frozen>"
+    monkeypatch.setitem(sys.modules, "made_up_frozen", frozen)
+    monkeypatch.chdir(constants.REPO_ROOT)
+    monkeypatch.setattr(cli, "_git_run", agreeing)
+
+    assert ledger._foreign_modules() == ()
+    assert ledger._locked_code_problem(SHA) == "cannot be read: ml/src/made_up_gone.py"
+    # The finish's `modules` lists what was hashed, as before.
+    assert "ml/src/made_up_gone.py" not in ledger._repo_modules()
 
 
 class _Unreadable(types.ModuleType):

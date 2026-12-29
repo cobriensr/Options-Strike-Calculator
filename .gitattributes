@@ -12,6 +12,8 @@
 *.md text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+# The research ledger's code check compares a .py file's raw bytes with the stored blob
+*.py text eol=lf
 
 # Git hooks and Claude Code hooks run under sh or bash: a CRLF checkout breaks the shebang
 .githooks/* text eol=lf

@@ -221,11 +221,12 @@ The research checkout links no `ml/data/`, so a study that reads files there tak
 3. `HEAD` is the locked SHA.
 4. No loaded module comes from outside this checkout and the interpreter's own install. This catches the main folder's edited `ml/src` reached through `PYTHONPATH`, `sys.path` or a `.pth` file. It also refuses whatever else loads from elsewhere, such as an editor's debugger or a package in the user site-packages folder. The refusal names the modules, never their paths.
 5. The tree is clean outside `constants.OUTPUT_PATHS`.
-6. `declared_window` runs from the first day of the tune window to the last day of the holdout, or of the tune window when there is none.
-7. The seeds are the plan's.
-8. Every param the plan pins is there with the same value, and every other one is listed in `unpinned_params` (the study's own plan argument among them, when `params` is `vars(args)`). Values compare as canonical JSON, so `5` and `5.0` differ. The refusal names the key, never a value.
-9. With a holdout, the NYSE calendar covers it.
-10. The lock check passes. An exploratory run only warns.
+6. The code check below passes on what is loaded by then. So a gitignored `.py` the study imports, a module from a nested worktree or a checkout with CRLF line endings is refused before the study reads anything, and no holdout is used up.
+7. `declared_window` runs from the first day of the tune window to the last day of the holdout, or of the tune window when there is none.
+8. The seeds are the plan's.
+9. Every param the plan pins is there with the same value, and every other one is listed in `unpinned_params` (the study's own plan argument among them, when `params` is `vars(args)`). Values compare as canonical JSON, so `5` and `5.0` differ. The refusal names the key, never a value.
+10. With a holdout, the NYSE calendar covers it.
+11. The lock check passes. An exploratory run only warns.
 
 **During the run:**
 
@@ -240,7 +241,7 @@ The research checkout links no `ml/data/`, so a study that reads files there tak
 | `MissingDaily` | the run has no daily rows |
 | `DailyIncomplete` | a holdout session has no row for a variant, or a rival or every candidate is missing |
 
-**The code check** runs at finish, whether the body returned or raised, because a study can import a module mid-run. It passes when every repo file loaded as a module is in the locked commit byte for byte (`git ls-tree`), and no module came from outside (start check 4 again). `finish.json` holds `code_check`: `passed`, `failed: <what it named>` or `could not check: <exception type>`. When it is not `passed`, `daily.parquet` is not uploaded. A checkout with CRLF line endings fails it, since its files are then not the bytes git stored.
+**The code check** passes when every repo file loaded as a module can be read and is in the locked commit byte for byte (`git ls-tree`), and no module came from outside (start check 4). `.gitattributes` forces LF for `.py` files, so that a checkout's bytes are the ones git stored. The check runs at the start (check 6), and again at finish, whether the body returned or raised, because a study can import a module mid-run. `finish.json` holds `code_check`, the finish's result: `passed`, `failed: <what it named>` or `could not check: <exception type>`. When it is not `passed`, `daily.parquet` is not uploaded. When git could not answer, its message goes to stderr.
 
 A nightly child refuses `plan`: the nightly parent never runs one.
 
