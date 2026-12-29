@@ -144,7 +144,8 @@ Exit codes: `0` ok, `1` a check failed, `2` the ledger was unavailable or the us
 
   ## Summary         runs by mode and status; distinct candidates tried; runs that need a note;
                      runs whose lock check failed; objects the helper never writes
-  ## Plans           only when the study has a plan object (see "Plans in the report")
+  ## Plans           when the study has a plan object, or any study has one that does not
+                     count (see "Plans in the report")
   ## Confirmatory runs with no plan      only when there are any
   ## Candidates tried   | Variant | Runs that tried it | Distinct params | First run | Last run |
   ## Runs
@@ -168,7 +169,7 @@ A **locked plan** is `plans/{study}/{plan_id}.json`: the plan's YAML, its `plan_
 | `FAILED (<what>)` | a field it covers is wrong, the body or the signer cannot be read, or the signer rejected it |
 | `not checked (no signer stored)` | there is no public key at `_signer/allowed_signers` |
 
-**Only a plan that is `verified` and that this code can read counts.** Any other (`FAILED`, `not checked`, or `verified` but unreadable) adds nothing to any family, link or verdict, and is listed in **every** report, whatever its study, under "Plan objects that do not count", with its key, state, reason and text. Its body is unverified or unreadable, so nobody can know which family it would have joined: while there is one, each Summary and each `m` line says `m may be understated`, and the report exits 1. So one junk object under `plans/` makes every report exit 1, and since the lock rule refuses to delete it, it stays that way: that is the noise tampering should make. If `ssh-keygen` itself fails, the report ends with exit 1 naming it, rather than calling a plan failed.
+**Only a plan that is `verified` and that this code can read counts.** Any other (`FAILED`, `not checked`, or `verified` but unreadable) adds nothing to any family, link or verdict, and is listed in **every** report, whatever its study, under "Plan objects that do not count", with its key, state, reason and text. Its body is unverified or unreadable, so nobody can know which family it would have joined: while there is one, each Summary and each `m` line warns that `m` may be understated, that a holdout shown `unseen` may have been seen and that a historical `pass` may really be a `capped-pass`, and the report exits 1. A related study counts only through a plan that counts, so without that plan its looks at a holdout drop out of the register. So one junk object under `plans/` makes every report exit 1, and since the lock rule refuses to delete it, it stays that way: that is the noise tampering should make. If `ssh-keygen` itself fails, the report ends with exit 1 naming it, rather than calling a plan failed.
 
 A stored plan is read by `parse_plan` alone, not by today's policy, with one floor: `forward_candidates` at least 1, which every lock has required.
 

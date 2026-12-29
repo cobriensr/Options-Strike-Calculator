@@ -2320,8 +2320,10 @@ def understated(count: int) -> str:
     """The warning under a Summary and under each m while `count` plan objects do
     not count."""
     return (
-        f"- m may be understated: {count} plan object(s) that do not count could "
-        'belong to a family here (see "Plan objects that do not count")'
+        "- m may be understated, a holdout shown `unseen` may have been seen, and a "
+        f"historical `pass` may really be a `capped-pass`: {count} plan object(s) "
+        'that do not count could belong to a family here (see "Plan objects that do '
+        'not count")'
     )
 
 
@@ -2387,6 +2389,38 @@ def test_another_studys_damaged_plan_is_listed_and_m_is_flagged(
     [state] = [x for x in listed if x.startswith("- signature: ")]
     assert state.startswith("- signature: FAILED (body unreadable: ")
     assert "- plan text: none" in listed
+
+
+@BOTH_REPORTS
+def test_a_damaged_plan_hides_a_related_studys_holdout_look_and_says_so(
+    argv, fake, verifies, capsys
+):
+    digest = seed_plan(fake)
+    seed_run(fake, digest)
+    seed_plan(fake, study=OTHER, text=plan_text(OTHER, related_studies=[STUDY]))
+    # Their run read the holdout first, and loaded none of this study's code, so
+    # only their plan puts it in this study's family (R21).
+    look: dict[str, Any] = {"study": OTHER, "plan_id": None, "mode": "exploratory"}
+    seed_run(fake, "c" * 64, at=RUN_AT - timedelta(hours=1), **look)
+
+    code, out, _ = run_report(capsys, *argv)
+
+    block = plan_block(out)
+    assert code == 0
+    assert "- m = 2, forward p ≤ 0.025" in block
+    assert "- holdout: seen" in block
+    assert "- historical verdict: capped-pass" in block
+
+    fake.objects[plan_key(OTHER)].metadata["sha256"] = "0" * 64
+    code, out, err = run_report(capsys, *argv)
+
+    block = plan_block(out)
+    assert code == 1
+    assert "found 1 problem(s)" in err
+    assert "- m = 1, forward p ≤ 0.05" in block
+    assert "- holdout: unseen" in block
+    assert "- historical verdict: pass" in block
+    assert block[block.index("- holdout: unseen") - 1] == understated(1)
 
 
 @BOTH_REPORTS
