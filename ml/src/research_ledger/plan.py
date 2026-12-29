@@ -40,7 +40,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from . import constants, registry, verdict
+from . import constants, registry, signing, verdict
 from .store import LedgerError
 
 
@@ -89,8 +89,6 @@ FILL_CHECKS: Mapping[str, str] = MappingProxyType(
 
 _MIN_FORWARD_SESSIONS = 40  # sessions with trades
 _MIN_FORWARD_TRADES = 30
-# The name in the allowed-signers line that a plan's signature is verified as.
-_SIGNER_PRINCIPAL = "research-ledger-owner"
 
 
 @dataclass(frozen=True)
@@ -802,7 +800,7 @@ def plan_object(
         "plan_sha256": plan_sha256(plan),
         "locked_sha": locked_sha,
         "signature": signature,
-        "signer_principal": _SIGNER_PRINCIPAL,
+        "signer_principal": signing.SIGNER_PRINCIPAL,
         "claudecode": claudecode,
         "client_time_utc": client_time_utc,
     }
