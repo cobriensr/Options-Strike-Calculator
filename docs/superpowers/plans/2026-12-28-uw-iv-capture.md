@@ -296,21 +296,26 @@ Earliest: **Thu 12-31, 16:00–16:45 CT**, if Tier 2b's last push landed on Wed 
   - **`iv_term_structure:SPXW` isn't subscribed after 3 minutes:** UW refused the trial. Remove only that channel if it is before 16:40 CT, otherwise in the next window. Keep the other two.
   - **An SPX channel isn't subscribed:** leave the setting alone, tell the owner, and find out why before Monday. The window from Friday 16:00 to Sunday 16:45 CT is open for a fix.
 - [ ] **Step 4: Tell the owner** what to expect: if UW accepts `iv_term_structure:SPXW` but never sends on it, one "IV feed silent" email arrives at about 08:45 CT on Monday. That is the trial failing, not an outage.
+- [ ] **Step 5, before Sunday 16:00 CT:** search Railway's logs for `iv feed first frame` on the three channels. If a channel has one, compare its field names and types with what the handler reads. A mismatch is fixed before Sunday 16:45 CT. Also read the `outside_window` count for the minute of Thursday's join: a burst means UW sends a snapshot when a channel is joined. If it doesn't, an expiry that stays quiet has no row until it changes, which Task 10 has to allow for.
+
+**Rollback.** To switch the IV feeds off, remove the three names from `WS_CHANNELS`. That alone is the rollback. Never revert or roll back the handler code while `WS_CHANNELS` still names them: the old build refuses to boot, which stops every feed, futures included, and it fails before Sentry starts, so no alert goes out. CLAUDE.md lets a revert go out at once, and that still holds: here it is two steps, the setting first, then the code.
 
 ### Task 8: Check the first session (Mon 01-04, 15:35–18:00 CT)
 
-Record every answer in an "As built" section of the spec.
+Record every answer in an "As built" section of the spec. The units check is the one that can't wait for 15:35: its REST call goes out during the session, between 10:00 and 14:30 CT.
 
 - [ ] **What `days = 1` means.** Use the first test that has data:
   - **Against the daily expiries.** Over the minutes where today's expiry and the next session's differ by more than 0.002, find which one the `days = 1` volatility is closer to. Closer to today's on at least 90%: it means today. On at most 10%: it means the next session.
   - **Against its own decay**, if neither channel sends daily expiries. Divide its `implied_move_perc` at 14:55 CT by its 08:30 CT value. Below 0.4 it means today, above 0.6 the next session.
   - **If it means the next session, or neither test decides, stop before Task 11 and ask the owner.** Task 10 doesn't depend on it.
-- [ ] **Units.** Call the REST interpolated-iv endpoint once in the session, the way `fetchIvTermContext` does. Its `volatility` and `implied_move_perc` for the shortest horizon must match the stored `days = 1` row of that minute within 5%.
+- [ ] **Units, 10:00–14:30 CT.** Call the REST interpolated-iv endpoint once in the session, the way `fetchIvTermContext` does. Its `volatility` and `implied_move_perc` for the shortest horizon must match the stored `days = 1` row of that minute within 5%.
 - [ ] **The SPXW trial.** Keep the channel only if it sends a 0DTE row that `iv_term_structure:SPX` doesn't. Otherwise remove it from `WS_CHANNELS` in the next push window.
 - [ ] **Against REST.** Compare the last in-window SPX row per expiry with that evening's `vol_term_structure` row (written at 15:35 CT), matched on calendar days. Volatility must agree within 0.005. List the expiries REST holds, and compare the websocket's `implied_move_perc` with the table's `implied_move`.
 - [ ] **How often `interpolated_iv` sends.** UW documents changes only for `iv_term_structure`, and one message per horizon at each update for this channel. Measure it: Task 9's floor depends on it.
-- [ ] **Coverage.** The first and last in-window minute per key, the longest gap for `days = 1`, the `iv feed minute` counts, and no row outside 08:00–15:30 CT.
-- [ ] **Side effects.** Periscope's snapshot completeness is no lower than the previous session's, and the receive queue's high-water mark is in its usual range.
+- [ ] **Coverage.** The first and last in-window minute per key, the longest gap for `days = 1`, the `iv feed minute` counts, and no row outside 08:00–15:30 CT. `lost_rows` is 0 for the three handlers.
+- [ ] **Gaps against the alarm limits.** The longest time between rows on each channel during the session, against 900 s (`IV_SILENT_S`) and 360 s (`SHARD_SILENT_S`, which applies only to a socket that holds nothing but IV channels). If a healthy channel comes within half of 900 s, raise the limit.
+- [ ] **Missing moves.** The share of rows with a NULL `implied_move`, per horizon and per expiry, above all `days = 1` and the 0DTE expiry. `iv_move_missing` needs 100 in a row across a whole channel, so it can't see one key.
+- [ ] **Side effects.** Periscope's snapshot completeness is no lower than the previous session's, and the receive queue's high-water mark is in its usual range. On `conn5`, the socket the IV channels joined: no `socket_silent` or `socket_down`, no more reconnects than in the previous session, and `net_flow` row counts in their usual range.
 
 ### Task 9: Five clean sessions
 
@@ -319,6 +324,8 @@ Record every answer in an "As built" section of the spec.
   - Task 8's comparison against REST passes again: every expiry REST holds is in the websocket table, and volatility agrees within 0.005.
   - No `iv_feed_silent` event fired for either SPX channel. The SPXW trial's own event doesn't count.
   - `lost_rows` is 0 for the handlers.
+
+- [ ] **Before Task 11: an alarm for the one key the features read.** Neither alarm sees `days = 1` stop, or lose its move, while the other horizons keep coming; until Task 11 these daily checks do. Add it to `uw-stream/src/iv_watch.py` with a limit taken from Task 8's gaps, and ship it in a `uw-stream/` push window. Correct the README's channel count in the same push if it reads wrong by then.
 
 The earliest fifth clean session is Fri 01-08.
 
