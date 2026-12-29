@@ -97,6 +97,12 @@ const toolUse = (id, name, input, ago) => ({
   timestamp: iso(ago),
 });
 const bash = (id, command, ago) => toolUse(id, 'Bash', { command }, ago);
+// A real transcript writes each tool_use of one assistant message as its own entry, under one message.id.
+const bashIn = (messageId, id, command, ago) => {
+  const e = bash(id, command, ago);
+  e.message.id = messageId;
+  return e;
+};
 const result = (id, ago) => ({
   type: 'user',
   message: {
@@ -409,6 +415,129 @@ describe('watcher: PENDING and resumed', () => {
       1,
       'the call answered before it ever read as pending prints no resumed',
     );
+    await w.stop();
+  });
+
+  // A call the harness doesn't run alongside the others waits for the earlier calls of its message, so its
+  // PENDING clock starts no sooner than their results. In the tests below the last call is the sentinel:
+  // one tick checks the calls in order, so once its line is out, an earlier call's line would be too.
+  test("a call queued behind an earlier call of its message counts from that call's result", async () => {
+    const s = setup([
+      prompt('do it'),
+      bashIn('m1', 'a1', 'echo ahead a', 9),
+      bashIn('m1', 'a2', 'echo queued a', 9),
+      result('a1', 2),
+      bashIn('m2', 'b1', 'echo ahead b', 9),
+      bashIn('m2', 'b2', 'echo queued b', 9),
+      result('b1', 5),
+    ]);
+    const w = startWatcher(s.transcript, s);
+    await w.waitFor(/PENDING.*echo queued b/);
+    await sleep(400);
+    assert.equal(w.count(/echo queued a/), 0, '2 min since the result ahead');
+    assert.equal(w.count(/PENDING 5 min.*echo queued b$/), 1);
+    assert.equal(w.count(/PENDING/), 1, JSON.stringify(w.lines));
+    await w.stop();
+  });
+
+  test('a result moves no clock in another message', async () => {
+    const s = setup([
+      prompt('do it'),
+      bashIn('m1', 'a1', 'echo answered', 9),
+      bashIn('m2', 'b1', 'echo other message', 9),
+      result('a1', 2),
+    ]);
+    const w = startWatcher(s.transcript, s);
+    await w.waitFor(/PENDING 9 min.*echo other message$/);
+    await w.stop();
+  });
+
+  test('a result moves no clock of a call recorded before the answered one', async () => {
+    const s = setup([
+      prompt('do it'),
+      bashIn('m1', 'a1', 'echo ahead', 9),
+      bashIn('m1', 'a2', 'echo answered', 9),
+      result('a2', 2),
+    ]);
+    const w = startWatcher(s.transcript, s);
+    await w.waitFor(/PENDING 9 min.*echo ahead$/);
+    await w.stop();
+  });
+
+  test('every later call of a message waits, and counts from the last result ahead of it', async () => {
+    const three = (m, p) =>
+      [1, 2, 3].map((n) => bashIn(m, `${p}${n}`, `echo ${p}${n}`, 12));
+    const s = setup([
+      prompt('do it'),
+      // c: both calls ahead of the third are answered, the second one late.
+      ...three('m1', 'c'),
+      result('c1', 9),
+      result('c2', 2),
+      // d: only the first is answered, so both calls behind it count from that result.
+      ...three('m2', 'd'),
+      result('d1', 2),
+      // e: as c, with the second result long enough ago to alarm.
+      ...three('m3', 'e'),
+      result('e1', 9),
+      result('e2', 5),
+    ]);
+    const w = startWatcher(s.transcript, s);
+    await w.waitFor(/PENDING.*echo e3/);
+    await sleep(400);
+    assert.equal(w.count(/echo c3$/), 0, 'counts from c2, not from c1');
+    assert.equal(w.count(/echo d[23]$/), 0, 'every later call, not the next');
+    assert.equal(w.count(/PENDING 5 min.*echo e3$/), 1);
+    assert.equal(w.count(/PENDING/), 1, JSON.stringify(w.lines));
+    await w.stop();
+  });
+
+  test('a call already reported PENDING keeps its alert when the call ahead is answered, and is resumed', async () => {
+    const s = setup([
+      prompt('do it'),
+      bashIn('m1', 'a1', 'echo ahead', 9),
+      bashIn('m1', 'a2', 'echo behind', 9),
+    ]);
+    const w = startWatcher(s.transcript, s);
+    await w.waitCount(/PENDING/, 2);
+    // Old enough that a re-armed alert would print again at once.
+    append(s.transcript, result('a1', 5));
+    await w.waitCount(/resumed/, 1);
+    await sleep(400);
+    assert.equal(w.count(/PENDING.*echo behind$/), 1);
+    append(s.transcript, result('a2', 0));
+    await w.waitCount(/resumed/, 2);
+    assert.equal(w.count(/PENDING/), 2, JSON.stringify(w.lines));
+    await w.stop();
+  });
+
+  test('a call whose entry has no message id is a message of its own', async () => {
+    const s = setup([
+      prompt('do it'),
+      bash('a1', 'echo answered', 9),
+      bash('a2', 'echo no id', 9),
+      result('a1', 2),
+    ]);
+    const w = startWatcher(s.transcript, s);
+    await w.waitFor(/PENDING 9 min.*echo no id$/);
+    await w.stop();
+  });
+
+  test('a result only moves a clock forward: an older one and one with no time change nothing', async () => {
+    const noTime = result('b1', 2);
+    delete noTime.timestamp;
+    const s = setup([
+      prompt('do it'),
+      bashIn('m1', 'a1', 'echo ahead a', 9),
+      bashIn('m1', 'a2', 'echo younger', 2),
+      result('a1', 5),
+      bashIn('m2', 'b1', 'echo ahead b', 9),
+      bashIn('m2', 'b2', 'echo behind no time', 9),
+      noTime,
+    ]);
+    const w = startWatcher(s.transcript, s);
+    await w.waitFor(/PENDING 9 min.*echo behind no time$/);
+    await sleep(400);
+    assert.equal(w.count(/echo younger/), 0, 'its own time is the later one');
     await w.stop();
   });
 

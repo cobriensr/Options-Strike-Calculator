@@ -12,6 +12,7 @@
 // Events:
 //   PENDING   a tool call with no result after --pending minutes: almost always a permission prompt waiting
 //             on the owner. The command starts at its first ask-rule verb (rm, sudo, git restore, ...). Once per call.
+//             A call queued behind an earlier call from the same message counts from that call's result.
 //   resumed   a call reported PENDING got its result
 //   QUIET     no transcript entries for --quiet minutes with nothing pending, once per quiet spell. It is also
 //             the alarm for an agent that ended its turn to wait on a background command and never woke.
@@ -108,7 +109,9 @@ const emit = (msg) => console.log(`${ct()} ${msg}`);
 // --- the transcript -------------------------------------------------------------------------------------
 
 const started = Date.now();
-const pending = new Map(); // tool_use id -> { at, name, snippet, alerted }
+// tool_use id -> { at, messageId, name, snippet, alerted }, in the order recorded. `at` is the earliest the
+// call could have started.
+const pending = new Map();
 let offset = 0; // bytes consumed: only whole lines, so a partial last line is read again once complete
 let lastEntryAt = 0; // the newest entry timestamp seen, ms; 0 before the first
 let quietAlerted = false;
@@ -156,6 +159,18 @@ function noteWorktree(text) {
   }
 }
 
+// The harness runs a call it doesn't treat as concurrency-safe only after the earlier calls of its message.
+// So a result moves the clock of each call recorded after it in that message up to the result's time, never
+// back (a result with no time parses to NaN, which moves nothing).
+function moveQueuedClocks(answeredId, messageId, ts) {
+  let later = false;
+  for (const [id, p] of pending) {
+    const queued = later && p.messageId === messageId;
+    if (queued && !p.alerted && ts > p.at) p.at = ts;
+    later ||= id === answeredId;
+  }
+}
+
 function ingest(line) {
   let entry;
   try {
@@ -179,6 +194,7 @@ function ingest(line) {
     if (block?.type === 'tool_use') {
       pending.set(block.id, {
         at: ts || lastEntryAt || started,
+        messageId: entry.message.id, // none: a message of its own
         name: block.name,
         snippet: snippetOf(block),
         alerted: false,
@@ -192,6 +208,7 @@ function ingest(line) {
     } else if (block?.type === 'tool_result') {
       const p = pending.get(block.tool_use_id);
       if (p?.alerted) emit(`resumed: ${p.name} got its result`);
+      if (p?.messageId) moveQueuedClocks(block.tool_use_id, p.messageId, ts);
       pending.delete(block.tool_use_id);
     }
   }

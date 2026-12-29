@@ -107,7 +107,8 @@ line per event, times in CT:
   to 300 characters, starts at its first verb from the owner's ask rules when it has one (`rm`,
   `sudo`, `chmod`, `sed -i`, `git restore|checkout|reset|clean|push|branch -D|branch --delete
   --force|commit --amend|rebase -i|rebase --interactive`), so the part needing approval is shown.
-  Once per call.
+  Once per call. A call queued behind an earlier call from the same message counts from that call's
+  result.
 - `resumed: <tool> got its result`, for a call reported PENDING.
 - `QUIET <n> min`: no transcript entries for `--quiet` minutes with nothing pending. Once per quiet
   spell. This is also the alarm for an agent that ended its turn and never woke.
@@ -314,7 +315,8 @@ meta files and git repos:
 ## Thresholds
 
 - PENDING after 4 min, resting on the 180 s subagent foreground cap. If a harness update raises the
-  cap, raise this past it.
+  cap, raise this past it. A call queued behind an earlier call from the same message counts from
+  that call's result.
 - QUIET after 10 min. Poll every 30 s. DONE after two consecutive ticks.
 - A new HEAD is reported after it holds for a second read at least 1 s later (one tick).
 - Monitor `timeout_ms` 1800000, the harness cap; the Stop gate forces the re-arm.
@@ -334,6 +336,10 @@ written).
 - **Sessions started inside `.worktrees/`** load no project hooks, so they get neither.
 - **In-turn stalls**: the gate acts only at turn ends; the reminder at dispatch covers a long turn.
 - **A slow MCP call** in a background agent can read as PENDING (MCP calls stay in the foreground).
+- **A queued call** can read as PENDING: a call the harness doesn't treat as concurrency-safe waits
+  for its earlier siblings. Its clock starts at their results, so this is left only while a call
+  ahead is itself unanswered after `--pending`, and both then print. Among calls the harness ran
+  together, a later one's alarm can come late by up to an earlier one's run time.
 - **Sessions on builds older than the 180 s cap** (one was still on v2.1.323 on 12-02) keep long
   foreground commands such as a gate in the foreground for 8–9 min, so they get a false PENDING;
   hooks hot-reload into them. Restart them.
