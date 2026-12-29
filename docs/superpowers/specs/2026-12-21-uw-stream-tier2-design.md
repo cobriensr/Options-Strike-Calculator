@@ -581,6 +581,61 @@ Percentiles run over the minutes.
   cache hit prepares nothing and sends no Close. A typical (285-row mean) `option_trades` flush is over 15 KiB
   (56 KB for 500 rows), so Step 3's fixed-text statements are what bring the big flushes down.
 
+### P4: as measured again (Task 9, after Step 2)
+
+Same method and proxies as the baseline: all 390 `uw-stream pipeline minute` lines from 08:30 to 14:59 CT, pulled with
+`railway logs --json`, with no hold or split line in either session; percentiles run over the minutes in which a handler
+flushed. 2026-12-28 ran deployment `83988db4` (Step 2 live). 2026-12-29 ran `15588732` (Step 2 plus Tier 2b units 1a
+and 1b, which change only the flush failure path).
+
+2026-12-28:
+
+| Handler            | Flushes/min | Rows/flush | Mean p50 | Mean p95 | Max p95 | Share p50 | Share p95 |
+| ------------------ | ----------: | ---------: | -------: | -------: | ------: | --------: | --------: |
+| option_trades      |        30.8 |        259 |   175 ms |   221 ms |  685 ms |      8.7% |     13.3% |
+| gex_strike_expiry  |        28.0 |        134 |   126 ms |   171 ms |  544 ms |      6.0% |      7.9% |
+| option_trades:SPY  |        28.6 |        149 |    96 ms |   183 ms |  620 ms |      4.6% |      8.6% |
+| option_trades:SPXW |        28.6 |        146 |    94 ms |   181 ms |  580 ms |      4.5% |      8.5% |
+| option_trades:QQQ  |        28.7 |         96 |    73 ms |   156 ms |  584 ms |      3.5% |      7.3% |
+| net_flow           |        29.3 |         67 |    42 ms |    60 ms |  530 ms |      2.0% |      2.9% |
+| flow-alerts        |        19.5 |        4.4 |    38 ms |    58 ms |  295 ms |      1.2% |      2.4% |
+| futures_blocks     |         1.7 |        1.0 |    30 ms |    64 ms |   82 ms |      0.1% |      0.3% |
+| off_lit_trades     |        18.0 |        2.5 |    28 ms |    47 ms |  339 ms |      0.8% |      1.7% |
+| periscope          |         1.0 |         18 |    71 ms |   102 ms |  102 ms |      0.1% |      0.2% |
+| futures_trades     |        29.9 |         45 |     6 ms |    12 ms |  217 ms |      0.3% |      0.6% |
+
+2026-12-29:
+
+| Handler            | Flushes/min | Rows/flush | Mean p50 | Mean p95 | Max p95 | Share p50 | Share p95 |
+| ------------------ | ----------: | ---------: | -------: | -------: | ------: | --------: | --------: |
+| option_trades      |        30.3 |        222 |   188 ms |   278 ms |  954 ms |      9.4% |     15.1% |
+| gex_strike_expiry  |        28.4 |         75 |    96 ms |   141 ms |  682 ms |      4.6% |      6.5% |
+| option_trades:SPY  |        28.4 |        148 |   107 ms |   205 ms |  744 ms |      5.1% |      9.6% |
+| option_trades:SPXW |        28.3 |        150 |   111 ms |   203 ms |  720 ms |      5.3% |      9.5% |
+| option_trades:QQQ  |        28.5 |         97 |    89 ms |   172 ms |  804 ms |      4.2% |      7.8% |
+| net_flow           |        29.1 |         65 |    48 ms |    80 ms |  646 ms |      2.3% |      3.8% |
+| flow-alerts        |        20.1 |        4.4 |    44 ms |    78 ms |  448 ms |      1.5% |      3.0% |
+| futures_blocks     |         1.7 |        1.1 |    34 ms |    75 ms |  102 ms |      0.1% |      0.3% |
+| off_lit_trades     |        17.9 |        2.4 |    32 ms |    57 ms |  376 ms |      1.0% |      2.1% |
+| periscope          |         1.0 |         17 |   103 ms |   150 ms |  152 ms |      0.2% |      0.3% |
+| futures_trades     |        29.8 |         47 |     7 ms |    16 ms |  297 ms |      0.3% |      0.8% |
+
+- **Against the bar:** `option_trades` is over 10% of a minute on both days (13.3% and 15.1%). Its mean p95 is under
+  250 ms on 12-28 (221 ms) and over on 12-29 (278 ms), and its max p95 is over 250 ms on both. Every other handler is
+  under both bars on both days.
+- **One round trip now costs about 30 ms, not 20.** The 1-row `futures_blocks` flush is now one round trip on a cache
+  hit, at a 30 to 34 ms median.
+- **12-29 was slower on every handler,** not only the ones 1a and 1b touch: `futures_blocks` 30 to 34 ms,
+  `off_lit_trades` 28 to 32, `net_flow` 42 to 48. That points to Neon's latency that day.
+- **Headroom:** the worst `option_trades` minute was 26.9% of a minute on 12-28 and 35.9% on 12-29 (both 08:31 CT),
+  with no minute over 50%. Drops were 0 and `receive_queue_dropped` 0; the event-loop lag peaked at 0.53 s and 0.76 s,
+  with at most 7 of the pool's 10 connections in use.
+- **Both are holiday-week sessions** with fewer rows a flush than the 12-23 baseline (259 and 222 against 285), so a
+  normal day runs heavier.
+- **Owner decision, 2026-12-29 (after the Tier 2b 2a+2b push): build Step 3.** Write its plan and send it through the
+  plan review now; build only after Tier 2b unit 3 has landed (2026-12-30); push in a later 16:00–16:45 CT window.
+  Plan: `docs/superpowers/plans/2026-12-29-uw-stream-p4-step3.md`.
+
 ### P4: step 3 (only past the bar): one fixed statement per table
 
 `INSERT INTO t (cols) SELECT … FROM unnest($1::type[], …) WITH ORDINALITY AS u(…, ord) ORDER BY ord
@@ -606,8 +661,10 @@ ON CONFLICT …`: the same text for every batch size, so asyncpg caches it, and 
   (`uw-stream/conftest.py`), so this is a probe, not a test.
 - **Watch the first live flushes.** Few option trades print after 15:15 CT, so a statement that fails only on
   live data could first fail at 08:30 the next morning. Push 16:00–16:45 CT, in the futures break, as usual, then check the first
-  `off_lit_trades` and `futures_trades` flushes that evening (futures trade from 17:00 CT and write each flush
-  until 18:00) and the first option_trades, flow-alerts and net_flow flushes at the open. A statement that fails on every row is not an outage, so the hold does not keep the batch: the
+  `futures_trades` and `futures_blocks` flushes that evening (futures trade from 17:00 CT and write each flush
+  until 18:00, then hourly held batches) and the first option_trades, flow-alerts, net_flow, gex_strike_expiry and
+  off_lit_trades flushes at the open. (Corrected 2026-12-29: `off_lit_trades` keeps only 08:30–15:00 CT prints,
+  `_SESSION_START_CT` and `_SESSION_END_CT` in `off_lit_trades.py`, so it writes nothing in the evening.) A statement that fails on every row is not an outage, so the hold does not keep the batch: the
   split loses it row by row. The plan gives the revert to use if the first flushes fail.
 
 ### P4: owner read

@@ -527,13 +527,16 @@ around a one-statement flush`. Strict-tier review and an owner read (`db.py` wri
 
 ### Task 9 (controller): Measure again and decide Step 3
 
-- [ ] **Step 1:** Repeat Task 7 on a session after Task 8 is live.
-- [ ] **Step 2:** Apply the bar to the per-minute mean's 95th percentile and the share of a minute. When the
+- [x] **Step 1:** Repeat Task 7 on a session after Task 8 is live. (Done 2026-12-29, on the 12-28 and 12-29
+      sessions: spec, "P4: as measured again (Task 9, after Step 2)".)
+- [x] **Step 2:** Apply the bar to the per-minute mean's 95th percentile and the share of a minute. When the
       `flush_max_s` 95th percentile lands on the other side of 250 ms from it, bring both numbers to the owner
-      (AskUserQuestion) instead of deciding. Record both tables and the decision in the spec.
-- [ ] **Step 3:** Under the bar, P4 closes. Over it, write a plan addendum for the unnest statements (spec, P4 step
+      (AskUserQuestion) instead of deciding. Record both tables and the decision in the spec. (Done: over the bar
+      on share both days; the owner chose to build Step 3, 2026-12-29.)
+- [x] **Step 3:** Under the bar, P4 closes. Over it, write a plan addendum for the unnest statements (spec, P4 step
       3: catalog types, `text[]` for jsonb, `ORDER BY ord`, VALUES for the array tables, the pglite-socket probe,
-      the first-flush watch and the revert) and send it through the plan review before any code.
+      the first-flush watch and the revert) and send it through the plan review before any code. (Addendum:
+      `docs/superpowers/plans/2026-12-29-uw-stream-p4-step3.md`.)
 
 ---
 
