@@ -183,6 +183,15 @@ def _share(value: Any, digits: int = 1) -> str:
     return 'none' if value is None or pd.isna(value) else f'{100 * value:.{digits}f}%'
 
 
+def shown_jaccard(value: Any) -> str:
+    """The contract-day Jaccard as the report and the console print it beside the verdict. One under the bar that
+    four decimals would round up to the bar is printed as under it."""
+    shown = _number(value, '.4f')
+    if shown == f'{FIDELITY_BAR:.4f}' and value < FIDELITY_BAR:
+        return f'under {shown}'
+    return shown
+
+
 def _listed(values: Sequence[str]) -> str:
     return ', '.join(values) if values else 'none'
 
@@ -229,7 +238,7 @@ def _fidelity_section(inputs: ReportInputs) -> list[str]:
         '',
         "The replay's `window7` against the fires live stored, over the main group.",
         '',
-        f'Contract-day Jaccard {_number(figures.get("contract_day_jaccard"), ".4f")}, bar {FIDELITY_BAR}: '
+        f'Contract-day Jaccard {shown_jaccard(figures.get("contract_day_jaccard"))}, bar {FIDELITY_BAR}: '
         f'**{verdict}**.',
         '',
         f'- fire-key Jaccard (trigger times within {FIRE_KEY_TOLERANCE_MS} ms): '
@@ -280,6 +289,9 @@ def _ws_lines(ws: Mapping[str, Any]) -> list[str]:
     sub_ms_shown = _share(sub_ms, 2)
     if (sub_ms or 0) > 0 and sub_ms_shown == _share(0, 2):
         sub_ms_shown = 'under 0.01%'  # some times do carry the digits, and the note below says so
+    present_shown = _share(present, 2)
+    if present_shown == _share(1, 2) and present < 1:
+        present_shown = 'over 99.99%'  # some rows lack it, and the note below says so
     lines = [
         '### ws-check',
         '',
@@ -288,7 +300,7 @@ def _ws_lines(ws: Mapping[str, Any]) -> list[str]:
         f'- `ids_match` {ids_match}: ids matching {_share(ws.get("ids_match_share"), 2)}; millisecond mode '
         f'{ws.get("ms_mode")} (truncated {_share(ws.get("ms_trunc_share"), 2)}, rounded '
         f'{_share(ws.get("ms_round_share"), 2)})',
-        f'- `volume`: on {_share(present, 2)} of the websocket rows, equal to the tape\'s on '
+        f'- `volume`: on {present_shown} of the websocket rows, equal to the tape\'s on '
         f'{_share(ws.get("volume_equal_share"), 2)} of the joined rows',
         '- mismatching shares of the joined rows: '
         + _listed([f'{field} {_share(share, 2)}' for field, share in mismatch.items()]),
@@ -419,13 +431,18 @@ def _unpriced_lines(fires: pd.DataFrame) -> list[str]:
     # A version with no first fire has no share, so no pair with it can be said to agree.
     compared = [version for version in ALL_VERSIONS if len(firsts[version])]
     empty = [version for version in ALL_VERSIONS if version not in compared]
-    # Rounded before the comparison, so that a gap of exactly the limit is not flagged by float noise.
-    notes = [
-        f'- FLAG: {a} ({_share(shares[a])}) and {b} ({_share(shares[b])}) differ by more than '
-        f'{UNPRICED_FLAG_PP:g} points.'
-        for a, b in itertools.combinations(compared, 2)
-        if round(abs(shares[a] - shares[b]) * 100, 9) > UNPRICED_FLAG_PP
-    ]
+    notes = []
+    for a, b in itertools.combinations(compared, 2):
+        gap = abs(shares[a] - shares[b]) * 100
+        # Rounded before the comparison, so that a gap of exactly the limit is not flagged by float noise.
+        if round(gap, 9) > UNPRICED_FLAG_PP:
+            shown = f'{gap:.2f}'
+            if shown == f'{UNPRICED_FLAG_PP:.2f}':
+                shown = f'over {shown}'  # two decimals would read as not more than the limit
+            notes.append(
+                f'- FLAG: {a} ({_share(shares[a])}) and {b} ({_share(shares[b])}) differ by {shown} points, '
+                f'more than {UNPRICED_FLAG_PP:g}.'
+            )
     if not notes and len(compared) > 1:
         others = 'of the other ' if empty else ''
         notes = [f'No two {others}versions differ by more than {UNPRICED_FLAG_PP:g} points.']

@@ -76,6 +76,7 @@ from _cumvol_report import (  # noqa: E402
     build_report,
     report_metrics,
     run_tests,
+    shown_jaccard,
     summary_frame,
 )
 from _cumvol_stats import BOOTSTRAP_SEED  # noqa: E402
@@ -1071,7 +1072,7 @@ def run_fidelity(args: argparse.Namespace, run: Run) -> int:
         }
     )
     print(
-        f'fidelity: contract-day Jaccard {_fidelity_figure(figures["contract_day_jaccard"])} over {len(compared)} '
+        f'fidelity: contract-day Jaccard {shown_jaccard(figures["contract_day_jaccard"])} over {len(compared)} '
         f'day(s), bar {FIDELITY_BAR}: {"passed" if figures["passed"] else "UNDER THE BAR"}; fire-key Jaccard '
         f'{_fidelity_figure(figures["fire_key_jaccard"])}, first fire in the same minute '
         f'{_fidelity_figure(figures["first_fire_within_1min_share"])}, entry price '

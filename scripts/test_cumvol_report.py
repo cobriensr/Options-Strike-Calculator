@@ -514,6 +514,24 @@ def test_the_fidelity_figures_come_first_with_the_run_ids(text):
     assert '- `replay` run ids of the days in this report: replay-run-a' in section
 
 
+@pytest.mark.parametrize(
+    ('jaccard', 'shown', 'verdict'),
+    [
+        (1918 / 2019, 'under 0.9500', 'UNDER THE BAR'),  # four decimals would say 0.9500
+        (18999 / 20000, '0.9499', 'UNDER THE BAR'),  # the nearest the edge that rounds below it by itself
+        (0.95, '0.9500', 'passed'),  # at the bar: a figure that passes never rounds below it
+        (None, 'none', 'UNDER THE BAR'),  # no contract-day on either side
+    ],
+)
+def test_a_jaccard_prints_on_the_side_of_the_bar_its_verdict_reads(jaccard, shown, verdict):
+    passed = jaccard is not None and jaccard >= report.FIDELITY_BAR
+    figures = fidelity_result(contract_day_jaccard=jaccard, passed=passed)
+
+    section = '\n'.join(report._fidelity_section(_inputs(fidelity=figures)))
+
+    assert f'Contract-day Jaccard {shown}, bar 0.95: **{verdict}**.' in section.splitlines()
+
+
 def test_the_replay_run_ids_of_the_report_days_are_listed_once_each():
     metas = [day_meta(REPORT_DAYS[0], run_id='run-b'), day_meta(REPORT_DAYS[1], run_id='run-a')]
     metas.append(day_meta(REPORT_DAYS[2], run_id='run-b'))
@@ -646,6 +664,22 @@ def test_a_websocket_without_volume_means_a_live_fix_could_not_read_it(present, 
     assert f'on {100 * present:.2f}% of the websocket rows' in ws
 
 
+@pytest.mark.parametrize(
+    ('present', 'shown', 'holes'),
+    [
+        (1 - 1 / 20_000, 'over 99.99%', True),  # two decimals would say 100.00% above the line on holes
+        (1 - 1 / 10_000, '99.99%', True),
+        (1.0, '100.00%', False),
+        (None, 'none', False),
+    ],
+)
+def test_a_volume_share_under_one_is_never_printed_as_every_row(present, shown, holes):
+    ws = _sub(_data(ws_check=ws_check_result(volume_present_share=present)), 'ws-check')
+
+    assert _line(ws, '- `volume`:').startswith(f'- `volume`: on {shown} of the websocket rows, ')
+    assert ('The websocket does not send `volume` on every row, so a live counter would have holes.' in ws) is holes
+
+
 def test_report_says_port_parity_not_run_when_absent():
     assert 'port-parity: not run' in _data(port_parity=None)
 
@@ -712,7 +746,7 @@ def test_unpriced_shares_more_than_two_points_apart_are_flagged():
     assert unpriced.startswith('### Unpriced first fires (known-at entry)\n')
     assert _rows(unpriced, 'uw-volume') == [['uw-volume', '5', '20.0%']]
     assert _rows(unpriced, 'window7') == [['window7', '6', '0.0%']]
-    assert '- FLAG: window7 (0.0%) and uw-volume (20.0%) differ by more than 2 points.' in unpriced
+    assert '- FLAG: window7 (0.0%) and uw-volume (20.0%) differ by 20.00 points, more than 2.' in unpriced
     # uw-volume against each of the three others, and no pair without it.
     assert unpriced.count('FLAG:') == 3
     assert 'No two versions' not in unpriced
@@ -727,6 +761,23 @@ def test_the_unpriced_flag_is_strictly_over_two_points(monkeypatch, share, flagg
     lines = report._unpriced_lines(report_fires())
 
     assert any(line.startswith('- FLAG:') for line in lines) is flagged
+
+
+@pytest.mark.parametrize(
+    ('share', 'gap'),
+    [
+        (0.1204, '2.04'),  # both shares print one decimal, 10.0% and 12.0%: exactly the limit apart
+        (0.1201, '2.01'),
+        (0.12001, 'over 2.00'),  # the gap itself would say 2.00, which is not more than 2
+    ],
+)
+def test_an_unpriced_flag_gives_a_gap_that_reads_over_the_limit(monkeypatch, share, gap):
+    shares = {'window7': 0.100, 'uw-volume': share, 'day-sum': 0.100, 'streaming': 0.100}
+    monkeypatch.setattr(report, 'unpriced_share', lambda first, rule: shares[first['version'].iloc[0]])
+
+    lines = report._unpriced_lines(report_fires())
+
+    assert f'- FLAG: window7 (10.0%) and uw-volume (12.0%) differ by {gap} points, more than 2.' in lines
 
 
 def test_no_flag_when_every_first_fire_is_priced(text):

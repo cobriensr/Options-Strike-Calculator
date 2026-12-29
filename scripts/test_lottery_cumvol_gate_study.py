@@ -2423,6 +2423,30 @@ def test_fidelity_jaccard_and_pass_flag(checking, tmp_path):
     assert [params for params in checking.db.queries('lottery_finder_fires')] == [(DAY1,), (DAY2,), (DAY3,)]
 
 
+@pytest.mark.parametrize(
+    ('jaccard', 'shown', 'verdict'),
+    [
+        (1918 / 2019, 'under 0.9500', 'UNDER THE BAR'),  # four decimals would say 0.9500
+        (18999 / 20000, '0.9499', 'UNDER THE BAR'),
+        (0.95, '0.9500', 'passed'),
+    ],
+)
+def test_fidelity_prints_its_jaccard_on_the_side_of_the_bar_its_verdict_reads(
+    checking, capsys, monkeypatch, jaccard, shown, verdict
+):
+    # A figure that close to the bar needs thousands of contract-days, so it is put into the compared figures.
+    compare = study.compare_fidelity
+    near = {'contract_day_jaccard': jaccard, 'passed': jaccard >= study.FIDELITY_BAR}
+    monkeypatch.setattr(study, 'compare_fidelity', lambda *args: {**compare(*args), **near})
+    _populate(checking, DAY1, both='A')
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 0
+
+    [line] = [line for line in capsys.readouterr().out.splitlines() if line.startswith('fidelity: contract-day ')]
+    assert line.startswith(f'fidelity: contract-day Jaccard {shown} over 1 day(s), bar 0.95: {verdict}; ')
+    assert checking.fidelity_result()['contract_day_jaccard'] == jaccard  # the file keeps the figure itself
+
+
 def test_fidelity_counts_only_window7_fires_of_the_main_group_at_any_entry_price(checking):
     day = DAY1
     trigger, scan_end = _at(day, 10, 0, 7), _at(day, 10, 0, 16)
