@@ -1,0 +1,18 @@
+
+> 0dte-strike-calculator@1.0.0 prereview
+> node scripts/check-deps-sync.mjs
+
+
+> 0dte-strike-calculator@1.0.0 review
+> node scripts/review-gate.mjs run
+
+review-gate: plan tooling, 2 changed files since origin/main (merge-base 0123456ab); --full runs everything
+review-gate: running in the small lane: Vitest on 1 worker, 5 min hold cap
+
+.claude/hooks/made-up-guard.mjs 31ms (unchanged)
+.claude/scripts/made-up-watcher.mjs 4ms (unchanged) (cached)
+api/__tests__/alert-thresholds.test.ts 2ms (unchanged) (cached)
+src/utils/format.ts 1ms (unchanged) (cached)
+tooling syntax: checking 61 files
+tooling syntax: 61 files, 0 failed
+review-gate: sealed tree 0123456789abcdef0123456789abcdef01234567 (HEAD 89abcdef0123456789abcdef0123456789abcdef)

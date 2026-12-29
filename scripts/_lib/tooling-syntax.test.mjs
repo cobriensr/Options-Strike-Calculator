@@ -7,11 +7,11 @@
  *
  * Each case that checks real files runs the real tools (bash, node, python3)
  * over made-up files in a fresh temp folder that is a `git init` repo, with the
- * files committed unless the case is about a file git does not hold. Two cases
- * stand in for the OS: one answers a child killed at its limit with a mock of
- * `child_process`, and one empties PATH. "The real tree passes" is no case
- * here: it is a run of the command on this repo, which `npm run review` makes
- * as a step of its chain.
+ * files committed unless the case is about a file git does not hold. Three cases
+ * stand in for the OS: two mock `child_process` (a child killed at its limit,
+ * and an EPIPE on a child's stdin), and one empties PATH. "The real tree passes"
+ * is no case here: it is a run of the command on this repo, which `npm run
+ * review` makes as a step of its chain.
  */
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -427,6 +427,41 @@ describe('checkFile', () => {
       vi.stubEnv('PATH', saved);
     }
   });
+
+  // With python3 off PATH, bash exits 127 without reading the compile step on
+  // its stdin, so the write can fail beside that exit status: EPIPE on Linux
+  // (CI hit it on ubuntu), EOF on Windows. Pinned here, not left to the race.
+  it.each([
+    ['EPIPE', 127, 'python3 not found'],
+    ['EOF', 127, 'python3 not found'],
+    ['EPIPE', null, 'spawnSync /bin/bash EPIPE'],
+    ['EOF', null, 'spawnSync /bin/bash EOF'],
+  ])(
+    'a stdin write failing with %s, exit status %s, gives "%s"',
+    async (code, status, message) => {
+      const file = '.claude/hooks/ok.py';
+      const spawnSync = vi.fn(() => ({
+        status,
+        stdout: '',
+        stderr: '',
+        error: Object.assign(new Error(`spawnSync /bin/bash ${code}`), {
+          code,
+        }),
+      }));
+      vi.resetModules();
+      vi.doMock('node:child_process', () => ({ spawnSync }));
+      try {
+        const fresh = await import('./tooling-syntax.mjs');
+        expect(fresh.checkFile('/repo', file, SHELL)).toEqual({
+          file,
+          message,
+        });
+      } finally {
+        vi.doUnmock('node:child_process');
+        vi.resetModules();
+      }
+    },
+  );
 
   it('a missing shell fails a .sh and a .py file by name', () => {
     const root = makeRepo({

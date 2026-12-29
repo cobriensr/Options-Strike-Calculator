@@ -25,7 +25,9 @@
  * pass-full-tooling-syntax and fail-tooling-syntax are pass.txt with made-up
  * lines of check-tooling-syntax.mjs after Prettier's. The failing one ends
  * there, as the `&&` chain does, with its first stderr line dressed as Windows
- * PowerShell's `2>&1` dresses it.
+ * PowerShell's `2>&1` dresses it. pass-tooling-plan is a made-up log of a
+ * `tooling` plan in the same line shapes: the plan and small-lane lines, a few
+ * Prettier lines, the check's two lines and a seal line.
  *
  * The gate runs Vitest twice: the app run, then the scripts run, which opens
  * with the marker line `review-gate: stage scripts-vitest`. pass.txt,
@@ -1236,6 +1238,65 @@ describe('a plan that leaves stages out', () => {
         expect(summarizeReviewLog(failing).ok).toBe(false);
       });
     });
+  });
+
+  describe('a tooling plan (made-up log)', () => {
+    const log = fixture('pass-tooling-plan.txt');
+    const RAN = {
+      prettier: 'pass',
+      'tooling-syntax': 'pass',
+      seal: 'pass',
+    };
+
+    it('passes Prettier, the syntax check and the seal, and skips the seven stages the plan left out', () => {
+      // Guard the fixture itself: a tooling plan, which has no Vitest stage.
+      expect(log).toMatch(/^review-gate: plan tooling, /m);
+      expect(log).not.toMatch(/^review-gate: stage scripts-vitest$/m);
+
+      expect(statusesOf(log)).toEqual(planStatuses(RAN));
+      expect(summarizeReviewLog(log).ok).toBe(true);
+    });
+
+    it('prints the seven skipped stages, the seal line last and no gate lock line', () => {
+      const { lines } = summarizeReviewLog(log);
+      const printed = lines.join('\n');
+
+      expect(lines).toHaveLength(11);
+      for (const label of [
+        'type-check',
+        'eslint',
+        'vite build',
+        'build-output check',
+        'vitest',
+        'coverage floor',
+        'scripts tests',
+      ]) {
+        expectStage(printed, label, SKIPPED);
+      }
+      expect(lines[0]).toMatch(/^type-check\s+skipped/);
+      expect(lines.at(-1)).toMatch(/^review-gate: sealed tree [0-9a-f]{40} /);
+    });
+
+    // The plan adds two stages a seal-only run has none of, so a seal that
+    // fails after them must not read as if they were never run.
+    it.each(['', 'npm : '])(
+      'reads Prettier and the check as passed when "%sreview-gate seal failed" is all that fails',
+      (prefix) => {
+        const failure =
+          'review-gate seal failed: files changed during the run: .claude/hooks/made-up-new.sh; run npm run review again';
+        const failed = log.replace(
+          /^review-gate: sealed .*$/m,
+          `${prefix}${failure}`,
+        );
+        expect(failed).not.toBe(log);
+
+        expect(statusesOf(failed)).toEqual(
+          planStatuses({ ...RAN, seal: 'fail' }),
+        );
+        expect(detailOf(failed, 'seal')).toEqual([failure]);
+        expect(summarizeReviewLog(failed).ok).toBe(false);
+      },
+    );
   });
 
   describe('a plan with nothing to check (real log)', () => {

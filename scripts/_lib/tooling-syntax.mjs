@@ -172,11 +172,16 @@ function run(root, command, args, input) {
 
 /**
  * The message for a child that did not run to an exit, or null when it did. A
- * spawn ENOENT is the interpreter itself missing (`notFound` names it).
+ * spawn ENOENT is the interpreter itself missing (`notFound` names it). A child
+ * can exit without reading its stdin, as bash does with no python3 on PATH, and
+ * the write then fails (EPIPE on Linux, EOF on Windows) beside an exit status.
+ * That child did run, so the caller reads its status.
  */
 function spawnFailure(result, notFound) {
   const { error } = result;
   if (error === undefined) return null;
+  const pipeClosed = error.code === 'EPIPE' || error.code === 'EOF';
+  if (pipeClosed && typeof result.status === 'number') return null;
   if (error.code === 'ETIMEDOUT') {
     return `timed out after ${FILE_CHECK_TIMEOUT_MS / 1000} s`;
   }

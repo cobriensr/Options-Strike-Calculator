@@ -156,6 +156,7 @@ describe('AREAS and SEALED_AREAS', () => {
       'app',
       'scripts',
       'docs',
+      'tooling',
       'python',
       'none',
     ]);
@@ -163,7 +164,13 @@ describe('AREAS and SEALED_AREAS', () => {
   });
 
   it('seals only the areas that run checks, frozen', () => {
-    expect(SEALED_AREAS).toEqual(['global', 'guarded', 'app', 'scripts']);
+    expect(SEALED_AREAS).toEqual([
+      'global',
+      'guarded',
+      'app',
+      'scripts',
+      'tooling',
+    ]);
     expect(Object.isFrozen(SEALED_AREAS)).toBe(true);
   });
 
@@ -334,6 +341,19 @@ describe('classifyPath', () => {
     ['scripts/NOTES.md', 'docs'],
     ['pine/x.pine', 'docs'],
     ['.claude/skills/periscope/SKILL.md', 'docs'],
+    // tooling: the hooks, the scripts beside them and the settings file, their
+    // tests and fixtures included, and the Python hook ahead of `python`.
+    // Markdown there is still docs, which is matched first.
+    ['.claude/settings.json', 'tooling'],
+    ['.claude/hooks/no-verify-guard.sh', 'tooling'],
+    ['.claude/hooks/env-shell-guard.py', 'tooling'],
+    ['.claude/hooks/tests/no-verify-guard.test.mjs', 'tooling'],
+    ['.claude/hooks/tests/fixtures/x.json', 'tooling'],
+    ['.claude/scripts/watch-agent.mjs', 'tooling'],
+    ['.claude/scripts/weekly-review/lib/x.mjs', 'tooling'],
+    ['.claude\\hooks\\no-verify-guard.sh', 'tooling'],
+    ['.claude/hooks/README.md', 'docs'],
+    ['.claude/agents/implementer.md', 'docs'],
     // python: ml/, the Railway services, .py anywhere, non-JS under scripts/
     ['ml/src/x.py', 'python'],
     ['ml/plots/periscope-eda/.gitkeep', 'python'],
@@ -358,7 +378,12 @@ describe('classifyPath', () => {
     // unknown: matches no area, so the full plan
     ['LICENSE', 'unknown'],
     ['.vscode/mcp.json', 'unknown'],
-    ['.claude/settings.json', 'unknown'],
+    // Only the three tooling patterns: any other path under .claude/ stays
+    // unknown, so a new folder there gets a full plan until it has an area.
+    ['.claude/launch.json', 'unknown'],
+    ['.claude/settings.local.json', 'unknown'],
+    ['.claude/hooks', 'unknown'],
+    ['.claude/new-folder/x.mjs', 'unknown'],
     ['Makefile', 'unknown'],
     // separators and a leading ./ are normalized
     ['src\\utils\\x.ts', 'app'],
@@ -1365,6 +1390,11 @@ describe('stagesFor', () => {
       { full: false, areas: ['docs', 'python', 'none'], vitest: [] },
       ['seal'],
     ],
+    [
+      'tooling',
+      { full: false, areas: ['tooling'], vitest: [] },
+      ['prettier', 'tooling-syntax', 'seal'],
+    ],
     ['no areas', { full: false, areas: [], vitest: [] }, ['seal']],
   ])('%s runs %j', (_label, plan, stages) => {
     expect(stagesFor(plan)).toEqual(stages);
@@ -1388,6 +1418,7 @@ describe('stagesFor', () => {
       { full: false, areas: ['guarded'], vitest: ['vitest'] },
       { full: false, areas: ['docs'], vitest: [] },
       { full: false, areas: ['app'], vitest: [] },
+      { full: false, areas: ['tooling'], vitest: [] },
     ]) {
       for (const id of stagesFor(plan)) {
         expect(ALL_STAGES).toContain(id);
@@ -1425,6 +1456,8 @@ describe('isNothingToCheck', () => {
     [['api/x.ts'], false],
     [['package.json'], false],
     [['LICENSE'], false],
+    [['.claude/hooks/a.sh'], false],
+    [['.claude/settings.json', 'README.md'], false],
   ])('%j is %s', (paths, expected) => {
     expect(isNothingToCheck(planFor(paths))).toBe(expected);
   });
@@ -1564,6 +1597,31 @@ describe('isSmallPlan', () => {
     const plan = { ...planFor([PIN_ANALYSIS_PY]), full: true };
 
     expect(plan.extraTests).toHaveLength(1);
+    expect(isSmallPlan(plan)).toBe(false);
+  });
+
+  // The lane takes Prettier and the tooling syntax check, which a tooling plan
+  // runs without type-check, but no other lint stage. A scripts plan always has
+  // a folder filter as well, so this hand-made one has a test the lane would
+  // take and only its stages keep it out.
+  it('is not small when type-check and ESLint run, even with one non-spawn test', () => {
+    const plan = {
+      full: false,
+      areas: ['scripts', 'tooling'],
+      extraTests: [PLOT_PROMPTS_TEST],
+      vitest: ['vitest'],
+      paths: [],
+      reason: '',
+    };
+
+    expect(stagesFor(plan)).toEqual([
+      'type-check',
+      'eslint',
+      'prettier',
+      'tooling-syntax',
+      'vitest',
+      'seal',
+    ]);
     expect(isSmallPlan(plan)).toBe(false);
   });
 
@@ -2313,6 +2371,177 @@ describe('chainFor', () => {
   });
 });
 
+// The Claude Code tooling has an area of its own: Prettier, the syntax check
+// and the seal, in the small lane. Spec:
+// docs/superpowers/specs/2026-12-28-hooks-gate-area-design.md.
+describe('a plan with tooling paths', () => {
+  const HOOK = '.claude/hooks/no-verify-guard.sh';
+  const CLEAR = 'node scripts/review-gate.mjs clear';
+  const SEAL = 'node scripts/review-gate.mjs seal';
+  const SYNTAX = 'node scripts/check-tooling-syntax.mjs';
+  const segments = REVIEW_STEPS.split(' && ');
+  const PRETTIER = segments.find((part) => part.startsWith('prettier '));
+  const ESLINT = segments.find((part) => part.startsWith('eslint '));
+  const TOOLING_STAGES = ['prettier', 'tooling-syntax', 'seal'];
+  const TOOLING_CHAIN = [CLEAR, PRETTIER, SYNTAX, SEAL].join(' && ');
+  const chainOf = (plan) => chainFor(plan, PACKAGE_JSON.scripts);
+
+  it('only tooling paths', () => {
+    const plan = planFor([
+      HOOK,
+      '.claude/settings.json',
+      '.claude/scripts/watch-agent.mjs',
+    ]);
+
+    expect(plan).toMatchObject({
+      full: false,
+      areas: ['tooling'],
+      extraTests: [],
+      vitest: [],
+    });
+    expect(stagesFor(plan)).toEqual(TOOLING_STAGES);
+    expect(isSmallPlan(plan)).toBe(true);
+    expect(isNothingToCheck(plan)).toBe(false);
+    // the real Prettier segment of review:steps, cache flags and all
+    expect(PRETTIER).toContain('--cache');
+    expect(chainOf(plan)).toBe(TOOLING_CHAIN);
+  });
+
+  it('tooling plus scripts/README.md', () => {
+    const plan = planFor([HOOK, 'scripts/README.md']);
+
+    expect(plan.areas).toEqual(['guarded', 'tooling']);
+    expect(plan.extraTests).toEqual([PRIVATE_HOOK_TEST]);
+    // its RULES test starts child processes, so the lane takes neither
+    expect(SPAWN_RULE_TESTS).toContain(PRIVATE_HOOK_TEST);
+    expect(isSmallPlan(plan)).toBe(false);
+    expect(stagesFor(plan)).toEqual([
+      'prettier',
+      'tooling-syntax',
+      'scripts-vitest',
+      'seal',
+    ]);
+    expect(chainOf(plan)).toBe(
+      [
+        CLEAR,
+        PRETTIER,
+        SYNTAX,
+        MARKER_STEP,
+        `${SCRIPTS_RUN} ${PRIVATE_HOOK_TEST}`,
+        SEAL,
+      ].join(' && '),
+    );
+  });
+
+  it('tooling plus a scripts/ file', () => {
+    const plan = planFor([HOOK, 'scripts/a.mjs']);
+
+    expect(plan.areas).toEqual(['scripts', 'tooling']);
+    expect(stagesFor(plan)).toEqual([
+      'type-check',
+      'eslint',
+      'prettier',
+      'tooling-syntax',
+      'scripts-vitest',
+      'seal',
+    ]);
+    expect(isSmallPlan(plan)).toBe(false);
+    // one Prettier segment, not two, then the syntax check
+    expect(chainOf(plan).split(' && ')).toEqual([
+      CLEAR,
+      'npm run type-check:scripts',
+      ESLINT,
+      PRETTIER,
+      SYNTAX,
+      MARKER_STEP,
+      `${SCRIPTS_RUN} scripts/_lib/`,
+      SEAL,
+    ]);
+  });
+
+  it('tooling plus a src/ file', () => {
+    const plan = planFor([HOOK, 'src/utils/x.ts']);
+
+    expect(plan.areas).toEqual(['app', 'tooling']);
+    expect(stagesFor(plan)).toEqual(ALL_STAGES);
+    expect(isSmallPlan(plan)).toBe(false);
+    // the app chain, which runs the check after Prettier
+    expect(chainOf(plan)).toBe(chainOf(planFor(['src/utils/x.ts'])));
+    const steps = chainOf(plan).split(' && ');
+    expect(steps.indexOf(SYNTAX)).toBe(steps.indexOf(PRETTIER) + 1);
+    expect(steps).toContain('node scripts/gate-select.mjs vitest');
+  });
+
+  it('tooling plus package.json', () => {
+    const plan = planFor([HOOK, 'package.json']);
+
+    expect(plan.full).toBe(true);
+    expect(isSmallPlan(plan)).toBe(false);
+    expect(chainOf(plan)).toBe(REVIEW_STEPS);
+  });
+
+  it('tooling plus docs and python paths', () => {
+    const plan = planFor([HOOK, 'README.md', 'ml/a.py']);
+
+    expect(plan.areas).toEqual(['docs', 'tooling', 'python']);
+    expect(stagesFor(plan)).toEqual(TOOLING_STAGES);
+    expect(isSmallPlan(plan)).toBe(true);
+    expect(chainOf(plan)).toBe(TOOLING_CHAIN);
+  });
+
+  it('runs a Vitest stage after the syntax check, and stays small with one non-spawn test', () => {
+    const plan = planFor([HOOK, PIN_ANALYSIS_PY]);
+
+    expect(stagesFor(plan)).toEqual([
+      'prettier',
+      'tooling-syntax',
+      'vitest',
+      'seal',
+    ]);
+    expect(isSmallPlan(plan)).toBe(true);
+    expect(chainOf(plan)).toBe(
+      [CLEAR, PRETTIER, SYNTAX, `vitest run ${PLOT_PROMPTS_TEST}`, SEAL].join(
+        ' && ',
+      ),
+    );
+  });
+
+  it('copies its two segments from the scripts it is given, not from a constant', () => {
+    const steps = `prettier --check "x/**" && ${SYNTAX} --quiet`;
+
+    expect(chainFor(planFor([HOOK]), { 'review:steps': steps })).toBe(
+      [CLEAR, 'prettier --check "x/**"', `${SYNTAX} --quiet`, SEAL].join(
+        ' && ',
+      ),
+    );
+  });
+
+  it.each([
+    ['prettier', PRETTIER],
+    [SYNTAX, SYNTAX],
+  ])('throws when review:steps has no %s step', (missing, segment) => {
+    const steps = segments.filter((part) => part !== segment).join(' && ');
+
+    expect(steps).not.toBe(REVIEW_STEPS);
+    expect(() => chainFor(planFor([HOOK]), { 'review:steps': steps })).toThrow(
+      `review:steps has no ${missing} step`,
+    );
+  });
+
+  it('names the plan `tooling`, with no brackets, and reads that line back', () => {
+    const line = formatPlanLine(planFor([HOOK]), { mergeBase: '66d0aaf68' });
+
+    expect(line).toBe(
+      'review-gate: plan tooling, 1 changed files since origin/main (merge-base 66d0aaf68); --full runs everything',
+    );
+    expect(parsePlanLine(line)).toEqual({
+      full: false,
+      areas: ['tooling'],
+      vitest: [],
+    });
+  });
+});
+
 describe('formatPlanLine and parsePlanLine', () => {
   const MERGE_BASE = '66d0aaf68';
 
@@ -2618,6 +2847,7 @@ describe('formatPlanLine and parsePlanLine', () => {
     ['brackets on python, which has no tests', 'python [scripts-vitest]'],
     ['brackets on none, which has no tests', 'none [vitest+scripts-vitest]'],
     ['brackets on several untested areas', 'docs+python [vitest]'],
+    ['brackets on tooling, which has no tests', 'tooling [vitest]'],
     [
       'an app label with an id that is not a Vitest stage',
       'app [vitest+eslint]',
@@ -2693,6 +2923,8 @@ describe('formatPlanLine and parsePlanLine', () => {
       [null, {}],
       [['README.md'], { full: true }],
       [['README.md'], { ci: true }],
+      [['.claude/hooks/a.sh'], {}],
+      [['.claude/hooks/a.sh', 'scripts/a.mjs'], {}],
     ];
     for (const [paths, options] of cases) {
       const plan = planFor(paths, options);

@@ -19,8 +19,10 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   afterEach,
   beforeAll,
@@ -46,6 +48,7 @@ import {
   MARKER,
   NO_MARKER,
   RAN_MARKER_CHAIN,
+  ROOT,
   SEAL_REFUSED,
   chainShell,
   claudeCommit,
@@ -230,6 +233,114 @@ describe('pre-commit hook', () => {
         `review-gate: commit blocked. ${NO_MARKER}`,
       );
       expect(headSubject(repo)).toBe('base');
+    });
+  });
+
+  // A commit of only a hook needs a seal, and the gate that gives it is a
+  // `tooling` plan: Prettier and the syntax check, in the small lane. The gate
+  // runs for real in the scratch repo, the syntax check included.
+  describe('a commit of only Claude Code tooling', () => {
+    const HOOK = '.claude/hooks/made-up-guard.sh';
+
+    /** A scratch repo's copy of a script of this repo: it hands on to it. */
+    const handOn = (script) =>
+      `await import(${JSON.stringify(pathToFileURL(script).href)});\n`;
+
+    /**
+     * Set `repo` up to run a tooling chain for real. Its
+     * `scripts/review-gate.mjs` and `scripts/check-tooling-syntax.mjs` hand on
+     * to this repo's own, and `prettier` is a stand-in first on the PATH that
+     * writes down what it was asked for. `review:steps` names the two segments
+     * a tooling chain copies. `repo` ends level with origin/main, so what a
+     * test adds is the only changed file. Returns the merge-base, the env of a
+     * run as `npm run review` makes it, and `prettierRuns()`, the stand-in's
+     * calls so far.
+     */
+    function toolingChain() {
+      const bin = makeTempDir('review-gate-tooling-bin-');
+      const trace = path.join(bin, 'prettier-calls.txt');
+      writeFileSync(
+        path.join(bin, 'prettier'),
+        `#!/usr/bin/env bash\necho "$*" >> "${forBash(trace)}"\n`,
+        { mode: 0o755 },
+      );
+      write(repo, 'scripts/review-gate.mjs', handOn(CLI));
+      write(
+        repo,
+        'scripts/check-tooling-syntax.mjs',
+        handOn(path.join(ROOT, 'scripts', 'check-tooling-syntax.mjs')),
+      );
+      writePackage(
+        repo,
+        'prettier --stand-in && node scripts/check-tooling-syntax.mjs',
+      );
+      const mergeBase = levelWithOrigin(repo);
+      const pathName =
+        Object.keys(process.env).find(
+          (name) => name.toUpperCase() === 'PATH',
+        ) ?? 'PATH';
+      return {
+        mergeBase,
+        env: {
+          npm_lifecycle_event: 'review',
+          [pathName]: `${bin}${path.delimiter}${process.env[pathName]}`,
+        },
+        prettierRuns: () =>
+          existsSync(trace)
+            ? readFileSync(trace, 'utf8').trim().split('\n')
+            : [],
+      };
+    }
+
+    it('is refused with no seal, and goes through after a tooling gate sealed it', () => {
+      const { mergeBase, env, prettierRuns } = toolingChain();
+      stage(HOOK, '#!/usr/bin/env bash\ntrue\n');
+
+      const refused = claudeCommit(repo);
+
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toContain(
+        `review-gate: commit blocked. ${NO_MARKER}`,
+      );
+
+      const gateRun = runCli(repo, env);
+
+      expect(gateRun.stderr).toBe('');
+      expect(gateRun.status).toBe(0);
+      expect(gateRun.stdout).toContain(
+        `${planLine('tooling', 1, mergeBase)}\n`,
+      );
+      expect(gateRun.stdout).toContain(
+        'review-gate: running in the small lane',
+      );
+      expect(prettierRuns()).toEqual(['--stand-in']);
+      expect(gateRun.stdout).toContain('tooling syntax: 1 files, 0 failed');
+      expect(JSON.parse(readFileSync(markerFile(repo), 'utf8')).plan).toEqual({
+        full: false,
+        areas: ['tooling'],
+      });
+
+      const passed = claudeCommit(repo);
+
+      expect(passed.stderr).toBe('');
+      expect(passed.status).toBe(0);
+      expect(headSubject(repo)).toBe('claude');
+    });
+
+    it('seals nothing when the check finds a broken hook, so the commit stays refused', () => {
+      const { env } = toolingChain();
+      // an `if` with no `fi`
+      stage(HOOK, '#!/usr/bin/env bash\nif true; then\n');
+
+      const gateRun = runCli(repo, env);
+
+      expect(gateRun.status).toBe(1);
+      expect(gateRun.stderr).toContain(`tooling syntax: ${HOOK}: `);
+      expect(gateRun.stderr).toContain('tooling syntax: 1 files, 1 failed');
+      expect(existsSync(markerFile(repo))).toBe(false);
+      const refused = claudeCommit(repo);
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toContain(NO_MARKER);
     });
   });
 

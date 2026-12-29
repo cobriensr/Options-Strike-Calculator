@@ -30,11 +30,11 @@
  * is known only when it runs.
  * Spec: docs/superpowers/specs/2026-12-05-scripts-test-split-design.md.
  *
- * A plan of a few test files and nothing else (isSmallPlan) can run in the
- * small lane, a one-slot lock beside the main one, and laneOf says which of
- * the two a held pipe is, with the hold cap and environment its chain runs
- * under. Spec: docs/superpowers/specs/2026-12-23-gate-small-lane-design.md,
- * Design 1 and 7.
+ * A plan of a few test files, with at most Prettier and the tooling syntax
+ * check beside them (isSmallPlan), can run in the small lane, a one-slot lock
+ * beside the main one, and laneOf says which of the two a held pipe is, with
+ * the hold cap and environment its chain runs under. Spec:
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 1 and 7.
  */
 import path from 'node:path';
 import {
@@ -45,7 +45,7 @@ import {
 } from './gate-lock.mjs';
 import { STAGES, VITEST_STAGES } from './gate-stages.mjs';
 
-/** @typedef {'global' | 'guarded' | 'app' | 'scripts' | 'docs' | 'python' | 'none'} Area */
+/** @typedef {'global' | 'guarded' | 'app' | 'scripts' | 'docs' | 'tooling' | 'python' | 'none'} Area */
 /**
  * @typedef {object} Plan
  * @property {boolean} full Every check runs, as before the tiers.
@@ -82,7 +82,9 @@ import { STAGES, VITEST_STAGES } from './gate-stages.mjs';
 
 /**
  * The areas, in the order a path is matched against them: the first match
- * wins, and a path that matches none is `unknown`.
+ * wins, and a path that matches none is `unknown`. `tooling` comes after
+ * `docs`, so Markdown under `.claude/` stays `docs`, and before `python`, so a
+ * Python hook gets the syntax check.
  */
 export const AREAS = Object.freeze([
   'global',
@@ -90,6 +92,7 @@ export const AREAS = Object.freeze([
   'app',
   'scripts',
   'docs',
+  'tooling',
   'python',
   'none',
 ]);
@@ -100,6 +103,7 @@ export const SEALED_AREAS = Object.freeze([
   'guarded',
   'app',
   'scripts',
+  'tooling',
 ]);
 
 /**
@@ -147,12 +151,12 @@ const GATE_LIB_PREFIXES = [
 
 /**
  * The Claude Code tooling: the hooks, the scripts beside them and the settings
- * file. scripts/check-tooling-syntax.mjs checks the files these match (it also
+ * file. They are the `tooling` area (AREA_PATTERNS), and
+ * scripts/check-tooling-syntax.mjs checks the files these match (it also
  * skips `tests/` folders and kinds with no checker, toolingFiles in
- * tooling-syntax.mjs). A later phase turns them into the `tooling` area
- * (docs/superpowers/specs/2026-12-28-hooks-gate-area-design.md, Design 1); no
- * area uses them yet. Three patterns and not `.claude/**`, so any other path
- * under `.claude/` stays `unknown`.
+ * tooling-syntax.mjs). Three patterns and not `.claude/**`, so any other path
+ * under `.claude/` stays `unknown`. Spec:
+ * docs/superpowers/specs/2026-12-28-hooks-gate-area-design.md, Design 1.
  *
  * @type {readonly string[]}
  */
@@ -243,6 +247,11 @@ export const AREA_PATTERNS = Object.freeze({
     'vitest.scripts.config.ts',
   ]),
   docs: Object.freeze(['docs/**', '*.md', 'pine/**']),
+  // No type-check or ESLint reads the tooling, but Prettier does (its `.mjs`
+  // files), and a file it rejects on main turns CI's `checks` job red, which
+  // holds app deploys. A hook that can't be parsed blocks sessions or switches
+  // a guard off, so the syntax check runs beside it.
+  tooling: TOOLING_PATTERNS,
   python: Object.freeze([
     'ml/**',
     'sidecar/**',
@@ -647,6 +656,9 @@ export const READS_ONLY_COVERED = Object.freeze([
   'scripts/_lib/gate-select.cli.test.mjs',
   // Runs scripts/prune-merged-worktrees.mjs (scripts) over scratch repos.
   'scripts/_lib/prune-worktrees.test.mjs',
+  // Runs scripts/review-gate.mjs, scripts/check-tooling-syntax.mjs and the
+  // .githooks hooks (all global) over scratch repos.
+  'scripts/_lib/review-gate.cli.test.mjs',
   // Runs scripts/review-gate.mjs and the .githooks hooks (global) over scratch
   // repos, and reads package.json (global).
   'scripts/_lib/review-gate.test.mjs',
@@ -935,6 +947,13 @@ function stageList(ids) {
 const SCRIPTS_LINT_STAGES = ['type-check', 'eslint', 'prettier'];
 
 /**
+ * The checks a `tooling` change adds: Prettier and the syntax check. Without
+ * type-check beside them, only a tooling plan has them, and the small lane
+ * takes them (isSmallPlan).
+ */
+const TOOLING_STAGES = ['prettier', 'tooling-syntax'];
+
+/**
  * Whether the plan runs the `review:steps` chain as it stands: a full plan, or
  * one with a `global` area.
  *
@@ -950,8 +969,9 @@ function runsEverything(plan) {
  * leaves out shows in the summary as skipped. A full plan, and an `app` plan,
  * run all ten: the `app` chain has every step of the full one, with
  * `gate-select` in the two Vitest places. Any other plan runs the type-check,
- * ESLint and Prettier when `scripts` is among its areas, then the Vitest
- * stages its `vitest` field names, then the seal.
+ * ESLint and Prettier when `scripts` is among its areas, Prettier and the
+ * tooling syntax check when `tooling` is, then the Vitest stages its `vitest`
+ * field names, then the seal.
  *
  * @param {{ full: boolean, areas: string[], vitest: string[] }} plan
  * @returns {string[]}
@@ -962,6 +982,7 @@ export function stagesFor(plan) {
   }
   return stageList([
     ...(plan.areas.includes('scripts') ? SCRIPTS_LINT_STAGES : []),
+    ...(plan.areas.includes('tooling') ? TOOLING_STAGES : []),
     ...plan.vitest,
     'seal',
   ]);
@@ -993,8 +1014,10 @@ export const SMALL_MAX_TEST_FILES = 3;
  * Design 1). It is when all of these hold:
  *
  * - it is not full;
- * - `stagesFor(plan)` holds only Vitest stages and the seal: no tsc, ESLint,
- *   Prettier, build, build-output check or coverage floor;
+ * - `stagesFor(plan)` holds only Vitest stages, the seal and the tooling
+ *   plan's Prettier and syntax check: no tsc, ESLint, build, build-output
+ *   check or coverage floor. A scripts or app plan gets Prettier too, but
+ *   beside type-check, which keeps it out;
  * - `extraTests` names at most SMALL_MAX_TEST_FILES files;
  * - none of them is a folder filter (ends in `/`, as the scripts tier's
  *   `scripts/_lib/` does);
@@ -1010,10 +1033,13 @@ export const SMALL_MAX_TEST_FILES = 3;
  * @returns {boolean}
  */
 export function isSmallPlan(plan) {
-  const onlyTests = stagesFor(plan).every(
-    (id) => id === 'seal' || VITEST_STAGES.includes(id),
+  const laneStages = stagesFor(plan).every(
+    (id) =>
+      id === 'seal' ||
+      VITEST_STAGES.includes(id) ||
+      TOOLING_STAGES.includes(id),
   );
-  if (!onlyTests) return false;
+  if (!laneStages) return false;
   if (plan.extraTests.length > SMALL_MAX_TEST_FILES) return false;
   return plan.extraTests.every(
     (test) => !test.endsWith('/') && !SPAWN_RULE_TESTS.includes(test),
@@ -1129,7 +1155,10 @@ const SCRIPTS_MARKER_STEP = 'node scripts/review-gate.mjs stage scripts-vitest';
  * that is this or starts with it and a space, so it never takes that one.
  */
 const TYPE_CHECK_TOOL = 'npm run type-check';
-/** The `review:steps` segments an `app` chain copies after Prettier. */
+/**
+ * The `review:steps` segments an `app` chain copies after Prettier. A plan with
+ * `tooling` paths copies the first of them too.
+ */
 const TOOLING_SYNTAX_TOOL = 'node scripts/check-tooling-syntax.mjs';
 const VITE_BUILD_TOOL = 'vite build';
 const BUILD_OUTPUT_TOOL = 'node scripts/check-build-output.mjs';
@@ -1252,11 +1281,12 @@ function appChainFor(plan, scripts) {
  * The shell command that runs the plan's stages. A full plan gets the
  * `review:steps` script as it stands, and a plan with an `app` area gets the
  * chain `appChainFor` builds. Any other plan gets
- * `clear && [type-check:scripts && eslint && prettier &&] [vitest run <app
- * tests> &&] [stage marker && <scripts run> <scripts tests> &&] seal`, with the
- * ESLint, Prettier and scripts-run segments copied from `review:steps` so their
- * flags stay in one place. The marker step comes ahead of the scripts run, as
- * it does in `review:steps`: review-summary opens the scripts zone on it.
+ * `clear && [type-check:scripts && eslint &&] [prettier &&] [syntax check &&]
+ * [vitest run <app tests> &&] [stage marker && <scripts run> <scripts tests>
+ * &&] seal`, with the ESLint, Prettier, syntax-check and scripts-run segments
+ * copied from `review:steps` so their flags stay in one place. The marker step
+ * comes ahead of the scripts run, as it does in `review:steps`: review-summary
+ * opens the scripts zone on it.
  *
  * It throws for a plan that has nothing to run, and for a Vitest stage with no
  * tests: a bare `vitest run` would run every test file. A partial plan whose
@@ -1280,12 +1310,16 @@ export function chainFor(plan, scripts) {
   const stages = stagesFor(plan);
   const chain = [CLEAR_STEP];
   if (stages.includes('type-check')) {
-    const steps = reviewSteps(scripts);
     chain.push(
       'npm run type-check:scripts',
-      segmentFor(steps, 'eslint'),
-      segmentFor(steps, 'prettier'),
+      segmentFor(reviewSteps(scripts), 'eslint'),
     );
+  }
+  if (stages.includes('prettier')) {
+    chain.push(segmentFor(reviewSteps(scripts), 'prettier'));
+  }
+  if (stages.includes('tooling-syntax')) {
+    chain.push(segmentFor(reviewSteps(scripts), TOOLING_SYNTAX_TOOL));
   }
   // A `scripts` or `guarded` area always has tests, so it is refused when the
   // plan lists no Vitest stage for them: its areas are sealed ones, so

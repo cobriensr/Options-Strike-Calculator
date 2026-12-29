@@ -180,6 +180,7 @@ describe('needsMarker', () => {
     ['a scripts file', 'scripts/a.mjs'],
     ['a global file', 'package.json'],
     ['a file in no area', 'LICENSE'],
+    ['a tooling file', '.claude/hooks/a.sh'],
   ])('is true when %s is staged', (_label, file) => {
     expect(needsMarker([file])).toBe(true);
   });
@@ -224,6 +225,11 @@ describe('decidePlanCoverage', () => {
       sealed('app', 'scripts'),
     ],
     [
+      'a tooling seal covers a tooling file',
+      ['.claude/hooks/a.sh'],
+      sealed('tooling'),
+    ],
+    [
       'a seal of no area covers docs, Python and workflow files',
       ['docs/notes.md', 'ml/a.py', '.github/workflows/x.yml'],
       NONE,
@@ -263,6 +269,13 @@ describe('decidePlanCoverage', () => {
       'scripts/a.mjs',
     ],
     [
+      'a tooling file after a scripts seal',
+      ['.claude/hooks/a.sh'],
+      sealed('scripts'),
+      'tooling',
+      '.claude/hooks/a.sh',
+    ],
+    [
       'a global file after a scripts seal',
       ['package.json'],
       sealed('scripts'),
@@ -279,7 +292,7 @@ describe('decidePlanCoverage', () => {
     [
       'a global file after a seal of every other sealed area',
       ['package.json'],
-      sealed('guarded', 'app', 'scripts'),
+      sealed('guarded', 'app', 'scripts', 'tooling'),
       'global',
       'package.json',
     ],
@@ -288,7 +301,7 @@ describe('decidePlanCoverage', () => {
       // full plan covers global, whatever else a marker says.
       'a global file after a plan that names global but is not full',
       ['package.json'],
-      sealed('global', 'guarded', 'app', 'scripts'),
+      sealed('global', 'guarded', 'app', 'scripts', 'tooling'),
       'global',
       'package.json',
     ],
