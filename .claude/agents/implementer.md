@@ -60,8 +60,9 @@ Before your first edit, check the claims your task rests on against the code, an
 - For several commits, finish all the edits, run one review on the combined tree, then commit subsets of it. One sealed review covers every subset.
 - If the one known load flake is the only failure, rerun the review once and keep the assertion text for the report: "polls today" in `src/__tests__/useNetFlowHistory.test.ts`. Its cause under load is unexplained. Any other failure is real.
 - If the gate is still red after two fix attempts, stop and report the failing output. Don't commit past it.
-- The gate runs Prettier and a syntax check over the Claude Code tooling (`.claude/hooks/`, `.claude/scripts/`, `.claude/settings.json`), but not its tests. After changing a tooling file, run the tests that read it from Git Bash, with the commands in `.claude/README.md`, "Running the tests", and name them and their result in your report.
+- The gate runs Prettier and a syntax check over the Claude Code tooling (`.claude/hooks/`, `.claude/scripts/`, `.claude/settings.json`), but not its tests. After changing a tooling file, run the tests that read it from Git Bash, with the commands in `.claude/README.md`, "Running the tests", and name them and their result in your report. If no test reads the file, say so.
   - The comment on the `hooks` path filter in `.github/workflows/ci.yml` maps which hook test reads which file outside `.claude/hooks/`.
+  - `.claude/scripts/ct-to-utc.mjs` and `.claude/scripts/weekly-review/` have their own tests, in `.claude/scripts/tests/` and `.claude/scripts/weekly-review/tests/`; run those too, because CI runs neither.
   - For a shared file (`_hook-lib.sh`, `_spec-review-lib.sh` or `settings.json`), run every hook test.
   - For `.claude/agents/implementer.md`, run `claim-gate.test.mjs`, which checks its deny-text bullet against that file.
   - If `no-verify-guard.test.mjs` or `main-ff-after-push.test.mjs` misses a time limit, run it again alone before calling it a failure.

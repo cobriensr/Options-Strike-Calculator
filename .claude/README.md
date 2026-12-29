@@ -34,6 +34,7 @@ CI runs the files in `hooks/tests/` on Linux: the `Hook Tests` job in `.github/w
 The commit gate (`npm run review`) runs Prettier and a syntax check over the hooks, the scripts and `settings.json`, but none of their tests. Prettier reads the JavaScript. The syntax check runs `bash -n`, `node --check`, a Python compile or a JSON parse, by file type, and skips the `tests/` folders. So after changing one of those files, run the tests that read it, from Git Bash:
 
 - The comment on the `hooks` path filter in `.github/workflows/ci.yml` maps which hook test reads which file outside `hooks/`.
+- `scripts/ct-to-utc.mjs` and `scripts/weekly-review/` have their own tests, in `scripts/tests/` and `scripts/weekly-review/tests/`; run those too.
 - For a shared file (`hooks/_hook-lib.sh`, `hooks/_spec-review-lib.sh` or `settings.json`), run every hook test.
 - For `agents/implementer.md`, run `claim-gate.test.mjs`, which checks its deny-text bullet against that file.
 

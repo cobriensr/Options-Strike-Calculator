@@ -36,7 +36,7 @@ npm run review 2>&1
 1. `node scripts/review-gate.mjs clear` (drops the commit-gate marker)
 2. `npm run type-check` (tsc for `tsconfig.json`, `tsconfig.api.json` and `tsconfig.scripts.json`)
 3. `eslint .`
-4. `prettier --write` (rewrites files; not a failure source)
+4. `prettier --write` (rewrites files; fails only on a file it can't parse)
 5. `node scripts/check-tooling-syntax.mjs` (parses the Claude Code tooling in `.claude/hooks/`, `.claude/scripts/` and `.claude/settings.json`)
 6. `vite build`
 7. `node scripts/check-build-output.mjs`
