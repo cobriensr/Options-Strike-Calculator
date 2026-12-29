@@ -526,6 +526,8 @@ def test_lock_writes_a_signed_plan_object(built, monkeypatch, capsys, fake, type
     message = signing.lock_message(STUDY, PLAN_ID, locked.plan_sha256, built.head)
     assert signing.verify(message, locked.signature, signer_line)
     assert locked.client_time_utc == "2027-01-11T15:00:00.000Z"
+    # The first line the owner reads names the commit the signature will cover.
+    assert out.startswith(f"Locking {STUDY}/{PLAN_ID} at commit {built.head}\n")
     assert "m = 1, forward p <= 0.05\nHoldout: unseen\n" in out
     assert "Unpinned params: data_dir, out_dir\n" in out
     assert out.endswith(f"locked {STUDY}/{PLAN_ID} at 2027-01-11 09:00 CT\n")

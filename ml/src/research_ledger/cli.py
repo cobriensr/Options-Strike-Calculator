@@ -695,11 +695,13 @@ def _refuse_unreadable(scan: records.PlanScan) -> None:
 def _show_family(
     ledger_store: store.LedgerStore,
     plan: plan_module.Plan,
+    sha: str,
     scan: records.PlanScan,
     now: datetime,
 ) -> None:
-    """Print what the owner is about to join: the family with this plan in it, its
-    m and threshold, the holdout's state and every plan object ignored."""
+    """Print what the owner is about to sign and join: the commit first, then the
+    family with this plan in it, its m and threshold, the holdout's state and every
+    plan object ignored."""
     runs = report.facts_of(ledger_store, scan, now, joining={plan.study})
     plans = [(locked.plan, view.last_modified) for view, locked in scan.counted()]
     [mine] = [
@@ -711,7 +713,10 @@ def _show_family(
     holdout = family.holdout_status(
         plan, None, None, mine, runs, epoch=constants.LEDGER_EPOCH
     )
-    lines = ["The family this plan would join, in lock order:"]
+    lines = [
+        f"Locking {plan.study}/{plan.plan_id} at commit {sha}",
+        "The family this plan would join, in lock order:",
+    ]
     for member, locked_at in mine.plans:
         when = (
             "this plan, not yet locked"
@@ -817,7 +822,7 @@ def _lock(args: argparse.Namespace) -> int:
     signer = ledger_store.get(constants.SIGNER_KEY)
     scan = records.scan_plans(ledger_store)
     _refuse_unreadable(scan)
-    _show_family(ledger_store, plan, scan, now)
+    _show_family(ledger_store, plan, sha, scan, now)
 
     if _ask("Type the plan id to lock it: ") != plan.plan_id:
         raise _refusal("that is not the plan id: nothing was signed or written")
