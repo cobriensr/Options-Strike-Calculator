@@ -135,6 +135,11 @@ still alerts; a weekend raises none.
   2. `PUT` the same workflow with that group turned into one `none` group that holds both
      exclusions and the same action.
   3. Read the rule back and compare it with the backup: only the filter group should differ.
+- **As built (12-28, 21:20 CT, owner's go).** Group `7915943` is now `logicType: none` with two
+  conditions: `tagged_event` `component eq cron_health` and `issue_type`
+  `monitor_check_in_failure` (include). The read-back matched the backup in everything else: the
+  trigger (50 per 1 h), frequency 30, detector `6809981`, enabled, and email action `10959757`
+  still `active`. The backup and the read-back are in `docs/tmp/sentry-cleanup/`.
 - **What still reports the condition:**
   - 6262822 emails a monitor's first failure and each regression.
   - The cron_health events stay (they are the trim's designed signal). After the trim's Phase 2,
