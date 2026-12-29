@@ -24,7 +24,6 @@ function makeInputs(
     liveOpeningRange: undefined,
     liveYesterdayHigh: undefined,
     liveYesterdayLow: undefined,
-    livePriorDays: undefined,
     liveEvents: undefined,
     historySnapshot: null,
     ...overrides,
@@ -98,110 +97,6 @@ describe('useRangeAnalysis — Parkinson RV (single-day)', () => {
     expect(result.rvAnnualized).toBeNull();
     expect(result.rvIvRatio).toBeNull();
     expect(result.rvIvLabel).toBeNull();
-  });
-});
-
-// ============================================================
-// Rolling Parkinson RV — tested via livePriorDays
-// ============================================================
-
-describe('useRangeAnalysis — Rolling Parkinson RV (multi-day)', () => {
-  it('uses rolling RV when livePriorDays has >= 2 entries', () => {
-    const priorDays = [
-      { high: 5750, low: 5650 },
-      { high: 5720, low: 5680 },
-      { high: 5780, low: 5640 },
-      { high: 5730, low: 5670 },
-      { high: 5760, low: 5660 },
-    ];
-
-    const result = render({
-      liveYesterdayHigh: 5750,
-      liveYesterdayLow: 5650,
-      livePriorDays: priorDays,
-    });
-
-    expect(result.rvAnnualized).not.toBeNull();
-    expect(result.rvAnnualized).toBeGreaterThan(0);
-    expect(result.rvIvRatio).not.toBeNull();
-  });
-
-  it('falls back to single-day when livePriorDays has < 2 entries', () => {
-    const singleDayResult = render({
-      liveYesterdayHigh: 5750,
-      liveYesterdayLow: 5650,
-      livePriorDays: [{ high: 5750, low: 5650 }],
-    });
-
-    const noRollingResult = render({
-      liveYesterdayHigh: 5750,
-      liveYesterdayLow: 5650,
-      livePriorDays: undefined,
-    });
-
-    // Both should produce the same single-day Parkinson estimate
-    expect(singleDayResult.rvAnnualized).toBe(noRollingResult.rvAnnualized);
-  });
-
-  it('rolling RV differs from single-day RV with varied data', () => {
-    // Days with different ranges should produce a different rolling RV
-    // than a single day alone
-    const priorDays = [
-      { high: 5800, low: 5600 }, // wide range
-      { high: 5720, low: 5680 }, // narrow range
-      { high: 5780, low: 5640 }, // medium range
-    ];
-
-    const rollingResult = render({
-      liveYesterdayHigh: 5750,
-      liveYesterdayLow: 5650,
-      livePriorDays: priorDays,
-    });
-
-    const singleResult = render({
-      liveYesterdayHigh: 5750,
-      liveYesterdayLow: 5650,
-      livePriorDays: undefined,
-    });
-
-    // Rolling should average across all days, producing different result
-    expect(rollingResult.rvAnnualized).not.toBe(singleResult.rvAnnualized);
-  });
-
-  it('skips invalid days in rolling (high <= low)', () => {
-    const priorDays = [
-      { high: 5750, low: 5650 }, // valid
-      { high: 5680, low: 5720 }, // invalid: high < low
-      { high: 5730, low: 5670 }, // valid
-    ];
-
-    const result = render({
-      liveYesterdayHigh: 5750,
-      liveYesterdayLow: 5650,
-      livePriorDays: priorDays,
-    });
-
-    // Should still compute (2 valid days)
-    expect(result.rvAnnualized).not.toBeNull();
-    expect(result.rvAnnualized).toBeGreaterThan(0);
-  });
-
-  it('returns null RV when all rolling days are invalid', () => {
-    const priorDays = [
-      { high: 0, low: 5650 }, // invalid
-      { high: 5680, low: 5720 }, // invalid
-    ];
-
-    const result = render({
-      liveYesterdayHigh: 5750,
-      liveYesterdayLow: 5650,
-      livePriorDays: priorDays,
-    });
-
-    // Rolling returns 0, but since we have ydayHigh/Low > 0 with >= 2 priorDays,
-    // the code uses rollingParkinsonRV which returns 0 for all-invalid data.
-    // rv=0 means iv division yields 0/iv = 0 ratio
-    expect(result.rvIvRatio).toBe(0);
   });
 });
 

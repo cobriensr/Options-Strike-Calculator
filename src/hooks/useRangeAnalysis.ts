@@ -11,6 +11,7 @@ import { useMemo } from 'react';
 import { toETTime } from '../utils/calculator';
 import { SIGNALS, DEFAULTS } from '../constants';
 import { openingRangeSignal } from '../utils/opening-range-signal';
+import { parkinsonRV } from '../utils/realized-vol';
 import { getEarlyCloseHourET } from '../data/marketHours';
 import type { EventItem, QuoteSlice } from '../types/api';
 import type { HistorySnapshot } from './useHistoryData';
@@ -63,17 +64,6 @@ export interface RangeAnalysisSignals {
 // ============================================================
 
 /**
- * Parkinson realized volatility estimator (single day, annualized).
- * Uses high-low range which is ~5× more efficient than close-to-close.
- * σ_parkinson = sqrt(1 / (4·ln2)) × |ln(H/L)| × sqrt(252)
- */
-function parkinsonRV(high: number, low: number): number {
-  if (high <= 0 || low <= 0 || high <= low) return 0;
-  const logHL = Math.log(high / low);
-  return Math.sqrt(1 / (4 * Math.LN2)) * logHL * Math.sqrt(252);
-}
-
-/**
  * A price worth storing: finite and above zero, else null. The live quote may
  * carry 0 or a stale value before SPX's first print (assumed, not captured),
  * and /api/history sends previousClose 0 for a session it can't name. A 0
@@ -83,29 +73,6 @@ function parkinsonRV(high: number, low: number): number {
  */
 function positivePrice(value: number | null | undefined): number | null {
   return value != null && Number.isFinite(value) && value > 0 ? value : null;
-}
-
-/**
- * N-day rolling Parkinson RV estimator (annualized).
- * Averages the variance (not σ) across days, then takes the square root.
- * This is the correct way to combine Parkinson estimates — averaging σ
- * directly would underweight high-vol days.
- */
-function rollingParkinsonRV(
-  days: ReadonlyArray<{ high: number; low: number }>,
-): number {
-  const factor = 1 / (4 * Math.LN2);
-  let sumVariance = 0;
-  let validDays = 0;
-  for (const d of days) {
-    if (d.high > 0 && d.low > 0 && d.high > d.low) {
-      const logHL = Math.log(d.high / d.low);
-      sumVariance += factor * logHL * logHL;
-      validDays++;
-    }
-  }
-  if (validDays === 0) return 0;
-  return Math.sqrt((sumVariance / validDays) * 252);
 }
 
 // ============================================================
@@ -141,12 +108,6 @@ interface RangeAnalysisInputs {
   liveYesterdayHigh?: number;
   liveYesterdayLow?: number;
 
-  // Prior trading days (up to 5) for the rolling Parkinson RV. The rolling
-  // path runs only when this holds two or more days. No production caller
-  // passes it today (the useComputedSignals call in App.tsx omits it), so
-  // production uses the single-day fallback.
-  livePriorDays?: ReadonlyArray<{ high: number; low: number }>;
-
   // Live events from /api/events
   liveEvents?: readonly EventItem[];
 
@@ -171,7 +132,6 @@ export function useRangeAnalysis(
     liveSpx,
     liveYesterdayHigh,
     liveYesterdayLow,
-    livePriorDays,
     liveEvents,
     historySnapshot,
   } = inputs;
@@ -260,17 +220,11 @@ export function useRangeAnalysis(
     }
 
     // ── RV/IV ratio ──────────────────────────────────────────
-    // The rolling Parkinson RV (more stable than the single-day estimate) runs
-    // only when livePriorDays holds two or more days. Otherwise this uses the
-    // single-day estimate from yesterday's high and low. No production caller
-    // passes livePriorDays today, so production takes the single-day branch.
+    // Realized vol is the single-day estimate from yesterday's high and low.
     const ydayHigh = historySnapshot?.yesterday?.high ?? liveYesterdayHigh;
     const ydayLow = historySnapshot?.yesterday?.low ?? liveYesterdayLow;
     if (ydayHigh && ydayLow && ydayHigh > ydayLow) {
-      const rv =
-        livePriorDays && livePriorDays.length >= 2
-          ? rollingParkinsonRV(livePriorDays)
-          : parkinsonRV(ydayHigh, ydayLow);
+      const rv = parkinsonRV(ydayHigh, ydayLow);
       // IV: prefer VIX1D, fall back to VIX × 1.15
       const iv = vix1d ? vix1d / 100 : (vix * DEFAULTS.IV_PREMIUM_FACTOR) / 100;
       if (iv > 0) {
@@ -301,7 +255,6 @@ export function useRangeAnalysis(
     liveSpx,
     liveYesterdayHigh,
     liveYesterdayLow,
-    livePriorDays,
     liveEvents,
     historySnapshot,
   ]);

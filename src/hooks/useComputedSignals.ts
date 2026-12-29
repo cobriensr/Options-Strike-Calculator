@@ -183,12 +183,6 @@ interface HookInputs {
   liveYesterdayOpen?: number;
   liveYesterdayClose?: number;
 
-  // Prior trading days (up to 5) for the rolling Parkinson RV, passed through
-  // to useRangeAnalysis, which runs the rolling path only when this holds two
-  // or more days. The useComputedSignals call in App.tsx omits it, so
-  // production uses the single-day fallback.
-  livePriorDays?: ReadonlyArray<{ high: number; low: number }>;
-
   // Live events from /api/events
   liveEvents?: readonly EventItem[];
 
@@ -227,7 +221,6 @@ export function useComputedSignals(inputs: HookInputs): ComputedSignals {
     liveYesterdayLow,
     liveYesterdayOpen,
     liveYesterdayClose,
-    livePriorDays,
     liveEvents,
     historySnapshot,
     isBacktest,
@@ -277,7 +270,6 @@ export function useComputedSignals(inputs: HookInputs): ComputedSignals {
     liveSpx: !isBacktest && quotesMarketOpen ? liveSpx : undefined,
     liveYesterdayHigh,
     liveYesterdayLow,
-    livePriorDays,
     liveEvents,
     historySnapshot,
   });
