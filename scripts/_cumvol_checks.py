@@ -10,17 +10,18 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
-from _cumvol_engine import SCAN_OFFSET_MS, ms_time, side_from_tags
+from _cumvol_engine import EPOCH, SCAN_OFFSET_MS, ms_time, side_from_tags
 
 
 # ws-check: the websocket rows against the tape.
 IDS_MATCH_MIN = 0.99  # the share of websocket ids found on the tape from which the ids are called matching
 MISMATCH_TOLERANCE = 1e-4  # two numbers closer than this are the same
+# Said beside a `sub_ms_share` above 0: `ms_mode` compares whole milliseconds, so it floors such a time.
+SUB_MS_NOTE = 'websocket times carry sub-millisecond digits: the truncate/round reading does not describe them'
 
 # fidelity: the replay's window7 against the fires live stored.
 FIDELITY_BAR = 0.95  # the contract-day Jaccard from which the replay is called faithful
@@ -28,7 +29,6 @@ FIRE_KEY_TOLERANCE_MS = 1  # two fires of one contract are one fire when their t
 FIRST_FIRE_TOLERANCE_MIN = 1  # a contract's first fire is found in the same minute, give or take this
 ENTRY_PRICE_TOLERANCE = 0.005
 
-_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MS_MODES = ('truncate', 'round')  # how the websocket cut a microsecond time to the millisecond
 _MISMATCH_COLUMNS = {  # field: (the websocket column, the tape column)
     'price': ('price', 'price'),
@@ -42,7 +42,7 @@ _MISMATCH_COLUMNS = {  # field: (the websocket column, the tape column)
 
 def _epoch_us(stamps: pd.Series) -> np.ndarray:
     """A column of UTC timestamps as epoch microseconds."""
-    return ((stamps - _EPOCH) // pd.Timedelta(microseconds=1)).to_numpy(dtype='int64')
+    return ((stamps - EPOCH) // pd.Timedelta(microseconds=1)).to_numpy(dtype='int64')
 
 
 def _share(count: int, total: int) -> float:
@@ -97,11 +97,13 @@ def measure_ws_check(ws: pd.DataFrame, tape: pd.DataFrame) -> dict[str, Any]:
     side, once with the websocket time taken as the tape's time truncated to the millisecond and once as
     rounded: the mode that pairs more rows is `ms_mode` (a tie is truncate). On the id join the shares of each
     mode are over the joined rows; on the fallback they are over the websocket rows. Mismatch shares are over
-    the joined rows."""
+    the joined rows. `sub_ms_share` is the share of the websocket rows whose time carries digits under the
+    millisecond (the live column holds milliseconds, so it should be 0)."""
     ws = ws[ws['canceled'].eq(False).fillna(False).astype(bool) & (ws['price'] > 0)].reset_index(drop=True)
     tape = tape.reset_index(drop=True)
     n_ws = len(ws)
-    ws_ms = _epoch_us(ws['executed_at']) // 1000
+    ws_us = _epoch_us(ws['executed_at'])  # NOT NULL in ws_option_trades, so every row has a time
+    ws_ms = ws_us // 1000
     tape_us = tape['t_us'].to_numpy(dtype='int64')
 
     tape_position: dict[str, int] = {}
@@ -163,6 +165,7 @@ def measure_ws_check(ws: pd.DataFrame, tape: pd.DataFrame) -> dict[str, Any]:
         'ms_trunc_share': _share(matches['truncate'], denominator),
         'ms_round_share': _share(matches['round'], denominator),
         'ms_mode': ms_mode,
+        'sub_ms_share': _share(int((ws_us % 1000 != 0).sum()), n_ws),
         'mismatch': {field: mismatch[field] for field in (*_MISMATCH_COLUMNS, 'side')},
     }
 

@@ -87,6 +87,8 @@ DAY = '2026-12-01'  # a Tuesday
 DAY2 = '2026-12-02'
 WS_CHECK = {'ms_mode': 'truncate', 'ids_match': True}
 CHAIN_A = 'SPY261201C00600000'  # the contract that fires under day-sum only
+# Taken before any fixture replaces it: the one test of a path that is not there needs the real one.
+REAL_RESOLVE_ENV_FILE = study._load_helpers().resolve_env_file
 
 # ── The research ledger ─────────────────────────────────────────────────────
 #
@@ -1305,6 +1307,24 @@ def test_port_parity_matches_a_synthetic_ts_result(parity, capsys):
         assert f'{day} ok' in out
 
 
+def test_port_parity_labels_the_code_it_started_with(parity, monkeypatch):
+    # An edit to the replay code while the days are compared must not relabel the verdict.
+    code = {'hash': 'A'}
+    compare_day = study._compare_port_day
+
+    def compare_after_an_edit(tapes_dir, day):
+        code['hash'] = 'B'
+        return compare_day(tapes_dir, day)
+
+    monkeypatch.setattr(study, 'replay_code_hash', lambda: code['hash'])
+    monkeypatch.setattr(study, '_compare_port_day', compare_after_an_edit)
+
+    assert parity.run() == 0
+
+    assert code['hash'] == 'B'  # the edit did land during the comparison
+    assert parity.report()['code_hash'] == 'A'
+
+
 def test_port_parity_finds_a_run_minute_whose_count_differs(parity, capsys):
     parity.edit('2026-10-27', _put_minute('14:00', 1))  # a quiet minute the reference says fired
 
@@ -1630,6 +1650,7 @@ class FakeNeon:
         self.query_error: Exception | None = None
         self.query_error_from = 0  # the statements that run before `query_error` is raised
         self.day_errors: dict[str, Exception] = {}  # day -> raised reading its fires
+        self.after_connect = lambda: None  # run once a connection is open: a test closes the clock with it
 
     def connect(self, _env_file):
         if self.connect_error is not None:
@@ -1639,6 +1660,7 @@ class FakeNeon:
         conn.cursor = lambda: FakeCursor(self)
         conn.close = lambda: setattr(conn, 'closed', True)
         self.connections.append(conn)
+        self.after_connect()
         return conn
 
     def queries(self, table: str) -> list[object]:
@@ -1830,8 +1852,12 @@ def test_ws_check_takes_the_newest_landed_day_that_has_ws_rows(checking):
     assert [p[0].date() for p in probes] == [date(2026, 12, 29), date(2026, 12, 28)]
 
 
-def test_ws_check_writes_shares_and_picks_truncate(checking):
+def test_ws_check_writes_shares_and_picks_truncate(checking, capsys):
     assert checking.ws_run() == 0
+
+    out = capsys.readouterr().out
+    assert 'websocket times with sub-millisecond digits: 0.0000' in out.splitlines()
+    assert _cumvol_report.SUB_MS_NOTE not in out
 
     start, _ = _last_run(checking.ledger_store)
     assert checking.ws_result() == {
@@ -1847,9 +1873,24 @@ def test_ws_check_writes_shares_and_picks_truncate(checking):
         'ms_trunc_share': 1.0,
         'ms_round_share': 0.0,
         'ms_mode': 'truncate',
+        'sub_ms_share': 0.0,
         'mismatch': dict.fromkeys(MISMATCH_FIELDS, 0.0),
         'run_id': start['run_id'],
     }
+
+
+def test_ws_check_says_when_websocket_times_carry_microseconds_and_still_passes(checking, capsys):
+    # A guard, not a refusal: the live column holds milliseconds (ms epoch in the payload).
+    checking.db.ws_rows[:] = _edit(
+        checking.db.ws_rows, range(N_WS_ROWS), 'executed_at', lambda t: t + timedelta(microseconds=1)
+    )
+
+    assert checking.ws_run() == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert 'websocket times with sub-millisecond digits: 1.0000' in lines
+    assert _cumvol_report.SUB_MS_NOTE in lines
+    assert checking.ws_result()['sub_ms_share'] == 1.0
 
 
 def test_ws_check_joins_by_the_fallback_when_ids_differ_and_a_payload_has_no_volume(checking):
@@ -2041,21 +2082,81 @@ def test_ws_check_neon_query_failure(checking, capsys, after):
     assert checking.released() == ([SESSION] if after else [])
 
 
+WS_CLOSED = datetime(2026, 12, 30, 18, 0, tzinfo=CT)  # the window's end on WS_NOW's day
+
+
+def _close_after_connect(checking, nth: int) -> None:
+    """The clock reads 18:00 CT from the moment Neon's `nth` connection is open."""
+
+    def closing():
+        if len(checking.db.connections) == nth:
+            checking.now = WS_CLOSED
+
+    checking.db.after_connect = closing
+
+
+def _stopped_by_the_clock(checking, capsys, *, opened: int, ran: int) -> None:
+    """`ws-check` was refused because its window closed: `opened` connections, all closed, `ran` statements,
+    the reader closed and nothing written or attached."""
+    assert 'ws-check runs Tuesday to Friday, from 15:00 to 18:00 CT' in capsys.readouterr().err.splitlines()
+    assert len(checking.db.connections) == opened
+    assert all(conn.closed for conn in checking.db.connections)
+    assert len(checking.db.statements) == ran
+    checking.reader.close.assert_called_once_with()
+    _nothing_written(checking, 'ws_check.json')
+    assert _last_run(checking.ledger_store)[1]['attachments'] == []
+
+
 def test_ws_check_stops_when_the_clock_closes_while_the_tape_is_read(checking, capsys):
     # The tape's download comes between the probe and the sample read, and may run past 18:00 CT.
-    checking.stop_at = (1, datetime(2026, 12, 30, 18, 0, tzinfo=CT))  # the clock reads 18:00 once the probe ran
+    checking.stop_at = (1, WS_CLOSED)  # the clock reads 18:00 once the probe ran
 
     assert checking.ws_run() == 2
 
-    err = capsys.readouterr().err
-    assert '15:00' in err
-    assert '18:00' in err
-    assert len(checking.db.statements) == 1  # the probe; the sample was not read
-    assert len(checking.db.connections) == 1
-    assert all(conn.closed for conn in checking.db.connections)
+    _stopped_by_the_clock(checking, capsys, opened=1, ran=1)  # the probe; the sample was not read
     assert checking.released() == [SESSION]
-    checking.reader.close.assert_called_once_with()
-    _nothing_written(checking, 'ws_check.json')
+
+
+def test_ws_check_opens_no_connection_once_its_window_closed_after_the_start_check(checking, capsys, monkeypatch):
+    # The env file, the R2 client and the listing come between the start check and the probe.
+    times = itertools.chain([WS_NOW], itertools.repeat(WS_CLOSED))
+    monkeypatch.setattr(study, '_now_ct', lambda: next(times))
+
+    assert checking.ws_run() == 2
+
+    _stopped_by_the_clock(checking, capsys, opened=0, ran=0)
+    checking.reader.fetch_day.assert_not_called()
+
+
+def test_ws_check_probes_nothing_when_the_clock_closes_while_it_connects(checking, capsys):
+    _close_after_connect(checking, 1)  # the connect's retries can outlast the window
+
+    assert checking.ws_run() == 2
+
+    _stopped_by_the_clock(checking, capsys, opened=1, ran=0)
+    checking.reader.fetch_day.assert_not_called()
+
+
+def test_ws_check_checks_the_clock_before_each_probe_statement(checking, capsys):
+    # The newest landed day has no websocket row, so the probe goes on to the next one.
+    checking.now = datetime(2026, 12, 31, 16, 0, tzinfo=CT)
+    checking.landed = {SESSION, date(2026, 12, 30)}
+    checking.stop_at = (1, datetime(2026, 12, 31, 18, 0, tzinfo=CT))
+
+    assert checking.ws_run() == 2
+
+    _stopped_by_the_clock(checking, capsys, opened=1, ran=1)
+    checking.reader.fetch_day.assert_not_called()
+
+
+def test_ws_check_reads_no_sample_when_the_clock_closes_while_it_connects(checking, capsys):
+    _close_after_connect(checking, 2)  # the sample read's connection
+
+    assert checking.ws_run() == 2
+
+    _stopped_by_the_clock(checking, capsys, opened=2, ran=1)
+    assert all('LIMIT 1' in sql for sql, _ in checking.db.statements)  # the probe's alone
+    assert checking.released() == [SESSION]
 
 
 def test_ws_check_tape_fetch_failure(checking, capsys):
@@ -2079,6 +2180,36 @@ def test_ws_check_reports_a_tape_it_cannot_read_by_class(checking, capsys):
 
     _surfaced_by_class(checking, capsys, named, hidden=(str(corrupt),))
     assert checking.released() == [SESSION]
+
+
+# ── an --env-file that is not there ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize('command', ['replay', 'ws-check', 'fidelity'])
+def test_an_env_file_that_is_not_there_is_refused_without_its_path(command, checking, capsys, tmp_path):
+    # ml/src's resolver exits for an explicit path that is not a file, and its text holds the path.
+    checking.resolve.side_effect = REAL_RESOLVE_ENV_FILE
+    missing = tmp_path / 'no-such-folder' / 'made-up.env'
+    if command == 'replay':
+        checking.out_dir.mkdir(parents=True)
+        (checking.out_dir / 'ws_check.json').write_text(json.dumps(WS_CHECK), encoding='utf-8')
+    if command == 'fidelity':
+        _replayed_day(checking.out_dir, DAY)
+    days = [] if command == 'ws-check' else ['--from', DAY, '--to', DAY]
+
+    code = _recorded(
+        checking.ledger_store, ['--out-dir', str(checking.out_dir), '--env-file', str(missing), command, *days]
+    )
+
+    assert code == 2
+    captured = capsys.readouterr()
+    assert 'the --env-file given does not exist' in captured.err.splitlines()
+    for text in (str(tmp_path), 'made-up.env'):
+        assert text not in captured.err + captured.out
+    assert _last_run(checking.ledger_store)[1]['attachments'] == []
+    checking.load_env.assert_not_called()
+    checking.from_env.assert_not_called()
+    assert checking.db.connections == []
 
 
 # ── fidelity: what each replayed day and each live day holds ────────────────
@@ -2492,6 +2623,21 @@ def test_fidelity_stopped_by_the_clock_part_way_writes_nothing(checking, capsys)
 
     assert f'Neon sleeps from 18:00 CT: stopped before {DAY2}' in capsys.readouterr().err
     assert checking.db.queries('lottery_finder_fires') == [(DAY1,)]
+    assert len(checking.db.connections) == 1  # none for the second day
+    assert all(conn.closed for conn in checking.db.connections)
+    _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
+
+
+def test_fidelity_runs_no_query_when_the_clock_closes_while_it_connects(checking, capsys):
+    _populate(checking, DAY1, both='A')
+    _populate(checking, DAY2, both='A')
+    _close_after_connect(checking, 2)  # the second day's connection
+
+    assert checking.fidelity_run('--from', DAY1, '--to', DAY2) == 2
+
+    assert f'Neon sleeps from 18:00 CT: stopped before {DAY2}' in capsys.readouterr().err
+    assert checking.db.queries('lottery_finder_fires') == [(DAY1,)]
+    assert len(checking.db.connections) == 2
     assert all(conn.closed for conn in checking.db.connections)
     _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
 

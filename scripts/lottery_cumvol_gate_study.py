@@ -38,7 +38,6 @@ from datetime import UTC, datetime, timedelta
 from datetime import date as Date
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -51,9 +50,11 @@ ML_SRC = REPO_ROOT / 'ml' / 'src'
 if str(ML_SRC) not in sys.path:
     sys.path.append(str(ML_SRC))
 
-from _cumvol_checks import FIDELITY_BAR, compare_fidelity, measure_ws_check  # noqa: E402
+from _cumvol_checks import FIDELITY_BAR, SUB_MS_NOTE, compare_fidelity, measure_ws_check  # noqa: E402
 from _cumvol_engine import (  # noqa: E402
     ALL_VERSIONS,
+    EPOCH,
+    ET,
     FRAME_DTYPES,
     RULES,
     SCAN_OFFSET_MS,
@@ -101,7 +102,9 @@ PORT_PARITY_DAYS = ('2026-10-26', '2026-10-27', '2026-10-28')
 DEFAULT_OUT_DIR = REPO_ROOT / 'docs' / 'tmp' / 'lottery-cumvol-gate'
 DEFAULT_TAPES_DIR = REPO_ROOT / 'docs' / 'tmp' / 'lottery-tapes'
 # The files whose bytes decide what a replayed day holds: the engine, the pricing, the port of the detector
-# and the calendar that sets the cron's minutes. A day's file is current while their hash is the one it carries.
+# and the calendar that sets the cron's minutes. A day's files are current (_is_current) while its meta names
+# that day and carries the current stamp (these files' hash with ws-check's ms_mode and ids_match), and the
+# Parquet is there.
 REPLAY_CODE = (
     'scripts/_cumvol_engine.py',
     'scripts/_cumvol_pricing.py',
@@ -130,9 +133,6 @@ WS_CHECK_HOURS = (15, 18)  # [from, to) CT
 # fidelity: the replay's window7 against the fires live stored.
 LIVE_MAX_LAG_MIN = 30  # a stored fire is live's own when it was inserted within this of its trigger
 
-_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-_ET = ZoneInfo('America/New_York')
-
 
 class MixedStamps(Exception):
     """The day files of one folder carry more than one stamp: they were not all replayed by the same code
@@ -142,6 +142,14 @@ class MixedStamps(Exception):
 class MisdatedMeta(Exception):
     """A day's meta names another day than its file does (a copied or hand-edited meta): its figures would be
     paired with the wrong day."""
+
+
+class ClockWindowClosed(Exception):
+    """The command's clock window closed before a Neon step: no connection or statement may follow. Its text
+    holds no path."""
+
+    def __init__(self) -> None:
+        super().__init__('the clock window closed')
 
 
 # ── The day files ───────────────────────────────────────────────────────────
@@ -281,16 +289,16 @@ def read_days(
 
 def _iso_ms(ms: int) -> str:
     """Epoch milliseconds as the TS replay writes a time: ISO 8601 UTC with milliseconds and a Z."""
-    return (_EPOCH + timedelta(milliseconds=ms)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    return (EPOCH + timedelta(milliseconds=ms)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
 
 def _parse_iso_ms(text: str) -> int:
-    return (datetime.fromisoformat(text) - _EPOCH) // timedelta(milliseconds=1)
+    return (datetime.fromisoformat(text) - EPOCH) // timedelta(milliseconds=1)
 
 
 def _minute_label(ms: int) -> str:
     """The UTC clock minute of an instant, as `perRun` names its run minutes."""
-    return (_EPOCH + timedelta(milliseconds=ms)).strftime('%H:%M')
+    return (EPOCH + timedelta(milliseconds=ms)).strftime('%H:%M')
 
 
 def _compare_port_day(tapes_dir: Path, day_text: str) -> dict[str, Any]:
@@ -374,8 +382,9 @@ def _print_port_day(day: str, result: Mapping[str, Any]) -> None:
 
 def run_port_parity(args: argparse.Namespace, run: Run) -> int:
     """Check the Python port against `replay-<day>.json` for each of PORT_PARITY_DAYS. Exit 1 on any
-    mismatch or unreadable day, 2 when a tape or a reference file is missing. A check, so it declares no
-    variants; its report, `port_parity.json`, is attached to the run, a mismatch included."""
+    mismatch or unreadable day, or when `port_parity.json` cannot be written, 2 when a tape or a reference
+    file is missing. A check, so it declares no variants; its report, `port_parity.json`, is attached to the
+    run, a mismatch included."""
     tapes_dir: Path = args.tapes_dir
     missing = [
         path.name
@@ -605,9 +614,14 @@ def run_replay(args: argparse.Namespace, run: Run) -> int:
 
 def _open_env_file(args: argparse.Namespace) -> tuple[Any, Path] | None:
     """The env-file helpers and the env file they resolved, with its variables loaded; None (said on stderr)
-    when there is no env file."""
+    when there is no env file, or the --env-file given is not one."""
     helpers = _load_helpers()
-    env_file = helpers.resolve_env_file(args.env_file)
+    try:
+        env_file = helpers.resolve_env_file(args.env_file)
+    except SystemExit:
+        # The resolver exits on an explicit path that is not a file, and its text holds the path.
+        print('the --env-file given does not exist', file=sys.stderr)
+        return None
     if env_file is None:
         print('no .env.local found; pass --env-file', file=sys.stderr)
         return None
@@ -684,6 +698,14 @@ def _ws_check_open(now: datetime) -> bool:
     return local.weekday() in WS_CHECK_WEEKDAYS and WS_CHECK_HOURS[0] <= local.hour < WS_CHECK_HOURS[1]
 
 
+def _require_open(is_open: Callable[[datetime], bool]) -> None:
+    """Raise ClockWindowClosed unless `is_open` holds for the time now. Called before each Neon connect and
+    again before each statement: what runs between them (an R2 listing, a download, a connect's retries) can
+    outlast the window."""
+    if not is_open(_now_ct()):
+        raise ClockWindowClosed
+
+
 def _say_ws_check_closed() -> int:
     """Say when `ws-check` runs (to stderr) and return the refusal code."""
     print(
@@ -700,7 +722,7 @@ def _probe_days(landed: set[Date], today: Date) -> list[Date]:
 
 
 def _sample_start(day: Date) -> datetime:
-    return datetime(day.year, day.month, day.day, 10, 0, tzinfo=_ET)
+    return datetime(day.year, day.month, day.day, 10, 0, tzinfo=ET)
 
 
 def _pick_chains(tape: pd.DataFrame, lo_us: int, hi_us: int) -> list[str]:
@@ -717,14 +739,16 @@ def _pick_chains(tape: pd.DataFrame, lo_us: int, hi_us: int) -> list[str]:
 
 def _probe_session(helpers: Any, env_file: Path, days: Sequence[Date]) -> Date | None:
     """The first of `days` (newest first) with a websocket row in the minute from 10:00 ET, or None. One
-    read-only connection, closed at the end."""
+    read-only connection, closed at the end. Raises ClockWindowClosed once `ws-check`'s window has closed."""
     if not days:
         return None
+    _require_open(_ws_check_open)
     conn = _connect_neon(helpers, env_file)
     try:
         with conn.cursor() as cur:
             for day in days:
                 start = _sample_start(day)
+                _require_open(_ws_check_open)
                 cur.execute(_WS_PROBE_SQL, (start, start + timedelta(minutes=1)))
                 if cur.fetchall():
                     return day
@@ -737,10 +761,13 @@ def _read_ws_sample(
     helpers: Any, env_file: Path, start: datetime, end: datetime, chains: list[str]
 ) -> pd.DataFrame:
     """The websocket rows of `chains` stored in [start, end), on a connection of their own that is closed
-    at the end (the tape's download comes between the probe and this read, too long to hold one open)."""
+    at the end (the tape's download comes between the probe and this read, too long to hold one open).
+    Raises ClockWindowClosed once `ws-check`'s window has closed."""
+    _require_open(_ws_check_open)
     conn = _connect_neon(helpers, env_file)
     try:
         with conn.cursor() as cur:
+            _require_open(_ws_check_open)
             cur.execute(_WS_SAMPLE_SQL, (start, end, chains))
             return frame_from_cursor(cur)
     finally:
@@ -757,6 +784,9 @@ def _print_ws_check(session: str, result: Mapping[str, Any]) -> None:
     )
     shown = ' '.join(f'{field}={share:.4f}' for field, share in result['mismatch'].items())
     print(f'mismatching shares: {shown}', flush=True)
+    print(f'websocket times with sub-millisecond digits: {result["sub_ms_share"]:.4f}', flush=True)
+    if result['sub_ms_share'] > 0:
+        print(SUB_MS_NOTE, flush=True)
 
 
 def _ws_check_on_landed_days(
@@ -768,6 +798,8 @@ def _ws_check_on_landed_days(
     days = _probe_days(landed, today)
     try:
         session = _probe_session(helpers, env_file, days)
+    except ClockWindowClosed:
+        return _say_ws_check_closed()
     except Exception as exc:
         print(f'looking for websocket rows failed: {type(exc).__name__}', file=sys.stderr)
         return 1
@@ -781,7 +813,7 @@ def _ws_check_on_landed_days(
 
     start = _sample_start(session)
     end = start + timedelta(minutes=WS_SAMPLE_MINUTES)
-    lo_us, hi_us = (start - _EPOCH) // timedelta(microseconds=1), (end - _EPOCH) // timedelta(microseconds=1)
+    lo_us, hi_us = (start - EPOCH) // timedelta(microseconds=1), (end - EPOCH) // timedelta(microseconds=1)
     try:
         parquet = reader.fetch_day(session)
         if parquet is None:
@@ -799,11 +831,10 @@ def _ws_check_on_landed_days(
         return 2
     tape = tape[tape['chain'].isin(chains)]
 
-    # The tape's download came after the start check and may have run past the window's end.
-    if not _ws_check_open(_now_ct()):
-        return _say_ws_check_closed()
     try:
         ws = _read_ws_sample(helpers, env_file, start, end, chains)
+    except ClockWindowClosed:
+        return _say_ws_check_closed()
     except Exception as exc:
         print(f'reading the websocket rows failed: {type(exc).__name__}', file=sys.stderr)
         return 1
@@ -828,9 +859,10 @@ def _ws_check_on_landed_days(
 def run_ws_check(args: argparse.Namespace, run: Run) -> int:
     """Measure how the websocket rows live reads line up with the Full Tape, on the newest landed day with
     websocket rows, and write `ws_check.json` (`ms_mode` and `ids_match` are what `replay` reads from it).
-    Exit 2 outside the window (Tuesday to Friday, 15:00 to 18:00 CT, checked again before the websocket
-    sample is read), without an env file, R2 settings, a landed day with websocket rows, SPY or QQQ 0 DTE
-    prints in the sample or websocket rows for them; 1 when a read fails or no websocket row joins the tape."""
+    Exit 2 outside the window (Tuesday to Friday, 15:00 to 18:00 CT, checked at the start and again before each
+    Neon connection and each statement), without an env file, R2 settings, a landed day with websocket rows,
+    SPY or QQQ 0 DTE prints in the sample or websocket rows for them; 1 when a read fails, no websocket row
+    joins the tape or `ws_check.json` cannot be written."""
     if not _ws_check_open(_now_ct()):
         return _say_ws_check_closed()
     env = _open_env_file(args)
@@ -884,10 +916,13 @@ def _read_bad_runs(path: Path) -> set[str]:
 
 
 def _read_live_fires(helpers: Any, env_file: Path, day: str) -> pd.DataFrame:
-    """The fires live stored on `day` (see _FIRES_SQL), on a read-only connection closed at the end."""
+    """The fires live stored on `day` (see _FIRES_SQL), on a read-only connection closed at the end. Raises
+    ClockWindowClosed once Neon sleeps."""
+    _require_open(neon_is_awake)
     conn = _connect_neon(helpers, env_file)
     try:
         with conn.cursor() as cur:
+            _require_open(neon_is_awake)
             cur.execute(_FIRES_SQL, (day,))
             return frame_from_cursor(cur)
     finally:
@@ -934,12 +969,12 @@ def _write_fidelity(out_dir: Path, payload: Mapping[str, Any], run: Run) -> bool
 def run_fidelity(args: argparse.Namespace, run: Run) -> int:
     """Check that the replay's window7 version reproduces the fires live stored, over `--from` to `--to`,
     and write `fidelity.json` and `fidelity_days.csv`. It needs every trading day of the window replayed
-    (or marked no tape) and a Neon that is awake: 05:00 to 18:00 CT, checked again before each day. A day
-    in the `--bad-runs` file is read but left out of every figure. Exit 2 when it is refused (the clock,
-    a bad-runs file it cannot use, a meta that names another day, mixed stamps, a day not replayed, no day
-    left to compare, no env file); 1 when a day file or a Neon read fails, writing nothing, or a file cannot
-    be written (the json goes last, so it holds only a whole result); else 0, a figure under FIDELITY_BAR
-    included (`passed` says so)."""
+    (or marked no tape) and a Neon that is awake: 05:00 to 18:00 CT, checked at the start and again before
+    each day's connection and before its query. A day in the `--bad-runs` file is read but left out of every
+    figure. Exit 2 when it is refused (the clock, a bad-runs file it cannot use, a meta that names another
+    day, mixed stamps, a day not replayed, no day left to compare, no env file); 1 when a day file or a Neon
+    read fails, writing nothing, or a file cannot be written (the json goes last, so it holds only a whole
+    result); else 0, a figure under FIDELITY_BAR included (`passed` says so)."""
     if not neon_is_awake(_now_ct()):
         return _say_neon_asleep(None)
     bad_dates: set[str] = set()
@@ -989,10 +1024,10 @@ def run_fidelity(args: argparse.Namespace, run: Run) -> int:
 
     live_by_day: dict[str, pd.DataFrame] = {}
     for day in replayed_days:
-        if not neon_is_awake(_now_ct()):
-            return _say_neon_asleep(day)
         try:
             live_by_day[day] = _read_live_fires(helpers, env_file, day)
+        except ClockWindowClosed:
+            return _say_neon_asleep(day)
         except Exception as exc:
             print(f'{day} FAILED: {type(exc).__name__}', file=sys.stderr, flush=True)
             return 1

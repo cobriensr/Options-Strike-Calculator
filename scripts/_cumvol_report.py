@@ -23,6 +23,7 @@ from _cumvol_checks import (
     FIDELITY_BAR,
     FIRE_KEY_TOLERANCE_MS,
     FIRST_FIRE_TOLERANCE_MIN,
+    SUB_MS_NOTE,
 )
 from _cumvol_engine import ALL_VERSIONS, INDEX_ROOTS, MIN_ALERT_ENTRY_PRICE, RULES, STREAMING
 from _cumvol_stats import (
@@ -287,7 +288,11 @@ def _ws_lines(ws: Mapping[str, Any]) -> list[str]:
         f'{_share(ws.get("volume_equal_share"), 2)} of the joined rows',
         '- mismatching shares of the joined rows: '
         + _listed([f'{field} {_share(share, 2)}' for field, share in mismatch.items()]),
+        f'- websocket times with sub-millisecond digits: {_share(ws.get("sub_ms_share"), 2)}',
+        f'- `ws-check` run id: {ws.get("run_id") or "unknown"}',
     ]
+    if (ws.get('sub_ms_share') or 0) > 0:
+        lines += ['', SUB_MS_NOTE]
     if present == 0:
         lines += ['', "The websocket lacks `volume`: a live fix could not read UW's counter."]
     elif present is not None and present < 1:
@@ -431,14 +436,17 @@ def _unpriced_lines(fires: pd.DataFrame) -> list[str]:
 
 
 def _decision_section(inputs: ReportInputs, tests: Tests) -> list[str]:
+    # The three counts section 2 prints: together they are the window's trading days.
+    read, lost, gone = len(inputs.metas), len(inputs.not_replayed), len(inputs.no_tape)
     return [
         '## 3. The decision',
         '',
-        f'Each version minus `{BASELINE}`, in percentage points of known-at return on first fires. A day counts only '
-        'when both versions have a priced first fire on it (a paired day), and each such day weighs the same: the '
-        "difference is the mean, over the paired days, of the version's mean known-at return of that day's priced "
-        f"first fires minus `{BASELINE}`'s. n_days is the number of paired days. The pooled figure is over the same "
-        "days' fires with each fire weighing the same, so a busy day counts for more.",
+        f'Each version minus `{BASELINE}`, in percentage points of known-at return on first fires, over {read} '
+        f'sessions read of {read + lost + gone} trading days in the window ({lost} not replayed, {gone} no tape). '
+        'A day counts only when both versions have a priced first fire on it (a paired day), and each such day '
+        "weighs the same: the difference is the mean, over the paired days, of the version's mean known-at return "
+        f"of that day's priced first fires minus `{BASELINE}`'s. n_days is the number of paired days. The pooled "
+        "figure is over the same days' fires with each fire weighing the same, so a busy day counts for more.",
         '',
         f'Intervals are {_INTERVAL} (Bonferroni over three versions), from {N_BOOT:,} resamples of '
         f'the days, seed {BOOTSTRAP_SEED}. With a margin of {MARGIN_PP:g} point: **better** if the interval is above '
@@ -481,7 +489,7 @@ def _added_section(splits: Splits, tests: Tests) -> list[str]:
         '',
         f"Each version's first fires on contract-days `{BASELINE}` has none on, against `{BASELINE}`'s first "
         'fires, paired by day (the days on which both have a priced fire). No label is attached. Lag is from the '
-        'trigger to the first run that would see it.',
+        'trigger to the run that emitted the fire (for streaming, the first run at or after the trigger).',
         '',
     ]
     for version in COMPARED:

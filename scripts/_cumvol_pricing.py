@@ -38,7 +38,7 @@ KNOWN_AT_DELAY_MS = 5_000
 # A fire with no print within this long after its known-at time is unpriced.
 ENTRY_WAIT_CAP_MS = 300_000
 
-_ET = ZoneInfo("America/New_York")
+ET = ZoneInfo("America/New_York")
 
 Status = Literal["priced", "no_print", "no_timely_entry", "no_ask"]
 
@@ -115,7 +115,7 @@ def exit_return(prices: np.ndarray, entry_ask: float) -> ExitResult:
 
 def path_end_ms(day: date) -> int:
     """16:15 America/New_York on `day`, as epoch ms. Half days end at 16:15 too."""
-    end = datetime(day.year, day.month, day.day, 16, 15, tzinfo=_ET)
+    end = datetime(day.year, day.month, day.day, 16, 15, tzinfo=ET)
     return int(end.timestamp()) * 1000
 
 

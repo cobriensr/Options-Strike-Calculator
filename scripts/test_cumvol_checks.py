@@ -249,8 +249,23 @@ def test_measure_joins_on_the_trade_id_and_finds_truncated_times():
         'ms_trunc_share': 1.0,
         'ms_round_share': 0.0,
         'ms_mode': 'truncate',
+        'sub_ms_share': 0.0,  # every websocket time is a whole millisecond
         'mismatch': dict.fromkeys(MISMATCH_FIELDS, 0.0),
     }
+
+
+def test_measure_counts_the_websocket_times_that_carry_microseconds():
+    # A guard: a live column holding microseconds would read as truncate-only. Of the rows the cron reads, three
+    # carry microseconds; one more, canceled, does too and is not one of them. The share is over the websocket
+    # rows, of which there are ten fewer than tape prints.
+    rows = _ws_rows(SESSION)[10:]
+    finer = _edit(rows, range(3), 'executed_at', lambda t: t + timedelta(microseconds=1))
+    canceled = _edit([finer[0]], [0], 'canceled', lambda _: True)
+
+    result = _measure([*finer, *canceled])
+
+    assert result['n_ws_rows'] == N_WS_ROWS - 10
+    assert result['sub_ms_share'] == pytest.approx(3 / (N_WS_ROWS - 10))
 
 
 def test_measure_finds_rounded_times():
@@ -480,6 +495,7 @@ def test_measure_an_empty_sample_is_zero_rows_and_no_division():
     assert result['n_joined'] == 0
     assert result['ids_match_share'] == 0.0
     assert result['ms_mode'] == 'truncate'
+    assert result['sub_ms_share'] == 0.0
 
 
 # ── the fidelity comparison ─────────────────────────────────────────────────

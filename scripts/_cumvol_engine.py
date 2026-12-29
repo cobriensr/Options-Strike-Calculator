@@ -60,12 +60,12 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Literal
-from zoneinfo import ZoneInfo
 
 import duckdb
 import numpy as np
 import pandas as pd
 from _cumvol_pricing import (
+    ET,
     KNOWN_AT_DELAY_MS,
     Priced,
     path_end_ms,
@@ -111,8 +111,7 @@ _MINUTE_MS = 60_000
 _TAPE_SPILL_DIR = '.duckdb-tmp'
 _WS_SLOTS = 14  # [ticker, chain, type, strike, expiry, execMs, price, size, und, side, iv, delta, gamma, oi]
 
-_ET = ZoneInfo('America/New_York')
-_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _NAN = float('nan')
 
 # uw-stream's _TAG_TO_SIDE.
@@ -263,11 +262,11 @@ _CUT_ROOTS = tuple(
 
 
 def _epoch_ms(moment: datetime) -> int:
-    return (moment - _EPOCH) // timedelta(milliseconds=1)
+    return (moment - EPOCH) // timedelta(milliseconds=1)
 
 
 def _epoch_us(moment: datetime) -> int:
-    return (moment - _EPOCH) // timedelta(microseconds=1)
+    return (moment - EPOCH) // timedelta(microseconds=1)
 
 
 def cron_scan_ends(day: date, offset_ms: int = SCAN_OFFSET_MS) -> list[int]:
@@ -288,8 +287,8 @@ def cron_scan_ends(day: date, offset_ms: int = SCAN_OFFSET_MS) -> list[int]:
 
 def _eastern_day_bounds_us(day: date) -> tuple[int, int]:
     """[start, end) of `day` in New York, in epoch microseconds: 23, 24 or 25 hours apart."""
-    start = datetime.combine(day, time(0), tzinfo=_ET)
-    end = datetime.combine(day + timedelta(days=1), time(0), tzinfo=_ET)
+    start = datetime.combine(day, time(0), tzinfo=ET)
+    end = datetime.combine(day + timedelta(days=1), time(0), tzinfo=ET)
     return _epoch_us(start), _epoch_us(end)
 
 
@@ -770,7 +769,7 @@ def ticks_for(chain: ChainDay, lo: int, hi: int) -> list[OptionTradeTick]:
     )
     return [
         OptionTradeTick(
-            executed_at=_EPOCH + timedelta(milliseconds=t),
+            executed_at=EPOCH + timedelta(milliseconds=t),
             option_chain=chain.chain,
             option_type=chain.option_type,
             strike=chain.strike,

@@ -207,6 +207,7 @@ def ws_check_result(**over) -> dict:
         'ms_trunc_share': 1.0,
         'ms_round_share': 0.0,
         'ms_mode': 'truncate',
+        'sub_ms_share': 0.0,
         'mismatch': {'price': 0.0, 'side': 0.0072},
         'run_id': 'ws-run',
         **over,
@@ -398,6 +399,24 @@ def test_the_decision_says_which_days_count_and_how_they_weigh(text):
     assert said in intro
 
 
+def test_the_decision_and_data_sections_count_the_same_days():
+    # A replayed day with no fire at all is read; days not replayed and days with no tape are not.
+    inputs = _inputs(
+        window=('2026-12-01', '2026-12-11'),
+        metas=[day_meta(day) for day in (*REPORT_DAYS, '2026-12-04')],
+        not_replayed=['2026-12-07', '2026-12-08'],
+        no_tape=['2026-12-09', '2026-12-10', '2026-12-11'],
+    )
+
+    decision = '\n'.join(report._decision_section(inputs, _unchanged_figures()[0]))
+    data = '\n'.join(report._data_section(inputs))
+
+    assert 'over 4 sessions read of 9 trading days in the window (2 not replayed, 3 no tape)' in decision
+    assert '- sessions read (4): 2026-12-01, 2026-12-02, 2026-12-03, 2026-12-04' in data
+    assert '- trading days not replayed (2): 2026-12-07, 2026-12-08' in data
+    assert '- trading days with no tape (3): 2026-12-09, 2026-12-10, 2026-12-11' in data
+
+
 @pytest.mark.parametrize(('days', 'none_shown'), [(1, True), (2, False)])
 def test_the_smallest_detectable_effect_needs_two_paired_days(days, none_shown):
     fires = report_fires()
@@ -422,6 +441,11 @@ def test_report_gives_no_reading_for_added_fires(text):
     added = _section(text, 4)
     assert not re.search(r'better|worse|inconclusive|reading', added, re.IGNORECASE)
     # The figures are there all the same: the two added day-sum fires, and the day count beside them.
+    # A windowed version's lag runs to the run that emitted its fire, which need not be the first to see it.
+    assert (
+        'Lag is from the trigger to the run that emitted the fire (for streaming, the first run at or after the '
+        'trigger).'
+    ) in added
     day_sum = _sub(added, 'day-sum')
     assert '- added first fires: 2 (2 priced)' in day_sum
     assert 'n_days 2' in day_sum
@@ -582,6 +606,29 @@ def test_the_ws_check_figures_are_shown(text):
     assert "- `volume`: on 100.00% of the websocket rows, equal to the tape's on 99.28% of the joined rows" in ws
     assert '- mismatching shares of the joined rows: price 0.00%, side 0.72%' in ws
     assert 'could not read' not in ws
+    assert '- `ws-check` run id: ws-run' in ws
+
+
+def test_a_ws_check_file_from_before_its_run_id_and_sub_ms_share_says_what_it_lacks():
+    older = ws_check_result()
+    del older['run_id'], older['sub_ms_share']
+
+    ws = _sub(_data(ws_check=older), 'ws-check')
+
+    assert '- `ws-check` run id: unknown' in ws
+    assert '- websocket times with sub-millisecond digits: none' in ws
+    assert report.SUB_MS_NOTE not in ws
+
+
+@pytest.mark.parametrize(('share', 'said'), [(0.0, False), (0.25, True)])
+def test_websocket_times_with_microseconds_are_reported_and_explained(share, said):
+    ws = _sub(_data(ws_check=ws_check_result(sub_ms_share=share)), 'ws-check')
+
+    assert f'- websocket times with sub-millisecond digits: {100 * share:.2f}%' in ws.splitlines()
+    assert (report.SUB_MS_NOTE in ws.splitlines()) is said
+    assert report.SUB_MS_NOTE == (
+        'websocket times carry sub-millisecond digits: the truncate/round reading does not describe them'
+    )
 
 
 @pytest.mark.parametrize(('present', 'said'), [(0.0, True), (0.4, False)])  # 1.0 is the test above
