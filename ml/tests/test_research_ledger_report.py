@@ -6,25 +6,41 @@ CLI and the real `LedgerStore` against the in-memory `ledger_fakes.FakeS3` the
 conftest's autouse `ledger_store` fixture hands out. Runs are made with the real
 `research_run` and `scheduled_run`, with `ledger._git` fixed so none asks git;
 a record the helper never writes is seeded straight into the fake. The clock is
-`cli._now`, which the report reads through. Everything here is made up, and
-nothing reaches R2.
+`cli._now`, which the report reads through. The plan sections at the end seed
+their own plan objects and confirmatory runs, and sign with throwaway keys.
+Everything here is made up, and nothing reaches R2.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
+import subprocess
 import sys
 import unicodedata
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
+import yaml
 from ledger_fakes import FakeS3, client_error
 
-from research_ledger import cli, constants, ledger, records, registry, report, store
+from research_ledger import (
+    cli,
+    constants,
+    ledger,
+    records,
+    registry,
+    report,
+    signing,
+    store,
+    verdict,
+)
+from research_ledger import plan as plan_module
 from research_ledger.ledger import research_run, scheduled_run
 
 STUDY = "demo-study"
@@ -803,9 +819,10 @@ def test_a_confirmatory_run_is_counted_before_the_helper_can_write_one(
 
     code, out, _ = run_report(capsys)
 
-    assert code == 0
+    assert code == 1  # it names no plan object, so the report cannot account for it
     assert "(exploratory 0, scheduled 0, confirmatory 1)" in summary_of(out)[0]
     assert "- mode: confirmatory" in section_of(out, run_id)
+    assert "## Confirmatory runs with no plan" in out.splitlines()
 
 
 # ── text from a record cannot forge report lines ────────────────────────────
@@ -1253,3 +1270,1021 @@ def test_run_status_follows_the_finish_then_the_age(seeded, fake):
     assert records.run_status(views[done], T0 + timedelta(days=9)) == "ok"
     assert records.run_status(views[bare], T0 + timedelta(hours=1)) == "running"
     assert records.run_status(views[bare], T0 + timedelta(hours=24)) == "abandoned"
+
+
+# ── plans, families and historical verdicts ─────────────────────────────────
+#
+# A plan is the template with a holdout of one week (HOLDOUT, after the ledger
+# epoch) judged by `rate_above`, which draws no bootstrap. Its object is what
+# `lock` writes, and its confirmatory runs are record bodies seeded by hand, as
+# the confirmatory mode will write them. One test signs and verifies for real;
+# the rest patch `signing.verify`, so this file makes six `ssh-keygen` calls.
+
+TEMPLATE = Path(__file__).resolve().parents[1] / "plans" / "_template.yaml"
+PLAN_ID = "exit-rules-v1"
+LOCKED_SHA = "b2" * 20
+GOOD_SIGNATURE = "-----BEGIN SSH SIGNATURE-----\ngood\n-----END SSH SIGNATURE-----\n"
+BAD_SIGNATURE = GOOD_SIGNATURE.replace("good", "bad")
+LOCKED_AT = datetime(2027, 1, 11, 15, 0, tzinfo=UTC)  # 09:00 in Chicago
+RUN_AT = datetime(2027, 1, 12, 15, 0, tzinfo=UTC)
+PLANS_BUILT = datetime(2027, 1, 20, 15, 0, tzinfo=UTC)
+# Monday to Friday: five NYSE sessions.
+HOLDOUT = tuple(date(2027, 1, day) for day in range(4, 9))
+
+
+@pytest.fixture(scope="module")
+def keys(tmp_path_factory) -> tuple[Path, Path]:
+    """Two throwaway ed25519 keys with no passphrase: the signer's and another."""
+    made = []
+    for name in ("signer", "other"):
+        key = tmp_path_factory.mktemp(name) / "k"
+        subprocess.run(
+            [signing.find_ssh_keygen(), "-q", "-t", "ed25519", "-N", ""]
+            + ["-C", "test", "-f", str(key)],
+            check=True,
+        )
+        made.append(key)
+    return made[0], made[1]
+
+
+@pytest.fixture
+def signer(fake: FakeS3) -> None:
+    """A stored signer: a made-up key in the one line `verify` accepts."""
+    line = signing.allowed_signers_line("ssh-ed25519 AAAAmadeup test")
+    fake.seed(constants.SIGNER_KEY, line)
+
+
+@pytest.fixture
+def verifies(signer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stored signer with a faked `verify`: GOOD_SIGNATURE is its only one."""
+    monkeypatch.setattr(
+        "research_ledger.signing.verify",
+        lambda message, signature, allowed: signature == GOOD_SIGNATURE,
+    )
+
+
+def plan_text(study: str = STUDY, plan_id: str = PLAN_ID, **changes: Any) -> str:
+    """The template as a plan of `study`: one candidate, no rival, `rate_above`."""
+    data = yaml.safe_load(TEMPLATE.read_text(encoding="utf-8"))
+    del data["multiple_comparisons"]
+    data.update(
+        study=study,
+        plan_id=plan_id,
+        windows=windows(HOLDOUT[0], HOLDOUT[-1]),
+        variants={"space": {"k": [1]}, "max_variants": 1},
+        rivals=[],
+        budget_asymmetry=None,
+        seeds=[],
+        verdict={"rule": "rate_above", "thresholds": {"min_rate": 0.5, "min_n": 5}},
+        code=[f"ml/src/{study.replace('-', '_')}/"],
+    )
+    data.update(changes)
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+def windows(start: date | None, end: date | None) -> dict[str, Any]:
+    holdout = None if start is None else {"start": start, "end": end}
+    return {
+        "tune": {"start": date(2026, 10, 1), "end": date(2026, 12, 31)},
+        "holdout": holdout,
+        "forward": {
+            "n_sessions": 40,
+            "min_trades": 30,
+            "fill_check": "lottery-fire-outcome-filled",
+        },
+    }
+
+
+def plan_key(study: str = STUDY, plan_id: str = PLAN_ID) -> str:
+    return f"{constants.PLANS_PREFIX}{study}/{plan_id}.json"
+
+
+def seed_plan(
+    fake: FakeS3,
+    *,
+    study: str = STUDY,
+    plan_id: str = PLAN_ID,
+    text: str | None = None,
+    signature: Any = GOOD_SIGNATURE,
+    at: datetime = LOCKED_AT,
+    **record_changes: Any,
+) -> str:
+    """Put the object `lock` would write, stamped `at`; return its plan_sha256."""
+    text = plan_text(study, plan_id) if text is None else text
+    parsed = plan_module.parse_plan(text)
+    record = plan_module.plan_object(
+        parsed,
+        text,
+        LOCKED_SHA,
+        signature,
+        claudecode=None,
+        client_time_utc=ledger.utc_text(at),
+    )
+    record.update(record_changes)
+    fake.now = at
+    fake.seed(plan_key(study, plan_id), canonical(record))
+    return plan_module.plan_sha256(parsed)
+
+
+def daily(
+    value: float = 1.0,
+    *,
+    variants: tuple[str, ...] = ("v1",),
+    days: tuple[date, ...] = HOLDOUT,
+) -> bytes:
+    """A daily file with one trade a session, each returning `value` percent, the
+    same rows for each of `variants`."""
+    count = len(days)
+    frame = {
+        "date": list(days),
+        "n_trades": [1] * count,
+        "sum_return_pct": [value] * count,
+        "n_wins": [int(value > 0)] * count,
+    }
+    tables = []
+    for variant in variants:
+        added = ledger._daily_table(variant, frame, (None, None))
+        assert added is not None
+        tables.append(added[0])
+    return ledger._daily_parquet(tables)
+
+
+def seed_run(
+    fake: FakeS3,
+    plan_sha: str,
+    *,
+    run_id: str | None = None,
+    at: datetime = RUN_AT,
+    study: str = STUDY,
+    plan_id: str | None = PLAN_ID,
+    mode: str = "confirmatory",
+    body: bytes | None = None,
+    status: str = "ok",
+    head: str = LOCKED_SHA,
+    modified: tuple[str, ...] = (),
+    variants: tuple[str, ...] = ("v1",),
+    modules: tuple[str, ...] = (),
+    code_check: str | None = "passed",
+) -> str:
+    """Put a confirmatory run's records and daily file, its start stamped `at`."""
+    run_id = run_id or ledger.mint_run_id(at)
+    body = daily() if body is None else body
+    start = {
+        "schema": constants.SCHEMA_VERSION,
+        "run_id": run_id,
+        "study": study,
+        "mode": mode,
+        "argv": ["src/eda.py"],
+        "params": {},
+        "declared_window": {"start": None, "end": None},
+        "seeds": None,
+        "git": {"head": head, "modified": list(modified), "untracked": []},
+        "lock_verified": True,
+        "plan_id": plan_id,
+        "plan_sha256": plan_sha,
+        "client_time_utc": ledger.utc_text(at),
+    }
+    finish = {
+        "schema": constants.SCHEMA_VERSION,
+        "run_id": run_id,
+        "study": study,
+        "status": status,
+        "error": None,
+        "metrics": {},
+        "variants": [{"name": name, "params": {}} for name in variants],
+        "observed_window": {
+            "start": HOLDOUT[0].isoformat(),
+            "end": HOLDOUT[-1].isoformat(),
+        },
+        "modules": {path: "0" * 40 for path in modules},
+        "attachments": [
+            {
+                "name": constants.DAILY_NAME,
+                "size": len(body),
+                "sha256": hashlib.sha256(body).hexdigest(),
+            }
+        ],
+        "client_time_utc": ledger.utc_text(at),
+    }
+    if code_check is not None:
+        finish["code_check"] = code_check
+    fake.now = at
+    fake.seed(run_key(run_id, "start.json", study), canonical(start))
+    fake.seed(run_key(run_id, "files/daily.parquet", study), body)
+    fake.seed(run_key(run_id, "finish.json", study), canonical(finish))
+    return run_id
+
+
+def study_report_now(study: str = STUDY) -> report.Report:
+    return report.study_report(store.open_store(), study, now=PLANS_BUILT)
+
+
+def block_of(text: str, heading: str) -> list[str]:
+    """The lines from `heading` to the next heading of its level or above."""
+    lines = text.split("\n")
+    level = len(heading) - len(heading.lstrip("#"))
+    start = lines.index(heading)
+    end = next(
+        (
+            i
+            for i in range(start + 1, len(lines))
+            if lines[i].startswith("#")
+            and len(lines[i]) - len(lines[i].lstrip("#")) <= level
+        ),
+        len(lines),
+    )
+    return lines[start:end]
+
+
+def plan_block(text: str, study: str = STUDY, plan_id: str = PLAN_ID) -> list[str]:
+    return block_of(text, f"### Plan {study} / {plan_id}")
+
+
+def object_block(text: str, study: str = STUDY, plan_id: str = PLAN_ID) -> list[str]:
+    """The lines of one plan object that does not count."""
+    return block_of(text, f"#### {plan_key(study, plan_id)}")
+
+
+def fenced(text: str) -> str:
+    """How the report shows a plan text that holds no backtick."""
+    return "```\n" + text.removesuffix("\n") + "\n```"
+
+
+def test_the_report_shows_each_plan_in_full_with_its_signature_state(fake, keys):
+    signer_key, other_key = keys
+    public = signer_key.with_suffix(".pub").read_text(encoding="utf-8")
+    fake.seed(constants.SIGNER_KEY, signing.allowed_signers_line(public))
+    for plan_id, key, at in (
+        (PLAN_ID, signer_key, LOCKED_AT),
+        ("other-key-v1", other_key, LOCKED_AT + timedelta(hours=1)),
+    ):
+        text = plan_text(plan_id=plan_id)
+        digest = plan_module.plan_sha256(plan_module.parse_plan(text))
+        message = signing.lock_message(STUDY, plan_id, digest, LOCKED_SHA)
+        seed_plan(
+            fake,
+            plan_id=plan_id,
+            text=text,
+            signature=signing.sign(message, key),
+            at=at,
+        )
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    verified = plan_block(result.text)
+    assert "- locked: 2027-01-11 09:00 CT" in verified
+    assert f"- locked SHA: {LOCKED_SHA}" in verified
+    assert "- signature: verified" in verified
+    assert fenced(plan_text()) in "\n".join(verified)
+    assert "- m = 1, forward p ≤ 0.05" in verified
+    failed = object_block(result.text, plan_id="other-key-v1")
+    assert "- signature: FAILED (the stored signer rejected it)" in failed
+    assert fenced(plan_text(plan_id="other-key-v1")) in "\n".join(failed)
+
+    del fake.objects[constants.SIGNER_KEY]
+    unsigned = study_report_now()
+
+    assert unsigned.problems == 2
+    for plan_id in (PLAN_ID, "other-key-v1"):
+        block = object_block(unsigned.text, plan_id=plan_id)
+        assert "- signature: not checked (no signer stored)" in block
+        assert fenced(plan_text(plan_id=plan_id)) in "\n".join(block)
+    assert "- m = " not in unsigned.text
+
+
+def test_a_plan_whose_signature_fails_is_left_out_of_m(fake, verifies):
+    seed_plan(fake)
+    junk_sha = seed_plan(
+        fake,
+        plan_id="junk-v1",
+        text=plan_text(plan_id="junk-v1", forward_candidates=9),
+        signature=BAD_SIGNATURE,
+    )
+    seed_plan(  # another study's junk object, naming this study
+        fake,
+        study=OTHER,
+        plan_id="junk-v1",
+        text=plan_text(OTHER, "junk-v1", forward_candidates=9, related_studies=[STUDY]),
+        signature=BAD_SIGNATURE,
+    )
+    run_id = seed_run(fake, junk_sha, plan_id="junk-v1")
+
+    result = study_report_now()
+
+    counted = plan_block(result.text)
+    assert "- m = 1, forward p ≤ 0.05" in counted
+    assert not any(line.startswith("|") and "junk" in line for line in counted)
+    junk = object_block(result.text, plan_id="junk-v1")
+    assert "- signature: FAILED (the stored signer rejected it)" in junk
+    assert not any("historical verdict" in line for line in junk)
+    assert (
+        f"  - run `{run_id}`, started 2027-01-12 09:00 CT, status ok: "
+        "its plan object does not count" in junk
+    )
+    # The junk object and its run; the other study's object is not this report's.
+    assert result.problems == 2
+
+
+def test_a_verified_plan_this_code_cannot_read_is_a_problem(fake, verifies):
+    seed_plan(fake, raw_text=plan_text() + "extra: 1\n")
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    block = object_block(result.text)
+    assert "- signature: verified" in block
+    assert "- unreadable: extra: unknown key" in block
+    assert "- m = " not in result.text
+    assert "historical verdict" not in result.text
+
+
+def test_family_report_lists_every_plan_and_the_threshold(fake, verifies, capsys):
+    demo = plan_text(related_studies=[OTHER], forward_candidates=2)
+    seed_plan(fake, text=demo)
+    other = plan_text(OTHER, forward_candidates=3)
+    seed_plan(fake, study=OTHER, text=other, at=LOCKED_AT + timedelta(days=1))
+    seed_plan(
+        fake,
+        study="third-study",
+        text=plan_text("third-study", forward_candidates=7),
+    )
+    capsys.readouterr()
+
+    code = cli.main(["report", "--family", STUDY])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert [line for line in out.splitlines() if line.startswith("# ")] == [
+        f"# Research ledger family report: {STUDY}",
+        f"# Study {STUDY}",
+        f"# Study {OTHER}",
+    ]
+    assert f"- studies reported: {STUDY}, {OTHER}" in out.splitlines()
+    for study, text in ((STUDY, demo), (OTHER, other)):
+        block = plan_block(out, study)
+        assert "- m = 5, forward p ≤ 0.01" in block
+        assert [line for line in block if line.startswith("| ")] == [
+            "| Study | Plan | Locked | Forward candidates | Signature |",
+            "| --- | --- | --- | --- | --- |",
+            f"| {STUDY} | {PLAN_ID} | 2027-01-11 09:00 CT | 2 | verified |",
+            f"| {OTHER} | {PLAN_ID} | 2027-01-12 09:00 CT | 3 | verified |",
+        ]
+        assert fenced(text) in "\n".join(block)
+    assert "third-study" not in out
+
+
+def test_a_study_named_only_as_related_is_in_the_family(fake, verifies, capsys):
+    seed_plan(fake, study=OTHER, text=plan_text(OTHER, related_studies=[STUDY]))
+    capsys.readouterr()
+
+    code = cli.main(["report", "--family", STUDY])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert f"- studies reported: {STUDY}, {OTHER}" in out.splitlines()
+    assert "- m = 1, forward p ≤ 0.05" in plan_block(out, OTHER)
+
+
+def test_a_family_report_of_a_study_no_plan_names_reports_it_alone(seeded, capsys):
+    run_id = seeded(T0)
+    capsys.readouterr()
+
+    code = cli.main(["report", "--family", STUDY])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "- families that hold demo-study: 0" in out.splitlines()
+    assert f"- studies reported: {STUDY}" in out.splitlines()
+    assert "- mode: exploratory" in section_of(out, run_id)
+
+
+def test_a_family_report_counts_every_studys_strays(fake, verifies):
+    seed_plan(fake, text=plan_text(related_studies=[OTHER]))
+    folder = run_key("20270112T150000000Z-aaaaaaaa", "finish.json", OTHER)
+    fake.seed(folder, b"{}")  # a run folder with no start
+    fake.seed(f"{constants.PLANS_PREFIX}loose.json", b"{}")
+
+    alone = study_report_now()
+    together = report.family_report(store.open_store(), STUDY, now=PLANS_BUILT)
+
+    assert alone.problems == 1  # the plan stray
+    assert together.problems == 2  # and the other study's run folder
+    lines = together.text.split("\n")
+    assert lines.count("- Objects under plans/ the helper never writes: 1") == 1
+    assert "- Objects the helper never writes: 1" in block_of(
+        together.text, f"# Study {OTHER}"
+    )
+
+
+def test_the_historical_verdict_comes_from_the_first_ok_confirmatory_run(
+    fake, verifies
+):
+    digest = seed_plan(fake)
+    # Accountable, but it failed: not the verdict's run, and not a later one.
+    seed_run(fake, digest, at=RUN_AT - timedelta(hours=1), status="error")
+    # The ids sort against the start times: only the start time can order them.
+    first = seed_run(fake, digest, run_id="20270112T150000000Z-ffffffff")
+    second = seed_run(
+        fake,
+        digest,
+        run_id="20270112T150000000Z-aaaaaaaa",
+        at=RUN_AT + timedelta(hours=1),
+        body=daily(-1.0),
+    )
+    third = seed_run(fake, digest, at=RUN_AT + timedelta(hours=2))
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    block = plan_block(result.text)
+    assert "- holdout: unseen" in block
+    assert "- historical verdict: pass" in block
+    assert f"- verdict from run `{first}`, started 2027-01-12 09:00 CT" in block
+    assert (
+        f"- computed by this checkout's verdict.py at `{HEAD}`; the plan locked "
+        f"`{LOCKED_SHA}`; the gate recomputes at the locked commit" in block
+    )
+    assert (
+        "- candidates corrected over: 1 (correction none); holdout sessions: 5; "
+        "survivors: v1" in block
+    )
+    at = block.index(
+        "- candidate v1: rate_above, n = 5, enough n: yes, p = 0.03125, "
+        "adjusted p = 0.03125, survives: yes"
+    )
+    numbers = block[at + 1 : at + 7]
+    assert numbers[:4] == [
+        "  - k = 5",
+        "  - min_rate = 0.5",
+        "  - n = 5",
+        "  - rate = 1.0",
+    ]
+    assert [line.split(" = ")[0] for line in numbers[4:]] == [
+        "  - wilson_high",
+        "  - wilson_low",
+    ]
+    later = block.index("- later confirmatory runs:")
+    assert block[later + 1 : later + 3] == [
+        f"  - run `{second}`, started 2027-01-12 10:00 CT, status ok: "
+        "daily.parquet differs from the first run's",
+        f"  - run `{third}`, started 2027-01-12 11:00 CT, status ok: "
+        "same daily.parquet as the first run's",
+    ]
+
+
+def test_the_verdict_takes_the_plans_first_seed_and_leaves_rivals_out(
+    fake, verifies, monkeypatch
+):
+    real = verdict.historical_verdict
+    asked: list[dict[str, Any]] = []
+
+    def spy(*args: Any, **kwargs: Any) -> verdict.HistoricalVerdict:
+        asked.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr("research_ledger.verdict.historical_verdict", spy)
+    text = plan_text(
+        seeds=[7, 8],
+        rivals=[{"variant": "base", "tuning_budget": 1}],
+        variants={"space": {"k": [1]}, "max_variants": 2},
+    )
+    body = daily(variants=("v1", "base"))
+    seed_run(fake, seed_plan(fake, text=text), variants=("v1", "base"), body=body)
+
+    block = plan_block(study_report_now().text)
+
+    [kwargs] = asked
+    assert kwargs["seed"] == 7
+    assert list(kwargs["candidates"]) == ["v1"]
+    assert list(kwargs["rivals"]) == ["base"]
+    assert any(line.startswith("- candidates corrected over: 1 ") for line in block)
+
+
+def test_the_gate_sentence_is_left_out_at_the_locked_commit(
+    fake, verifies, monkeypatch
+):
+    monkeypatch.setattr("research_ledger.ledger._git", lambda *args: f"{LOCKED_SHA}\n")
+    seed_run(fake, seed_plan(fake))
+
+    result = study_report_now()
+
+    assert (
+        f"- computed by this checkout's verdict.py at `{LOCKED_SHA}`; the plan "
+        f"locked `{LOCKED_SHA}`" in plan_block(result.text)
+    )
+
+
+@pytest.mark.parametrize(
+    "changes, why",
+    [
+        pytest.param({"plan_sha": "c" * 64}, "a different plan_sha256", id="plan-hash"),
+        pytest.param({"head": "c" * 40}, "a head other than the locked SHA", id="head"),
+        pytest.param(
+            {"modified": ("ml/src/demo_study/load.py",)},
+            "a dirty or unknown tree",
+            id="dirty",
+        ),
+        pytest.param(
+            {"at": LOCKED_AT - timedelta(hours=1)},
+            "started before the lock",
+            id="before-the-lock",
+        ),
+    ],
+)
+def test_an_unaccountable_confirmatory_run_is_a_problem_and_never_the_verdict(
+    changes, why, fake, verifies
+):
+    digest = seed_plan(fake)
+    odd = seed_run(fake, **{"plan_sha": digest, "body": daily(-1.0), **changes})
+    good = seed_run(fake, digest, at=RUN_AT + timedelta(hours=1))
+    started = changes.get("at", RUN_AT).astimezone(ZoneInfo("America/Chicago"))
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    block = plan_block(result.text)
+    at = block.index("- confirmatory runs this report cannot account for:")
+    assert block[at + 1] == (
+        f"  - run `{odd}`, started {started:%Y-%m-%d %H:%M} CT, status ok: {why}"
+    )
+    assert f"- verdict from run `{good}`, started 2027-01-12 10:00 CT" in block
+    # The odd run read the holdout before any run that ran the plan as locked.
+    assert "- historical verdict: capped-pass" in block
+
+
+def test_a_confirmatory_run_with_no_plan_object_is_a_problem(fake, capsys):
+    run_id = seed_run(fake, "c" * 64, plan_id="ghost-v1")
+
+    code, out, _ = run_report(capsys)
+
+    assert code == 1
+    assert block_of(out, "## Confirmatory runs with no plan")[2] == (
+        f"- run `{run_id}`, started 2027-01-12 09:00 CT, status ok, "
+        "plan_id ghost-v1: no plan object"
+    )
+    assert "## Plans" not in out.splitlines()
+    assert study_report_now().problems == 1
+
+
+def test_a_plan_object_under_the_wrong_key_is_unreadable(fake, verifies):
+    seed_plan(fake, plan_id="exit-rules-v2", text=plan_text())
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    block = object_block(result.text, plan_id="exit-rules-v2")
+    assert (
+        "- unreadable: plan_id: the key says 'exit-rules-v2', the object "
+        "'exit-rules-v1' and its text 'exit-rules-v1'" in block
+    )
+    assert "- m = " not in result.text
+
+
+def test_an_incomplete_daily_file_is_a_problem(fake, verifies):
+    run_id = seed_run(fake, seed_plan(fake), body=daily(days=HOLDOUT[:-1]))
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    assert (
+        f"- historical verdict: not computed from run `{run_id}`: variant 'v1' "
+        "has no row for the session 2027-01-08" in plan_block(result.text)
+    )
+
+
+@pytest.mark.parametrize(
+    "how, why",
+    [
+        ("missing", "daily file missing"),
+        ("corrupt", "does not match its sha256 metadata"),
+        ("swapped", "daily.parquet is not the file its finish record lists"),
+        ("unlisted", "its finish record lists no daily.parquet"),
+    ],
+)
+def test_a_missing_or_tampered_daily_file_is_a_problem_not_an_outage(
+    how, why, fake, verifies, capsys
+):
+    run_id = seed_run(fake, seed_plan(fake))
+    key = run_key(run_id, "files/daily.parquet")
+    if how == "missing":
+        del fake.objects[key]
+    elif how == "corrupt":
+        fake.objects[key].metadata["sha256"] = "0" * 64
+    elif how == "swapped":
+        fake.seed(key, daily(-1.0))
+    else:
+        forge(fake, run_id, "finish.json", attachments=[])
+
+    code, out, _ = run_report(capsys)
+
+    assert code == 1
+    prefix = f"- historical verdict: not computed from run `{run_id}`: "
+    [line] = [line for line in plan_block(out) if line.startswith(prefix)]
+    assert why in line
+    assert study_report_now().problems == 1
+
+
+@pytest.mark.parametrize(
+    "how, why",
+    [
+        ("repeated-names", "variant 'v1' is named twice"),
+        ("calendar", "2030-01-02: "),
+        ("not-parquet", "the daily file is not readable Parquet"),
+    ],
+)
+def test_a_verdict_that_cannot_be_computed_is_a_problem_that_names_the_run(
+    how, why, fake, verifies
+):
+    text = plan_text()
+    if how == "calendar":
+        text = plan_text(windows=windows(date(2030, 1, 2), date(2030, 1, 8)))
+    changes: dict[str, Any] = {
+        "repeated-names": {"variants": ("v1", "v1")},
+        "calendar": {},
+        "not-parquet": {"body": b"not parquet"},
+    }[how]
+    run_id = seed_run(fake, seed_plan(fake, text=text), **changes)
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    prefix = f"- historical verdict: not computed from run `{run_id}`: "
+    [line] = [x for x in plan_block(result.text) if x.startswith(prefix)]
+    assert why in line
+
+
+def test_a_verdict_run_with_unreadable_variants_is_named(fake, verifies):
+    run_id = seed_run(fake, seed_plan(fake))
+    key = run_key(run_id, "finish.json")
+    finish = json.loads(fake.objects[key].body)
+    fake.seed(key, canonical({**finish, "variants": "v1"}))
+
+    result = study_report_now()
+
+    assert result.problems == 2  # the run's own field, and the verdict
+    assert (
+        f"- historical verdict: not computed from run `{run_id}`: "
+        "the variants of its finish record cannot be read" in plan_block(result.text)
+    )
+
+
+@pytest.mark.parametrize(
+    "entry, q",
+    [
+        ({"method": "bh"}, verdict.BH_DEFAULT_Q),
+        ({"method": "bh", "q": 0.2}, 0.2),
+    ],
+    ids=["default-q", "plan-q"],
+)
+def test_the_verdict_names_its_bh_level(entry, q, fake, verifies):
+    seed_run(fake, seed_plan(fake, text=plan_text(multiple_comparisons=entry)))
+
+    block = plan_block(study_report_now().text)
+
+    assert (
+        f"- candidates corrected over: 1 (correction bh, q = {q}); "
+        "holdout sessions: 5; survivors: v1" in block
+    )
+
+
+def test_the_survivors_are_the_verdicts_own_not_a_comparison_of_printed_p(
+    fake, verifies, monkeypatch
+):
+    seed_run(fake, seed_plan(fake))
+    # A Bonferroni p at the bar can print one step above it (0.05000000000000001).
+    made = verdict.HistoricalVerdict(
+        label="pass",
+        results=(
+            verdict.RuleResult("v1", "rate_above", 5, True, 0.025, {}),
+            verdict.RuleResult("v2", "rate_above", 5, True, 0.0005, {}),
+        ),
+        survivors=frozenset({"v1"}),
+        m=2,
+        adjusted={"v1": 0.05000000000000001, "v2": 0.001},
+        correction=verdict.Correction("bonferroni", None),
+        n_sessions=5,
+    )
+    monkeypatch.setattr(
+        "research_ledger.verdict.historical_verdict", lambda *args, **kwargs: made
+    )
+
+    block = plan_block(study_report_now().text)
+
+    assert (
+        "- candidate v1: rate_above, n = 5, enough n: yes, p = 0.025, "
+        "adjusted p = 0.05000000000000001, survives: yes" in block
+    )
+    assert (
+        "- candidate v2: rate_above, n = 5, enough n: yes, p = 0.0005, "
+        "adjusted p = 0.001, survives: no" in block
+    )
+    assert (
+        "- candidates corrected over: 2 (correction bonferroni); holdout sessions: "
+        "5; survivors: v1" in block
+    )
+
+
+def test_a_later_run_is_called_unreadable_only_when_its_finish_is(fake, verifies):
+    digest = seed_plan(fake)
+    seed_run(fake, digest)
+    unchecked = seed_run(fake, digest, at=RUN_AT + timedelta(hours=1), code_check=None)
+    broken = seed_run(fake, digest, at=RUN_AT + timedelta(hours=2))
+    fake.objects[run_key(broken, "finish.json")].metadata["sha256"] = "0" * 64
+
+    block = plan_block(study_report_now().text)
+
+    assert (
+        f"  - run `{unchecked}`, started 2027-01-12 10:00 CT, status ok: "
+        "same daily.parquet as the first run's" in block
+    )
+    assert (
+        f"  - run `{broken}`, started 2027-01-12 11:00 CT, status unreadable: "
+        "no daily.parquet to compare" in block
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param(None, id="no-run"),
+        pytest.param({"code_check": "failed"}, id="code-check-failed"),
+        pytest.param({"code_check": None}, id="no-code-check"),
+        pytest.param({"status": "error"}, id="errored"),
+        pytest.param({"status": None}, id="no-finish"),
+    ],
+)
+def test_no_confirmatory_run_yet(changes, fake, verifies):
+    digest = seed_plan(fake)
+    if changes == {"status": None}:
+        del fake.objects[run_key(seed_run(fake, digest), "finish.json")]
+    elif changes is not None:
+        seed_run(fake, digest, **changes)
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    assert "- historical verdict: no confirmatory run yet" in plan_block(result.text)
+
+
+def test_a_plan_with_no_holdout_has_no_historical_verdict(fake, verifies):
+    seed_run(fake, seed_plan(fake, text=plan_text(windows=windows(None, None))))
+    fake.calls.clear()
+
+    block = plan_block(study_report_now().text)
+
+    assert "- holdout: n/a" in block
+    assert "- historical verdict: n/a (the plan has no holdout)" in block
+    assert not any(key.endswith("daily.parquet") for _, key, _ in fake.calls)
+
+
+def test_a_run_without_a_readable_finish_is_a_holdout_look(seeded, fake, verifies):
+    seed_plan(fake)
+    run_id = seeded(RUN_AT)
+    fake.objects[run_key(run_id, "finish.json")].metadata["sha256"] = "0" * 64
+
+    block = plan_block(study_report_now().text)
+
+    assert "- holdout: seen" in block
+    # Once: the study's own runs are not read a second time for the register.
+    assert [line for line in block if run_id in line] == [
+        f"  - run `{run_id}` (`{STUDY}`, `exploratory`) read `all history..2027-01-12`"
+    ]
+
+
+def test_a_family_report_does_not_count_a_plans_own_run_as_a_look(fake, verifies):
+    run_id = seed_run(fake, seed_plan(fake))
+
+    result = report.family_report(store.open_store(), STUDY, now=PLANS_BUILT)
+
+    block = plan_block(result.text)
+    assert result.problems == 0
+    assert "- holdout: unseen" in block
+    assert f"- verdict from run `{run_id}`, started 2027-01-12 09:00 CT" in block
+
+
+def test_a_related_study_that_is_no_slug_is_not_reported(fake, verifies):
+    # A stored plan is never held to today's policy, so any text can be there.
+    seed_plan(fake, text=plan_text(related_studies=["Not a slug", OTHER]))
+
+    result = report.family_report(store.open_store(), STUDY, now=PLANS_BUILT)
+
+    lines = result.text.split("\n")
+    assert f"- studies reported: {STUDY}, {OTHER}" in lines
+    assert "# Study Not a slug" not in lines
+
+
+def test_a_look_by_another_study_that_loaded_the_code_is_a_holdout_reason(
+    fake, verifies
+):
+    seed_plan(fake)
+    run_id = seed_run(
+        fake,
+        "c" * 64,
+        study=OTHER,
+        plan_id=None,
+        mode="exploratory",
+        modules=("ml/src/demo_study/load.py",),
+    )
+
+    block = plan_block(study_report_now().text)
+
+    # That study has no plan, so its start is not read (Ruling R10).
+    assert (
+        f"  - run `{run_id}` (`{OTHER}`, `mode not read`) read "
+        "`2027-01-04..2027-01-08`" in block
+    )
+
+
+@pytest.mark.parametrize(
+    "changes, reason",
+    [
+        pytest.param(
+            {"plan_sha256": None},
+            "plan_sha256: cannot be signed, got None",
+            id="no-plan-hash",
+        ),
+        pytest.param(
+            {"locked_sha": "xyz"},
+            "locked_sha: cannot be signed, got 'xyz'",
+            id="bad-locked-sha",
+        ),
+        pytest.param({"signature": 5}, "signature is not text", id="not-text"),
+        pytest.param(
+            {"signature": BAD_SIGNATURE},
+            "the stored signer rejected it",
+            id="rejected",
+        ),
+        pytest.param(
+            {"signature": BAD_SIGNATURE, "raw_text": 5},
+            "the stored signer rejected it",
+            id="no-raw-text",
+        ),
+    ],
+)
+def test_scan_plans_says_why_a_signature_failed(changes, reason, fake, verifies):
+    seed_plan(fake, **changes)
+
+    [view] = records.scan_plans(store.open_store()).plans
+
+    assert (view.signature, view.signature_reason) == ("FAILED", reason)
+    assert (view.locked, view.unreadable_reason) == (None, None)
+    assert view.raw_text == (None if "raw_text" in changes else plan_text())
+    assert view.last_modified == LOCKED_AT
+
+
+@pytest.mark.parametrize(
+    "how, why",
+    [
+        ("not-json", "not JSON (JSONDecodeError)"),
+        ("too-deep", "not JSON (RecursionError)"),
+        ("not-an-object", "not a JSON object"),
+        ("checksum", "does not match its sha256 metadata"),
+    ],
+)
+def test_an_unreadable_plan_body_says_why_and_never_counts(how, why, fake, verifies):
+    seed_plan(fake)
+    bodies = {"not-json": b"nope", "too-deep": b"[" * 100_000, "not-an-object": b"[1]"}
+    if how == "checksum":
+        fake.objects[plan_key()].metadata["sha256"] = "0" * 64
+    else:
+        fake.seed(plan_key(), bodies[how])
+
+    [view] = records.scan_plans(store.open_store()).plans
+
+    assert view.signature == "FAILED"
+    assert f"{view.signature_reason}".startswith("body unreadable: ")
+    assert why in f"{view.signature_reason}" and why in f"{view.unreadable_reason}"
+    assert (view.raw_text, view.locked) == (None, None)
+    result = study_report_now()
+    assert result.problems == 1  # one object, however much is wrong with it
+    assert "- plan text: none" in object_block(result.text)
+
+
+def test_scan_plans_lists_plans_in_lock_order_not_key_order(fake, verifies):
+    seed_plan(fake, plan_id="z-first-v1")
+    seed_plan(fake, plan_id="a-second-v1", at=LOCKED_AT + timedelta(hours=1))
+
+    plans = records.scan_plans(store.open_store()).plans
+
+    assert [view.plan_id for view in plans] == ["z-first-v1", "a-second-v1"]
+
+
+def test_an_unreadable_stored_signer_fails_every_plan(fake, verifies):
+    seed_plan(fake)
+    seed_plan(fake, plan_id="exit-rules-v2")
+    fake.objects[constants.SIGNER_KEY].metadata["sha256"] = "0" * 64
+
+    views = records.scan_plans(store.open_store()).plans
+
+    assert [view.signature for view in views] == ["FAILED", "FAILED"]
+    assert all(
+        f"{view.signature_reason}".startswith("stored signer unreadable: ")
+        and view.locked is None
+        for view in views
+    )
+    assert study_report_now().problems == 2
+
+
+def test_with_no_signer_stored_nothing_is_verified(fake, monkeypatch):
+    def never(*args: Any) -> bool:
+        raise AssertionError("there is no signer to verify with")
+
+    monkeypatch.setattr("research_ledger.signing.verify", never)
+    seed_plan(fake)
+    fake.seed(plan_key(plan_id="exit-rules-v2"), b"nope")
+
+    first, second = records.scan_plans(store.open_store()).plans
+
+    assert (first.signature, first.signature_reason) == (
+        "not checked",
+        "no signer stored",
+    )
+    assert (first.locked, first.unreadable_reason) == (None, None)
+    assert first.raw_text == plan_text()
+    assert second.unreadable_reason == "not JSON (JSONDecodeError)"
+    assert study_report_now().problems == 2
+
+
+def test_a_missing_ssh_keygen_ends_the_report(fake, signer, capsys, monkeypatch):
+    seed_plan(fake)
+    monkeypatch.setattr("research_ledger.signing.shutil.which", lambda name: None)
+
+    code, out, err = run_report(capsys)
+
+    # Not a FAILED plan: dropping a real plan would loosen every other's bar.
+    assert (code, out) == (1, "")
+    assert "ssh-keygen" in err
+
+
+@pytest.mark.parametrize(
+    "operation, key",
+    [
+        ("head_object", constants.SIGNER_KEY),
+        ("get_object", constants.SIGNER_KEY),
+        ("get_object", plan_key()),
+        ("head_object", "*/files/daily.parquet"),
+        ("get_object", "*/files/daily.parquet"),
+    ],
+    ids=["signer-head", "signer-get", "plan", "daily-head", "daily-get"],
+)
+def test_an_outage_while_reading_plans_or_a_daily_file_exits_2(
+    operation, key, fake, verifies, capsys
+):
+    seed_run(fake, seed_plan(fake))
+    fake.fail_next(operation, client_error(500, "InternalError", operation), key=key)
+
+    code, out, err = run_report(capsys)
+
+    assert (code, out) == (2, "")
+    assert "InternalError" in err
+
+
+def test_a_plan_stray_is_a_problem(fake, capsys):
+    for name in (
+        "loose.json",
+        f"{STUDY}/Bad_Id.json",
+        f"{STUDY}/exit-rules-v1.yaml",
+        f"{STUDY}/exit-rules-v9",  # no suffix: taken for a plan, its .json is missing
+        f"{STUDY}/a/b.json",
+        "Bad_Slug/x.json",
+    ):
+        fake.seed(constants.PLANS_PREFIX + name, b"{}")
+
+    code, out, err = run_report(capsys)
+
+    assert code == 1
+    assert "- Objects under plans/ the helper never writes: 6" in summary_of(out)
+    assert "## Plans" not in out.splitlines()
+    assert "Bad_Id" not in out + err  # a key is never shown
+    assert study_report_now().problems == 6
+
+
+def test_a_junk_plan_text_cannot_forge_report_lines(fake, verifies):
+    junk = "## Runs\n```\n\x1b[2Kforged\u202e\n"
+    seed_plan(fake, plan_id="junk-v1", signature=BAD_SIGNATURE, raw_text=junk)
+
+    text = study_report_now().text
+
+    assert "````\n## Runs\n```\n\\x1b[2Kforged\\u202e\n````" in text
+    assert "\x1b" not in text
+
+
+def test_a_plan_saved_with_crlf_shows_as_lines(fake, verifies):
+    seed_plan(fake, text=plan_text().replace("\n", "\r\n"))
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    assert fenced(plan_text()) in "\n".join(plan_block(result.text))
+    assert "\\x0d" not in result.text
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["report", "--family", "ghost-study"], ["report", "--family"]],
+    ids=["unregistered", "no-study"],
+)
+def test_report_family_needs_a_registered_study(argv, fake, capsys):
+    assert cli.main(argv) == 2
+    assert fake.calls == []

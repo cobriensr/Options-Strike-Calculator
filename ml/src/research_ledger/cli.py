@@ -32,18 +32,22 @@ What the helper writes inside `runs/{study}/{run_id}/` is `start.json`,
 start.json included. That is a check of key names only. A forgery that fits a
 name the helper writes (a `files/` name finish.json does not list, a note the
 CLI did not write) is not flagged: the spec leaves it to Plan 3's audit, which
-detects it and does not prevent it. A key outside `runs/` is out of scope until
-Plan 2 adds `plans/`.
+detects it and does not prevent it. `list` does not look outside `runs/`;
+`report` counts the strays under `plans/`.
 
 `report <study>` prints the study report (`report.study_report`) to stdout as
-UTF-8 bytes: every run behind the study, and how many candidates they tried. It
-lists once, then reads one run at a time, builds the whole text, and only then
-prints it, so a ledger that fails part-way (exit 2) prints nothing. It exits 1
-when a record or field could not be read or an object belongs to no run, after
-printing the report. The study must be in the registry.
+UTF-8 bytes: every run behind the study, how many candidates they tried, and its
+locked plans. `report --family <study>` prints the family report
+(`report.family_report`): the same for every study in the study's families. Both
+read one run at a time, build the whole text, and only then print it, so a ledger
+that fails part-way (exit 2) prints nothing. They exit 1, after printing, when a
+record or field could not be read, an object is one the helper never writes, a
+plan object does not count, a confirmatory run cannot be accounted for or a
+historical verdict could not be computed; and, before printing, when `ssh-keygen`
+fails. The study must be in the registry.
 
-`list` and `report` read the ledger through `records`: one listing pass, then each
-run's records as that run is shown.
+`list` and `report` read the ledger through `records`: listing passes that read no
+body, then each run's records as that run is shown.
 
 Every argument is checked before the store is opened, so a usage error (exit 2)
 reads and writes nothing. `list` and `report` read the clock only through `_now`,
@@ -346,16 +350,19 @@ def _list(args: argparse.Namespace) -> int:
 
 
 def _study_report(args: argparse.Namespace) -> int:
-    """Print the study report as UTF-8 bytes, then exit 1 if it found a problem.
+    """Print the study report, or with `--family` the family report, as UTF-8
+    bytes, then exit 1 if it found a problem.
 
     The whole text is built before a byte is written, so a ledger that fails part-way
-    (`LedgerUnavailable`, exit 2) prints nothing. The bytes go to `stdout.buffer`
-    and are not encoded by the console: a console in cp1252 would fail in the
-    middle of the text. Only a character UTF-8 cannot encode (a lone surrogate in a
-    record) is written as a backslash escape.
+    (`LedgerUnavailable`, exit 2), or an ssh-keygen that cannot check a plan's
+    signature (`SigningError`, exit 1), prints nothing. The bytes go to
+    `stdout.buffer` and are not encoded by the console: a console in cp1252 would
+    fail in the middle of the text. Only a character UTF-8 cannot encode (a lone
+    surrogate in a record) is written as a backslash escape.
     """
     ledger_store = store.open_store()
-    result = report.study_report(ledger_store, args.study, now=_now())
+    build = report.family_report if args.family else report.study_report
+    result = build(ledger_store, args.study, now=_now())
     sys.stdout.flush()
     sys.stdout.buffer.write(result.text.encode("utf-8", errors="backslashreplace"))
     sys.stdout.buffer.flush()
@@ -363,8 +370,9 @@ def _study_report(args: argparse.Namespace) -> int:
         print(
             f"research-ledger: the report found {result.problems} problem(s): runs "
             "with a record or field that could not be read (shown as "
-            f"{records.UNREADABLE}) and objects the helper never writes (counted "
-            "under Summary, their keys not shown)",
+            f"{records.UNREADABLE}), objects the helper never writes (counted, their "
+            "keys not shown), plan objects that do not count, confirmatory runs the "
+            "report cannot account for and historical verdicts it could not compute",
             file=sys.stderr,
         )
     return 1 if result.problems else 0
@@ -435,16 +443,24 @@ def _parser() -> argparse.ArgumentParser:
 
     study_report = commands.add_parser(
         "report",
-        help="every run behind a study, from the ledger alone",
+        help="every run and plan behind a study, from the ledger alone",
         description=(
             "Print the study report: every run behind a study, its candidates, "
-            "notes and metrics, and how many variants the runs tried in all. It "
+            "notes and metrics, how many variants the runs tried in all, and each "
+            "plan locked for it with its family, holdout and historical verdict. It "
             "reads the ledger only, one run at a time. Exit 1 when a record could "
-            "not be read or an object belongs to no run."
+            "not be read, an object belongs to no run, a plan object does not "
+            "count, a confirmatory run cannot be accounted for or a verdict cannot "
+            "be computed."
         ),
     )
     study_report.add_argument(
         "study", type=_registered_study, help="a study slug in the registry"
+    )
+    study_report.add_argument(
+        "--family",
+        action="store_true",
+        help="report every study in the study's families of locked plans",
     )
     study_report.set_defaults(run=_study_report)
     return parser

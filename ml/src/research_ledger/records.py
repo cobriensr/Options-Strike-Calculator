@@ -1,6 +1,7 @@
-"""One reader of the ledger's run records, for `list` and `report`.
+"""One reader of the ledger's run records and plan objects, for `list` and
+`report`.
 
-Reading is two steps, so a caller never holds every body at once:
+Reading runs is two steps, so a caller never holds every body at once:
 
 1. `list_runs` pages the listing once and classifies every key. It makes `list`
    calls only and reads no body: the result is a few fields a run (`RunKeys`).
@@ -19,6 +20,11 @@ helper writes (`_helpers_own`): `start.json`, `finish.json`, `files/{name}` and
 never shown. That is a check of names only: a forgery that fits a name the helper
 writes is for Plan 3's audit to find.
 
+`scan_plans` reads every plan object under `plans/`, whole: there is one a locked
+plan. The signature is checked first (plan decision P6), over the study and id of
+the key, and only a verified body is parsed. Whoever holds the R2 key can write an
+object there, so only a verified, readable plan counts (`PlanScan.counted`).
+
 The package's image files never import this module (`nightly/Dockerfile`).
 """
 
@@ -28,9 +34,9 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
-from . import constants, store
+from . import constants, plan, signing, store
 
 UNREADABLE = "unreadable"
 # A mode, a status or an author kind is one lowercase word. A value of any other
@@ -282,6 +288,165 @@ def read_run(
         notes=notes,
         note_count=len(keys.note_keys),
     )
+
+
+# ── plan objects ────────────────────────────────────────────────────────────
+
+Signature = Literal["verified", "FAILED", "not checked"]
+
+
+@dataclass(frozen=True)
+class PlanView:
+    """One plan object, read from plans/{study}/{plan_id}.json."""
+
+    study: str  # from the key, as plan_id is
+    plan_id: str
+    last_modified: datetime  # R2's: the plan's lock time
+    signature: Signature  # only "verified" counts
+    locked: plan.LockedPlan | None  # set only for a verified, readable plan
+    # Why the body, or a verified plan in it, cannot be read; None otherwise.
+    unreadable_reason: str | None
+    raw_text: str | None  # the plan's YAML as stored, whatever the signature says
+    signature_reason: str | None  # what failed; None when verified
+
+
+@dataclass(frozen=True)
+class PlanScan:
+    plans: tuple[PlanView, ...]  # oldest first by LastModified
+    strays: int  # keys under plans/ that are no plan's
+
+    def counted(self) -> list[tuple[PlanView, plan.LockedPlan]]:
+        """The plans that count in m and link families: verified and readable.
+        `locked` is set for no other (see `scan_plans`)."""
+        return [(view, view.locked) for view in self.plans if view.locked is not None]
+
+
+def plan_key(study: str, plan_id: str) -> str:
+    return f"{constants.PLANS_PREFIX}{study}/{plan_id}.json"
+
+
+def _plan_parts(key: str) -> tuple[str, str] | None:
+    """(study, plan id) of `plans/{study}/{plan_id}.json`; None for any other key."""
+    study, _, name = key.removeprefix(constants.PLANS_PREFIX).partition("/")
+    plan_id = name.removesuffix(".json")
+    if (
+        plan_id == name
+        or constants.STUDY_SLUG_RE.fullmatch(study) is None
+        or constants.PLAN_ID_RE.fullmatch(plan_id) is None
+    ):
+        return None
+    return study, plan_id
+
+
+def _stored_signer(ledger_store: store.LedgerStore) -> tuple[bytes | None, str | None]:
+    """(the stored signer line, None), or (None, why it cannot be read); both None
+    when no signer is stored. An R2 failure propagates."""
+    if ledger_store.head(constants.SIGNER_KEY) is None:
+        return None, None
+    try:
+        return ledger_store.get(constants.SIGNER_KEY), None
+    except store.LedgerIntegrityError as error:
+        return None, str(error)
+
+
+def _plan_body(
+    ledger_store: store.LedgerStore, key: str
+) -> tuple[dict[str, Any] | None, str | None]:
+    """(the object, None), or (None, why it cannot be read). An R2 failure
+    propagates."""
+    try:
+        body = ledger_store.get(key)
+    except store.LedgerIntegrityError as error:
+        return None, str(error)
+    try:
+        record = json.loads(body)
+    except (ValueError, RecursionError) as error:
+        return None, f"not JSON ({type(error).__name__})"
+    if not isinstance(record, dict):
+        return None, "not a JSON object"
+    return record, None
+
+
+def _signature_of(
+    record: dict[str, Any] | None,
+    unreadable: str | None,
+    study: str,
+    plan_id: str,
+    signer: bytes | None,
+    signer_unreadable: str | None,
+) -> tuple[Signature, str | None]:
+    """The signature state and, unless verified, what failed.
+
+    `SigningError` is caught around `lock_message` only, where it means a stored
+    field cannot have been signed. From `verify` it means ssh-keygen is missing or
+    hung, and it ends the command: a plan marked FAILED for that would drop out of
+    its family's m and loosen every other plan's bar.
+    """
+    if signer_unreadable is not None:
+        return "FAILED", f"stored signer unreadable: {signer_unreadable}"
+    if signer is None:
+        return "not checked", "no signer stored"
+    if record is None:
+        return "FAILED", f"body unreadable: {unreadable}"
+    try:
+        # `lock_message` refuses whatever is not a string of its field's shape.
+        message = signing.lock_message(
+            study,
+            plan_id,
+            cast("str", record.get("plan_sha256")),
+            cast("str", record.get("locked_sha")),
+        )
+    except signing.SigningError as error:
+        return "FAILED", str(error)
+    signature = record.get("signature")
+    if not isinstance(signature, str):
+        return "FAILED", "signature is not text"
+    if not signing.verify(message, signature, signer):
+        return "FAILED", "the stored signer rejected it"
+    return "verified", None
+
+
+def scan_plans(ledger_store: store.LedgerStore) -> PlanScan:
+    """Every plan object under `plans/`, oldest first, and the count of other keys
+    there (the lock canary is not listed). The signer is read only when there is a
+    plan to check."""
+    found: list[tuple[datetime, str, str]] = []
+    strays = 0
+    for info in ledger_store.list(constants.PLANS_PREFIX):
+        parts = _plan_parts(info.key)
+        if parts is None:
+            strays += 1
+        else:
+            found.append((info.last_modified, *parts))
+    if not found:
+        return PlanScan((), strays)
+    signer, signer_unreadable = _stored_signer(ledger_store)
+    views = []
+    for moment, study, plan_id in sorted(found):
+        record, unreadable = _plan_body(ledger_store, plan_key(study, plan_id))
+        signature, reason = _signature_of(
+            record, unreadable, study, plan_id, signer, signer_unreadable
+        )
+        locked = None
+        if signature == "verified" and record is not None:
+            try:
+                locked = plan.parse_plan_object(record, study=study, plan_id=plan_id)
+            except plan.PlanInvalid as error:
+                unreadable = str(error)
+        raw_text = None if record is None else record.get("raw_text")
+        views.append(
+            PlanView(
+                study=study,
+                plan_id=plan_id,
+                last_modified=moment,
+                signature=signature,
+                locked=locked,
+                unreadable_reason=unreadable,
+                raw_text=raw_text if isinstance(raw_text, str) else None,
+                signature_reason=reason,
+            )
+        )
+    return PlanScan(tuple(views), strays)
 
 
 # ── fields ──────────────────────────────────────────────────────────────────
