@@ -753,6 +753,26 @@ describe('runRepair', () => {
       },
     );
 
+    it('a repair of 12-31 needs no 01-01 front month: New Year’s Day is closed and gets no row', async () => {
+      vi.setSystemTime(new Date('2027-01-05T23:00:00Z'));
+      routeFrontMonth({ '2026-12-31': 'ESH7' }, ['2027-01-01']);
+      routeRepairSql({ ES: [] });
+      routeTrades({
+        ESH7: [
+          [
+            print(2, '2026-12-31T15:00:30.000000Z', 2, 'buy', '6800.250000000'),
+            print(1, '2026-12-30T23:59:00.000000Z', 1, 'buy'),
+          ],
+        ],
+      });
+
+      const code = await repair({ dates: ['2026-12-31'] });
+
+      expect(code).toBe(0);
+      expect(mockStored).toHaveBeenCalledWith('ES', '2026-12-31', '2026-12-31');
+      expect(writes('insert')[0]![1]).toEqual(['2026-12-31T15:00:00.000Z']);
+    });
+
     it('a root with an undecided date fails only its own root-day; another root still repairs', async () => {
       mockStored.mockImplementation(
         async (root: string, from: string, to: string) => {

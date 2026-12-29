@@ -413,6 +413,18 @@ describe('sessionSpans', () => {
       '2026-07-14T22:10:00Z',
       [['2026-07-15', '2026-07-14T22:00Z', '2026-07-14T22:10Z']],
     ],
+    [
+      'a closed day has no span: the 17:00 CT hour of 2026-12-31 is New Year’s Day’s',
+      '2026-12-31T00:00:00Z',
+      '2027-01-01T00:00:00Z',
+      [['2026-12-31', '2026-12-31T00:00Z', '2026-12-31T22:00Z']],
+    ],
+    [
+      'the Christmas evening reopen is the next date’s and keeps its span',
+      '2025-12-25T00:00:00Z',
+      '2025-12-26T00:00:00Z',
+      [['2025-12-26', '2025-12-25T23:00Z', '2025-12-26T00:00Z']],
+    ],
     ['an empty window', '2026-07-14T14:00:00Z', '2026-07-14T14:00:00Z', []],
   ])('%s', (_label, from, to, expected) => {
     expect(spans(from, to)).toEqual(expected);

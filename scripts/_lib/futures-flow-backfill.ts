@@ -57,6 +57,7 @@
 
 import { isMarketHours } from '../../api/_lib/cron-helpers.js';
 import {
+  CME_FULL_CLOSURE_DATES,
   FUTURES_ROOTS,
   cmeTradeDate,
   type FuturesRoot,
@@ -263,7 +264,9 @@ export interface SessionSpan {
  * The Globex-open parts of [fromMs, toMs), one span per CME trade date,
  * oldest first: the window cut at each session open (22:00Z in summer,
  * 23:00Z in winter) with the halt hour and the weekend left out, so a
- * Friday has no span on Saturday's date.
+ * Friday has no span on Saturday's date. A CME full-closure day
+ * (`CME_FULL_CLOSURE_DATES`) is no session's either and has no span, as in
+ * the gap cron's scan, so no backfill asks for or decides its front month.
  *
  * Every open, close and change of trade date falls on a whole UTC hour
  * (Chicago's offset is whole hours), so the window is walked an hour at a
@@ -277,9 +280,11 @@ export function sessionSpans(fromMs: number, toMs: number): SessionSpan[] {
     const at = new Date(start);
     if (isFuturesMarketOpen(at)) {
       const tradeDate = cmeTradeDate(at.toISOString());
-      const last = spans.at(-1);
-      if (last?.tradeDate === tradeDate) last.toMs = end;
-      else spans.push({ tradeDate, fromMs: start, toMs: end });
+      if (!CME_FULL_CLOSURE_DATES.has(tradeDate)) {
+        const last = spans.at(-1);
+        if (last?.tradeDate === tradeDate) last.toMs = end;
+        else spans.push({ tradeDate, fromMs: start, toMs: end });
+      }
     }
     start = end;
   }

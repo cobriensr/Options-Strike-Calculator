@@ -14,7 +14,7 @@
  *      minute → nothing to do, no UW call and no front-month read, so a
  *      re-run skips what it already filled. A root-day with any missing
  *      minute (a sparse overnight tape, a holiday) is paged again on every
- *      re-run.
+ *      re-run. A CME full-closure day has no minute to miss.
  *   2. The day's Globex-open span [00:00, 24:00) UTC is cut at the session
  *      open into pieces, each led by the contract its CME trade date was
  *      decided on (`sessionPieces`, from the stored `futures_front_month`;
@@ -85,7 +85,6 @@ import {
   cmeTradeDate,
   type FuturesRoot,
 } from '../../api/_lib/futures-contracts.js';
-import { isFuturesMarketOpen } from '../../src/utils/timezone.js';
 import {
   PRICE_FIELDS,
   reportIncomplete,
@@ -103,6 +102,7 @@ import {
   refuseDuringMarketHours,
   runPlannedDays,
   sessionPieces,
+  sessionSpans,
   type BackfillOptions,
   type PagedMinute,
   type PagingTally,
@@ -205,12 +205,17 @@ export function parseBarArgs(argv: readonly string[]): BarBackfillOptions {
 
 // ── Bar rules ───────────────────────────────────────────────
 
-/** Globex-open minutes of the UTC day that have no stored bar. */
+/**
+ * Minutes of the UTC day's sessions (`sessionSpans`, so none of a CME
+ * full-closure day's) that have no stored bar.
+ */
 function countMissing(dayStartMs: number, stored: ReadonlySet<string>): number {
   let missing = 0;
-  for (let t = dayStartMs; t < dayStartMs + DAY_MS; t += MINUTE_MS) {
-    const at = new Date(t);
-    if (isFuturesMarketOpen(at) && !stored.has(at.toISOString())) missing += 1;
+  const spans = sessionSpans(dayStartMs, dayStartMs + DAY_MS);
+  for (const { fromMs, toMs } of spans) {
+    for (let t = fromMs; t < toMs; t += MINUTE_MS) {
+      if (!stored.has(new Date(t).toISOString())) missing += 1;
+    }
   }
   return missing;
 }

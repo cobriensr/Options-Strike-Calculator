@@ -708,6 +708,41 @@ describe('runBarBackfill', () => {
     expect(out()).toMatch(/1 root-days with nothing to do/);
   });
 
+  it('a 12-31 run decides no 01-01 front month: New Year’s Day is closed', async () => {
+    vi.setSystemTime(new Date('2027-01-05T23:00:00Z'));
+    routeFrontMonth({ '2026-12-31': 'ESH7' }, ['2027-01-01']);
+    routeTrades({
+      ESH7: [
+        [
+          print(2, '2026-12-31T15:00:30.000000Z', 2, 'buy', '6800.250000000'),
+          print(1, '2026-12-30T23:59:00.000000Z', 1, 'buy'),
+        ],
+      ],
+    });
+
+    const code = await run({ dates: ['2026-12-31'] });
+
+    expect(code).toBe(0);
+    expect(mockSchedule).toHaveBeenCalledTimes(1);
+    expect(mockSchedule).toHaveBeenCalledWith('ES', ['2026-12-31'], 'script');
+    expect(mockRefresh).not.toHaveBeenCalled();
+    expect(inserted().ts).toEqual(['2026-12-31T15:00:00.000Z']);
+    // 00:00Z to 22:00Z. The 23:00Z hour is New Year's Day's.
+    expect(out()).toMatch(/ES 2026-12-31 {2}missing 1320 {2}built 1 /);
+  });
+
+  it('a day that is closed throughout has nothing to do: no front-month read, no UW call', async () => {
+    vi.setSystemTime(new Date('2027-01-05T23:00:00Z'));
+
+    const code = await run({ dates: ['2027-01-01'] });
+
+    expect(code).toBe(0);
+    expect(mockStored).not.toHaveBeenCalled();
+    expect(mockSchedule).not.toHaveBeenCalled();
+    expect(mockUwFetch).not.toHaveBeenCalled();
+    expect(out()).toMatch(/1 root-days with nothing to do/);
+  });
+
   it('never processes the current UTC day: the live handler is still writing it', async () => {
     const code = await run({ dates: ['2026-11-06'] });
 
