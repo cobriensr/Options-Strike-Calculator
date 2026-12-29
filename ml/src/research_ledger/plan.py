@@ -340,8 +340,8 @@ def _repo_path(value: Any, path: str) -> str:
     if any(part in ("", ".", "..") for part in parts) or set(text) & set("\\:*?["):
         raise PlanInvalid(
             f"{path}: must be a repo-relative path with / separators, no . or .. "
-            "part and none of \\ : * ? [ (a folder ends in /); for a file whose "
-            "name holds one, list its folder"
+            "part and none of \\ : * ? [ (a folder ends in /); for a path that "
+            "holds one, list the nearest folder above it that holds none"
         )
     return text
 

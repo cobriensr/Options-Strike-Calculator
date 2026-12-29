@@ -584,15 +584,24 @@ def test_a_code_folder_must_end_in_a_slash(tmp_path, monkeypatch):
     load(template_text())
 
 
-def test_a_refused_path_character_is_named_and_the_folder_offered():
-    # A real file here: a Next-style route name holds brackets.
-    one_file = changed({"code": ["api/tracker/contracts/[id].ts"]})
+@pytest.mark.parametrize(
+    "path",
+    [
+        # Next-style route names: the brackets may sit in the file or a folder.
+        "api/widgets/[id].ts",
+        "api/widgets/[id]/ack.ts",
+    ],
+)
+def test_a_refused_path_character_is_named_and_the_folder_offered(
+    path, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
 
-    message = refused(one_file, "code[0]")
+    message = refused(changed({"code": [path]}), "code[0]")
 
     assert r"\ : * ? [" in message
-    assert "list its folder" in message
-    load(changed({"code": ["api/tracker/contracts/"]}))
+    assert "list the nearest folder above it that holds none" in message
+    load(changed({"code": ["api/widgets/"]}))
 
 
 # ── the hash ────────────────────────────────────────────────────────────────
