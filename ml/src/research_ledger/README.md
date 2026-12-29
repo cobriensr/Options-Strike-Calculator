@@ -168,11 +168,11 @@ Exit codes: `0` ok, `1` a check failed, `2` the ledger was unavailable or the us
 
 - **`init-signer --key <private key>`** stores the public half of the lock key, `<private key>.pub`, at `_signer/allowed_signers`, once. First it signs a probe with the private half and checks it against the line it is about to store, so a pair that does not match writes nothing. It prints `written <fingerprint>`, or `already <fingerprint>` when that key is stored. A different key exits 1: every plan is signed by the stored one, and it cannot be replaced.
 - **`lock <plan file> [--key <private key>]`** signs a plan and writes it, once. The default key is `~/.ssh/research_lock`. From `ml/src` the plan file is `../plans/<study>/<plan_id>.yaml`, and it must be committed and pushed. The checks run in this order, and the first that fails exits 1, naming it, with nothing written:
-  1. `HEAD` is read once. Everything after names that commit, so a session that moves `HEAD` meanwhile changes nothing.
+  1. `HEAD` is read once. Everything after names that commit. A session that moves `HEAD` before check 5 gets the lock refused there; a move after it changes nothing.
   2. The plan file passes the policy, and matches its committed text.
   3. The plan holds no secret value.
   4. After `git fetch origin`, the commit is on `origin/main`.
-  5. The plan file and every `code` path are tracked at the commit and clean.
+  5. The plan file and every `code` path are tracked at the commit and clean, with `HEAD` still at that commit, so the files on disk are the ones being locked.
   6. The commit has `ml/src/research_ledger/forward.py`, so it can run its own forward test. **Until Plan 3's Phase 5a lands, every lock is refused here.**
   7. The plan id is unused, and `supersedes` names a plan of the same study.
   8. Both history windows end before today in New York, and the holdout holds at least `min_n` NYSE sessions.

@@ -35,7 +35,7 @@ import pytest
 import yaml
 from ledger_fakes import FakeS3, client_error
 
-from research_ledger import cli, constants, ledger, registry, signing
+from research_ledger import cli, constants, ledger, registry, signing, store
 from research_ledger import plan as plan_module
 
 STUDY = "lock-demo"
@@ -244,7 +244,9 @@ class FakeGit:
             return (self.root / PLAN_PATH).read_bytes()
         if args[0] == "ls-tree":
             return f"{PLAN_PATH}\0{CODE}load.py\0".encode()
-        assert args[0] in ("fetch", "merge-base", "status", "cat-file", "worktree")
+        if args[0] == "status":  # clean, with HEAD at the pinned commit
+            return f"# branch.oid {SHA}\n# branch.head main\n".encode()
+        assert args[0] in ("fetch", "merge-base", "cat-file", "worktree")
         return b""
 
     def commands(self) -> list[str]:
@@ -459,9 +461,10 @@ def test_init_signer_writes_nothing_when_the_key_cannot_sign(
     shutil.copy(built.key, key)
     write(tmp_path / "k.pub", public_key())  # another key's public half
 
-    code, out, _ = run(capsys, "init-signer", "--key", str(key))
+    code, out, err = run(capsys, "init-signer", "--key", str(key))
 
     assert (code, out) == (1, "")
+    assert f"ssh-keygen did not sign with {key}" in err
     assert puts(fake) == []
     assert constants.SIGNER_KEY not in fake.objects
 
@@ -681,16 +684,35 @@ def test_lock_refuses_a_code_path_that_is_not_tracked(
 
 
 def test_lock_refuses_a_dirty_code_path(capsys, fake, signed, fake_git, checkout_dir):
-    fake_git.answers["status"] = f" M {CODE}load.py\n".encode()
+    changed = f"1 .M N... 100644 100644 100644 {SHA} {SHA} {CODE}load.py"
+    fake_git.answers["status"] = f"# branch.oid {SHA}\n{changed}\n".encode()
 
     err = refused(capsys, fake, checkout_dir, signed)
 
-    assert f"M {CODE}load.py" in err
+    # git's line is shown as a line of its own, and its header is not a change.
+    assert f"\n{changed}" in err and "# branch" not in err
     [args] = [args for args, _ in fake_git.calls if args[0] == "status"]
     assert args[args.index("--") + 1 :] == (PLAN_PATH, CODE)
     # A config with status.showUntrackedFiles=no would hide a new file under a
     # code folder, and the lock would pass without it.
     assert "--untracked-files=all" in args
+
+
+@pytest.mark.parametrize(
+    "status",
+    [f"# branch.oid {MOVED}\n# branch.head main\n", "# branch.head main\n", ""],
+    ids=["moved", "no-oid", "empty"],
+)
+def test_lock_refuses_when_head_is_not_at_the_pinned_commit(
+    status, capsys, fake, signer, signed, fake_git, checkout_dir, typed
+):
+    # Nothing is listed as changed: against another HEAD that proves nothing.
+    fake_git.answers["status"] = status.encode()
+    typed(PLAN_ID, "yes")
+
+    err = refused(capsys, fake, checkout_dir, signed)
+
+    assert f"HEAD is no longer at {SHA[:12]}" in err
 
 
 def test_lock_stores_the_committed_text_not_the_crlf_file_on_disk(
@@ -732,6 +754,38 @@ def test_a_failed_write_exits_2_and_reports_no_success(
     assert "locked " not in out and "written " not in out
     assert key in err
     assert key not in fake.objects
+
+
+@pytest.mark.parametrize("answer", ["unavailable", "missing"])
+def test_a_lock_whose_time_cannot_be_read_still_says_locked(
+    answer,
+    monkeypatch,
+    capsys,
+    fake,
+    ledger_store,
+    signer,
+    signed,
+    fake_git,
+    checkout_dir,
+    typed,
+):
+    look = ledger_store.head
+
+    def head(key):
+        if key != plan_key() or key not in fake.objects:
+            return look(key)
+        if answer == "missing":
+            return None
+        raise store.LedgerUnavailable("made up: the lookup failed")
+
+    monkeypatch.setattr(ledger_store, "head", head)
+    typed(PLAN_ID, "yes")
+
+    code, out, err = lock(capsys, checkout_dir)
+
+    assert code == 0, err
+    assert plan_key() in fake.objects
+    assert out.endswith(f"locked {STUDY}/{PLAN_ID}; its lock time could not be read\n")
 
 
 def test_lock_refuses_without_forward_py(capsys, fake, signed, fake_git, checkout_dir):
@@ -932,6 +986,27 @@ def test_a_signature_the_stored_signer_rejects_writes_nothing(
     assert puts(fake) == [] and plan_key() not in fake.objects
 
 
+@pytest.mark.parametrize("step", ["sign", "verify"])
+def test_a_signing_failure_exits_1_and_writes_nothing(
+    step, monkeypatch, capsys, fake, signer, fake_git, checkout_dir, typed
+):
+    def fails(*asked):
+        raise signing.SigningError("made up: did not sign")
+
+    # A wrong or cancelled passphrase fails `sign`; a broken ssh-keygen, either.
+    monkeypatch.setattr("research_ledger.signing.sign", lambda *asked: FAKE_SIGNATURE)
+    monkeypatch.setattr("research_ledger.signing.verify", _never)
+    monkeypatch.setattr(f"research_ledger.signing.{step}", fails)
+    typed(PLAN_ID, "yes")
+
+    code, _, err = lock(capsys, checkout_dir)
+
+    assert code == 1
+    assert "made up: did not sign" in err
+    assert puts(fake) == []
+    assert plan_key() not in fake.objects
+
+
 def test_lock_refuses_an_object_redaction_would_change(
     monkeypatch, capsys, fake, signer, signed, fake_git, checkout_dir, typed
 ):
@@ -947,6 +1022,80 @@ def test_lock_refuses_an_object_redaction_would_change(
     assert "redaction would change the object's signature field(s)" in err
     assert FAKE_SIGNATURE[:12] not in out + err
     assert len(signed) == 1 and puts(fake) == []
+
+
+# ── what reaches the terminal ───────────────────────────────────────────────
+
+
+def test_a_plans_own_text_cannot_drive_the_preview(
+    capsys, fake, signer, signed, fake_git, checkout_dir, typed
+):
+    # Cursor up, erase the line and print another: over the `m` the owner reads.
+    forged = "data_dir\x1b[3A\x1b[2K\r\nm = 1, forward p <= 0.05"
+    lay_out(checkout_dir, plan_text(unpinned_params=[forged]))
+    typed()
+
+    code, out, _ = lock(capsys, checkout_dir)
+
+    assert code == 1
+    assert (
+        "Unpinned params: data_dir\\x1b[3A\\x1b[2K\\x0d\\x0am = 1, forward p <= 0.05\n"
+    ) in out
+    assert "\x1b" not in out and "\r" not in out
+    assert out.count("\nm = ") == 1
+
+
+@pytest.mark.parametrize(
+    "error, exit_code",
+    [
+        (cli._GitFailed("git fetch failed: \x1b[2Kremote says\r", 128), 1),
+        (store.LedgerConflict("made up: \x1b[2Kremote says\r"), 1),
+        (store.LedgerUnavailable("made up: \x1b[2Kremote says\r"), 2),
+    ],
+    ids=["ledger-error", "conflict", "unavailable"],
+)
+def test_an_error_cannot_drive_the_terminal(
+    error, exit_code, capsys, fake, signed, fake_git, checkout_dir
+):
+    fake_git.answers["fetch"] = error
+
+    code, _, err = lock(capsys, checkout_dir)
+
+    assert code == exit_code
+    assert "\\x1b[2Kremote says\\x0d" in err
+    assert "\x1b" not in err and "\r" not in err
+
+
+@pytest.mark.parametrize("command", ["lock", "checkout"])
+def test_an_unreadable_plans_reason_cannot_drive_the_terminal(
+    command, capsys, fake, signer, signed, fake_git, checkout_dir
+):
+    # A key the parser does not know, named in the reason as it is written.
+    forged = plan_text(plan_id="broken-v1") + '"\\e[2Kforged\\rkey": 1\n'
+    seed_plan(fake, plan_id="broken-v1", raw_text=forged)
+
+    if command == "lock":
+        code, _, err = lock(capsys, checkout_dir)
+    else:
+        code, _, err = run(capsys, "checkout", STUDY, "broken-v1")
+
+    assert code == 1
+    assert "\\x1b[2Kforged\\x0dkey: unknown key" in err
+    assert "\x1b" not in err and "\r" not in err
+
+
+def test_checkout_escapes_the_folder_it_prints(
+    monkeypatch, capsys, fake, signer, signed, fake_git, tmp_path
+):
+    main = tmp_path / "ma\x1bin"
+    monkeypatch.setattr("research_ledger.envfiles._main_checkout", lambda root: main)
+    seed_plan(fake)
+
+    code, out, err = run(capsys, "checkout", STUDY, PLAN_ID)
+
+    assert code == 0, err
+    assert out.count("ma\\x1bin") == 2  # the worktree and the main folder
+    assert "\x1b" not in out
 
 
 # ── the git helper ──────────────────────────────────────────────────────────

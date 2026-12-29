@@ -92,7 +92,9 @@ def _escaped(char: str) -> str:
     return f"\\U{code:08x}"
 
 
-def _clean(text: str, *, keep_newlines: bool) -> str:
+def clean(text: str, *, keep_newlines: bool) -> str:
+    """`text` with every character that can end a line or hide in one as a
+    backslash escape. The command line prints its errors through this too."""
     return "".join(
         _escaped(char)
         if unicodedata.category(char) in _UNSAFE
@@ -102,30 +104,30 @@ def _clean(text: str, *, keep_newlines: bool) -> str:
     )
 
 
-def _inline(text: str) -> str:
+def inline(text: str) -> str:
     """`text` for a field that stays on one line: the newline is escaped too."""
-    return _clean(text, keep_newlines=False)
+    return clean(text, keep_newlines=False)
 
 
-def _ascii(text: str) -> str:
-    """`_inline`, then every non-ASCII character as a backslash escape, as `list`
+def ascii_inline(text: str) -> str:
+    """`inline`, then every non-ASCII character as a backslash escape, as `list`
     prints a command name: a narrow console cannot fail on it."""
-    return _inline(text).encode("ascii", "backslashreplace").decode("ascii")
+    return inline(text).encode("ascii", "backslashreplace").decode("ascii")
 
 
 def _cell(text: str) -> str:
-    """`_inline`, with `|` escaped so a table cell cannot add a column."""
-    return _inline(text).replace("|", "\\|")
+    """`inline`, with `|` escaped so a table cell cannot add a column."""
+    return inline(text).replace("|", "\\|")
 
 
 def _block(text: str) -> list[str]:
     """`text` as a quote: every line after `> `."""
-    return [f"> {line}" for line in _clean(text, keep_newlines=True).split("\n")]
+    return [f"> {line}" for line in clean(text, keep_newlines=True).split("\n")]
 
 
 def _fenced(text: str) -> list[str]:
     """`text` in a code fence one backtick longer than its longest run of them."""
-    body = _clean(text, keep_newlines=True)
+    body = clean(text, keep_newlines=True)
     longest = max((len(run) for run in re.findall(r"`+", body)), default=0)
     fence = "`" * max(3, longest + 1)
     return [fence, *body.split("\n"), fence]
@@ -147,7 +149,7 @@ def _argv_of(start: dict[str, Any] | None) -> str | None:
     argv = records.field_of(start, "argv")
     if not isinstance(argv, list) or not all(isinstance(item, str) for item in argv):
         return None
-    return " ".join(_ascii(item) for item in argv) or "none"
+    return " ".join(ascii_inline(item) for item in argv) or "none"
 
 
 def _count_of(value: Any) -> str | None:
@@ -266,7 +268,7 @@ def _metrics_of(finish: dict[str, Any] | None) -> list[str] | None:
             )
         except (TypeError, ValueError, RecursionError):
             return None
-        lines.append(f"  - {_inline(str(key))}: {_inline(shown)}")
+        lines.append(f"  - {inline(str(key))}: {inline(shown)}")
     return lines
 
 
@@ -285,7 +287,7 @@ def _attachments_of(finish: dict[str, Any] | None) -> list[str] | None:
             return None
         if not isinstance(size, int) or isinstance(size, bool):
             return None
-        shown.append(f"{_inline(name)} ({size} bytes)")
+        shown.append(f"{inline(name)} ({size} bytes)")
     return shown
 
 
@@ -428,7 +430,7 @@ def _render_run(
     if missing or found is None:
         section.add("variants", _NO_FINISH if missing else None)
     else:
-        names = ", ".join(_inline(name) for name, _ in found)
+        names = ", ".join(inline(name) for name, _ in found)
         section.add(f"variants ({len(found)})", names or "none")
         tally.add_variants(number, found)
 
@@ -457,7 +459,7 @@ def _render_run(
     elif error == "none":
         section.add("error", "none")
     else:
-        section.add("error type", _inline(error[0]))
+        section.add("error type", inline(error[0]))
         section.lines.append("- error message:")
         section.lines.extend(_block(error[1]))
 
@@ -525,7 +527,7 @@ class _Book:
 def _signature_text(view: records.PlanView) -> str:
     if view.signature == "verified":
         return view.signature
-    return f"{view.signature} ({_inline(f'{view.signature_reason}')})"
+    return f"{view.signature} ({inline(f'{view.signature_reason}')})"
 
 
 def _plan_text(view: records.PlanView) -> list[str]:
@@ -665,7 +667,7 @@ def _result_lines(result: verdict.HistoricalVerdict) -> list[str]:
     """Every number behind the verdict. Who survived is `result.survivors`, never
     a comparison of a printed p: `min(1, p * m)` can print just above a bar it
     meets."""
-    survived = ", ".join(_inline(name) for name in sorted(result.survivors))
+    survived = ", ".join(inline(name) for name in sorted(result.survivors))
     lines = [
         f"- candidates corrected over: {result.m} "
         f"({_correction_text(result.correction)}); holdout sessions: "
@@ -673,13 +675,13 @@ def _result_lines(result: verdict.HistoricalVerdict) -> list[str]:
     ]
     for one in result.results:
         lines.append(
-            f"- candidate {_inline(one.variant)}: {one.rule}, n = {one.n}, "
+            f"- candidate {inline(one.variant)}: {one.rule}, n = {one.n}, "
             f"enough n: {'yes' if one.enough_n else 'no'}, p = {one.p_value}, "
             f"adjusted p = {result.adjusted[one.variant]}, "
             f"survives: {'yes' if one.variant in result.survivors else 'no'}"
         )
         lines.extend(
-            f"  - {_inline(key)} = {_inline(json.dumps(value))}"
+            f"  - {inline(key)} = {inline(json.dumps(value))}"
             for key, value in sorted(one.numbers.items())
         )
     return lines
@@ -712,7 +714,7 @@ def _verdict_lines(
     except store.LedgerError as error:
         failed = (
             f"- historical verdict: not computed from run `{run_id}`: "
-            f"{_inline(str(error))}"
+            f"{inline(str(error))}"
         )
         return [failed, *after], 1
     computed = (
@@ -793,7 +795,7 @@ def _counted_section(
         *_plan_text(view),
         *_family_lines(mine, book),
         f"- holdout: {holdout.state}",
-        *(f"  - {_inline(reason)}" for reason in holdout.reasons),
+        *(f"  - {inline(reason)}" for reason in holdout.reasons),
         *judged,
         *_unaccounted_lines(odd),
     ]
@@ -810,7 +812,7 @@ def _uncounted_section(
         f"- signature: {_signature_text(view)}",
     ]
     if view.unreadable_reason is not None:
-        lines.append(f"- unreadable: {_inline(view.unreadable_reason)}")
+        lines.append(f"- unreadable: {inline(view.unreadable_reason)}")
     odd = [(run.facts, "its plan object does not count") for run in runs]
     lines += [*_plan_text(view), *_unaccounted_lines(odd)]
     return lines, 1 + len(odd)
@@ -853,7 +855,7 @@ def _plan_lines(
     if orphans:
         lines += ["", "## Confirmatory runs with no plan", ""]
         lines += [
-            f"- {_run_label(run)}, plan_id {_inline(run.plan_id or 'none')}: "
+            f"- {_run_label(run)}, plan_id {inline(run.plan_id or 'none')}: "
             "no plan object"
             for run in orphans
         ]

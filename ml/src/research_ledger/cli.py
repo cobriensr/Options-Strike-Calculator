@@ -586,6 +586,36 @@ def _refuse_secrets(plan: plan_module.Plan, text: str, known: dict[str, str]) ->
             )
 
 
+def _check_tree(sha: str, paths: Sequence[str]) -> None:
+    """HEAD is still the pinned commit and nothing under `paths` differs from it.
+
+    `status` compares the files on disk with HEAD, which another session can move,
+    so a clean answer says nothing about `sha` unless HEAD is still it."""
+    state = _git_run(
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--untracked-files=all",
+        "--",
+        *paths,
+        timeout=_GIT_SECONDS,
+    )
+    lines = state.decode("utf-8", errors="replace").splitlines()
+    oid = "# branch.oid "
+    head = next((line[len(oid) :] for line in lines if line.startswith(oid)), "")
+    if head != sha:
+        raise _refusal(
+            f"HEAD is no longer at {sha[:12]} (git status reads "
+            f"{head[:12] or 'no commit'}), so the files on disk cannot be checked "
+            "against the commit being locked: run lock again"
+        )
+    dirty = [line for line in lines if not line.startswith("#")]
+    if dirty:
+        raise _refusal(
+            "the plan file and its code paths must be clean:\n" + "\n".join(dirty)
+        )
+
+
 def _check_commit(sha: str, plan: plan_module.Plan) -> None:
     """The pinned commit is on origin/main, holds the plan and its code exactly as
     they are on disk, and can run its own forward test."""
@@ -612,17 +642,7 @@ def _check_commit(sha: str, plan: plan_module.Plan) -> None:
             name == path or (folder and name.startswith(path)) for name in tracked
         ):
             raise _refusal(f"{path} is not tracked at {sha[:12]}")
-    dirty = _git_run(
-        "status",
-        "--porcelain",
-        "--untracked-files=all",
-        "--",
-        *paths,
-        timeout=_GIT_SECONDS,
-    )
-    if dirty:
-        shown = dirty.decode("utf-8", errors="replace").rstrip()
-        raise _refusal(f"the plan file and its code paths must be clean:\n{shown}")
+    _check_tree(sha, paths)
     try:
         _git_run("cat-file", "-e", f"{sha}:{_FORWARD_MODULE}", timeout=_GIT_SECONDS)
     except _GitFailed as error:
@@ -715,8 +735,10 @@ def _show_family(
             f"({view.signature_reason})"
             for view in ignored
         ]
-    # ASCII: a redirected Windows console cannot encode every character.
-    print("\n".join(lines).encode("ascii", "backslashreplace").decode("ascii"))
+    # Escaped line by line: a plan's own text must not move the cursor or add a
+    # line above the owner's prompt. ASCII, because a redirected Windows console
+    # cannot encode every character.
+    print("\n".join(report.ascii_inline(line) for line in lines))
 
 
 def _ask(prompt: str) -> str:
@@ -741,6 +763,20 @@ def _refuse_redaction(record: dict[str, Any], key: str, known: dict[str, str]) -
         f"redaction would change the object's {changed} field(s), which hold a "
         "secret value: nothing was written, and the plan id is still free"
     )
+
+
+def _print_locked(ledger_store: store.LedgerStore, key: str, name: str) -> None:
+    """Say the plan is locked, with the time R2 gave its object. The object is
+    written and permanent by now, so a look-up that fails, or finds nothing, must
+    not read as a failed lock."""
+    try:
+        written = ledger_store.head(key)
+    except store.LedgerUnavailable:
+        written = None
+    if written is None:
+        print(f"locked {name}; its lock time could not be read")
+    else:
+        print(f"locked {name} at {_central_time(written.last_modified)}")
 
 
 def _lock(args: argparse.Namespace) -> int:
@@ -806,10 +842,7 @@ def _lock(args: argparse.Namespace) -> int:
     )
     _refuse_redaction(record, key, known)
     ledger.put_record(ledger_store, key, record, known)
-    written = ledger_store.head(key)
-    assert written is not None  # put_record has just written it
-    when = _central_time(written.last_modified)
-    print(f"locked {plan.study}/{plan.plan_id} at {when}")
+    _print_locked(ledger_store, key, f"{plan.study}/{plan.plan_id}")
     return 0
 
 
@@ -885,10 +918,11 @@ def _checkout(args: argparse.Namespace) -> int:
             str(target),
             timeout=_GIT_SECONDS,
         )
-    print(target)
+    # A folder's name comes from the disk, so it is escaped like any outside text.
+    print(report.inline(str(target)))
     print(
         f"is at the locked commit {sha}. It links no data and no venv: ml/data/ "
-        f"and the venvs live in the main folder, {main_folder}"
+        f"and the venvs live in the main folder, {report.inline(str(main_folder))}"
     )
     return 0
 
@@ -1025,6 +1059,13 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _print_error(error: Exception) -> None:
+    # An error can quote git, a remote or an object in the bucket: its control
+    # characters must not reach the terminal. Its own line breaks stay.
+    shown = report.clean(str(error), keep_newlines=True)
+    print(f"research-ledger: {shown}", file=sys.stderr)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one command and return its exit code."""
     try:
@@ -1034,11 +1075,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return args.run(args)
     except store.LedgerConflict as error:
-        print(f"research-ledger: {error}", file=sys.stderr)
+        _print_error(error)
         return 1
     except store.LedgerUnavailable as error:
-        print(f"research-ledger: {error}", file=sys.stderr)
+        _print_error(error)
         return 2
     except store.LedgerError as error:  # a record the writer refused
-        print(f"research-ledger: {error}", file=sys.stderr)
+        _print_error(error)
         return 1
