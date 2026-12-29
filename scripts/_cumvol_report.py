@@ -295,7 +295,20 @@ def _ws_lines(ws: Mapping[str, Any]) -> list[str]:
     return [*lines, '']
 
 
-def _port_parity_lines(parity: Mapping[str, Any] | None) -> list[str]:
+def _parity_code_line(parity: Mapping[str, Any], days_code_hash: str | None) -> str:
+    """Which port-parity run the verdict is from, and whether that run had the replay code the days were
+    replayed by. A label, never a refusal: port-parity checks the port, not this run's numbers."""
+    run_id, checked = parity.get('run_id'), parity.get('code_hash')
+    if not run_id or not checked:
+        said = 'the replay code port-parity checked is unknown'
+    elif checked == days_code_hash:
+        said = 'port-parity checked the same replay code as the days'
+    else:
+        said = 'port-parity checked other replay code than the days: rerun port-parity'
+    return f'Run {run_id or "unknown"}: {said}.'
+
+
+def _port_parity_lines(parity: Mapping[str, Any] | None, days_code_hash: str | None) -> list[str]:
     head = ['### port-parity', '']
     if parity is None:
         return [*head, 'port-parity: not run', '']
@@ -305,6 +318,7 @@ def _port_parity_lines(parity: Mapping[str, Any] | None) -> list[str]:
     matched = sum(bool(result.get('ok')) for result in days.values())
     verdict = 'passed' if parity.get('ok') else 'FAILED'
     lines = [*head, f'port-parity: {verdict}, {matched} of {len(days)} days match', '']
+    lines += [_parity_code_line(parity, days_code_hash), '']
     for day, result in days.items():
         if result.get('ok'):
             continue
@@ -369,7 +383,8 @@ def _data_section(inputs: ReportInputs) -> list[str]:
         f'- trading days with no tape ({len(inputs.no_tape)}): {_listed(inputs.no_tape)}',
         '',
         *_ws_lines(inputs.ws_check),
-        *_port_parity_lines(inputs.port_parity),
+        # The days share one stamp, which holds their code hash, so one meta speaks for all of them.
+        *_port_parity_lines(inputs.port_parity, inputs.metas[0].get('code_hash')),
         *_rows_per_day(inputs.metas),
         *_limit_lines(inputs.metas[0]),
     ]

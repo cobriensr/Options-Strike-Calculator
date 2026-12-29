@@ -332,6 +332,19 @@ def test_replay_stamp_changes_with_engine_bytes_and_ws_settings(monkeypatch, tmp
     assert study.replay_stamp(WS_CHECK) != cut_after
 
 
+def test_replay_code_hash_is_of_the_replay_code_alone(monkeypatch, tmp_path):
+    path = tmp_path / 'a.py'
+    path.write_bytes(b'# a\n')
+    monkeypatch.setattr(study, 'REPLAY_CODE', (str(path),))
+    base, stamp = study.replay_code_hash(), study.replay_stamp(WS_CHECK)
+
+    assert len(base) == 64
+    assert base != stamp  # the stamp holds the two ws-check settings too
+    path.write_bytes(b'# b\n')
+    assert study.replay_code_hash() != base
+    assert study.replay_stamp(WS_CHECK) != stamp
+
+
 _SAMPLE = {'str': 'x', 'float64': 1.0, 'int64': 1, 'Int64': 1, 'boolean': True, 'bool': True}
 
 
@@ -693,11 +706,12 @@ def test_replay_writes_the_days_counters_and_settings_to_its_meta(replaying, cap
     start, _ = _last_run(replaying.ledger_store)
     meta = _meta(replaying.out_dir, DAY)
     assert set(meta) == {
-        'date', 'stamp', 'git_sha', 'run_id', 'scan_offset_ms', 'ms_mode', 'ids_match', 'rows_read',
+        'date', 'stamp', 'code_hash', 'git_sha', 'run_id', 'scan_offset_ms', 'ms_mode', 'ids_match', 'rows_read',
         'rows_kept', 'null_volume', 'off_date_rows', 'bad_size_rows', 'dup_id_rows', 'fires_by_version', 'secs',
     }
     assert meta['date'] == DAY
     assert meta['run_id'] == start['run_id']
+    assert meta['code_hash'] == study.replay_code_hash()
     assert meta['scan_offset_ms'] == 16_000
     assert (meta['ms_mode'], meta['ids_match']) == ('truncate', True)
     assert meta['rows_read'] == ROWS_READ
@@ -1272,6 +1286,9 @@ def test_port_parity_matches_a_synthetic_ts_result(parity, capsys):
     assert start['params']['tapes_dir'] == str(parity.tapes)
     report = parity.report()
     assert report['ok'] is True
+    # Which run gave the verdict, and on which code: `report` compares the hash with the days'.
+    assert report['run_id'] == start['run_id']
+    assert report['code_hash'] == study.replay_code_hash()
     assert set(report['days']) == set(PARITY_DAYS)
     assert report['days']['2026-10-27'] == {
         'port_fires': 2,
@@ -1499,6 +1516,29 @@ def test_port_parity_refuses_when_a_tape_or_a_reference_is_missing(parity, capsy
     assert not (parity.out_dir / 'port_parity.json').exists()
     _, finish = _last_run(parity.ledger_store)
     assert finish['observed_window'] is None  # nothing was read
+
+
+def _replace_error(folder: Path) -> str:
+    """The class of the error an atomic write ends in when `folder` stands where its file goes (it differs
+    between Windows and Linux)."""
+    probe = folder.with_name(f'{folder.name}.probe')
+    probe.write_text('x', encoding='utf-8')
+    with pytest.raises(OSError) as caught:
+        probe.replace(folder)
+    return type(caught.value).__name__
+
+
+def test_port_parity_reports_a_report_it_cannot_write_by_class(parity, capsys):
+    locked = parity.out_dir / 'port_parity.json'
+    locked.mkdir(parents=True)  # a folder in its place: the write fails as onto a locked file
+    named = _replace_error(locked)
+
+    assert parity.run() == 1
+
+    captured = capsys.readouterr()
+    assert f'writing port_parity.json failed: {named}' in captured.err.splitlines()
+    assert str(parity.out_dir) not in captured.err + captured.out
+    assert _last_run(parity.ledger_store)[1]['attachments'] == []
 
 
 # ── ws-check and fidelity: the Neon reads ───────────────────────────────────
@@ -1868,6 +1908,19 @@ def test_ws_check_records_one_run_with_the_session_and_its_file(checking):
     assert all(conn.closed for conn in checking.db.connections)
     checking.resolve.assert_called_once_with(None)
     checking.load_env.assert_called_once_with(checking.env_file)
+
+
+def test_ws_check_reports_a_result_it_cannot_write_by_class(checking, capsys):
+    locked = checking.out_dir / 'ws_check.json'
+    locked.mkdir(parents=True)  # a folder in its place: the write fails as onto a locked file
+    named = _replace_error(locked)
+
+    assert checking.ws_run() == 1
+
+    captured = capsys.readouterr()
+    assert f'writing ws_check.json failed: {named}' in captured.err.splitlines()
+    assert str(checking.out_dir) not in captured.err + captured.out
+    assert _last_run(checking.ledger_store)[1]['attachments'] == []
 
 
 def test_ws_check_needs_an_env_file(checking, capsys):
@@ -2527,9 +2580,12 @@ def test_fidelity_leaves_no_result_when_a_file_cannot_be_written(checking, capsy
     assert _last_run(checking.ledger_store)[1]['attachments'] == []  # nothing was attached
 
 
-def test_fidelity_writes_nothing_when_the_old_result_cannot_be_removed(checking, capsys):
+@pytest.mark.parametrize(
+    ('name', 'other'), [('fidelity.json', 'fidelity_days.csv'), ('fidelity_days.csv', 'fidelity.json')]
+)
+def test_fidelity_writes_nothing_when_the_old_result_cannot_be_removed(checking, capsys, name, other):
     _populate(checking, DAY1, both='A')
-    locked = checking.out_dir / 'fidelity.json'
+    locked = checking.out_dir / name
     locked.mkdir()  # a folder in its place: unlinking it fails as a locked file does
     with pytest.raises(OSError) as caught:
         locked.unlink()
@@ -2537,8 +2593,10 @@ def test_fidelity_writes_nothing_when_the_old_result_cannot_be_removed(checking,
 
     assert checking.fidelity_run('--from', DAY1, '--to', DAY1) == 1
 
-    assert f'writing the fidelity files failed: {named}' in capsys.readouterr().err.splitlines()
-    _nothing_written(checking, 'fidelity_days.csv')
+    captured = capsys.readouterr()
+    assert f'writing the fidelity files failed: {named}' in captured.err.splitlines()
+    assert str(checking.out_dir) not in captured.err + captured.out
+    _nothing_written(checking, other)
 
 
 def test_fidelity_refuses_a_meta_that_names_another_day(checking, capsys):
@@ -2676,10 +2734,12 @@ def test_report_names_its_runs_the_verdict_time_and_the_folders_no_tape_days(rep
     # The verdict file's own write time stands in for a run time, which it does not record.
     written = datetime(2026, 12, 28, 22, 3, tzinfo=UTC).timestamp()  # 16:03 CT
     os.utime(reporting.out_dir / 'fidelity.json', (written, written))
+    reporting.change('port_parity.json', code_hash='other-code')  # labelled in the report, never refused
 
     assert reporting.run() == 0
 
     text = reporting.text()
+    assert 'Run parity-run: port-parity checked other replay code than the days: rerun port-parity.' in text
     assert '- verdict file written 2026-12-28 16:03 CT' in text
     assert '- `fidelity` run id: fidelity-run' in text
     assert '- `replay` run ids behind the verdict: replay-run-a' in text
@@ -2808,4 +2868,22 @@ def test_report_that_cannot_be_written_leaves_no_older_report(reporting, monkeyp
     # The report goes last, so the csv is there only when it was the report that failed, and it is this run's.
     assert summary.exists() is (writer == 'write_text_atomic')
     assert not summary.exists() or summary.read_text(encoding='utf-8') != 'an earlier run'
+    assert _last_run(reporting.ledger_store)[1]['attachments'] == []
+
+
+@pytest.mark.parametrize('name', ['report.md', 'summary.csv'])
+def test_report_fails_by_class_when_an_old_file_cannot_be_removed(reporting, capsys, monkeypatch, name):
+    # Only the write is under test, so no comparison is drawn and no text built.
+    monkeypatch.setattr(study, 'run_tests', lambda _fires: {})
+    monkeypatch.setattr(study, 'build_report', lambda *_args: 'a report')
+    locked = reporting.out_dir / name
+    locked.mkdir()  # a folder in its place: unlinking it fails as a locked file does
+    with pytest.raises(OSError) as caught:
+        locked.unlink()
+
+    assert reporting.run() == 1
+
+    captured = capsys.readouterr()
+    assert f'writing the report failed: {type(caught.value).__name__}' in captured.err.splitlines()
+    assert str(reporting.out_dir) not in captured.err + captured.out
     assert _last_run(reporting.ledger_store)[1]['attachments'] == []

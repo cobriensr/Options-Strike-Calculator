@@ -159,18 +159,23 @@ def no_tape_path(out_dir: Path, day: str) -> Path:
     return out_dir / 'days' / f'{day}.no-tape.json'
 
 
-def replay_stamp(ws_check: Mapping[str, Any]) -> str:
-    """A hash of the replay code's bytes, in the order of REPLAY_CODE, and of the two settings
-    `ws-check` chose (`ms_mode` and `ids_match`). Each file goes in behind its length, so moving a byte from
-    the end of one file to the start of the next changes the hash. The git sha and the run id are recorded
-    in a day's meta but are not in the stamp: a docs-only commit must not force a re-replay."""
+def replay_code_hash() -> str:
+    """A hash of the replay code's bytes, in the order of REPLAY_CODE. Each file goes in behind its length, so
+    moving a byte from the end of one file to the start of the next changes the hash."""
     digest = hashlib.sha256()
     for relative in REPLAY_CODE:
         body = (REPO_ROOT / relative).read_bytes()
         digest.update(len(body).to_bytes(8, 'big'))
         digest.update(body)
-    digest.update(f'ms_mode={ws_check["ms_mode"]};ids_match={ws_check["ids_match"]}'.encode())
     return digest.hexdigest()
+
+
+def replay_stamp(ws_check: Mapping[str, Any]) -> str:
+    """A hash of `replay_code_hash` and of the two settings `ws-check` chose (`ms_mode` and `ids_match`). The
+    git sha and the run id are recorded in a day's meta but are not in the stamp: a docs-only commit must not
+    force a re-replay."""
+    settings = f'ms_mode={ws_check["ms_mode"]};ids_match={ws_check["ids_match"]}'
+    return hashlib.sha256(f'{replay_code_hash()};{settings}'.encode()).hexdigest()
 
 
 def _read_json_object(path: Path) -> dict[str, Any] | None:
@@ -180,6 +185,19 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def _write_check(path: Path, payload: dict[str, Any], run: Run) -> bool:
+    """Write a check's json and attach it to `run`; False (said on stderr, by class only: a write error's text
+    can hold a path) when the write or the attach fails. An earlier file is not removed first: the write is
+    atomic, so a failed one leaves it whole."""
+    try:
+        write_json_atomic(payload, path)
+        run.attach(path)
+    except OSError as exc:
+        print(f'writing {path.name} failed: {type(exc).__name__}', file=sys.stderr)
+        return False
+    return True
 
 
 def _calendar_days(first: Date, last: Date) -> list[Date]:
@@ -369,6 +387,7 @@ def run_port_parity(args: argparse.Namespace, run: Run) -> int:
         print(f'port-parity needs these files in {tapes_dir}: {", ".join(missing)}', file=sys.stderr)
         return 2
     results: dict[str, dict[str, Any]] = {}
+    code_hash = replay_code_hash()  # of the code this run imported: an edit while it runs must not relabel it
     for day in PORT_PARITY_DAYS:
         try:
             results[day] = _compare_port_day(tapes_dir, day)
@@ -380,8 +399,9 @@ def run_port_parity(args: argparse.Namespace, run: Run) -> int:
         run.observe_dates([day])  # a day that could not be read has not been looked at
         _print_port_day(day, results[day])
     bad = [day for day, result in results.items() if not result['ok']]
-    write_json_atomic({'days': results, 'ok': not bad}, args.out_dir / 'port_parity.json')
-    run.attach(args.out_dir / 'port_parity.json')
+    verdict = {'days': results, 'ok': not bad, 'run_id': run.run_id, 'code_hash': code_hash}
+    if not _write_check(args.out_dir / 'port_parity.json', verdict, run):
+        return 1
     print(f'port-parity: {len(PORT_PARITY_DAYS) - len(bad)} of {len(PORT_PARITY_DAYS)} days match', flush=True)
     # A plain mismatch on the first or last day alone points at the reference before the port.
     deciding = PORT_PARITY_DAYS[1]
@@ -445,6 +465,7 @@ def _replay_one(
     day: Date,
     stamp: str,
     ws_check: Mapping[str, Any],
+    code_hash: str,
     git_sha: str | None,
 ) -> tuple[dict[str, int], float]:
     """Fetch, load and replay one day and write its files: the removal of the old meta, the Parquet, then
@@ -468,6 +489,7 @@ def _replay_one(
             {
                 'date': text,
                 'stamp': stamp,
+                'code_hash': code_hash,
                 'git_sha': git_sha,
                 'run_id': run.run_id,
                 'scan_offset_ms': SCAN_OFFSET_MS,
@@ -517,7 +539,7 @@ def _replay_days(
     ws_check: Mapping[str, Any],
 ) -> int:
     _declare_gate_variants(run)
-    git_sha = _git_sha()
+    code_hash, git_sha = replay_code_hash(), _git_sha()
     fires_total: Counter[str] = Counter()
     replayed = skipped = no_tape = 0
     failed: list[str] = []
@@ -539,7 +561,7 @@ def _replay_days(
             print(f'{text} no tape landed', flush=True)
         else:
             try:
-                counts, secs = _replay_one(args, run, reader, day, stamp, ws_check, git_sha)
+                counts, secs = _replay_one(args, run, reader, day, stamp, ws_check, code_hash, git_sha)
             except Exception as exc:
                 _note_failure(failed, text, exc)
                 continue
@@ -796,9 +818,9 @@ def _ws_check_on_landed_days(
         )
         return 1
     _print_ws_check(text, result)
-    path = args.out_dir / 'ws_check.json'
-    write_json_atomic({'session': text, 'chains': chains, **result, 'run_id': run.run_id}, path)
-    run.attach(path)
+    payload = {'session': text, 'chains': chains, **result, 'run_id': run.run_id}
+    if not _write_check(args.out_dir / 'ws_check.json', payload, run):
+        return 1
     run.metrics({name: result[name] for name in _WS_METRICS})
     return 0
 

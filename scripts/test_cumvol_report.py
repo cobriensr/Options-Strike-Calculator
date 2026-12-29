@@ -38,6 +38,7 @@ ET = ZoneInfo('America/New_York')
 EPOCH = datetime(1970, 1, 1, tzinfo=ZoneInfo('UTC'))
 REPORT_DAYS = ('2026-12-01', '2026-12-02', '2026-12-03')  # a Tuesday to a Thursday
 STAMP = 's1'
+CODE_HASH = 'code-a'  # of the replay code, in the made-up days and the port-parity verdict
 
 # ── the made-up days ────────────────────────────────────────────────────────
 #
@@ -159,6 +160,7 @@ def day_meta(day: str, *, run_id: str = 'replay-run-a', stamp: str = STAMP) -> d
     return {
         'date': day,
         'stamp': stamp,
+        'code_hash': CODE_HASH,
         'run_id': run_id,
         'ms_mode': 'truncate',
         'ids_match': True,
@@ -213,7 +215,8 @@ def ws_check_result(**over) -> dict:
 
 def port_parity_result() -> dict:
     day = {'port_fires': 2, 'reference_fires': 2, 'mismatched_minutes': [], 'sample_misses': [], 'ok': True}
-    return {'days': {'2026-10-26': day, '2026-10-27': day, '2026-10-28': day}, 'ok': True}
+    days = {'2026-10-26': day, '2026-10-27': day, '2026-10-28': day}
+    return {'days': days, 'ok': True, 'run_id': 'parity-run', 'code_hash': CODE_HASH}
 
 
 # ── building a report ───────────────────────────────────────────────────────
@@ -595,6 +598,29 @@ def test_report_says_port_parity_not_run_when_absent():
 
 def test_the_port_parity_result_is_shown(text):
     assert 'port-parity: passed, 3 of 3 days match' in text
+
+
+@pytest.mark.parametrize(
+    ('over', 'said'),
+    [
+        ({}, 'Run parity-run: port-parity checked the same replay code as the days.'),
+        (
+            {'code_hash': 'code-b'},
+            'Run parity-run: port-parity checked other replay code than the days: rerun port-parity.',
+        ),
+        ({'code_hash': None}, 'Run parity-run: the replay code port-parity checked is unknown.'),
+        ({'run_id': None}, 'Run unknown: the replay code port-parity checked is unknown.'),
+    ],
+    ids=['same code', 'other code', 'no code hash', 'no run id'],
+)
+def test_port_parity_says_whether_it_checked_the_days_code(over, said):
+    # None stands for a key an older file does not have.
+    parity = {key: value for key, value in {**port_parity_result(), **over}.items() if value is not None}
+
+    section = _sub(_data(port_parity=parity), 'port-parity')
+
+    assert said in section.splitlines()
+    assert 'port-parity: passed, 3 of 3 days match' in section  # a label, never a refusal
 
 
 def test_a_failed_port_parity_names_the_days():
