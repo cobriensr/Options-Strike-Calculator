@@ -191,9 +191,16 @@ def _empty_fires() -> pd.DataFrame:
 
 
 def _is_current(out_dir: Path, day: str, stamp: str) -> bool:
-    """Whether the day's files vouch for it: a meta with this stamp, and the Parquet it was written after."""
+    """Whether the day's files vouch for it: a meta that names this day and carries this stamp, and the Parquet
+    it was written after. A meta naming another day is not current, so `replay` redoes what `read_days`
+    refuses."""
     meta = _read_json_object(meta_path(out_dir, day))
-    return meta is not None and meta.get('stamp') == stamp and day_path(out_dir, day).is_file()
+    return (
+        meta is not None
+        and meta.get('stamp') == stamp
+        and meta.get('date') == day
+        and day_path(out_dir, day).is_file()
+    )
 
 
 def read_days(
@@ -214,7 +221,10 @@ def read_days(
         meta = _read_json_object(meta_path(out_dir, day))
         if meta is not None and day_path(out_dir, day).is_file():
             if meta['date'] != day:
-                raise MisdatedMeta(f'the day files in {out_dir / "days"}: the meta of {day} says {meta["date"]}')
+                raise MisdatedMeta(
+                    f'the day files in {out_dir / "days"}: the meta of {day} says {meta["date"]}; '
+                    f'rerun replay --dates {day}'
+                )
             replayed.append((day, meta))
         elif no_tape_path(out_dir, day).is_file():
             no_tape.append(day)

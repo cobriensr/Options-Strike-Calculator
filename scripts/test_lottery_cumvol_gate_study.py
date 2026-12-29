@@ -398,6 +398,7 @@ def test_read_days_refuses_a_meta_that_names_another_day(tmp_path):
 
     assert '2026-12-01' in str(caught.value)
     assert '2026-12-02' in str(caught.value)
+    assert 'replay --dates 2026-12-02' in str(caught.value)  # how to repair it
 
 
 def test_read_days_counts_a_meta_with_no_stamp_as_another_stamp(tmp_path):
@@ -747,14 +748,18 @@ def test_replay_skips_a_day_with_the_current_stamp_and_redoes_a_stale_one(replay
     assert f'{DAY2} replayed' in out
 
 
-@pytest.mark.parametrize('damage', ['no day file', 'unreadable meta'])
+@pytest.mark.parametrize('damage', ['no day file', 'unreadable meta', 'meta of another day'])
 def test_replay_redoes_a_day_whose_files_do_not_vouch_for_it(replaying, damage):
     replaying.add_day(DAY)
     assert replaying.run('--from', DAY, '--to', DAY) == 0
     if damage == 'no day file':
         study.day_path(replaying.out_dir, DAY).unlink()
-    else:
+    elif damage == 'unreadable meta':
         study.meta_path(replaying.out_dir, DAY).write_text('{not json', encoding='utf-8')
+    else:
+        # The current stamp, another day's date: `fidelity` and `report` refuse it, so `replay` must redo it.
+        misdated = {**_meta(replaying.out_dir, DAY), 'date': DAY2}
+        study.meta_path(replaying.out_dir, DAY).write_text(json.dumps(misdated), encoding='utf-8')
     replaying.reader.fetch_day.reset_mock()
 
     assert replaying.run('--from', DAY, '--to', DAY) == 0
@@ -762,6 +767,7 @@ def test_replay_redoes_a_day_whose_files_do_not_vouch_for_it(replaying, damage):
     assert replaying.fetched() == [date(2026, 12, 1)]
     assert study.day_path(replaying.out_dir, DAY).is_file()
     assert _meta(replaying.out_dir, DAY)['stamp'] == study.replay_stamp(WS_CHECK)
+    assert _meta(replaying.out_dir, DAY)['date'] == DAY
 
 
 def test_replay_hands_the_ws_check_settings_to_the_loader_and_restamps_on_a_change(replaying, monkeypatch):
