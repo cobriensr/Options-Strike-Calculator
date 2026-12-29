@@ -658,10 +658,17 @@ describe('cmeTradeDate', () => {
 });
 
 describe('CME_FULL_CLOSURE_DATES', () => {
-  it('every CME full-closure date is an NYSE closure', () => {
-    const dates = [...CME_FULL_CLOSURE_DATES];
-    expect(dates.length).toBeGreaterThan(0);
-    expect(dates.filter((d) => !MARKET_CLOSED_DATES.has(d))).toEqual([]);
+  // CME is fully closed on NYSE's New Year's Day, Good Friday and Christmas
+  // closures (observed days included), bar a jobs-report Good Friday.
+  it("holds NYSE's New Year, Good Friday and Christmas closures: decide CME_FULL_CLOSURE_DATES for a new one", () => {
+    const mirrored = [...MARKET_CLOSED_DATES].filter(
+      (d) => /-(01-0[12]|0[34]-\d\d|12-2[456])$/.test(d) && d !== '2026-04-03',
+    );
+
+    expect(
+      [...CME_FULL_CLOSURE_DATES].sort(),
+      'decide this date for CME_FULL_CLOSURE_DATES (api/_lib/futures-contracts.ts)',
+    ).toEqual(mirrored.sort());
   });
 
   it('leaves out the jobs-report Good Friday', () => {
