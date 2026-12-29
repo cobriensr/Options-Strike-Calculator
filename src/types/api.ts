@@ -74,6 +74,11 @@ export interface DaySummary {
 export interface YesterdayResponse {
   readonly yesterday: DaySummary | null;
   readonly twoDaysAgo: DaySummary | null;
+  /**
+   * Up to the last five completed sessions, oldest first. Absent when Schwab
+   * returned no candles.
+   */
+  readonly priorDays?: readonly DaySummary[];
   readonly asOf: string;
 }
 

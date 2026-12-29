@@ -6,6 +6,11 @@ interface Props {
   label: string; // 'IV Rich' | 'Fair Value' | 'IV Cheap'
   rvAnnualized: number;
   iv: number; // annualized IV used (decimal)
+  /**
+   * Five-session realized vol (annualized decimal), shown on its own line. The
+   * ratio, label and advice don't read it.
+   */
+  rvFiveDay?: number | null;
 }
 
 export default function RvIvCard({
@@ -13,6 +18,7 @@ export default function RvIvCard({
   label,
   rvAnnualized,
   iv,
+  rvFiveDay,
 }: Readonly<Props>) {
   const color =
     label === 'IV Rich'
@@ -99,6 +105,11 @@ export default function RvIvCard({
         <span>RV: {(rvAnnualized * 100).toFixed(1)}%</span>
         <span>IV: {(iv * 100).toFixed(1)}%</span>
       </div>
+      {rvFiveDay != null && (
+        <div className="text-muted mb-2 font-mono text-[10px]">
+          5-day RV: {(rvFiveDay * 100).toFixed(1)}%
+        </div>
+      )}
 
       <div className="text-secondary font-sans text-[11px] leading-normal">
         {advice}

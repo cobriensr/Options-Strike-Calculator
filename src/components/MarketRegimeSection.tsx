@@ -21,6 +21,7 @@ import { isPastETDate } from '../utils/timezone';
 import { historySlotKey } from '../utils/history-slot-key';
 import { currentOpeningRange } from '../utils/current-opening-range';
 import { currentYesterday } from '../utils/current-yesterday';
+import { fiveDayRV } from '../utils/realized-vol';
 
 interface Props {
   dVix: string;
@@ -117,6 +118,15 @@ export default function MarketRegimeSection({
     currentYesterday(heldYesterday?.yesterday, etToday) == null
       ? null
       : heldYesterday;
+  // The RV/IV card's five-day line. The five sessions before today are the
+  // same at every time of day, so it reads the held body, not liveYesterday: a
+  // history snapshot loaded for an earlier time today keeps it. It stays out of
+  // ComputedSignals, so no saved snapshot or analyze context carries it.
+  const rvFiveDay =
+    !pastDate &&
+    currentYesterday(market.data.yesterday?.yesterday, etToday) != null
+      ? fiveDayRV(market.data.yesterday?.priorDays)
+      : null;
 
   // What an edit in the opening-range card is tied to, so it resets at the
   // next slot and on the next date: the slot (historySlotKey) and the date,
@@ -245,6 +255,7 @@ export default function MarketRegimeSection({
                             ? signals.vix1d / 100
                             : ((vixNum ?? 0) * 1.15) / 100
                         }
+                        rvFiveDay={rvFiveDay}
                       />
                     </div>
                   )}

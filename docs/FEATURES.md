@@ -155,6 +155,7 @@ The core decision tool. Given today's VIX, entry time, and historical range data
 - Single-day Parkinson RV: `parkinsonRV()` (`src/utils/realized-vol.ts`) uses yesterday's high and low. `σ² = (1/(4·ln2)) × ln(H/L)²`, annualized via `× 252`.
 - RV/IV ratio: Compares yesterday's single-day RV against today's IV (VIX1D preferred, VIX × 1.15 fallback)
 - Classification: < 0.8 = IV Rich (favorable for selling), 0.8–1.2 = Fair Value, > 1.2 = IV Cheap (unfavorable)
+- 5-day RV: a second line on the card, for comparison. `fiveDayRV()` (same file) averages the Parkinson variance over the last five completed sessions (`priorDays` from `/api/yesterday`), takes the square root and annualizes. It changes no ratio or label, and neither the saved snapshot nor the AI analysis carries it. It shows for today at any picked time, not on past dates, and only with five valid days.
 
 ### Opening Range Check
 
@@ -626,7 +627,7 @@ As of 2026-10-29:
 3. **Fat-tail kurtosis is stepped, not continuous**: The VIX-dependent kurtosis factor (`getKurtosisFactor(vix)`) uses five discrete VIX bands (put tail 1.8× at VIX < 15 → 4.0× at VIX 30+; call tail 1.2× → 3.0×). Real kurtosis varies continuously and by time of day. A smoothly interpolated kurtosis curve would be more accurate.
 4. **Convex skew exponent is static**: The 1.35 put convexity is empirically reasonable for typical VIX 15-25 days. On extreme fear days (VIX 35+), real put skew can be significantly steeper. The chain endpoint shows actual per-strike IV for comparison.
 5. **Theoretical vs market premiums**: Black-Scholes assumes continuous hedging; real prices include bid/ask spreads
-6. **Parkinson RV estimator**: The RV/IV ratio uses yesterday's single high-low range, so one outlier day moves it a lot. A longer window (5-20 days) or a GARCH-based estimator could improve stability.
+6. **Parkinson RV estimator**: The RV/IV ratio uses yesterday's single high-low range, so one outlier day moves it a lot. The card's 5-day RV line shows whether yesterday was typical, but the ratio does not use it. A longer window (10-20 days) or a GARCH-based estimator could improve stability further.
 7. **Chart analysis limitations**: Claude reads the two Periscope screenshots visually, so per-strike gamma and charm magnitudes are estimates from bar lengths. Flow data (Market Tide, Net Flow, ETF Tide and others) arrives as exact API values. Image quality affects accuracy.
 8. **Backtest limitations**: historical per-strike dealer exposure exists only from when collection began (GEXBot captures and 10-minute Periscope snapshots). Screenshots used in past analyses are point-in-time.
 9. **Database coverage**: VIX1D data available from May 2022 only; earlier outcomes have VIX close but not VIX1D close

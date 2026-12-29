@@ -14,6 +14,7 @@ import type {
   DaySummary,
   HistoryCandle,
   QuotesResponse,
+  YesterdayResponse,
 } from '../../types/api';
 import { computeClusterSignal } from '../../utils/volatility-cluster';
 
@@ -1359,6 +1360,128 @@ describe('MarketRegimeSection', () => {
         ).not.toBeInTheDocument();
         expect(screen.queryByText('PIN RISK')).not.toBeInTheDocument();
       });
+    });
+  });
+
+  // The RV / IV card's second line. It reads the held /api/yesterday body,
+  // whose five sessions are the same at every time of today, so a history
+  // snapshot loaded for an earlier time today keeps it. A past date has no
+  // five days of its own, and a body from another day is a session off.
+  describe('the five-day realized vol line', () => {
+    const day = (date: string, logRange: number): DaySummary => ({
+      date,
+      open: 6000,
+      high: 6000 * Math.exp(logRange),
+      low: 6000,
+      close: 6000,
+      rangePct: 1,
+      rangePts: 60,
+    });
+    // Four days at ln(H/L) = 0.01 and one at 0.04: 19.1% over the five.
+    const FIVE_DAYS = [
+      day('2026-03-05', 0.01),
+      day('2026-03-06', 0.01),
+      day('2026-03-09', 0.01),
+      day('2026-03-10', 0.04),
+      day('2026-03-11', 0.01),
+    ];
+    const bodyEndingOn = (yesterday: DaySummary): YesterdayResponse => ({
+      yesterday,
+      twoDaysAgo: null,
+      priorDays: FIVE_DAYS,
+      asOf: '',
+    });
+    const current = bodyEndingOn(FIVE_DAYS[4]!);
+    const snapshot: HistorySnapshot = {
+      spot: 5700,
+      spy: 570,
+      runningOHLC: { open: 5690, high: 5720, low: 5680, last: 5700 },
+      openingRange: null,
+      yesterday: FIVE_DAYS[4]!,
+      vix: 18,
+      vixPrevClose: 18,
+      vix1d: 14,
+      vix9d: 16,
+      vvix: 90,
+      previousClose: 5695,
+      candle: {
+        datetime: 1710000000000,
+        time: '10:00',
+        open: 5695,
+        high: 5705,
+        low: 5690,
+        close: 5700,
+      },
+      candleIndex: 6,
+      totalCandles: 78,
+    };
+
+    function renderCard(
+      body: YesterdayResponse,
+      overrides: Partial<ComponentProps<typeof MarketRegimeSection>> = {},
+    ) {
+      render(
+        <MarketRegimeSection
+          dVix="18"
+          results={makeResults()}
+          errors={{}}
+          skewPct={0}
+          selectedDate="2026-03-12"
+          etToday="2026-03-12"
+          market={{
+            ...mockMarket,
+            data: { ...mockMarket.data, yesterday: body },
+          }}
+          marketOpen={false}
+          showFlowRegime={false}
+          cluster={noCluster}
+          signals={{
+            ...defaultSignals,
+            rvIvRatio: 0.72,
+            rvIvLabel: 'IV Rich',
+            rvAnnualized: 0.14,
+          }}
+          chain={null}
+          {...overrides}
+        />,
+      );
+    }
+
+    it.each([
+      ['live', {}],
+      [
+        'with a history snapshot loaded for an earlier time',
+        { historySnapshot: snapshot },
+      ],
+    ])('shows on today, %s', (_label, overrides) => {
+      renderCard(current, overrides);
+
+      expect(screen.getByText('5-day RV: 19.1%')).toBeInTheDocument();
+    });
+
+    it.each([
+      [
+        'on a past date with no history snapshot',
+        current,
+        { selectedDate: '2026-03-10' },
+      ],
+      [
+        'on a past date with a history snapshot',
+        current,
+        { selectedDate: '2026-03-10', historySnapshot: snapshot },
+      ],
+      ['for a body from the wrong day', bodyEndingOn(FIVE_DAYS[3]!), {}],
+      [
+        'for a body with no priorDays',
+        { yesterday: FIVE_DAYS[4]!, twoDaysAgo: null, asOf: '' },
+        {},
+      ],
+    ])('is absent %s', (_label, body, overrides) => {
+      renderCard(body, overrides);
+
+      // The card itself rendered, so the line is what is missing.
+      expect(screen.getByText('RV: 14.0%')).toBeInTheDocument();
+      expect(screen.queryByText(/5-day RV/)).not.toBeInTheDocument();
     });
   });
 });

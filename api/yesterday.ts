@@ -20,8 +20,12 @@
  * {
  *   yesterday: { date, open, high, low, close, rangePct, rangePts },
  *   twoDaysAgo: { date, open, high, low, close, rangePct, rangePts } | null,
+ *   priorDays: [{ date, open, high, low, close, rangePct, rangePts }],
  *   asOf: ISO string
  * }
+ * `priorDays` holds up to the last five completed sessions, oldest first. With
+ * no candles from Schwab it is left out, and `yesterday` and `twoDaysAgo` are
+ * null.
  */
 
 import { Sentry, metrics } from './_lib/sentry.js';
@@ -174,12 +178,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const twoDaysAgo =
         completed.length > 1 ? toDaySummary(completed.at(-2)!) : null;
 
-      // Last 5 completed trading days, for the rolling Parkinson RV in
-      // useRangeAnalysis. That path runs only when livePriorDays holds two or
-      // more days, and no production caller passes it today (the client's
-      // YesterdayResponse type has no priorDays, and the useComputedSignals
-      // call in App.tsx omits livePriorDays), so production uses the
-      // single-day fallback.
+      // Last 5 completed trading days, for the five-day line on the RV / IV
+      // card (fiveDayRV in src/utils/realized-vol.ts). The line shows only
+      // when all five are here.
       const priorDays = completed.slice(-5).map(toDaySummary);
 
       const marketOpen = isMarketOpen();
