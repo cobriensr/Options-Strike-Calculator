@@ -41,6 +41,8 @@
   3. Main first, lane if busy.
   4. A moved gate keeps its arrival time.
   5. The lane only behind a full gate, or behind a holder whose line has no `full`.
+     - **Kept as is on 2026-12-29** ("Keep it, measure it"). The plan review found an app gate can still wait 18–25 min in main's line, behind a `scripts` gate or behind a short gate with a full gate waiting next.
+     - The ledger's `mainHolder` (Task 6) and Task 8 measure those waits. If they show up, widening the rule is a follow-up.
 - **Shipping (spec Phases 1–6):**
   - Each of Tasks 1–6 is pushed to `main` once its review is clean, before the next task starts.
   - None of their files is a Railway or `nightly` watch path, and Vercel skips a `scripts/`-only push.
