@@ -907,6 +907,17 @@ told, and no live score changes.
 The checks run in that order, and the next scheduled run falls on the next UTC date
 and builds as usual.
 
+**A young window builds nothing.** After those two checks the step reads the training
+window. It stops there, before training, when the window has rows on fewer than 30
+sessions (`MIN_TRAIN_SESSIONS`) and they are exactly the trading days from the window's
+first day or `NEW_RULE_FROM`, whichever is later, through the last session. That is the
+expected wait after a new exit rule (owner, 2026-12-29): no candidate is stored, no
+notice goes out, and `skipped_young_window` counts the night. A window with one of those
+sessions missing is trained and checked as usual, so it is rejected for too few sessions,
+and one missing session keeps that notice coming every night until the window holds 30.
+A window with no rows still fails the step. Nothing scores the rows on a skipped night,
+so a row the scorer cannot read shows only once the window is trained.
+
 **What goes wrong.** These raise, so the step is `failed` through an exception event
 and nothing is turned into a rejection or a wait: stored weights that break a rule, a
 judged session with no feed rows, a fire with an unknown time of day, a second shadow,
@@ -926,22 +937,23 @@ cannot be read, the original error fails the step.
 line and in the `counts` extra of the step alerts. The step also logs one line
 naming the version and what it did, with no weight or ticker in it.
 
-| Count                 | Meaning                                                                                        |
-| --------------------- | ---------------------------------------------------------------------------------------------- |
-| `candidates_built`    | A shadow was stored tonight.                                                                   |
-| `candidates_rejected` | A candidate was stored as `rejected` at creation (a notice went out).                          |
-| `already_built`       | No shadow, and tonight's version already existed (or another run stored it first). Built none. |
-| `already_decided`     | No shadow, and a version was decided since 00:00 UTC. Built none.                              |
-| `sessions_recorded`   | Sessions written to `gate_report.sessions` tonight.                                            |
-| `waiting`             | The shadow was left as it is: no session evaluable yet, or fewer than 10 evaluated.            |
-| `passed`              | The shadow passed and was marked `passed` (promotion off).                                     |
-| `promoted`            | The shadow was promoted.                                                                       |
-| `rejected`            | The shadow was rejected.                                                                       |
-| `promotion_deferred`  | A promotion was due and did not run or rolled back. The shadow stays; the step is `partial`.   |
-| `rows_rescored`       | Fires the promotion's rescore changed; 0 unless `promoted`.                                    |
-| `train_rows`          | Rows in tonight's training window; 0 unless a candidate was trained.                           |
-| `eval_rows`           | Rows the verdict counted; 0 unless a shadow with an elapsed session was judged.                |
-| `fires_off_version`   | Fires whose `score_version` is set and is not the active version's. 0 means all agree.         |
+| Count                  | Meaning                                                                                        |
+| ---------------------- | ---------------------------------------------------------------------------------------------- |
+| `candidates_built`     | A shadow was stored tonight.                                                                   |
+| `candidates_rejected`  | A candidate was stored as `rejected` at creation (a notice went out).                          |
+| `already_built`        | No shadow, and tonight's version already existed (or another run stored it first). Built none. |
+| `already_decided`      | No shadow, and a version was decided since 00:00 UTC. Built none.                              |
+| `skipped_young_window` | No shadow, and the training window was young and complete. Built none, sent no notice.         |
+| `sessions_recorded`    | Sessions written to `gate_report.sessions` tonight.                                            |
+| `waiting`              | The shadow was left as it is: no session evaluable yet, or fewer than 10 evaluated.            |
+| `passed`               | The shadow passed and was marked `passed` (promotion off).                                     |
+| `promoted`             | The shadow was promoted.                                                                       |
+| `rejected`             | The shadow was rejected.                                                                       |
+| `promotion_deferred`   | A promotion was due and did not run or rolled back. The shadow stays; the step is `partial`.   |
+| `rows_rescored`        | Fires the promotion's rescore changed; 0 unless `promoted`.                                    |
+| `train_rows`           | Rows in tonight's training window; 0 when the step did not read it.                            |
+| `eval_rows`            | Rows the verdict counted; 0 unless a shadow with an elapsed session was judged.                |
+| `fires_off_version`    | Fires whose `score_version` is set and is not the active version's. 0 means all agree.         |
 
 **The gates.** The values are in `ml/src/lottery_refit_gates.py`. Bands include both
 ends. A check that fails is listed in the verdict's `reasons`, in the order below, and
@@ -991,21 +1003,23 @@ window holds 30 of them. A shadow is judged on new-rule sessions only too.
 counts, ρ values, tier shares and ratios, the feed cutoffs before and after, the number
 of ticker weights that changed, the labels of flipped signs (`C/P`, `DTE0`), and
 `reasons`. Never a ticker, a weight or a fire. Sentry's new-issue rule mails each new
-issue at any level, so the fingerprint decides what mails:
+issue at any level, so the fingerprint decides which events share one:
 
 | Sentry title                                    | Level   | When                                               | Mails                                                                                              |
 | ----------------------------------------------- | ------- | -------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `nightly refit promoted`                        | warning | A shadow passed and was promoted.                  | Once per version.                                                                                  |
 | `nightly refit passed; promotion disabled`      | warning | A shadow passed and promotion is off.              | Once per version.                                                                                  |
 | `nightly refit rejected`                        | error   | A shadow failed its gates or starved.              | Once per version.                                                                                  |
-| `nightly refit candidate rejected`              | error   | A new candidate failed a creation check.           | Once per new first reason (below).                                                                 |
+| `nightly refit candidate rejected`              | error   | A new candidate failed a creation check.           | Every night it happens (below).                                                                    |
 | `nightly refit fires scored by another version` | warning | `fires_off_version` is above 0 (extra: the count). | Once per active version; it auto-resolves after 12 quiet hours, so a later recurrence mails again. |
 | `nightly refit promotion deferred repeatedly`   | error   | A passing shadow was deferred on its third night.  | Once per version.                                                                                  |
 
 A candidate rejected at creation groups by its first reason, not its version (owner,
-2026-11-06). A thin-data streak, the same reason night after night, is one issue and
-mails once; a new first reason opens and mails as a new issue. The streak shows in the
-issue's event count and the step's logs.
+2026-11-06), so a streak with the same first reason is one issue. It still mails every
+night: the project auto-resolves an issue after 12 quiet hours, the next night's event
+regresses it, and rule 6262727 mails a regression. The streak shows in the issue's event
+count and the step's logs. The one expected streak, a young and complete training window,
+sends nothing (above).
 
 A deferred promotion sends no refit notice on its first two nights: the step ends
 `partial` and `nightly step partial` warns, with the detail
@@ -1605,7 +1619,7 @@ Otherwise it is empty. It never changes the grouping.
 | `nightly refit promoted`                        | warning | `lottery-refit`: a shadow passed its gates and was promoted: the live scores were rewritten and `active` moved. One issue per version. See "Refit".                                                                                                                                                                                           |
 | `nightly refit passed; promotion disabled`      | warning | `lottery-refit`: a shadow passed its gates; promotion is off, so it is marked `passed` and no live score changed. One issue per version. See "Refit".                                                                                                                                                                                         |
 | `nightly refit rejected`                        | error   | `lottery-refit`: a shadow failed its gates or starved; `reasons` lists them. One issue per version. See "Refit".                                                                                                                                                                                                                              |
-| `nightly refit candidate rejected`              | error   | `lottery-refit`: a new candidate failed a creation check and was stored `rejected`. One issue per first reason, so a thin-data streak mails once. See "Refit".                                                                                                                                                                                |
+| `nightly refit candidate rejected`              | error   | `lottery-refit`: a new candidate failed a creation check and was stored `rejected`. One issue per first reason; a nightly streak mails every night. A young, complete training window is skipped and sends nothing. See "Refit".                                                                                                              |
 | `nightly refit fires scored by another version` | warning | `lottery-refit`: `fires_off_version` is above 0 (the count is in the extras): fires carry a `score_version` other than the active version's. A repair for you, not a failure; the step's status is unchanged. One issue per active version. Repair: "Vercel side" in "Refit".                                                                 |
 | `nightly refit promotion deferred repeatedly`   | error   | `lottery-refit`: a passing shadow's promotion was deferred on its third night (`deferred_nights` in extras). It does not fit its window; the next night defers it again. One issue per version. See "Refit".                                                                                                                                  |
 | exception tagged `step`                         | error   | A step raised (a database error, an import error). The step is `failed` and the log names the exception class; no `nightly step failed` event follows. `lottery-refit` also raises on invalid stored weights, a judged session with no feed rows, a second shadow, or a pointer or score that moved under a promotion.                        |

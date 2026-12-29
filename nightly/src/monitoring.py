@@ -175,9 +175,9 @@ def report_step(outcome: StepOutcome) -> None:
     The title names the status only, one of a closed set; the step and status are
     tags, and `counts` (names and ints) and `detail` (a fixed phrase) go in extra.
     The fingerprint is the step, status and detail, so a step that repeats the same
-    reason night after night stays one issue. Sentry's new-issue rule mails once for
-    it until the issue is resolved (accepted by the owner, 2026-11-06), and a new
-    reason opens, and mails as, its own issue.
+    reason night after night stays one issue, and a new reason opens its own. One
+    issue still mails every night: the project auto-resolves an issue after 12 quiet
+    hours, and alert rule 6262727 mails when it opens and again when it regresses.
     """
     if outcome.status == "ok" or (outcome.status == "failed" and outcome.error is not None):
         return
@@ -203,10 +203,13 @@ def report_refit(
     promotion deferred three nights running (`deferred`, which names the shadow).
 
     The title is one of six fixed phrases and names neither the version nor a reason.
-    Sentry's new-issue rule mails each new issue at any level, so the fingerprint decides
-    what mails. A creation rejection groups by its FIRST reason, in the order the caller
-    gives them, so a thin-data streak mails once per new reason (accepted by the owner,
-    2026-11-06). Every other kind names its version, so each one mails.
+    Alert rule 6262727 mails a new issue at any level, so the fingerprint decides which
+    events share one. A creation rejection groups by its FIRST reason, in the order the
+    caller gives them; every other kind names its version. Sharing an issue does not
+    quiet a nightly streak: the project auto-resolves an issue after 12 quiet hours, the
+    next night's event regresses it, and the rule mails a regression too. The one
+    expected streak, a young and complete training window, is never reported
+    (`refit_step`).
 
     `extras` are aggregates only: counts, rho values, share ratios, feed cutoffs and the
     labels of flipped signs. Never a ticker-level row, a weight or a fire. `reasons` is

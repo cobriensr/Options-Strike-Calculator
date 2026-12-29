@@ -4,19 +4,25 @@ A night does exactly one of two things, decided by whether a shadow exists:
 
 - No shadow: build `refit-<last_session>`. Train on the trailing 90 days, match the feed
   cutoffs to the active version over the last 20 sessions, check the result, and store it as
-  a shadow, or as `rejected` with a notice naming the first reason. Two checks come first,
-  in this order, and each makes the step a no-op that is counted and builds nothing: the
-  version already exists (`already_built`: a re-run after the night built it), or some
-  version was decided since 00:00 UTC of the run's date (`already_decided`: a re-run after
-  the night's own run rejected, passed or promoted the shadow, so no shadow is left to
-  find and a build would be a second move in one night). The next scheduled run falls on
-  the next UTC date and builds as usual.
+  a shadow, or as `rejected` with a notice naming the first reason. Three checks, in this
+  order, can each make the step a no-op that is counted and builds nothing: the version
+  already exists (`already_built`: a re-run after the night built it); some version was
+  decided since 00:00 UTC of the run's date (`already_decided`: a re-run after the night's
+  own run rejected, passed or promoted the shadow, so no shadow is left to find and a build
+  would be a second move in one night; the next scheduled run falls on the next UTC date and
+  builds as usual); or the training window, once read, is young and complete
+  (`skipped_young_window`: it has rows, on fewer than `MIN_TRAIN_SESSIONS` sessions, and
+  those are every trading day it covers since `NEW_RULE_FROM`). That last one is the
+  expected wait after a new exit rule, so no candidate is stored and no notice is sent. It
+  stops before training, so nothing scores those rows that night. A window with one of
+  those sessions missing is trained and goes to the creation check.
 - A shadow: record each session that has become evaluable and not yet been recorded, then
   ask `decide_shadow` for a verdict on all of them. It waits until 10 sessions are
   evaluated, rejects a starved shadow at 20 elapsed sessions, and otherwise passes or
   rejects on exactly the first 10. A pass promotes only when `PROMOTION_ENABLED`; with it
   off (it ships off) the shadow is marked `passed`. The owner gets a notice for every
-  promotion, pass and rejection (`monitoring.report_refit`, plan D9).
+  promotion, pass and rejection (`monitoring.report_refit`, plan D9); a young, complete
+  window is not a rejection and sends none.
 
 Evaluation lags one session (D6): session s is judged on the run after session s+1 lands,
 so a fire whose net flow arrived late has had its tape inversion filled by then. The
@@ -75,6 +81,7 @@ from lottery_refit_gates import (
     FEED_COLUMNS,
     FEED_CUTOFF_MATCH_SESSIONS,
     MIN_EVAL_ROWS_PER_SESSION,
+    MIN_TRAIN_SESSIONS,
     OUTCOME_COLUMN,
     TRAIN_WINDOW_DAYS,
     FeedCutoffs,
@@ -86,7 +93,7 @@ from lottery_refit_gates import (
     match_feed_cutoffs,
     spearman,
 )
-from lottery_scoring import fetch_frame, train_weights
+from lottery_scoring import NEW_RULE_FROM, fetch_frame, train_weights
 from lottery_weights import refit_version_id, score_frame
 from psycopg2 import OperationalError
 from psycopg2.errors import LockNotAvailable
@@ -125,6 +132,7 @@ COUNT_NAMES = (
     "candidates_rejected",
     "already_built",
     "already_decided",
+    "skipped_young_window",
     "sessions_recorded",
     "waiting",
     "passed",
@@ -242,6 +250,10 @@ def _build_candidate(
     window_start = trained_through - timedelta(days=TRAIN_WINDOW_DAYS)
     train = fetch_frame(conn, window_start, trained_through)
     counts["train_rows"] = len(train)
+    sessions = set(_session_dates(train))
+    if _is_young_and_complete(sessions, window_start, trained_through):
+        counts["skipped_young_window"] += 1
+        return version, f"skipped, {len(sessions)} of {MIN_TRAIN_SESSIONS} training sessions so far"
     candidate = train_weights(train, base=active.weights, trained_through=trained_through)
     # Scored before the matched cutoffs go in: they do not enter a score, and cutoffs the
     # validator refuses would make `score_frame` raise instead of reaching the rejection.
@@ -261,7 +273,7 @@ def _build_candidate(
     verdict = check_creation(
         candidate,
         train_rows=len(train),
-        train_sessions=int(train["date"].nunique()),
+        train_sessions=len(sessions),
         tier1_share=tier1_share,
     )
     report = {
@@ -310,6 +322,23 @@ def _build_candidate(
         },
     )
     return version, "candidate rejected"
+
+
+def _is_young_and_complete(sessions: set[date], window_start: date, trained_through: date) -> bool:
+    """Whether the training window is short only because the exit rule is new: fewer than
+    `MIN_TRAIN_SESSIONS` sessions, and `sessions` (the dates its rows carry) is every
+    trading day `fetch_frame` reads: after `window_start`, not before `NEW_RULE_FROM`,
+    through `trained_through`.
+
+    The sets are compared, not their sizes: a fire dated on a non-trading day would stand
+    in for a missing session. A window with no rows is never young: one that ends before
+    the rule began covers no trading day either, and its empty frame must reach
+    `train_weights`, which raises.
+    """
+    if not 0 < len(sessions) < MIN_TRAIN_SESSIONS:
+        return False
+    first = max(window_start + timedelta(days=1), date.fromisoformat(NEW_RULE_FROM))
+    return sessions == set(trading_days(first, trained_through))
 
 
 def _start_of_run_date(ctx: StepContext) -> datetime:

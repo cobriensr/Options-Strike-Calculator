@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, create_autospec
 
+import lottery_refit_gates
 import numpy as np
 import pandas as pd
 import psycopg2.errors
@@ -44,6 +45,7 @@ from backfill_lottery_scores import (
 )
 from lottery_refit_gates import (
     FEED_COLUMNS,
+    MIN_TRAIN_SESSIONS,
     OUTCOME_COLUMN,
     SHADOW_MAX_SESSIONS,
     CreationVerdict,
@@ -55,6 +57,7 @@ from lottery_refit_gates import (
     match_feed_cutoffs,
     spearman,
 )
+from lottery_scoring import NEW_RULE_FROM
 from lottery_weights import (
     SEED_VERSION,
     WeightsInvalid,
@@ -95,6 +98,7 @@ COUNT_NAMES = {
     "candidates_rejected",
     "already_built",
     "already_decided",
+    "skipped_young_window",
     "sessions_recorded",
     "waiting",
     "passed",
@@ -1001,6 +1005,160 @@ def test_an_active_version_that_cannot_be_loaded_fails_the_step(
         run_night(world)
 
     world.notices.assert_not_called()
+
+
+# --- creation: a training window the new exit rule has not filled yet ------------
+
+
+def sessions_since_the_rule(n: int) -> list[date]:
+    """The first `n` sessions the training reads, `NEW_RULE_FROM` itself first."""
+    return sessions_after(date.fromisoformat(NEW_RULE_FROM) - timedelta(days=1), n)
+
+
+YOUNG = sessions_since_the_rule(12)
+TONIGHT = date(2026, 12, 29)
+assert (YOUNG[0], YOUNG[-1]) == (date(2026, 12, 11), TONIGHT)
+
+
+def assert_rejected_as_today(w: World, result: StepResult, trained_through: date) -> list[str]:
+    """The candidate was stored `rejected` and announced, not skipped. Returns the reasons."""
+    row = w.store.rows[refit_version_id(trained_through)]
+    assert row["status"] == "rejected"
+    assert result.counts["candidates_rejected"] == 1
+    assert result.counts["skipped_young_window"] == 0
+    reasons = row["gate_report"]["creation"]["verdict"]["reasons"]
+    assert w.titles() == ["nightly refit candidate rejected"]
+    assert w.notices.call_args.kwargs["extras"]["reasons"] == reasons
+    return reasons
+
+
+@pytest.mark.parametrize("n_sessions", [1, 12, MIN_TRAIN_SESSIONS - 1])
+def test_a_young_complete_window_builds_nothing_and_sends_nothing(
+    world: World, caplog: pytest.LogCaptureFixture, n_sessions: int
+) -> None:
+    sessions = sessions_since_the_rule(n_sessions)
+    world.fires = Fires(make_fires(sessions, 60))
+
+    with caplog.at_level(logging.INFO, logger="refit_step"):
+        result = run_night(world, sessions[-1])
+
+    assert "insert_candidate" not in world.store.calls
+    assert list(world.store.rows) == [SEED_VERSION]
+    world.notices.assert_not_called()
+    assert world.fires.feed_calls == []  # it stopped before training
+    assert result.status == "ok"
+    assert result.counts["skipped_young_window"] == 1
+    assert result.counts["train_rows"] == 60 * n_sessions
+    assert sum(result.counts.values()) == 1 + 60 * n_sessions
+    (line,) = [r.getMessage() for r in caplog.records if r.name == "refit_step"]
+    assert f"{n_sessions} of {MIN_TRAIN_SESSIONS} training sessions" in line
+
+
+def test_a_window_that_starts_after_the_rule_is_complete_from_its_own_first_day(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 11 days before 12-29 is 12-18, a session with fires: the window reads from the day
+    # after it (`date > start`), so the six sessions from 12-21 are all of them.
+    monkeypatch.setattr(refit_step, "TRAIN_WINDOW_DAYS", 11)
+    world.fires = Fires(make_fires(YOUNG, 60))
+
+    result = run_night(world, TONIGHT)
+
+    assert result.counts["train_rows"] == 60 * 6
+    assert result.counts["skipped_young_window"] == 1
+    world.notices.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "missing", [YOUNG[0], date(2026, 12, 18), TONIGHT], ids=["first", "middle", "newest"]
+)
+def test_a_young_window_with_a_session_missing_is_rejected_as_today(
+    world: World, missing: date
+) -> None:
+    world.fires = Fires(make_fires([day for day in YOUNG if day != missing], 60))
+
+    result = run_night(world, TONIGHT)
+
+    reasons = assert_rejected_as_today(world, result, TONIGHT)
+    assert reasons[:2] == ["too_few_train_rows", "too_few_train_sessions"]
+
+
+def test_a_fire_on_a_non_trading_day_does_not_stand_in_for_a_missing_session(
+    world: World,
+) -> None:
+    # As many distinct dates as the sessions since the rule began, but not the same dates:
+    # 12-25 is a holiday, and 12-18 has no rows.
+    dates = [day for day in YOUNG if day != date(2026, 12, 18)] + [date(2026, 12, 25)]
+    world.fires = Fires(make_fires(sorted(dates), 60))
+
+    result = run_night(world, TONIGHT)
+
+    reasons = assert_rejected_as_today(world, result, TONIGHT)
+    assert reasons[:2] == ["too_few_train_rows", "too_few_train_sessions"]
+
+
+def test_enough_sessions_with_too_few_rows_are_rejected_as_today(world: World) -> None:
+    sessions = sessions_since_the_rule(MIN_TRAIN_SESSIONS)
+    world.fires = Fires(make_fires(sessions, 60))
+
+    result = run_night(world, sessions[-1])
+
+    reasons = assert_rejected_as_today(world, result, sessions[-1])
+    assert "too_few_train_rows" in reasons
+    assert "too_few_train_sessions" not in reasons
+
+
+@pytest.mark.parametrize(
+    "last_session", [LAST_SESSION, TONIGHT], ids=["before-the-rule", "after-the-rule"]
+)
+def test_a_window_with_no_rows_still_fails_the_step(world: World, last_session: date) -> None:
+    # The world's fires table is empty. A window that ends before the rule began holds no
+    # session either, and that must not read as a young, complete one.
+    with pytest.raises(ValueError, match="no training rows"):
+        run_night(world, last_session)
+
+    assert "insert_candidate" not in world.store.calls
+    world.notices.assert_not_called()
+
+
+def enough_data(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 12 sessions since the rule, with the two training minimums lowered so that they
+    are enough: `check_creation` then runs its real gates on the weights and the share."""
+    w.fires = Fires(make_fires(YOUNG, 60))
+    w.store.set_active(tuned(SEED, w.fires.frame))
+    for module in (refit_step, lottery_refit_gates):
+        monkeypatch.setattr(module, "MIN_TRAIN_SESSIONS", len(YOUNG))
+    monkeypatch.setattr(lottery_refit_gates, "MIN_TRAIN_ROWS", 1)
+
+
+def test_enough_data_that_passes_builds_as_today(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    enough_data(world, monkeypatch)
+
+    result = run_night(world, TONIGHT)
+
+    assert world.store.rows[refit_version_id(TONIGHT)]["status"] == "shadow"
+    assert result.counts["candidates_built"] == 1
+    assert result.counts["skipped_young_window"] == 0
+    world.notices.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["invalid_weights", "tier1_share_out_of_band"])
+def test_enough_data_that_fails_a_check_is_still_announced(
+    world: World, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    enough_data(world, monkeypatch)
+    if reason == "invalid_weights":
+        # tier1 must be above tier2: `validate_weights` refuses these.
+        monkeypatch.setattr(refit_step, "match_feed_cutoffs", lambda *a, **k: FeedCutoffs(6, 6))
+    else:
+        monkeypatch.setattr(lottery_refit_gates, "TIER1_SHARE_BAND", (0.99, 1.0))
+
+    result = run_night(world, TONIGHT)
+
+    reasons = assert_rejected_as_today(world, result, TONIGHT)
+    assert reasons[0] == reason
 
 
 # --- fires on another version than the active one --------------------------------
