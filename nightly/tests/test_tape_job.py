@@ -414,7 +414,7 @@ def test_land_day_reports_plausibility_warnings(s3, store: R2Store, tape: FakeTa
 
 
 def test_min_tape_rows_is_one_million() -> None:
-    # Real days run 7.68M-14.93M rows and half-days about 4-5M.
+    # Real full days run 7.68M-14.93M rows; the 2026-12-24 half day landed 7.0M.
     assert MIN_TAPE_ROWS == 1_000_000
 
 

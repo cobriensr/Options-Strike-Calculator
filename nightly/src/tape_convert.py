@@ -39,7 +39,13 @@ from pathlib import Path
 
 import polars as pl
 
-from calendar_nyse import EARLY_CLOSE_DATES, EASTERN, TAPE_AVAILABLE_HOUR_ET
+from calendar_nyse import (
+    CASH_CLOSE_MIN_ET,
+    CASH_OPEN_MIN_ET,
+    EARLY_CLOSE_DATES,
+    EASTERN,
+    TAPE_AVAILABLE_HOUR_ET,
+)
 from constants import PLAUSIBLE_MIN_ROW_RATIO, PLAUSIBLE_MIN_TRAILING, ROW_GROUP_SIZE
 
 # A copy of FULLTAPE_SCHEMA, scripts/ingest-fulltape.py:30-71, which wrote the 112
@@ -222,9 +228,9 @@ def plausibility_warnings(
         ratio = PLAUSIBLE_MIN_ROW_RATIO
         close_hour = EARLY_CLOSE_DATES.get(session.isoformat())
         if close_hour is not None:
-            # A half day's tape is short by design. In minutes after midnight ET the
-            # session opens at 570 (09:30) and regularly closes at 960 (16:00).
-            ratio *= (close_hour * 60 - 570) / (960 - 570)
+            # A half day's tape is short by design: the bar shrinks to the share of
+            # the regular session that the day is open.
+            ratio *= (close_hour * 60 - CASH_OPEN_MIN_ET) / (CASH_CLOSE_MIN_ET - CASH_OPEN_MIN_ET)
         if rows < ratio * median:
             warnings.append(
                 f"rows {rows:,} below {ratio:.2f} x the baseline median "

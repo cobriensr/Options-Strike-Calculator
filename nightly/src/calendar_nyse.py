@@ -42,6 +42,11 @@ MARKET_HOLIDAYS: dict[int, frozenset[date]] = {
 TABLE_FIRST_YEAR = min(MARKET_HOLIDAYS)
 TABLE_LAST_YEAR = max(MARKET_HOLIDAYS)
 
+# The regular cash session in ET minutes after midnight, 09:30 to 16:00. An early-close
+# day (below) opens at the same time and ends at its own hour.
+CASH_OPEN_MIN_ET = 9 * 60 + 30
+CASH_CLOSE_MIN_ET = 16 * 60
+
 # NYSE early-close days: ISO date -> close hour in ET (24 h). Copied from
 # EARLY_CLOSE_DATES in src/data/marketHours.ts. tests/test_calendar_nyse.py reads
 # that file and fails when the two differ, so edit both together.
