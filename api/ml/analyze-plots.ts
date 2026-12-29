@@ -21,8 +21,10 @@
  * Flow:
  *   1. List blobs under ml-plots/latest/, keeping the listed charts
  *   2. Load findings from ml_findings table
- *   3. Process plots in batches of 3 (Promise.allSettled)
- *   4. For each plot: fetch → base64 → Claude vision → upsert DB
+ *   3. Analyze the first plot alone (it writes the prompt cache), then all the
+ *      others together (Promise.allSettled)
+ *   4. For each plot: fetch → base64 → Claude vision → upsert DB. A reply that
+ *      is not JSON gets one more call if the time left covers it
  *   5. Return { analyzed, failed, duration_ms }
  *
  * Environment: ANTHROPIC_API_KEY, CRON_SECRET, BLOB_READ_WRITE_TOKEN
@@ -56,6 +58,13 @@ const anthropic = new Anthropic({
 });
 
 const MODEL = 'claude-sonnet-4-6';
+
+/** A retry needs the failed call's duration again, plus this, left in the run. */
+const RETRY_MARGIN_MS = 60_000;
+
+/** `retryable`: the reply was not JSON, and there is time to ask again. */
+type PlotReply =
+  { analysis: Record<string, string> } | { retryable: SyntaxError };
 
 /**
  * Extract the JSON object from Claude's response.
@@ -158,20 +167,16 @@ function getPlotFindings(
 
 /**
  * Analyze a single plot with Claude vision.
+ *
+ * A reply that is not JSON comes back as `retryable` when another call as long
+ * as this one would still end by `deadlineMs`, and is thrown otherwise.
  */
 async function analyzePlot(
   plotName: MLPlotName,
   findings: Record<string, unknown> | null,
   systemPrompt: string,
-): Promise<{
-  analysis: Record<string, string>;
-  usage: {
-    input: number;
-    output: number;
-    cacheWrite: number;
-    cacheRead: number;
-  };
-}> {
+  deadlineMs: number,
+): Promise<PlotReply> {
   // Fetch the plot image from private Blob store
   const blobPath = `ml-plots/latest/${plotName}.png`;
   const result = await get(blobPath, { access: 'private' });
@@ -198,6 +203,7 @@ async function analyzePlot(
     },
   ];
 
+  const callStart = Date.now();
   const response = await anthropic.messages
     .stream({
       model: MODEL,
@@ -214,6 +220,7 @@ async function analyzePlot(
       messages: [{ role: 'user' as const, content }],
     } as unknown as Parameters<typeof anthropic.messages.stream>[0])
     .finalMessage();
+  const callMs = Date.now() - callStart;
 
   // Log usage
   const u = response.usage;
@@ -242,11 +249,15 @@ async function analyzePlot(
       .map((c) => ('text' in c ? c.text : ''))
       .join('') ?? '';
 
-  // Parse JSON response
+  // Parse JSON response. Only a parse failure is retried here: a call that
+  // failed has had the client's own retries.
   const jsonStr = extractJson(text);
-  const analysis = JSON.parse(jsonStr) as Record<string, string>;
-
-  return { analysis, usage };
+  try {
+    return { analysis: JSON.parse(jsonStr) as Record<string, string> };
+  } catch (err) {
+    if (deadlineMs - Date.now() < callMs + RETRY_MARGIN_MS) throw err;
+    return { retryable: err as SyntaxError };
+  }
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -396,14 +407,27 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // We await the full first response (simpler) since the cache is definitely
     // written by then — the remaining plots fire concurrently and all hit cache reads.
     const pipelineDate = getETDateStr(new Date());
+    const deadlineMs = startTime + config.maxDuration * 1_000;
     const failed: string[] = [];
     let analyzed = 0;
 
-    const processPlot = async ({
-      blob,
-      plotName,
-    }: (typeof plotsToRun)[number]) => {
-      const { analysis } = await analyzePlot(plotName, findings, systemPrompt);
+    // A non-JSON reply with time left is asked for once more. A `parallel` plot
+    // does that here. The `first` plot returns false instead, for the caller to
+    // queue its `retry` behind the others, which all wait on the first.
+    const processPlot = async (
+      { blob, plotName }: (typeof plotsToRun)[number],
+      turn: 'first' | 'parallel' | 'retry',
+    ): Promise<boolean> => {
+      const ask = () =>
+        analyzePlot(plotName, findings, systemPrompt, deadlineMs);
+      let reply = await ask();
+      if ('retryable' in reply && turn !== 'retry') {
+        logger.warn({ plot: plotName }, 'Plot reply was not JSON; retrying');
+        if (turn === 'first') return false;
+        reply = await ask();
+      }
+      if ('retryable' in reply) throw reply.retryable;
+      const { analysis } = reply;
 
       await sql`
         INSERT INTO ml_plot_analyses
@@ -426,36 +450,41 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           progress: `${analyzed}/${plotsToRun.length}`,
         }) + '\n',
       );
-      return plotName;
+      return true;
+    };
+
+    const recordFailure = (plot: MLPlotName, err: unknown, message: string) => {
+      const reason = err instanceof Error ? err.message : String(err);
+      failed.push(`${plot}: ${reason}`);
+      logger.error({ err, plot }, message);
+      Sentry.captureException(err, { tags: { plot } });
     };
 
     // First plot: sequential — writes the prompt cache
-    const [firstPlot, ...remainingPlots] = plotsToRun;
+    const [first, ...remainingPlots] = plotsToRun;
+    const firstPlot = first!;
+    let retryFirst = false;
     try {
-      await processPlot(firstPlot!);
+      retryFirst = !(await processPlot(firstPlot, 'first'));
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      failed.push(reason);
-      logger.error({ err }, 'First plot analysis failed');
-      Sentry.captureException(err);
+      recordFailure(firstPlot.plotName, err, 'First plot analysis failed');
     }
 
-    // Remaining plots: all concurrent — read from prompt cache
-    if (remainingPlots.length > 0) {
-      const results = await Promise.allSettled(
-        remainingPlots.map((plot) => processPlot(plot)),
-      );
-
-      for (const result of results) {
-        if (result.status === 'rejected') {
-          const reason =
-            result.reason instanceof Error
-              ? result.reason.message
-              : String(result.reason);
-          failed.push(reason);
-          logger.error({ err: result.reason }, 'Plot analysis failed');
-          Sentry.captureException(result.reason);
-        }
+    // Remaining plots, then the first plot's retry: all concurrent — read from
+    // prompt cache
+    const batch = retryFirst ? [...remainingPlots, firstPlot] : remainingPlots;
+    const results = await Promise.allSettled(
+      batch.map((plot) =>
+        processPlot(plot, plot === firstPlot ? 'retry' : 'parallel'),
+      ),
+    );
+    for (const [i, result] of results.entries()) {
+      if (result.status === 'rejected') {
+        recordFailure(
+          batch[i]!.plotName,
+          result.reason,
+          'Plot analysis failed',
+        );
       }
     }
 

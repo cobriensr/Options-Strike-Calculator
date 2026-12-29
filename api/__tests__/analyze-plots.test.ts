@@ -131,6 +131,22 @@ function ndjson(res: ReturnType<typeof mockResponse>) {
     .map((c) => JSON.parse(c) as Record<string, unknown>);
 }
 
+/** Every plot name a Claude call was made for, in call order. */
+function plotsSentToClaude(): string[] {
+  return mockStream.mock.calls.map(
+    (call) =>
+      /^Analyze the plot: (\S+)\n/.exec(
+        (call[0] as { messages: { content: { text: string }[] }[] })
+          .messages[0]!.content[0]!.text,
+      )![1]!,
+  );
+}
+
+/** The Sentry context of a capture that names its plot. */
+function plotTag(plot: string) {
+  return { tags: { plot } };
+}
+
 // ── Tests ─────────────────────────────────────────────────────
 describe('POST /api/ml/analyze-plots', () => {
   let savedEnv: Record<string, string | undefined>;
@@ -146,6 +162,7 @@ describe('POST /api/ml/analyze-plots', () => {
     // count or an argument checked in a test is that test's own.
     vi.mocked(Sentry.captureException).mockClear();
     vi.mocked(logger.info).mockClear();
+    vi.mocked(logger.warn).mockClear();
     vi.mocked(logger.error).mockClear();
 
     savedEnv = {
@@ -704,17 +721,6 @@ describe('POST /api/ml/analyze-plots', () => {
       ],
     };
 
-    /** Every plot name a Claude call was made for. */
-    function plotsSentToClaude(): string[] {
-      return mockStream.mock.calls.map(
-        (call) =>
-          /^Analyze the plot: (\S+)\n/.exec(
-            (call[0] as { messages: { content: { text: string }[] }[] })
-              .messages[0]!.content[0]!.text,
-          )![1]!,
-      );
-    }
-
     it('calls Claude and upserts only the listed charts when no body names any', async () => {
       mockList.mockResolvedValueOnce(MIXED_LISTING);
       mockDbFn.mockResolvedValueOnce([{ findings: { eda: {} } }]);
@@ -979,10 +985,11 @@ describe('POST /api/ml/analyze-plots', () => {
     const finalChunk = chunks.at(-1);
     const reason = 'Blob not found: ml-plots/latest/cone_consumption.png';
     expect(finalChunk.analyzed).toBe(0);
-    expect(finalChunk.failed).toEqual([reason]);
+    expect(finalChunk.failed).toEqual([`cone_consumption: ${reason}`]);
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
     expect(Sentry.captureException).toHaveBeenCalledWith(
       expect.objectContaining({ message: reason }),
+      plotTag('cone_consumption'),
     );
   });
 
@@ -1017,9 +1024,12 @@ describe('POST /api/ml/analyze-plots', () => {
       .map((c) => JSON.parse(c));
     const finalChunk = chunks.at(-1);
     expect(finalChunk.analyzed).toBe(1);
-    expect(finalChunk.failed).toEqual(['blob network error']);
+    expect(finalChunk.failed).toEqual(['day_of_week: blob network error']);
     expect(Sentry.captureException).toHaveBeenCalledTimes(1);
-    expect(Sentry.captureException).toHaveBeenCalledWith(blobError);
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      blobError,
+      plotTag('day_of_week'),
+    );
   });
 
   // ── Top-level try/catch ───────────────────────────────────
@@ -1113,7 +1123,7 @@ describe('POST /api/ml/analyze-plots', () => {
       .filter((c) => !c.includes('"ping"'))
       .map((c) => JSON.parse(c));
     const finalChunk = chunks.at(-1);
-    expect(finalChunk.failed).toContain('string rejection');
+    expect(finalChunk.failed).toContain('gex_vs_range: string rejection');
   });
 
   // ── Top-level catch with non-Error ────────────────────────
@@ -1315,21 +1325,31 @@ describe('POST /api/ml/analyze-plots', () => {
     /**
      * Runs the handler over a single plot whose Claude reply is `reply`, with
      * the findings query answering `findingsRows` and the upsert answering [].
+     * A `reply` that is not JSON is retried once; `retryReply` answers that call.
      */
     async function runOnePlot(
       reply: unknown,
-      opts: { pathname?: string; findingsRows?: unknown[] } = {},
+      opts: {
+        pathname?: string;
+        findingsRows?: unknown[];
+        retryReply?: unknown;
+      } = {},
     ) {
       const {
         pathname = 'ml-plots/latest/correlations.png',
         findingsRows = [],
+        retryReply,
       } = opts;
       mockList.mockResolvedValueOnce({ blobs: [makeBlobEntry(pathname)] });
       mockDbFn.mockResolvedValueOnce(findingsRows);
-      mockBlobGet.mockResolvedValueOnce(makeBlobGetResult());
-      mockStream.mockReturnValueOnce({
-        finalMessage: vi.fn().mockResolvedValue(reply),
-      });
+      // A retry reads the PNG again, so each read gets its own stream.
+      mockBlobGet.mockImplementation(async () => makeBlobGetResult());
+      for (const message of [reply, retryReply]) {
+        if (message === undefined) continue;
+        mockStream.mockReturnValueOnce({
+          finalMessage: vi.fn().mockResolvedValue(message),
+        });
+      }
       mockDbFn.mockResolvedValueOnce([]); // the upsert
 
       const res = mockResponse();
@@ -1378,7 +1398,9 @@ describe('POST /api/ml/analyze-plots', () => {
     ])(
       'records a failed plot, writes nothing and reports it when the reply has %s',
       async (_label, text) => {
-        const { final } = await runOnePlot(makeFinalMessage(text));
+        const { final } = await runOnePlot(makeFinalMessage(text), {
+          retryReply: makeFinalMessage(text),
+        });
 
         expect(final.analyzed).toBe(0);
         expect(final.failed).toHaveLength(1);
@@ -1389,6 +1411,7 @@ describe('POST /api/ml/analyze-plots', () => {
         expect(Sentry.captureException).toHaveBeenCalledTimes(1);
         expect(Sentry.captureException).toHaveBeenCalledWith(
           expect.any(SyntaxError),
+          plotTag('correlations'),
         );
       },
     );
@@ -1401,7 +1424,7 @@ describe('POST /api/ml/analyze-plots', () => {
         { content: [{ type: 'thinking', thinking: 'hmm' }], usage: {} },
       ],
     ])('records a failed plot when the reply has %s', async (_label, reply) => {
-      const { final } = await runOnePlot(reply);
+      const { final } = await runOnePlot(reply, { retryReply: reply });
 
       expect(final.analyzed).toBe(0);
       expect(final.failed).toHaveLength(1);
@@ -1513,13 +1536,267 @@ describe('POST /api/ml/analyze-plots', () => {
 
       const final = JSON.parse(res._chunks.at(-1)!) as FinalChunk;
       expect(final.analyzed).toBe(0);
-      expect(final.failed).toEqual(['blob exploded']);
+      expect(final.failed).toEqual(['correlations: blob exploded']);
       expect(logger.error).toHaveBeenCalledWith(
-        { err: 'blob exploded' },
+        { err: 'blob exploded', plot: 'correlations' },
         'First plot analysis failed',
       );
       expect(Sentry.captureException).toHaveBeenCalledTimes(1);
-      expect(Sentry.captureException).toHaveBeenCalledWith('blob exploded');
+      expect(Sentry.captureException).toHaveBeenCalledWith(
+        'blob exploded',
+        plotTag('correlations'),
+      );
+    });
+
+    // JSON.parse's SyntaxError is the only failure that gets a second call. A
+    // parallel plot retries in place; the first plot holds every other one up,
+    // so its retry waits for the batch.
+    describe('a reply that is not JSON', () => {
+      const NOT_JSON = 'no json here';
+      const GOOD = '{"what_it_means":"ok"}';
+
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      /** Lists `plots`, with no findings, a fresh PNG per read, clean upserts. */
+      function arrange(...plots: string[]) {
+        mockList.mockResolvedValueOnce({
+          blobs: plots.map((p) => makeBlobEntry(`ml-plots/latest/${p}.png`)),
+        });
+        mockDbFn.mockResolvedValue([]);
+        mockBlobGet.mockImplementation(async () => makeBlobGetResult());
+      }
+
+      function reply(text: string) {
+        return mockStreamReturn(makeFinalMessage(text));
+      }
+
+      /** A call that answers `text` after `ms` on the faked clock. */
+      function replyAfter(ms: number, text: string) {
+        return {
+          finalMessage: vi.fn(async () => {
+            vi.setSystemTime(Date.now() + ms);
+            return makeFinalMessage(text);
+          }),
+        };
+      }
+
+      function rejects(error: Error) {
+        return { finalMessage: vi.fn().mockRejectedValue(error) };
+      }
+
+      /** The plot name bound in each upsert, sorted. */
+      function storedPlots(): unknown[] {
+        return mockDbFn.mock.calls
+          .slice(1) // the findings read
+          .map((call) => call[1] as string)
+          .sort();
+      }
+
+      it('retries once when the first reply is not JSON, then saves the plot', async () => {
+        const { final } = await runOnePlot(makeFinalMessage(NOT_JSON), {
+          retryReply: makeFinalMessage(GOOD),
+        });
+
+        expect(final).toMatchObject({ analyzed: 1, failed: [] });
+        expect(mockStream).toHaveBeenCalledTimes(2);
+        // The findings read, then one upsert.
+        expect(mockDbFn).toHaveBeenCalledTimes(2);
+        expect(storedAnalysis()).toBe(GOOD);
+        expect(Sentry.captureException).not.toHaveBeenCalled();
+        expect(logger.warn).toHaveBeenCalledTimes(1);
+        expect(logger.warn).toHaveBeenCalledWith(
+          { plot: 'correlations' },
+          'Plot reply was not JSON; retrying',
+        );
+      });
+
+      it('retries the first plot inside the batch, not before it', async () => {
+        arrange('correlations', 'timeline');
+        mockStream
+          .mockReturnValueOnce(reply(NOT_JSON))
+          .mockImplementation(() => reply(GOOD));
+        const res = mockResponse();
+
+        await handler(makeAuthRequest(), res);
+
+        expect(plotsSentToClaude()).toEqual([
+          'correlations',
+          'timeline',
+          'correlations',
+        ]);
+        expect(storedPlots()).toEqual(['correlations', 'timeline']);
+        expect(ndjson(res).at(-1)).toMatchObject({ analyzed: 2, failed: [] });
+        expect(Sentry.captureException).not.toHaveBeenCalled();
+      });
+
+      it('captures once with the plot name when both replies are bad', async () => {
+        const { final } = await runOnePlot(makeFinalMessage(NOT_JSON), {
+          retryReply: makeFinalMessage(NOT_JSON),
+        });
+
+        expect(mockStream).toHaveBeenCalledTimes(2);
+        expect(final.analyzed).toBe(0);
+        expect(final.failed).toEqual([
+          expect.stringMatching(/^correlations: .*is not valid JSON$/),
+        ]);
+        expect(mockDbFn).toHaveBeenCalledTimes(1);
+        expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+        expect(Sentry.captureException).toHaveBeenCalledWith(
+          expect.any(SyntaxError),
+          plotTag('correlations'),
+        );
+      });
+
+      it('does not retry when too little time is left', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        arrange('correlations');
+        mockStream.mockReturnValueOnce(replyAfter(700_000, NOT_JSON));
+        const res = mockResponse();
+
+        await handler(makeAuthRequest(), res);
+
+        expect(mockStream).toHaveBeenCalledTimes(1);
+        expect(logger.warn).not.toHaveBeenCalled();
+        expect(ndjson(res).at(-1)).toMatchObject({ analyzed: 0 });
+        expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+        expect(Sentry.captureException).toHaveBeenCalledWith(
+          expect.any(SyntaxError),
+          plotTag('correlations'),
+        );
+      });
+
+      // The run has maxDuration (780 s) from its start, and a retry needs the
+      // failed call's duration again plus 60 s.
+      it.each<[string, number, number, number]>([
+        ['just enough time', 360_000, 2, 1],
+        ['1 ms too little', 360_001, 1, 0],
+      ])(
+        'needs the failed call plus 60 s left to retry (%s)',
+        async (_label, callMs, calls, analyzed) => {
+          vi.useFakeTimers({ toFake: ['Date'] });
+          arrange('correlations');
+          mockStream
+            .mockReturnValueOnce(replyAfter(callMs, NOT_JSON))
+            .mockReturnValueOnce(reply(GOOD));
+          const res = mockResponse();
+
+          await handler(makeAuthRequest(), res);
+
+          expect(mockStream).toHaveBeenCalledTimes(calls);
+          expect(ndjson(res).at(-1)).toMatchObject({ analyzed });
+        },
+      );
+
+      it('retries a parallel plot once, and saves it', async () => {
+        arrange('correlations', 'timeline');
+        mockStream
+          .mockReturnValueOnce(reply(GOOD))
+          .mockReturnValueOnce(reply(NOT_JSON))
+          .mockReturnValueOnce(reply(GOOD));
+        const res = mockResponse();
+
+        await handler(makeAuthRequest(), res);
+
+        expect(plotsSentToClaude()).toEqual([
+          'correlations',
+          'timeline',
+          'timeline',
+        ]);
+        expect(storedPlots()).toEqual(['correlations', 'timeline']);
+        expect(ndjson(res).at(-1)).toMatchObject({ analyzed: 2, failed: [] });
+        expect(Sentry.captureException).not.toHaveBeenCalled();
+      });
+
+      it('retries and tags a failure on a parallel plot', async () => {
+        arrange('correlations', 'timeline');
+        mockStream
+          .mockReturnValueOnce(reply(GOOD))
+          .mockReturnValueOnce(reply(NOT_JSON))
+          .mockReturnValueOnce(reply(NOT_JSON));
+        const res = mockResponse();
+
+        await handler(makeAuthRequest(), res);
+
+        expect(mockStream).toHaveBeenCalledTimes(3);
+        expect(storedPlots()).toEqual(['correlations']);
+        expect(ndjson(res).at(-1)).toMatchObject({
+          analyzed: 1,
+          failed: [expect.stringMatching(/^timeline: .*is not valid JSON$/)],
+        });
+        expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+        expect(Sentry.captureException).toHaveBeenCalledWith(
+          expect.any(SyntaxError),
+          plotTag('timeline'),
+        );
+      });
+
+      it("counts the first plot's time against a parallel plot's retry", async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        arrange('correlations', 'timeline');
+        // 180 s are left after both calls, and the retry needs 260 s.
+        mockStream
+          .mockReturnValueOnce(replyAfter(400_000, GOOD))
+          .mockReturnValueOnce(replyAfter(200_000, NOT_JSON));
+
+        await handler(makeAuthRequest(), mockResponse());
+
+        expect(mockStream).toHaveBeenCalledTimes(2);
+        expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+        expect(Sentry.captureException).toHaveBeenCalledWith(
+          expect.any(SyntaxError),
+          plotTag('timeline'),
+        );
+      });
+
+      // An SDK failure has had the client's own retries. A SyntaxError from
+      // inside the SDK is not the reply failing to parse.
+      it.each<[string, Error]>([
+        ['an API error', new Error('upstream 529')],
+        ['a SyntaxError of its own', new SyntaxError('bad stream event')],
+      ])(
+        'does not retry a call that rejects with %s',
+        async (_label, error) => {
+          arrange('correlations');
+          mockStream.mockReturnValueOnce(rejects(error));
+          const res = mockResponse();
+
+          await handler(makeAuthRequest(), res);
+
+          expect(mockStream).toHaveBeenCalledTimes(1);
+          expect(ndjson(res).at(-1)).toMatchObject({
+            analyzed: 0,
+            failed: [`correlations: ${error.message}`],
+          });
+          expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+          expect(Sentry.captureException).toHaveBeenCalledWith(
+            error,
+            plotTag('correlations'),
+          );
+        },
+      );
+
+      it("reports the retry's own error when the retried call rejects", async () => {
+        const error = new Error('upstream 529');
+        arrange('correlations');
+        mockStream
+          .mockReturnValueOnce(reply(NOT_JSON))
+          .mockReturnValueOnce(rejects(error));
+        const res = mockResponse();
+
+        await handler(makeAuthRequest(), res);
+
+        expect(ndjson(res).at(-1)).toMatchObject({
+          analyzed: 0,
+          failed: ['correlations: upstream 529'],
+        });
+        expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+        expect(Sentry.captureException).toHaveBeenCalledWith(
+          error,
+          plotTag('correlations'),
+        );
+      });
     });
   });
 
@@ -1543,15 +1820,18 @@ describe('POST /api/ml/analyze-plots', () => {
       const chunks = ndjson(res);
       expect(chunks.at(-1)).toMatchObject({
         analyzed: 1,
-        failed: [error.message],
+        failed: [`timeline: ${error.message}`],
       });
       expect(
         chunks.filter((c) => c.status === 'done').map((c) => c.plot),
       ).toEqual(['correlations']);
       expect(Sentry.captureException).toHaveBeenCalledTimes(1);
-      expect(Sentry.captureException).toHaveBeenCalledWith(error);
+      expect(Sentry.captureException).toHaveBeenCalledWith(
+        error,
+        plotTag('timeline'),
+      );
       expect(logger.error).toHaveBeenCalledWith(
-        { err: error },
+        { err: error, plot: 'timeline' },
         'Plot analysis failed',
       );
     }
