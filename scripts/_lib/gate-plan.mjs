@@ -610,6 +610,9 @@ export const READS_ONLY_TEMP = Object.freeze([
   // Scratch git repos in temp dirs; process.cwd() is saved and restored around
   // each chdir into one.
   'scripts/_lib/gate-changes.git.test.mjs',
+  // The repair's plan and backup files, in a temp dir it chdirs into;
+  // process.cwd() only saves the start dir.
+  'scripts/_lib/iv-single-reading-pglite.test.ts',
   // A made-up home folder under a temp dir, with `fs` mocked over the real one.
   'scripts/_lib/private-content.test.mjs',
 ]);
