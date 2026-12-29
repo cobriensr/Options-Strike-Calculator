@@ -50,7 +50,8 @@ export const ALERT_TTL_SEC: Record<IndexAlertKind, number> = {
 
 /**
  * The Sentry level of each kind. `'error'` is what reaches the owner: a
- * `'warning'` emails nobody in this project's Sentry routing.
+ * single `'warning'` emails nobody, though the volume-spike rule 3396289
+ * still mails any issue at 50 events an hour.
  */
 export const ALERT_LEVEL: Record<IndexAlertKind, 'error' | 'warning'> = {
   fallback_streak: 'error',
