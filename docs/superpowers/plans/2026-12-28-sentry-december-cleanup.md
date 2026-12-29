@@ -18,8 +18,13 @@ owner 12-28). Executors read both.
 
 ## Global Constraints
 
-- One implementer at a time, in this order: Tasks 1, 2, 3, 5, 8, 9, then 7a and 7b. Tasks 4 and 6
-  are the main session's; 10 and 11 are read-only and may run beside an implementer.
+- One implementer at a time, in this order: Tasks 1, 2, 3, 5, 8, 9, 12a, 13a, 13b, 14, 12b, then
+  7a and 7b. Tasks 4 and 6 are the main session's; 10 and 11 are read-only and may run beside an
+  implementer.
+- Tasks 12a–14 (spec Phase 7, owner decisions 12-29) run on `fix/sentry-december-cleanup` after
+  the Task 1–9 commits have pushed. 12a must push after 15:00 CT on 12-29 and by 00:45 CT on
+  12-30, so Railway's image build and redeploy finish before the 01:15 CT run. The pre-push
+  hook checks only the UTC window.
 - **Branches.** `git push origin <sha>:main` sends every ancestor, so a commit that has to wait
   must never sit under one that ships sooner.
   - Tasks 1, 2, 3, 5, 8 and 9 run in `.worktrees/sentry-december-cleanup` on
@@ -40,8 +45,8 @@ owner 12-28). Executors read both.
   touches a real database, Redis or host.
 - Neon SQL only between 05:00 and 18:00 CT.
 - A Sentry rule write needs the owner's one-line go at the time of the write.
-- Review tiers: Full for Tasks 1, 2, 3, 5, 7, 8, 9 (code-reviewer). Task 4 and Task 6 are checked
-  by their read-back steps.
+- Review tiers: Full for Tasks 1, 2, 3, 5, 7, 8, 9, 12a, 12b, 13a, 13b, 14 (code-reviewer). Task 4
+  and Task 6 are checked by their read-back steps.
 
 ## Review Focus
 
@@ -461,3 +466,202 @@ A read-only agent.
 - **Output:** a proposal. Check the speed claim against the existing numbers first. The opening-
   flow evaluator stays as it is: that is open question 9's default, accepted when the owner
   approved the spec on 12-28.
+
+### Task 12a: Skip the young, complete refit window quietly (spec Phase 7a-1; pushes by 00:45 CT)
+
+**Files:**
+- Modify: `nightly/src/refit_step.py` (`_build_candidate`, the module docstring),
+  `nightly/src/monitoring.py` (`report_refit`'s and `report_step`'s docstrings only),
+  `nightly/README.md` (the mail lines and the counts table)
+- Test: `nightly/tests/test_refit_step.py`
+- Read only (owner reads, never edit): `ml/src/lottery_refit_gates.py` (`check_creation`,
+  `MIN_TRAIN_SESSIONS`), `ml/src/lottery_scoring.py` (`fetch_frame`, `NEW_RULE_FROM`)
+
+**Interfaces:**
+- Consumes: `fetch_frame(conn, start, end)` returns fires dated `> start`, `<= end` and
+  `>= NEW_RULE_FROM`; `trading_days(start, end)` in `nightly/src/calendar_nyse.py` is inclusive.
+- Produces: a new count key `skipped_young_window` in the refit step's counts.
+
+**Behaviour:**
+- After `train = fetch_frame(...)` and before `train_weights`, skip when both hold:
+  - `sessions = set(train's distinct session dates)`, and `len(sessions) < MIN_TRAIN_SESSIONS`;
+  - `sessions == set(trading_days(max(window_start + timedelta(days=1),
+    date.fromisoformat(NEW_RULE_FROM)), trained_through))`. Compare the sets, not their sizes. A
+    fire dated on a non-trading day plus one missing session would match on size.
+  - `NEW_RULE_FROM` is the string `"2026-12-11"`, so convert it before `max`.
+- On a skip: no `insert_candidate`, no `report_refit`, `counts["skipped_young_window"] = 1`, one
+  log line naming the session count and the 30 it waits for.
+- Anything else takes today's path unchanged:
+  - a missing session, 30 or more sessions with too few rows, `invalid_weights` or
+    `tier1_share_out_of_band` → `check_creation` rejects and `report_refit("candidate_rejected",
+    ...)` is called;
+  - zero rows → `train_weights` raises `ValueError("train_weights: no training rows")`, which
+    propagates. There is no insert and no `report_refit`. Don't turn it into a rejection; the
+    module docstring's rule is that a bad input propagates.
+- Import `MIN_TRAIN_SESSIONS` and `NEW_RULE_FROM` from their modules; don't copy the values.
+- **Docs:**
+  - Correct `report_refit`'s and `report_step`'s docstrings and the README lines that say these
+    mail "once per new reason" or "until resolved". Sentry auto-resolves an issue after 12 quiet
+    hours, and alert rule 6262727 mails on its regression, so a nightly streak mails every night.
+  - Update `refit_step`'s module docstring: its no-op checks gain the young-window skip, and
+    "a notice for every … rejection" gains that exception.
+  - Add `skipped_young_window` to the README's counts table.
+
+**Test harness:**
+- `creation_world` in `test_refit_step.py` builds 20 sessions × 60 fires, under 30. A test that
+  needs the build path monkeypatches `MIN_TRAIN_SESSIONS` in both `refit_step` (its imported
+  name) and `lottery_refit_gates` (which `check_creation` reads).
+- Every existing fixture is dated in November (`LAST_SESSION = date(2026, 11, 11)`), before
+  `NEW_RULE_FROM`. There `trading_days(...)` is empty, so today's creation tests reach the build
+  path only because of their dates.
+  - The young-window tests need December dates that include the 12-11 session, or a patched
+    `NEW_RULE_FROM` in `refit_step`.
+  - Keep the existing tests' outcomes unchanged.
+
+- [ ] **Step 1: Write the failing tests:**
+  - young and complete (every trading session since the rule began has rows, fewer than 30) →
+    no insert, no `report_refit`, `skipped_young_window == 1`;
+  - young with one session missing → `report_refit("candidate_rejected", ...)` as today;
+  - young with the right count but a non-trading date in place of a missing session → not
+    skipped;
+  - zero rows → `ValueError` propagates, no insert, no `report_refit`;
+  - 30+ sessions with too few rows → `report_refit` as today;
+  - enough data plus `invalid_weights` (or `tier1_share_out_of_band`) → `candidate_rejected` is
+    still sent;
+  - enough data that passes → builds as today.
+- [ ] **Step 2: Run them and watch them fail** (nightly venv, from `nightly/`).
+- [ ] **Step 3: Implement**, plus the docstring and README.
+- [ ] **Step 4: Run nightly's pytest suite, ruff, then `npm run review`.**
+- [ ] **Step 5: Commit** `fix(nightly): Skip the refit quietly while the rule's window is still young`.
+
+### Task 12b: Quiet a shadow that only loses to live, and keep every refit field (spec Phase 7a-2)
+
+**Files:**
+- Modify: `nightly/src/refit_step.py` (the shadow-verdict path that calls
+  `report_refit("rejected", ...)`), `nightly/src/monitoring.py` (`report_refit`, `report_step`),
+  `nightly/README.md`
+- Test: `nightly/tests/test_refit_step.py`, `nightly/tests/test_monitoring.py` (or where
+  `report_refit` is tested today)
+
+**Behaviour:**
+- At the shadow verdict, when `tuple(verdict.reasons) == ("rho_below_active",)`, the row's
+  status, report and research report are written as today, and no Sentry event is sent. Any
+  other reason, alone or alongside it, still raises. Creation is untouched (it has no rho gate).
+- **Fields:** the SDK keeps 10 keys of `extra` (`MAX_DATABAG_BREADTH = 10` in
+  `sentry_sdk/serializer.py`; `_is_databag` covers `extra`, not `contexts`).
+  - Move `report_refit`'s extras into a named context.
+  - Move `report_step`'s `counts` into a named context too.
+  - Keep the tags as they are.
+- **Docs:** `refit_step`'s module docstring and the README say every rejection gets a notice;
+  add the quiet shadow case.
+
+- [ ] **Step 1: Write the failing tests:**
+  - shadow rejected with only `rho_below_active` → status rejected, no Sentry event;
+  - `("rho_below_active", "tier1_ratio_out_of_band")` → the event is sent;
+  - a refit event with 15 extras and a step event with 15 counts keep every key. Assert on what
+    the SDK would send (a captured event via a test transport or `before_send`), not on the
+    call's arguments.
+- [ ] **Step 2: Run them and watch them fail.**
+- [ ] **Step 3: Implement**, plus the README.
+- [ ] **Step 4: Run nightly's pytest suite, ruff, then `npm run review`.**
+- [ ] **Step 5: Commit** `fix(nightly): Stay quiet when a shadow only loses to live and keep every refit field`.
+
+### Task 13a: The sidecar stops touching Neon (spec Phase 7b)
+
+**Files:**
+- Modify: `sidecar/src/health.py` (the `/health` handler), `sidecar/src/main.py` (the startup
+  probe, the `from db import is_db_healthy` import, `required = ["DATABASE_URL"]`),
+  `sidecar/src/config.py` (`Settings.database_url`), `sidecar/conftest.py` (its docstring
+  and the `db.is_db_healthy` lines), `sidecar/README.md`, `CLAUDE.md` (the sidecar
+  architecture line), and the docs that describe the sidecar's `DATABASE_URL` or database
+  check: `docs/ARCHITECTURE.md`, `docs/LOCAL_DEV.md`, `docs/ONBOARDING.md`, and the
+  commented-out sidecar service in `docker-compose.dev.yml`
+- Phase size: about 15 files, over the 5-file guide. That guide is soft (owner), and the
+  files are one change: removing one connection.
+- Delete: `sidecar/src/db.py`, `sidecar/tests/test_db.py`
+- Test: `sidecar/tests/test_health.py`, `sidecar/tests/test_main.py`,
+  `sidecar/tests/test_no_database_guard.py`
+
+**Behaviour:**
+- `GET /health` answers from the process alone. Keep the response's other fields. Remove the
+  database field only after searching for readers in `api/ src/ uw-stream/ scripts/ nightly/
+  .github/ e2e/`; list what you searched and found.
+- Startup makes no Neon connection, and the sidecar boots without `DATABASE_URL`.
+- `/takeit/health` and every other route are unchanged.
+- **The no-database guard stays.** `conftest.py` still installs the `psycopg2` mock and still
+  forces database env names to fakes. Only its docstring and the self-tests in
+  `test_no_database_guard.py` that import `db` change.
+- `sentry_setup.py`'s DSN scrubbing stays: it masks any connection string.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `/health` with a `psycopg2.connect` that fails the test if called → healthy, no DB call;
+  - `main()` with `DATABASE_URL` unset → starts (replaces
+    `test_main_exits_when_database_url_missing` and `test_settings_still_requires_database_url`).
+- [ ] **Step 2: Run them and watch them fail.**
+- [ ] **Step 3: Implement, delete `db.py` and `test_db.py`, update the README and CLAUDE.md.**
+- [ ] **Step 4: Run sidecar's pytest suite and ruff (`make review` in `sidecar/`), then `npm run review`.**
+- [ ] **Step 5: Commit** `fix(sidecar): Answer /health without touching Neon`.
+
+### Task 13b: Drop the sidecar's database dependencies (spec Phase 7b)
+
+**Files:**
+- Modify: `sidecar/requirements.in` (`psycopg2`), `sidecar/requirements.txt` (recompiled by the
+  README's steps), `sidecar/Dockerfile` (the build deps and `libpq5`; `curl` stays),
+  `.github/workflows/ci.yml` (the sidecar job's `libpq-dev` step), `sidecar/.env.example`
+  (the `DATABASE_URL` line; this file is an example, not a secrets file), `sidecar/conftest.py`
+  (its line "Both packages are in requirements.txt")
+- Test: `sidecar/tests/test_no_database_guard.py`
+
+**Behaviour:**
+- Nothing in `sidecar/src/` imports `psycopg2` (check with grep and name the result).
+- The guard's preload self-test, `test_the_mock_replaces_a_driver_imported_first`, imports the
+  real driver in a subprocess and asserts `PRELOADED_REAL`. With the driver gone it would fail.
+  Make it skip, with a stated reason, when the real driver isn't installed, so it runs again if
+  the driver comes back.
+
+- [ ] **Step 1: Make the dependency changes and recompile the lock.**
+- [ ] **Step 2: Sync `sidecar/.venv` to the new lock**, so `psycopg2` is gone locally as in CI and
+  the skip branch runs here first. A red CI on `main` holds Vercel's Deploy Gate.
+- [ ] **Step 3: Check the image builds without the build packages:** `docker build -f
+  sidecar/Dockerfile sidecar` if Docker is installed. Otherwise use `pip download
+  --only-binary=:all: --platform manylinux2014_x86_64 --python-version 3.12 --implementation cp
+  -r sidecar/requirements.txt -d <a fresh mktemp -d>`. Every pin must resolve to a wheel; name
+  the result in the report.
+- [ ] **Step 4: Run sidecar's `make review`, then `npm run review` (ci.yml is guarded).**
+- [ ] **Step 5: Commit** `chore(sidecar): Drop psycopg2 and libpq now that nothing reads Neon`.
+  Push 13a and 13b together after 15:00 CT.
+
+### Task 14: A 5-row floor on Interval B/A's value check (spec Phase 7c)
+
+**Files:**
+- Modify: `nightly/src/interval_ba_step.py` (`_health_phrase`, `_report_health`),
+  `nightly/src/interval_ba_replay.py` (`_plan_day`, `DayPlan`, `_PLAN_COUNTS`),
+  `nightly/README.md`
+- Test: `nightly/tests/test_interval_ba_step.py`, `nightly/tests/test_interval_ba_heal.py`
+
+**Behaviour:**
+- The value clause fires only when `value_mismatched >= 5` and the share is over the existing
+  bar at the existing minimum of matched rows. Write the 5 inline, as the other clauses write
+  their floors.
+- `_plan_day` keeps the differing rows' ids and field names in a new `DayPlan` field declared
+  `field(default=(), compare=False)`.
+  - The field goes in `_PLAN_COUNTS`'s exclusion set, so it stays out of `to_json`,
+    `from_json` and the plan's sha.
+  - `compare=False` keeps `DayPlan.from_json(stored) == plan` true in
+    `test_interval_ba_heal.py` (`test_dayplan_json_round_trips`,
+    `test_acknowledged_stale_replay_row_is_kept_and_counted`, whose `_scenario` has one
+    mismatch). Don't change those assertions, and don't put the field in the JSON.
+- `_report_health` puts them in the day's `contexts` entry: at most 50 rows, plus the total
+  count. Ids and field names only, never the UW values.
+
+- [ ] **Step 1: Write the failing tests:**
+  - 2 of 34 (12-28's case) → no phrase;
+  - 5 of 60 → phrase;
+  - 5 of 200 (2.5%) → no phrase;
+  - 12 differing rows → the context lists all 12 ids with their fields, and no values;
+  - 60 differing rows → the context lists 50 and gives a total of 60;
+  - a stored plan's JSON and sha are unchanged by the new field.
+- [ ] **Step 2: Run them and watch them fail.**
+- [ ] **Step 3: Implement**, plus the README.
+- [ ] **Step 4: Run nightly's pytest suite, ruff, then `npm run review`.**
+- [ ] **Step 5: Commit** `fix(nightly): Flag Interval B/A value mismatches from five rows up`.

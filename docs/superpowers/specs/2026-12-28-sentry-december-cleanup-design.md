@@ -445,6 +445,180 @@ crons feed it.
 - **Files, if the owner says yes:** `api/_lib/opening-flow-evaluator.ts` and its test.
   **Review:** Full, plus the owner read.
 
+## Phase 7: three alerts found on 12-29 (owner decisions 12-29, 16:25 CT)
+
+Tonight's nightly run (07:22 UTC 12-29) raised two new errors, and two read-only investigations
+also found that Neon has not slept since 12-17. A verifier checked the refit and Neon claims. The
+owner picked the recommended option for each.
+
+**7a. NP, `nightly refit rejected`: quiet the expected refit outcomes.**
+- **What happened:** the shadow `refit-2026-12-04` failed only `rho_below_active` (candidate
+  ρ −0.13729 against live −0.13498 over 23,452 eval rows, a tie). The live model is still
+  `seed-2026-06-17`, and nothing live changed. This was the first rejection; the step ran on all
+  21 scheduled nights in December.
+- **What comes next without a fix:** about 18 nights of `nightly refit candidate rejected`, one
+  per new session until the training window holds enough sessions. Those are creation
+  rejections for `too_few_train_rows`, then `too_few_train_sessions` (`check_creation` in
+  `ml/src/lottery_refit_gates.py`).
+  - Training reads only rows from `NEW_RULE_FROM = "2026-12-11"` on (`ml/src/lottery_scoring.py`),
+    which gives 12 sessions through 12-29.
+  - `MIN_TRAIN_SESSIONS = 30` is reached with the 01-26 session, on the 01-27 UTC run.
+  - Tonight's run has no shadow left, so it goes through `_build_candidate`. Only the thin-data
+    change below stops tonight's email.
+  - `report_refit` (`nightly/src/monitoring.py`) groups a creation rejection by its first
+    reason, so its docstring and the README say a thin-data streak mails once per new reason
+    (accepted by the owner on 2026-11-06).
+  - That is wrong. The 12-hour auto-resolve lets each night's event regress the issue, and alert
+    rule 6262727 mails on regression. Issue N5 mailed on 4 of 4 nights.
+- **Owner decision (12-29), "quiet the expected ones":** it replaces the 11-06 acceptance for
+  the two cases below.
+  1. **Young, complete data builds nothing (7a-1, Task 12a, tonight).** After `fetch_frame`,
+     `_build_candidate` (`nightly/src/refit_step.py`) stops before it trains when both hold:
+     - the frame's distinct sessions are fewer than `MIN_TRAIN_SESSIONS`;
+     - they are exactly the set of trading days from `max(window_start + 1 day, NEW_RULE_FROM)`
+       through `trained_through`, both ends included. That is the range `fetch_frame` reads
+       (`date > window_start`, `date >= NEW_RULE_FROM`), so every session since the rule
+       began has rows. Tonight that is 12 sessions, 12-11 through 12-29.
+
+     It then writes no candidate row and sends no Sentry event. It counts the night under a new
+     count key and logs one line.
+
+     Anything else takes today's path:
+     - thin data with a missing session, and 30 or more sessions with too few rows, still end in
+       a creation rejection that raises;
+     - zero rows still fails the step: `train_weights` raises `ValueError` before
+       `check_creation`, and `run_steps` captures it.
+
+     Those can mean a broken input, such as enrich no longer filling `realized_*`.
+     (Settled by the author from the review: the owner chose to quiet the *expected* ones.)
+     - One consequence: a single missing session, such as a detect outage on 01-08, leaves every
+       later young window incomplete. Then `candidate rejected` mails nightly until the window
+       reaches 30 sessions (the 01-27 run), about 12 nights for one past gap.
+  2. **A shadow that only loses to live sends no Sentry event (7a-2, Task 12b).** At the shadow
+     verdict, a rejection whose reasons are exactly `("rho_below_active",)` is recorded as today
+     (the row's status and report, the research report), but no Sentry event is sent.
+     - Any other reason, alone or alongside it, still raises the error: `too_few_eval_rows`,
+       `rho_undefined`, and every `*_out_of_band`.
+     - `check_creation` has no rho gate, so creation is unaffected.
+     - The case can't come up before a new shadow has 10 judged sessions (about mid-February),
+       so it doesn't ship tonight.
+     - `promoted`, `passed`, `off_version` and `deferred` are unchanged.
+- **Also fixed (Task 12b, no decision needed):**
+  - The Python SDK keeps only 10 keys in `extra`: `MAX_DATABAG_BREADTH = 10` in
+    `sentry_sdk/serializer.py`, the same in 2.73.0 and 2.78.0. `_is_databag` covers `extra` but
+    not `contexts`.
+  - Tonight's event lost `reasons`, `feed_tier2_after`, `ticker_weights_changed` and
+    `flipped_signs`.
+  - `report_step` also puts the step's `counts` in `extra`, where refit's 14 count names (15 after
+    12a) are cut too.
+  - Every key a refit event or a refit step event sends must reach Sentry.
+- **Docs (Task 12a):** correct the text that becomes false.
+  - `report_refit`'s and `report_step`'s docstrings say these mail "once … until resolved". In
+    fact a nightly streak mails every night (12-hour auto-resolve, then rule 6262727 on the
+    regression).
+  - `refit_step`'s module docstring says every rejection gets a notice, and it lists the no-op
+    checks without the new skip.
+  - The README's counts table needs the new key.
+  - 12b corrects the same docstring again for the quiet shadow rejection.
+- `ml/src/lottery_refit_gates.py` and `ml/src/lottery_scoring.py` don't change: they are trade
+  math (owner reads). 12a only imports their constants.
+- **Files:** `nightly/src/refit_step.py`, `nightly/src/monitoring.py`, `nightly/README.md` and
+  their tests. **Push:** 12a is a nightly watch path. It must push after 15:00 CT and by
+  00:45 CT, so Railway's image build and redeploy finish before tonight's 01:15 CT run. The
+  pre-push hook checks only the UTC window, so it would let a later push through. 12b follows in
+  any nightly window. **Review:** Full.
+
+**7b. Neon has not suspended since 12-17 16:52 CT: the sidecar's `/health` stops touching Neon.**
+- **What happened:** `/health` (`sidecar/src/health.py`) runs a `SELECT 1` through `db.py` on
+  a fresh connection. Something has called it every 30 s around the clock since the sidecar
+  redeploy at 12-17 16:51 CT (a `sentry-sdk` bump).
+  - Neon's 300 s suspend timeout is never reached, so the overnight sleep (live since 12-09) has
+    stopped.
+  - Nights cost 79–93k CU-s against 33–36k, and weekend days 182k against 66k: about $60 a
+    month.
+  - The caller is unproven. `sidecar/README.md` (its health-check section) says Railway uses
+    `healthcheckPath`, that the Dockerfile `HEALTHCHECK` matters only for a local `docker run`,
+    and that Railway's Liveness Checks would run the Neon probe continuously and keep Neon awake.
+    Those Liveness Checks are the likely caller.
+  - The public `api/health.ts` also queries Neon. An outside monitor pinging it would keep Neon
+    awake too. The "Verify after" step catches that.
+- **Owner decision (12-29):** drop the probe in code.
+  - The sidecar reads nothing from Neon (`db.py`'s docstring: "Neon serves no route here"), so
+    `/health` stops connecting to it, whatever polls it.
+  - **13a (code):** remove the `/health` probe and the startup probe in `main.py`, and delete
+    `db.py` and its tests.
+    - Also drop `Settings.database_url` (`sidecar/src/config.py`) and `main.py`'s
+      `required = ["DATABASE_URL"]` boot check, with `tests/test_main.py`'s assertion. Then the
+      owner's later removal of the Railway variable can't make the sidecar exit at boot.
+    - Before removing anything, find every reader of `/health`'s response fields (`api/`,
+      `src/`, `uw-stream/`, `scripts/`, `nightly/`, `.github/`, `e2e/`) and keep the fields they
+      read.
+  - **13b (orphaned dependencies):** `psycopg2` in `requirements.in` and `requirements.txt` (per
+    the README's compile steps), `libpq` in `sidecar/Dockerfile`, the `libpq-dev` step in
+    `.github/workflows/ci.yml`'s sidecar job, and `sidecar/.env.example`'s `DATABASE_URL` line.
+  - **The no-database test guard stays.** `sidecar/conftest.py` and
+    `tests/test_no_database_guard.py` are an owner rule (CLAUDE.md, Testing). Only the guard's
+    self-test and docstring change, because they import `db`.
+  - **Owner follow-ups:**
+    - remove `DATABASE_URL` from the sidecar's Railway variables;
+    - look at the sidecar's Liveness Checks toggle in Railway.
+- **Also update** the text that would still describe the sidecar's `DATABASE_URL` or its
+  database check:
+  - `sidecar/README.md`, its health-check section;
+  - `CLAUDE.md`'s architecture line ("psycopg2, health check only");
+  - `docs/ARCHITECTURE.md`, `docs/LOCAL_DEV.md` and `docs/ONBOARDING.md`;
+  - the commented-out sidecar service in `docker-compose.dev.yml`;
+  - `sidecar/conftest.py`'s line "Both packages are in requirements.txt", which 13b makes false.
+- **Note:** the Dockerfile's `HEALTHCHECK --interval=30s` matches the observed 30 s cadence
+  exactly, so the README's claim that Railway ignores it may be wrong. 13a works whoever the
+  caller is.
+- **13b's image check:** removing the build packages from the Dockerfile relies on every pin in
+  `requirements.txt` having a Linux wheel for Python 3.12. Check it before the push, with
+  `docker build` or `pip download --only-binary=:all:` for that platform. A failed Railway build
+  would leave the old sidecar running, Neon probe included.
+- **Verify after:** on the first night after the deploy, `suspend_compute` operations show up
+  again in Neon's operation list. Check with consumption and operations only, never with SQL at
+  night.
+- **Files:**
+  - 13a: `sidecar/src/health.py`, `main.py`, `config.py`, `db.py` (deleted), the tests
+    (`test_main.py`, the db tests, `test_no_database_guard.py`), `sidecar/conftest.py`,
+    `sidecar/README.md` and `CLAUDE.md`.
+  - 13b: the dependency files above.
+- **Push:** after 15:00 CT (a redeploy briefly pauses Take-It scoring), 13a and 13b together.
+  **Review:** Full.
+
+**7c. NN, Interval B/A live health: a 5-row floor on the value check.**
+- **What happened:** on 12-28, 2 of 34 matched rows differed from the tape in value. That is
+  5.9%, over the 5% bar, which applies once at least 20 rows match.
+  - Since 10-29, 28 of 5,177 rows have differed (0.54%), never more than 4 on a day.
+  - The likely cause is prints in the same millisecond ordered differently on the socket and the
+    tape (unverified). The rebuild spec already accepts that.
+  - The stored values are the live ones, which the app showed.
+- **Owner decision (12-29):** `_health_phrase` (`nightly/src/interval_ba_step.py`) flags value
+  mismatches only when at least 5 rows differ and the share is over the bar, like the floors on
+  its other two clauses. Those floors are inline literals in `_health_phrase`, so the 5 is
+  written the same way. The alert also names the differing rows (ids) and fields, so the next
+  one can be checked without a tape replay.
+  - **Where the rows come from:** `_plan_day` (`nightly/src/interval_ba_replay.py`) sums the
+    mismatches and throws the rows away. `DayPlan` carries only the count.
+    - The new field must stay out of `to_json`, `from_json`, the plan's sha and equality.
+      - Put it in `_PLAN_COUNTS`'s exclusion set.
+      - Declare it `field(default=(), compare=False)`. Then `DayPlan.from_json(stored) == plan`
+        in `test_interval_ba_heal.py` (`test_dayplan_json_round_trips`,
+        `test_acknowledged_stale_replay_row_is_kept_and_counted`) still holds when the fresh
+        plan has mismatches.
+    - That keeps `scripts/interval_ba_tape.py` reading stored plan files, and the `DayPlan(...)`
+      helper in `nightly/tests/test_interval_ba_step.py` working.
+  - **Where they go:** the day's `contexts` entry, which `_report_health` already uses because the
+    SDK doesn't trim contexts. Ids and field names only, never the UW values.
+    - Sentry's server may still cut a large context (unverified, likely about 8 KB).
+    - So list at most 50 rows, and give the total count beside them. A day with 50 or more
+      differing rows is a rule change, not noise, and the count says so.
+- **Files:** `nightly/src/interval_ba_step.py`, `nightly/src/interval_ba_replay.py`,
+  `nightly/README.md`, `nightly/tests/test_interval_ba_step.py` and the replay's tests (and
+  `scripts/test_interval_ba_tape.py` if its helpers need the default). **Push:** a nightly watch
+  path (after 15:00 CT, outside 01:15–06:30 CT). **Review:** Full.
+
 ## Owner decisions this spec does not make
 
 - **CK, `lottery_ticker_stats stale`** (true, emails nobody).
