@@ -19,6 +19,7 @@ vi.mock('../_lib/logger.js', () => ({
 }));
 
 import {
+  ALERT_LEVEL,
   ALERT_TTL_SEC,
   alertOncePerSession,
   type IndexAlertKind,
@@ -61,6 +62,38 @@ describe('alertOncePerSession', () => {
       },
       extra: { streak: 5 },
     });
+  });
+
+  // Sentry rule 6474579 emails every event tagged component: index_candles,
+  // so the one warning kind has to go out without that tag.
+  it('sends a malformed_uw_candle alert as a warning without the index_candles tag', async () => {
+    mockSet.mockResolvedValueOnce('OK');
+
+    const outcome = await alertOncePerSession({
+      ...BASE,
+      cron: 'fetch-spx-candles-1m',
+      kind: 'malformed_uw_candle',
+    });
+
+    expect(outcome).toBe('sent');
+    expect(mockSet).toHaveBeenCalledExactlyOnceWith(
+      'index-candles:alert:malformed_uw_candle:SPX:2026-12-07',
+      '1',
+      { nx: true, ex: 172_800 },
+    );
+    expect(mockCaptureMessage).toHaveBeenCalledExactlyOnceWith(BASE.message, {
+      level: 'warning',
+      tags: {
+        cron: 'fetch-spx-candles-1m',
+        kind: 'malformed_uw_candle',
+        symbol: 'SPX',
+      },
+      extra: undefined,
+    });
+    // toHaveBeenCalledWith treats an undefined tag as absent; Sentry would not.
+    expect(mockCaptureMessage.mock.calls[0]![1].tags).not.toHaveProperty(
+      'component',
+    );
   });
 
   it('keeps a settle marker for 10 days', async () => {
@@ -149,6 +182,7 @@ describe('ALERT_TTL_SEC', () => {
     ['settle_incomplete', 864_000],
     ['settle_revised', 864_000],
     ['late_healed', 864_000],
+    ['malformed_uw_candle', 172_800],
   ])('%s keeps its marker for %d s', (kind, seconds) => {
     expect(ALERT_TTL_SEC[kind]).toBe(seconds);
   });
@@ -158,5 +192,20 @@ describe('ALERT_TTL_SEC', () => {
     expect(ALERT_TTL_SEC.settle_incomplete).toBeGreaterThan(sevenDaysSec);
     expect(ALERT_TTL_SEC.settle_revised).toBeGreaterThan(sevenDaysSec);
     expect(ALERT_TTL_SEC.late_healed).toBeGreaterThan(sevenDaysSec);
+  });
+});
+
+// 'error' is what emails the owner, so a kind that slips to 'warning' goes
+// quiet without any other sign.
+describe('ALERT_LEVEL', () => {
+  it.each<[IndexAlertKind, 'error' | 'warning']>([
+    ['fallback_streak', 'error'],
+    ['revised_outside_window', 'error'],
+    ['settle_incomplete', 'error'],
+    ['settle_revised', 'error'],
+    ['late_healed', 'error'],
+    ['malformed_uw_candle', 'warning'],
+  ])('%s sends at level %s', (kind, level) => {
+    expect(ALERT_LEVEL[kind]).toBe(level);
   });
 });

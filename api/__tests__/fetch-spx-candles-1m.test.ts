@@ -1930,23 +1930,86 @@ describe('fetch-spx-candles-1m handler', () => {
         { ...uwCandles('SPY', -5, -5)[0]!, open: 'n/a' },
       ],
     });
+    // Already alerted this session: the log and the metric still fire.
+    mockAlert.mockResolvedValue('suppressed');
 
     const { body } = await run();
 
+    const fields = { startTime: 1, price: 2, volume: 2 };
     expect(body).toMatchObject({
       status: 'ok',
-      spx: { malformed: 5, etfNotClosed: 4 },
-      ndx: { malformed: 0 },
+      spx: { malformed: 5, malformedFields: fields, etfNotClosed: 4 },
+      ndx: {
+        malformed: 0,
+        malformedFields: { startTime: 0, price: 0, volume: 0 },
+      },
     });
+    expect(axiomEvent()).toMatchObject({ spx: { malformedFields: fields } });
     expect(rowsFor('SPX')[5]!.volume).toBe(etfBar('SPY', 5).volume);
-    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
-    expect(Sentry.captureMessage).toHaveBeenCalledWith(
-      'fetch-spx-candles-1m: malformed UW candles dropped',
-      { level: 'warning', extra: { symbol: 'SPX', malformed: 5 } },
+    expect(mockAlert).toHaveBeenCalledExactlyOnceWith({
+      cron: JOB,
+      kind: 'malformed_uw_candle',
+      symbol: 'SPX',
+      date: TODAY,
+      message: 'fetch-spx-candles-1m: malformed UW candles dropped',
+      extra: { symbol: 'SPX', etf: 'SPY', malformed: 5, ...fields },
+    });
+    // The helper sends it: no second, per-run capture from the cron.
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      { symbol: 'SPX', malformed: 5 },
+      'fetch-spx-candles-1m: dropped malformed candles',
     );
     expect(metrics.increment).toHaveBeenCalledWith(
       'fetch_spx_candles_1m.malformed',
     );
+  });
+
+  /** The ETF's day so far with an unusable open at 09:33. */
+  const withBadOpen = (etf: Etf) =>
+    uwCandles(etf).map((c) =>
+      c.start_time === iso(3) ? { ...c, open: 'n/a' } : c,
+    );
+
+  it('raises the malformed alert for each symbol in the same session', async () => {
+    uwReturns({ SPY: withBadOpen('SPY'), QQQ: withBadOpen('QQQ') });
+
+    await run();
+
+    expect(mockAlert).toHaveBeenCalledTimes(2);
+    for (const [symbol, etf] of [
+      ['SPX', 'SPY'],
+      ['NDX', 'QQQ'],
+    ]) {
+      expect(mockAlert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'malformed_uw_candle',
+          symbol,
+          date: TODAY,
+          extra: expect.objectContaining({ etf, malformed: 1, price: 1 }),
+        }),
+      );
+    }
+  });
+
+  it('a malformed alert that throws is reported but fails neither the symbol nor the run', async () => {
+    uwReturns({ SPY: withBadOpen('SPY'), QQQ: withBadOpen('QQQ') });
+    const alertErr = new Error('boom');
+    mockAlert.mockRejectedValueOnce(alertErr); // SPX's, the first raised
+
+    const { res, body } = await run();
+
+    expect(res._status).toBe(200);
+    expect(body).toMatchObject({
+      status: 'ok',
+      failureCount: 0,
+      spx: { failed: false },
+      ndx: { failed: false, stored: 15 },
+    });
+    expect(mockAlert).toHaveBeenCalledTimes(2);
+    expect(Sentry.captureException).toHaveBeenCalledExactlyOnceWith(alertErr, {
+      tags: { cron: JOB, symbol: 'SPX', step: 'monitoring' },
+    });
   });
 
   it('drops a UW candle with a zero or negative price or volume', async () => {
@@ -1963,7 +2026,29 @@ describe('fetch-spx-candles-1m handler', () => {
 
     const { body } = await run();
 
-    expect(body).toMatchObject({ spx: { malformed: 2 } });
+    expect(body).toMatchObject({
+      spx: {
+        malformed: 2,
+        malformedFields: { startTime: 0, price: 1, volume: 1 },
+      },
+    });
+  });
+
+  it('counts a candle with both a bad price and a bad volume once, as price', async () => {
+    uwReturns({
+      SPY: uwCandles('SPY').map((c) =>
+        c.start_time === iso(3) ? { ...c, open: 'n/a', volume: -1 } : c,
+      ),
+    });
+
+    const { body } = await run();
+
+    expect(body).toMatchObject({
+      spx: {
+        malformed: 1,
+        malformedFields: { startTime: 0, price: 1, volume: 0 },
+      },
+    });
   });
 
   // ── Alerts ────────────────────────────────────────────────

@@ -102,11 +102,14 @@
  * counted and logged, and raises one Sentry warning (the Schwab bars still
  * land, with volume 0). A failed prior-session read is the same: counted,
  * logged, one Sentry warning of one fixed text, no ratio for the symbol, and
- * the Schwab bars still land. A rejected write or any other throw is captured
+ * the Schwab bars still land. A malformed UW candle is dropped, then counted
+ * and logged on every run, but raises one Sentry warning per symbol and
+ * session (`alertOncePerSession`, which emails nobody for it): UW serves the
+ * same bad candle all day. A rejected write or any other throw is captured
  * once per symbol, tagged with the cron and the symbol, and fails the symbol.
- * The exception is a throw from the owner alerts or the volume check, which
- * run after the writes: it is captured with step 'monitoring' and does not
- * fail the symbol, since its rows already landed.
+ * The exception is a throw from an alert or the volume check, which run after
+ * the writes: it is captured with step 'monitoring' and does not fail the
+ * symbol, since its rows already landed.
  *
  * Alerts reach the owner once per symbol, kind and session
  * (`alertOncePerSession`): a stored Schwab bar revised outside the 10-minute
@@ -260,6 +263,16 @@ interface QuoteBook {
 type DecisionCounts = LiveDecision['counts'];
 
 /**
+ * Dropped UW candles by the field that made each unusable. A candle counts
+ * once: a bad price is reported before a bad volume.
+ */
+interface MalformedFields {
+  startTime: number;
+  price: number;
+  volume: number;
+}
+
+/**
  * Per-symbol result for the response body and the Axiom `meta`:
  * `decideLiveWrites`' counts plus what the run saw.
  */
@@ -273,6 +286,8 @@ interface SymbolReport extends DecisionCounts {
   uwFailed: boolean;
   /** UW candles dropped as malformed. */
   malformed: number;
+  /** `malformed`, split by the field that failed. */
+  malformedFields: MalformedFields;
   /**
    * The fallback ratio the run had: the reference, a quote's, the prior
    * session's, or none.
@@ -309,6 +324,7 @@ function emptyReport(symbol: StoredSymbol): SymbolReport {
     schwabFailed: false,
     uwFailed: false,
     malformed: 0,
+    malformedFields: { startTime: 0, price: 0, volume: 0 },
     ratio: null,
     revisedOutsideWindow: 0,
     streakAllFallback: false,
@@ -578,15 +594,15 @@ function numeric(value: unknown): number {
 
 const isPrice = (value: number): boolean => Number.isFinite(value) && value > 0;
 
-/** A UW candle as an ETF bar, or null when a price or the volume is unusable. */
-function toEtfBar(c: UWCandleRow, ts: number): EtfBar | null {
+/** A UW candle as an ETF bar, or which of its price or volume is unusable. */
+function toEtfBar(c: UWCandleRow, ts: number): EtfBar | 'price' | 'volume' {
   const open = numeric(c.open);
   const high = numeric(c.high);
   const low = numeric(c.low);
   const close = numeric(c.close);
   const volume = numeric(c.volume);
-  const pricesOk = [open, high, low, close].every(isPrice);
-  if (!pricesOk || !Number.isSafeInteger(volume) || volume < 0) return null;
+  if (![open, high, low, close].every(isPrice)) return 'price';
+  if (!Number.isSafeInteger(volume) || volume < 0) return 'volume';
   return { ts, open, high, low, close, volume };
 }
 
@@ -594,6 +610,7 @@ function toEtfBar(c: UWCandleRow, ts: number): EtfBar | null {
 interface ClosedEtfBars {
   bars: Map<number, EtfBar>;
   malformed: number;
+  malformedFields: MalformedFields;
   /**
    * The start of the first minute whose ETF bar is not closed yet: the
    * earlier of the run's minute and UW's newest candle. NULL when there is no
@@ -629,21 +646,27 @@ function closedEtfBars(
   const boundMs = Math.min(runMinuteMs, newestMs);
 
   const bars = new Map<number, EtfBar>();
-  let malformed = 0;
+  const malformedFields: MalformedFields = {
+    startTime: 0,
+    price: 0,
+    volume: 0,
+  };
   for (const { c, ts } of parsed) {
     if (!Number.isFinite(ts)) {
-      malformed++;
+      malformedFields.startTime++;
       continue;
     }
     if (ts >= boundMs || c.market_time !== 'r' || bars.has(ts)) continue;
     const bar = toEtfBar(c, ts);
-    if (bar === null) malformed++;
+    if (typeof bar === 'string') malformedFields[bar]++;
     else bars.set(ts, bar);
   }
   // -Infinity (no parseable start) is also more than a minute behind.
   const uwIsCurrent = runMinuteMs - newestMs <= MINUTE_MS;
   const formingFromMs = uwIsCurrent ? boundMs : null;
-  return { bars, malformed, formingFromMs };
+  const { startTime, price, volume } = malformedFields;
+  const malformed = startTime + price + volume;
+  return { bars, malformed, malformedFields, formingFromMs };
 }
 
 type EtfBars = ({ ok: true } & ClosedEtfBars) | { ok: false; detail: string };
@@ -855,6 +878,17 @@ function storedNothing(
   );
 }
 
+/**
+ * A throw from an alert or the volume check. Monitoring only: it is reported on
+ * its own and does not fail the symbol.
+ */
+function reportMonitoringFailure(err: unknown, symbol: StoredSymbol): void {
+  logger.warn({ err, symbol }, 'fetch-spx-candles-1m: monitoring failed');
+  Sentry.captureException(err, {
+    tags: { cron: JOB, symbol, step: 'monitoring' },
+  });
+}
+
 /** The owner alerts this run raises for one symbol (each once per session). */
 async function raiseAlerts(
   today: string,
@@ -973,6 +1007,7 @@ async function ingestSymbol(
     etfBars = etf.bars;
     etfFormingFromMs = etf.formingFromMs;
     report.malformed = etf.malformed;
+    report.malformedFields = etf.malformedFields;
   } else {
     // A warning, not an exception: the Schwab bars still land (volume 0,
     // no fallback), and one message text keeps an outage to one issue.
@@ -1019,10 +1054,7 @@ async function ingestSymbol(
     await raiseAlerts(today, symbol, decision, report);
     await checkStoredQuality(cfg, today, stored, decision);
   } catch (err) {
-    logger.warn({ err, symbol }, 'fetch-spx-candles-1m: monitoring failed');
-    Sentry.captureException(err, {
-      tags: { cron: JOB, symbol, step: 'monitoring' },
-    });
+    reportMonitoringFailure(err, symbol);
   }
 }
 
@@ -1113,10 +1145,25 @@ export default withCronCheckin(JOB, async (req, res) => {
           'fetch-spx-candles-1m: dropped malformed candles',
         );
         metrics.increment('fetch_spx_candles_1m.malformed');
-        Sentry.captureMessage(
-          'fetch-spx-candles-1m: malformed UW candles dropped',
-          { level: 'warning', extra: { symbol, malformed: report.malformed } },
-        );
+        // Outside the per-symbol try above, and the helper fails open only
+        // on a Redis error: any other throw must not end the run.
+        try {
+          await alertOncePerSession({
+            cron: JOB,
+            kind: 'malformed_uw_candle',
+            symbol,
+            date: today,
+            message: 'fetch-spx-candles-1m: malformed UW candles dropped',
+            extra: {
+              symbol,
+              etf: cfg.etf,
+              ...report.malformedFields,
+              malformed: report.malformed,
+            },
+          });
+        } catch (err) {
+          reportMonitoringFailure(err, symbol);
+        }
       }
     }
 

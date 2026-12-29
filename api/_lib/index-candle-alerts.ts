@@ -26,7 +26,8 @@ export type IndexAlertKind =
   | 'revised_outside_window'
   | 'settle_incomplete'
   | 'settle_revised'
-  | 'late_healed';
+  | 'late_healed'
+  | 'malformed_uw_candle';
 
 /**
  * How long a marker outlives its first alert, in seconds.
@@ -44,12 +45,27 @@ export const ALERT_TTL_SEC: Record<IndexAlertKind, number> = {
   settle_incomplete: 864_000,
   settle_revised: 864_000,
   late_healed: 864_000,
+  malformed_uw_candle: 172_800,
 };
 
 /**
- * Send `message` to Sentry as an error unless this kind, symbol and session
- * `date` (YYYY-MM-DD) already alerted. `level: 'error'` is what reaches the
- * owner: a `'warning'` emails nobody in this project's Sentry routing.
+ * The Sentry level of each kind. `'error'` is what reaches the owner: a
+ * `'warning'` emails nobody in this project's Sentry routing.
+ */
+export const ALERT_LEVEL: Record<IndexAlertKind, 'error' | 'warning'> = {
+  fallback_streak: 'error',
+  revised_outside_window: 'error',
+  settle_incomplete: 'error',
+  settle_revised: 'error',
+  late_healed: 'error',
+  malformed_uw_candle: 'warning',
+};
+
+/**
+ * Send `message` to Sentry at the kind's level unless this kind, symbol and
+ * session `date` (YYYY-MM-DD) already alerted. Only an error is tagged
+ * `component: 'index_candles'`: Sentry rule 6474579 emails every event with
+ * that tag, whatever its level.
  */
 export async function alertOncePerSession(a: {
   cron: string;
@@ -76,9 +92,11 @@ export async function alertOncePerSession(a: {
     );
   }
 
+  const level = ALERT_LEVEL[kind];
+  const component = level === 'error' ? { component: 'index_candles' } : {};
   Sentry.captureMessage(message, {
-    level: 'error',
-    tags: { cron, component: 'index_candles', kind, symbol },
+    level,
+    tags: { cron, ...component, kind, symbol },
     extra,
   });
   return 'sent';
