@@ -9,16 +9,16 @@ every study in the study's families. The caller prints nothing until the whole
 report is built: a ledger that fails part-way gives no half report.
 
 Only a verified, readable plan (`records.PlanScan.counted`) counts in a family's m,
-links families and can have a historical verdict. Every other plan object of a
-reported study is listed with its text and is a problem. So is one of any study
-whose family cannot be known (`records.PlanScan.unplaceable`), and while there is
-one, every Summary and every m says that m may be understated. A counted plan shows
-its text, lock time, locked SHA and signature, its family's plans, m and the forward
-threshold, the holdout register and the historical verdict. That verdict is computed
-from the daily file of the plan's first accountable run (`family.accountable`) that
-ended `ok` with `code_check` passed, the run that also cuts the holdout (rulings R11
-and R12). A confirmatory run the report cannot account for is listed with why, is
-never the verdict's run, and is a problem.
+links families and can have a historical verdict. Every other plan object, of any
+study (`records.PlanScan.uncounted`), is listed with its text and is a problem, and
+while there is one, every Summary and every m says that m may be understated. A
+counted plan shows its text, lock time, locked SHA and signature, its family's
+plans, m and the forward threshold, the holdout register and the historical
+verdict. That verdict is computed from the daily file of the plan's first
+accountable run (`family.accountable`) that ended `ok` with `code_check` passed,
+the run that also cuts the holdout (rulings R11 and R12). A confirmatory run the
+report cannot account for is listed with why, is never the verdict's run, and is a
+problem.
 
 This is the owner's check before a finding is traded: it shows every run behind a
 study and how many candidates they tried. The text is markdown-shaped and is
@@ -538,14 +538,14 @@ def _plan_text(view: records.PlanView) -> list[str]:
 
 
 def _understated_lines(book: _Book) -> list[str]:
-    """The warning, under a Summary and under each m, while some plan object's
-    family cannot be known (`PlanScan.unplaceable`); nothing otherwise."""
-    count = len(book.scan.unplaceable())
+    """The warning, under a Summary and under each m, while some plan object does
+    not count (`PlanScan.uncounted`); nothing otherwise."""
+    count = len(book.scan.uncounted())
     if not count:
         return []
     return [
-        f"- m may be understated: {count} plan object(s) that this report cannot "
-        'read could belong to a family here (see "Plan objects that do not count")'
+        f"- m may be understated: {count} plan object(s) that do not count could "
+        'belong to a family here (see "Plan objects that do not count")'
     ]
 
 
@@ -983,7 +983,7 @@ def study_report(
         families = _families(scan, facts)
     head = _head()
     book = _Book(scan, facts, families, head)
-    elsewhere = [view for view in scan.unplaceable() if view.study != study]
+    elsewhere = [view for view in scan.uncounted() if view.study != study]
     body, problems = _study_body(
         ledger_store,
         study,
@@ -1045,7 +1045,7 @@ def family_report(
         lines.append(f"- Objects under plans/ the helper never writes: {scan.strays}")
     problems = scan.strays
     # A reported study's own section lists its plan objects: these are the rest.
-    elsewhere = [view for view in scan.unplaceable() if view.study not in studies]
+    elsewhere = [view for view in scan.uncounted() if view.study not in studies]
     if elsewhere:
         lines += ["", "## Plan objects that do not count"]
         for view in elsewhere:

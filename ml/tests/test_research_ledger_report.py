@@ -1585,8 +1585,12 @@ def test_a_plan_whose_signature_fails_is_left_out_of_m(fake, verifies):
         f"  - run `{run_id}`, started 2027-01-12 09:00 CT, status ok: "
         "its plan object does not count" in junk
     )
-    # The junk object and its run; the other study's object is not this report's.
-    assert result.problems == 2
+    # The other study's object is listed too (R20): nobody can know which family a
+    # plan that does not count would have joined.
+    theirs = object_block(result.text, OTHER, "junk-v1")
+    assert "- signature: FAILED (the stored signer rejected it)" in theirs
+    assert understated(2) in counted
+    assert result.problems == 3  # the two objects, and the run of this study's
 
 
 def test_a_verified_plan_this_code_cannot_read_is_a_problem(fake, verifies):
@@ -2304,16 +2308,21 @@ def test_report_family_needs_a_registered_study(argv, fake, capsys):
     assert fake.calls == []
 
 
-# ── plan objects whose links the report cannot know ─────────────────────────
+# ── plan objects that do not count, in every report (R20) ───────────────────
 
 # The two report forms, as arguments after `report <study>`.
 BOTH_REPORTS = pytest.mark.parametrize(
     "argv", [(), ("--family",)], ids=["report", "family-report"]
 )
-UNDERSTATED = (
-    "- m may be understated: 1 plan object(s) that this report cannot read could "
-    'belong to a family here (see "Plan objects that do not count")'
-)
+
+
+def understated(count: int) -> str:
+    """The warning under a Summary and under each m while `count` plan objects do
+    not count."""
+    return (
+        f"- m may be understated: {count} plan object(s) that do not count could "
+        'belong to a family here (see "Plan objects that do not count")'
+    )
 
 
 @BOTH_REPORTS
@@ -2330,9 +2339,9 @@ def test_another_studys_unreadable_plan_is_listed_and_m_is_flagged(
     assert "found 1 problem(s)" in err
     block = plan_block(out)
     at = block.index("- m = 2, forward p ≤ 0.025")
-    assert block[at + 1] == UNDERSTATED
+    assert block[at + 1] == understated(1)
     lines = out.split("\n")
-    assert lines.count(UNDERSTATED) == 2  # under Summary and under m
+    assert lines.count(understated(1)) == 2  # under Summary and under m
     assert lines.count(f"#### {plan_key(OTHER)}") == 1
     listed = object_block(out, OTHER)
     assert "- signature: verified" in listed
@@ -2352,11 +2361,63 @@ def test_an_unreadable_signer_lists_every_studys_plan(argv, fake, verifies, caps
     assert "found 1 problem(s)" in err
     lines = out.split("\n")
     assert lines.count(f"#### {plan_key(OTHER)}") == 1
-    assert UNDERSTATED in lines
+    assert understated(1) in lines
     [state] = [x for x in object_block(out, OTHER) if x.startswith("- signature: ")]
     assert state.startswith("- signature: FAILED (stored signer unreadable: ")
     if argv:
         assert "- families that hold demo-study: 0" in lines
+
+
+@BOTH_REPORTS
+def test_another_studys_damaged_plan_is_listed_and_m_is_flagged(
+    argv, fake, verifies, capsys
+):
+    seed_plan(fake)
+    seed_plan(fake, study=OTHER, text=plan_text(OTHER, related_studies=[STUDY]))
+    fake.objects[plan_key(OTHER)].metadata["sha256"] = "0" * 64
+
+    code, out, err = run_report(capsys, *argv)
+
+    assert code == 1
+    assert "found 1 problem(s)" in err
+    block = plan_block(out)
+    at = block.index("- m = 1, forward p ≤ 0.05")
+    assert block[at + 1] == understated(1)
+    listed = object_block(out, OTHER)
+    [state] = [x for x in listed if x.startswith("- signature: ")]
+    assert state.startswith("- signature: FAILED (body unreadable: ")
+    assert "- plan text: none" in listed
+
+
+@BOTH_REPORTS
+def test_with_no_signer_stored_every_studys_plan_is_listed(argv, fake, capsys):
+    # This study is linked only by the other studies' plans.
+    for study in (OTHER, "third-study"):
+        seed_plan(fake, study=study, text=plan_text(study, related_studies=[STUDY]))
+
+    code, out, err = run_report(capsys, *argv)
+
+    assert code == 1
+    assert "found 2 problem(s)" in err
+    lines = out.split("\n")
+    assert understated(2) in lines
+    for study in (OTHER, "third-study"):
+        listed = object_block(out, study)
+        assert "- signature: not checked (no signer stored)" in listed
+    if argv:
+        assert "- families that hold demo-study: 0" in lines
+
+
+@BOTH_REPORTS
+def test_another_studys_plan_stray_is_a_problem(argv, fake, verifies, capsys):
+    seed_plan(fake)
+    fake.seed(f"{constants.PLANS_PREFIX}{OTHER}/a/b.json", b"{}")
+
+    code, out, err = run_report(capsys, *argv)
+
+    assert code == 1
+    assert "found 1 problem(s)" in err
+    assert "- Objects under plans/ the helper never writes: 1" in out.split("\n")
 
 
 def test_a_reported_studys_unreadable_plan_is_listed_once(fake, verifies, capsys):
