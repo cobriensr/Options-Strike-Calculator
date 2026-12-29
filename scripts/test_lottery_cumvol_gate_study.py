@@ -1893,6 +1893,20 @@ def test_ws_check_says_when_websocket_times_carry_microseconds_and_still_passes(
     assert checking.ws_result()['sub_ms_share'] == 1.0
 
 
+def test_ws_check_does_not_print_a_tiny_sub_ms_share_as_zero(checking, capsys, monkeypatch):
+    # One row in a hundred thousand: four decimals would say 0.0000 right above the note that there are some.
+    # A share that small needs more rows than a made-up sample holds, so it is put into the measured result.
+    measure = study.measure_ws_check
+    monkeypatch.setattr(study, 'measure_ws_check', lambda ws, tape: {**measure(ws, tape), 'sub_ms_share': 1e-5})
+
+    assert checking.ws_run() == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert 'websocket times with sub-millisecond digits: under 0.0001' in lines
+    assert _cumvol_report.SUB_MS_NOTE in lines
+    assert checking.ws_result()['sub_ms_share'] == 1e-5  # the file keeps the figure itself
+
+
 def test_ws_check_joins_by_the_fallback_when_ids_differ_and_a_payload_has_no_volume(checking):
     # What the real run may find: ids that are not the tape's, on payloads with no `volume` key (the column
     # reads NULL). The file it writes is the one `replay` reads its two settings from.

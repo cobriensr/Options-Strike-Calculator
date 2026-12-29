@@ -440,12 +440,12 @@ def test_every_line_that_reads_a_test_carries_its_n_days(text):
 def test_report_gives_no_reading_for_added_fires(text):
     added = _section(text, 4)
     assert not re.search(r'better|worse|inconclusive|reading', added, re.IGNORECASE)
-    # The figures are there all the same: the two added day-sum fires, and the day count beside them.
     # A windowed version's lag runs to the run that emitted its fire, which need not be the first to see it.
     assert (
         'Lag is from the trigger to the run that emitted the fire (for streaming, the first run at or after the '
         'trigger).'
     ) in added
+    # The figures are there all the same: the two added day-sum fires, and the day count beside them.
     day_sum = _sub(added, 'day-sum')
     assert '- added first fires: 2 (2 priced)' in day_sum
     assert 'n_days 2' in day_sum
@@ -620,11 +620,18 @@ def test_a_ws_check_file_from_before_its_run_id_and_sub_ms_share_says_what_it_la
     assert report.SUB_MS_NOTE not in ws
 
 
-@pytest.mark.parametrize(('share', 'said'), [(0.0, False), (0.25, True)])
-def test_websocket_times_with_microseconds_are_reported_and_explained(share, said):
+@pytest.mark.parametrize(
+    ('share', 'shown', 'said'),
+    [
+        (0.0, '0.00%', False),
+        (0.00001, 'under 0.01%', True),  # two decimals would say 0.00% right above the note that there are some
+        (0.25, '25.00%', True),
+    ],
+)
+def test_websocket_times_with_microseconds_are_reported_and_explained(share, shown, said):
     ws = _sub(_data(ws_check=ws_check_result(sub_ms_share=share)), 'ws-check')
 
-    assert f'- websocket times with sub-millisecond digits: {100 * share:.2f}%' in ws.splitlines()
+    assert f'- websocket times with sub-millisecond digits: {shown}' in ws.splitlines()
     assert (report.SUB_MS_NOTE in ws.splitlines()) is said
     assert report.SUB_MS_NOTE == (
         'websocket times carry sub-millisecond digits: the truncate/round reading does not describe them'

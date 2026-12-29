@@ -276,6 +276,10 @@ def _ws_lines(ws: Mapping[str, Any]) -> list[str]:
     present = ws.get('volume_present_share')
     ids_match = 'true' if ws.get('ids_match') else 'false'
     mismatch = ws.get('mismatch') or {}
+    sub_ms = ws.get('sub_ms_share')
+    sub_ms_shown = _share(sub_ms, 2)
+    if (sub_ms or 0) > 0 and sub_ms_shown == _share(0, 2):
+        sub_ms_shown = 'under 0.01%'  # some times do carry the digits, and the note below says so
     lines = [
         '### ws-check',
         '',
@@ -288,10 +292,10 @@ def _ws_lines(ws: Mapping[str, Any]) -> list[str]:
         f'{_share(ws.get("volume_equal_share"), 2)} of the joined rows',
         '- mismatching shares of the joined rows: '
         + _listed([f'{field} {_share(share, 2)}' for field, share in mismatch.items()]),
-        f'- websocket times with sub-millisecond digits: {_share(ws.get("sub_ms_share"), 2)}',
+        f'- websocket times with sub-millisecond digits: {sub_ms_shown}',
         f'- `ws-check` run id: {ws.get("run_id") or "unknown"}',
     ]
-    if (ws.get('sub_ms_share') or 0) > 0:
+    if (sub_ms or 0) > 0:
         lines += ['', SUB_MS_NOTE]
     if present == 0:
         lines += ['', "The websocket lacks `volume`: a live fix could not read UW's counter."]

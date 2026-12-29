@@ -784,8 +784,12 @@ def _print_ws_check(session: str, result: Mapping[str, Any]) -> None:
     )
     shown = ' '.join(f'{field}={share:.4f}' for field, share in result['mismatch'].items())
     print(f'mismatching shares: {shown}', flush=True)
-    print(f'websocket times with sub-millisecond digits: {result["sub_ms_share"]:.4f}', flush=True)
-    if result['sub_ms_share'] > 0:
+    sub_ms = result['sub_ms_share']
+    sub_ms_shown = f'{sub_ms:.4f}'
+    if sub_ms > 0 and sub_ms_shown == f'{0:.4f}':
+        sub_ms_shown = 'under 0.0001'  # some times do carry the digits, and the note below says so
+    print(f'websocket times with sub-millisecond digits: {sub_ms_shown}', flush=True)
+    if sub_ms > 0:
         print(SUB_MS_NOTE, flush=True)
 
 
