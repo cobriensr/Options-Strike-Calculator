@@ -1286,17 +1286,23 @@ describe('watcher: the worktree and its commits', () => {
 
   // A directory where the state file goes makes every save fail, on Windows and Linux alike. It goes there only
   // once the baseline is saved: that file is the one sign the baseline was taken, and a commit made before then
-  // becomes the baseline, never reported. Returns once the save of one commit has failed.
-  async function blockedSave() {
+  // becomes the baseline, never reported.
+  async function watcherWithBlockedSaves(options) {
     const s = setup([
       prompt(`Work in ${'F:/x'}/.worktrees/wt`),
       say('ok', 1, 'tool_use'),
     ]);
     const repo = initRepo(worktree(s.root, 'wt'));
-    const w = startWatcher(s.transcript, s);
+    const w = startWatcher(s.transcript, { ...s, ...options });
     await w.until(() => w.state(), 'the baseline');
     rmSync(stateFileOf(s.tmpDir));
     mkdirSync(stateFileOf(s.tmpDir));
+    return { s, repo, w };
+  }
+
+  // Returns once the save of one commit has failed.
+  async function blockedSave() {
+    const { s, repo, w } = await watcherWithBlockedSaves();
     const c = commit(repo, 'while the save is blocked');
     await w.waitFor(new RegExp(`commit: ${c} while the save is blocked$`));
     // The commit line prints before the save it leads to. A line from a later tick shows that save has run.
@@ -1337,6 +1343,32 @@ describe('watcher: the worktree and its commits', () => {
       `${AGENT}.json`,
       `${AGENT}.owner`,
     ]);
+  });
+
+  // The agent commits and finishes within about one tick, so the save of its last commit is made on the tick
+  // that would report DONE, with no HEAD change left to come.
+  test('a save refused on the tick that would report DONE is made again first', async () => {
+    const { s, repo, w } = await watcherWithBlockedSaves({ poll: '1' });
+    // HEAD moves to the commit only after the meta says finished, so every tick that sees it counts to DONE.
+    const tree = git(repo, 'rev-parse', 'HEAD^{tree}');
+    const sha = git(repo, 'commit-tree', tree, '-p', 'HEAD', '-m', 'last');
+    writeMeta(s.transcript, { finished: true });
+    git(repo, 'update-ref', 'HEAD', sha);
+    await w.waitFor(/commit: \w+ last$/);
+    // A line from a later tick shows the refused save has run; a watcher that exits instead prints none.
+    append(s.transcript, bash('after', 'echo after-the-commit', 5));
+    await w.until(
+      () => w.code !== null || w.count(/PENDING.*echo after-the-commit$/) > 0,
+      'a later tick, or the exit',
+    );
+    rmSync(stateFileOf(s.tmpDir), {
+      recursive: true,
+      maxRetries: 20,
+      retryDelay: 100,
+    });
+    await w.waitExit();
+    assert.equal(w.code, 0);
+    assert.equal(w.state()?.head, sha, 'the last commit was not saved');
   });
 
   // A virus scanner can hold the temp file, so that it can be neither written nor removed. A directory at this

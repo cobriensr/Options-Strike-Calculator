@@ -243,9 +243,10 @@ try {
   // first run for this agent
 }
 
-// The last save did not land, so the next tick makes it again: after the last commit no HEAD change comes to do
-// it. On Windows a rename over a file another process has open fails (EPERM), a reader of the state included.
-let unsaved = false;
+// Saves in a row that did not land. While it is above 0 each tick saves again (after the last commit no HEAD
+// change comes to do it), and DONE waits for up to MAX_FAILURES of those retries. On Windows a rename over a
+// file another process has open fails (EPERM), a reader of the state included.
+let saveFailures = 0;
 
 // Written beside the state file and renamed over it, so a reader finds the old state or the new one, never part
 // of a file. The temp name holds the process id: two watchers can briefly run for one agent.
@@ -258,10 +259,10 @@ function persist() {
       JSON.stringify({ worktree: worktreeName, head: lastHead }),
     );
     renameSync(tmpPath, statePath);
-    unsaved = false;
+    saveFailures = 0;
   } catch {
     // losing the state only costs a re-armed watcher its catch-up
-    unsaved = true;
+    saveFailures++;
     try {
       rmSync(tmpPath, { force: true });
     } catch {
@@ -319,12 +320,12 @@ function readHead(dir) {
 //   2. a HEAD that is not the last one reported, and the very first HEAD (the baseline), must be seen
 //      unchanged on a second read at least STABLE_MS later (one tick in production) before it counts: this
 //      covers the window in which `rebase --apply` has detached HEAD and has not created its marker yet;
-//   3. DONE waits for a HEAD that is still settling, and for up to MAX_READ_FAILURES ticks after git failed
+//   3. DONE waits for a HEAD that is still settling, and for up to MAX_FAILURES ticks after git failed
 //      to read it (a spawn timeout under load), so the last commit is reported first.
 // A HEAD that keeps changing on every read (commits faster than the tick) is reported once it pauses.
 // Durations here use performance.now(), not the wall clock, so a clock change can't shorten or stretch them.
 const STABLE_MS = 1000;
-const MAX_READ_FAILURES = 3;
+const MAX_FAILURES = 3; // failed git reads, or failed saves, in a row that DONE still waits through
 const mono = () => performance.now();
 let candidate = null; // { head, at }: a HEAD, not yet the last reported, first seen at `at`
 let readFailures = 0; // consecutive ticks on which git could not read the worktree
@@ -355,8 +356,8 @@ function checkCommits() {
   const read = readHead(dir);
   if (!read) {
     // Not there yet, or git could not say (a spawn timeout under load): keep what is pending and let the
-    // tick hold DONE, for the first MAX_READ_FAILURES failures in a row.
-    if (++readFailures > MAX_READ_FAILURES) candidate = null;
+    // tick hold DONE, for the first MAX_FAILURES failures in a row.
+    if (++readFailures > MAX_FAILURES) candidate = null;
     return;
   }
   readFailures = 0;
@@ -455,14 +456,15 @@ function tickBody() {
     );
   }
 
-  if (unsaved) persist();
+  if (saveFailures > 0) persist();
   checkCommits(); // before DONE, so the last commit is not lost to the exit
 
   doneTicks = finished ? doneTicks + 1 : 0;
-  const settling =
+  const waiting =
     candidate !== null ||
-    (readFailures > 0 && readFailures <= MAX_READ_FAILURES);
-  if (doneTicks >= 2 && !settling) {
+    (readFailures > 0 && readFailures <= MAX_FAILURES) ||
+    (saveFailures > 0 && saveFailures <= MAX_FAILURES);
+  if (doneTicks >= 2 && !waiting) {
     emit('DONE: the agent finished');
     clearInterval(timer); // let the event loop drain: process.exit could cut a piped stdout short
   }
