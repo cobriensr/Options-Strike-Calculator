@@ -37,15 +37,16 @@ npm run review 2>&1
 2. `npm run type-check` (tsc for `tsconfig.json`, `tsconfig.api.json` and `tsconfig.scripts.json`)
 3. `eslint .`
 4. `prettier --write` (rewrites files; not a failure source)
-5. `vite build`
-6. `node scripts/check-build-output.mjs`
-7. `vitest run --coverage`
-8. `node scripts/check-coverage-floor.mjs`
-9. `node scripts/review-gate.mjs stage scripts-vitest` (prints the marker the review summary reads; not a failure source)
-10. `vitest run --config vitest.scripts.config.ts` (the `scripts/_lib` tests, with no coverage)
-11. `node scripts/review-gate.mjs seal`
+5. `node scripts/check-tooling-syntax.mjs` (parses the Claude Code tooling in `.claude/hooks/`, `.claude/scripts/` and `.claude/settings.json`)
+6. `vite build`
+7. `node scripts/check-build-output.mjs`
+8. `vitest run --coverage`
+9. `node scripts/check-coverage-floor.mjs`
+10. `node scripts/review-gate.mjs stage scripts-vitest` (prints the marker the review summary reads; not a failure source)
+11. `vitest run --config vitest.scripts.config.ts` (the `scripts/_lib` tests, with no coverage)
+12. `node scripts/review-gate.mjs seal`
 
-A smaller plan runs part of that. An `app` plan runs stages 1-6, then `scripts/gate-select.mjs` for the two Vitest stages (the tests the change reaches, and the per-file coverage floor on the changed files). A `scripts` plan runs the scripts type-check, ESLint, Prettier and every scripts test. The first output line, `review-gate: plan ...`, names the plan.
+A smaller plan runs part of that. An `app` plan runs stages 1-7, then `scripts/gate-select.mjs` for the two Vitest stages (the tests the change reaches, and the per-file coverage floor on the changed files). A `scripts` plan runs the scripts type-check, ESLint, Prettier and every scripts test. A `tooling` plan runs Prettier and the tooling syntax check (stages 4 and 5) between `clear` and `seal`. The first output line, `review-gate: plan ...`, names the plan.
 
 To check types and lint without building or testing, run `npm run lint` (type-check, then eslint). It stops at the first failing tsconfig; run `npx eslint .` separately to see lint errors too.
 
@@ -54,6 +55,7 @@ Parse the output. Group errors by type:
 - ESLint violations (rule names)
 - Vitest test failures (test name + assertion message) and coverage-threshold misses
 - Build-output or coverage-floor failures (the script prints each problem)
+- Tooling syntax failures (one `tooling syntax: <path>: <message>` line per file that doesn't parse)
 
 ## Step 2 — Diagnose by error type
 
@@ -103,7 +105,7 @@ Parse the output. Group errors by type:
 ### Build-output and coverage-floor failures
 
 - `scripts/check-build-output.mjs` (rules in `scripts/_lib/build-output.mjs`) reads `dist/` after `vite build`. It fails on an inline `<script>` (the CSP in `vercel.json` would block it), a missing entry or chunk, or a `LAZY_ONLY` library in a first-paint chunk. Fix the source the message names.
-- Coverage has two gates in a full run (an `app` plan applies only the per-file floor, to the changed files). `vitest run --coverage` (stage 7) fails by itself, even when every test passes, if the global thresholds or a folder glob floor in `vite.config.ts` `coverage.thresholds` is missed; the message names the glob. `scripts/check-coverage-floor.mjs` (stage 8) then fails when a single file in `coverage/lcov.info` is below `FLOORS` in `scripts/_lib/coverage-floor.mjs` (branches 50, functions 50, lines 60). Fix either with tests. Never lower a floor to make a run pass (CLAUDE.md). Neither gate sees the `scripts/_lib` tests: stage 10 runs them under `vitest.scripts.config.ts`, with no coverage, and a failure there names the test.
+- Coverage has two gates in a full run (an `app` plan applies only the per-file floor, to the changed files). `vitest run --coverage` (stage 8) fails by itself, even when every test passes, if the global thresholds or a folder glob floor in `vite.config.ts` `coverage.thresholds` is missed; the message names the glob. `scripts/check-coverage-floor.mjs` (stage 9) then fails when a single file in `coverage/lcov.info` is below `FLOORS` in `scripts/_lib/coverage-floor.mjs` (branches 50, functions 50, lines 60). Fix either with tests. Never lower a floor to make a run pass (CLAUDE.md). Neither gate sees the `scripts/_lib` tests: stage 11 runs them under `vitest.scripts.config.ts`, with no coverage, and a failure there names the test.
 
 ## Step 3 — Fix
 
@@ -128,7 +130,7 @@ npm run review
 
 Its last stage, `node scripts/review-gate.mjs seal`, records the working tree the review passed on. `.githooks/pre-commit` then blocks a Claude Code commit whose staged files differ from that tree. So any edit after the run, even a one-line fix, needs another `npm run review` before the work can be committed.
 
-The gate can wait its turn behind another session's gate, and the gates take their turns in the order they queued. Its waiting line ends `; place k of n in line` once the holder has ranked it. A gate whose plan is a few non-spawn tests runs in the small lane (its waiting line says `(small lane)`) and waits only behind another small gate, or a post-push `npm ci`, never behind a full gate. If it runs in the background, bound your poll at about 200 min, which is the 120-min wait cap plus the 75-min hold cap. While its log's last line starts with `review-gate: waiting for the gate`, poll every 3 min. Don't stop a queued gate and start it again: a stopped gate loses its place, and the new one queues at the back. A run that ends with `review-gate run failed: another gate holds this worktree` isn't a code failure: another gate already runs or waits in this worktree. Poll that gate's log as usual, and once it has ended, run `npm run review` again. Never stop another gate's process, your own earlier one included. A run of `npm run review` that ends with `review-gate run failed: gave up after waiting` or `review-gate: the chain hit the` hit a cap; it isn't a code failure, so report it to the owner as it is.
+The gate can wait its turn behind another session's gate, and the gates take their turns in the order they queued. Its waiting line ends `; place k of n in line` once the holder has ranked it. A gate whose plan is a few non-spawn tests, or a Prettier and syntax check of the Claude Code tooling, runs in the small lane (its waiting line says `(small lane)`) and waits only behind another small gate, or a post-push `npm ci`, never behind a full gate. If it runs in the background, bound your poll at about 200 min, which is the 120-min wait cap plus the 75-min hold cap. While its log's last line starts with `review-gate: waiting for the gate`, poll every 3 min. Don't stop a queued gate and start it again: a stopped gate loses its place, and the new one queues at the back. A run that ends with `review-gate run failed: another gate holds this worktree` isn't a code failure: another gate already runs or waits in this worktree. Poll that gate's log as usual, and once it has ended, run `npm run review` again. Never stop another gate's process, your own earlier one included. A run of `npm run review` that ends with `review-gate run failed: gave up after waiting` or `review-gate: the chain hit the` hit a cap; it isn't a code failure, so report it to the owner as it is.
 
 ## Output format
 

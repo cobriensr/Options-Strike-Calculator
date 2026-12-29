@@ -31,6 +31,12 @@ Run `mkdir .claude/state` first, from your own terminal: the spec-review guard d
 
 CI runs the files in `hooks/tests/` on Linux: the `Hook Tests` job in `.github/workflows/ci.yml` runs every `*.test.mjs` there, one file at a time with plain `node`. That job is outside the Deploy Gate, so a failure shows on the commit and holds no deploy. Nothing else below runs in CI, and `package.json` runs none of it. Locally, run one command at a time. Several spawn many shells, and two have timing budgets.
 
+The commit gate (`npm run review`) runs Prettier and a syntax check over the hooks, the scripts and `settings.json`, but none of their tests. Prettier reads the JavaScript. The syntax check runs `bash -n`, `node --check`, a Python compile or a JSON parse, by file type, and skips the `tests/` folders. So after changing one of those files, run the tests that read it, from Git Bash:
+
+- The comment on the `hooks` path filter in `.github/workflows/ci.yml` maps which hook test reads which file outside `hooks/`.
+- For a shared file (`hooks/_hook-lib.sh`, `hooks/_spec-review-lib.sh` or `settings.json`), run every hook test.
+- For `agents/implementer.md`, run `claim-gate.test.mjs`, which checks its deny-text bullet against that file.
+
 Three cases check Windows-only path rules and run only on Windows, so CI never runs them and they run only when someone runs the hook tests by hand on Windows: in `readonly-agent-guard.test.mjs`, a `..` climb from the Git Bash `/tmp` mount (the Git Bash root, not Temp's parent) and an upper-case temp path (Windows compares paths without case; on Linux the same file asserts the hook denies it), and in `spec-review-gate.test.mjs`, a path written with backslashes (only Windows reads a backslash as a separator).
 
 Run them from Git Bash. Most hook tests start `bash`, and from PowerShell that resolves to WSL; several test headers say so (for example `hooks/tests/market-hours.test.mjs`).

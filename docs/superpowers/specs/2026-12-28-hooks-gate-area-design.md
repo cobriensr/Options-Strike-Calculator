@@ -209,3 +209,16 @@ Calls the author made after the second decision. They are not owner questions; t
 - Running `.claude/scripts/tests/` and `.claude/scripts/weekly-review/tests/` in CI. Nothing runs them today. It's a separate question.
 - Running the hook tests in the gate. Not picked, 2026-12-28.
 - Holding the main folder's fast-forward until CI's Hook Tests pass.
+
+## As built (2026-12-28)
+
+Built by `docs/superpowers/plans/2026-12-28-hooks-gate-area.md`. Its "Departures from the spec" says where and why the build differs from this spec.
+
+- **Commits on `main`, before the docs:**
+  - `59b7d63de` feat(gate): Add a syntax check of the Claude Code tooling
+  - `3d9a40df6` feat(gate): Run the tooling syntax check in review:steps and CI
+  - `d41999c3b` feat(gate): Give the Claude Code tooling its own gate area in the small lane
+- **What the check costs** (Design 2), on the real tree of 61 files, 0 failed:
+  - Task 1: 4.1 s on a quiet box, and 6.2 s on an earlier warm run under load.
+  - Beside a full gate's app Vitest-with-coverage stage, 2026-12-28 21:13 CT: 20.5 s. The plan's stop number was 60 s, so Task 3 went ahead.
+- **Docs:** more files changed than the six of Design 9. The reviews of Tasks 2 and 3 found more text that described the gate as it was before.

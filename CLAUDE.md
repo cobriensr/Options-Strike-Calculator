@@ -138,10 +138,10 @@ A revert of a shipped change doesn't wait: push it, then tell the owner.
 **Commit gate.** `.githooks/pre-commit` blocks a Claude commit that the last passing `npm run review` didn't cover, and says why. Re-run the review and commit again. Specs: `docs/superpowers/specs/commit-gate-2026-10-28.md`, `gate-lock-2026-11-21.md` and `2026-12-04-gate-tiers-design.md` in the same folder.
 
 - `npm run review` plans its checks from the files that differ from `origin/main`, by area (`scripts/_lib/gate-plan.mjs`), and runs only the areas they touch. `npm run review -- --full` runs everything: it is the whole-repo health check, so an agent asked for one runs it.
-- A commit of only Python, docs or `.github` files needs no seal. The exceptions are the `guarded` files a test reads: `.github/workflows/ci.yml`, `scripts/README.md` and a few more (`AREA_PATTERNS` in `gate-plan.mjs`).
+- A commit of only Python, docs or `.github` files needs no seal. The exceptions are the `guarded` files a test reads (`.github/workflows/ci.yml`, `scripts/README.md` and a few more) and a Python hook (`.claude/hooks/env-shell-guard.py`), which is `tooling` (`AREA_PATTERNS` in `gate-plan.mjs`).
 - CI runs the full gate on every push to `main`, and Vercel holds a build off production until CI's Deploy Gate passes.
 - Hooks need `git config core.hooksPath .githooks` once per clone. The push scan needs three more `git config` lines and a `git hook list pre-push` check, also once per clone: `scripts/README.md`, "Push scan setup". Pre-commit warns while they're missing. Every push runs the push scan as `origin/main` holds it: change it only through a pushed commit.
-- One full gate runs at a time across every worktree and session, in the order they queued, so yours may wait its turn. A gate whose plan is a few non-spawn tests runs at once in a small lane beside it. A second gate in a busy worktree is refused. If a gate gives up after 120 min, tell the owner; never stop another session's process.
+- One full gate runs at a time across every worktree and session, in the order they queued, so yours may wait its turn. A gate whose plan is a few non-spawn tests, or a Prettier and syntax check of the Claude Code tooling, runs at once in a small lane beside it. A second gate in a busy worktree is refused. If a gate gives up after 120 min, tell the owner; never stop another session's process.
 
 **CPU load (owner rule).** The owner works on this machine while sessions and subagents run.
 
