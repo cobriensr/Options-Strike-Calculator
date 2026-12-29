@@ -348,23 +348,25 @@ dashboard. The next run plans that day again.
 After the convert, and before anything in R2 changes:
 
 - **Row floor** (hard): a tape with fewer than 1,000,000 rows (`MIN_TAPE_ROWS`)
-  is `failed` with detail `row floor`. Nothing is put. Real days run 7.68M to
-  14.93M rows, and half-days about 4M to 5M.
+  is `failed` with detail `row floor`. Nothing is put. Real full days run 7.68M
+  to 14.93M rows, and the 2026-12-24 half day landed 7.0M.
 - **Wrong-day tape** (hard): a tape whose every trade falls outside the
   session window is `failed` with detail `wrong-day tape`. The window is the
   tape's own daily boundary, from 20:00 ET the day before the session to 20:00 ET
   on the session date. A tape that only partly overlaps it lands, with a
   warning.
 - **Row ratio** (warning only): a day with fewer than 0.65 times
-  (`PLAUSIBLE_MIN_ROW_RATIO`) the median `rows` of the 20 nearest landed days
-  that carry `rows`, before or after it, lands with a warning. Legacy days are
-  skipped, not counted as slots. It needs at least 10 such days
-  (`PLAUSIBLE_MIN_TRAILING`). Because the baseline reaches both ways, a backfill
-  day has one from the days landed after it.
+  (`PLAUSIBLE_MIN_ROW_RATIO`; less on a half day, below) the median `rows` of the
+  20 nearest landed days that carry `rows`, before or after it, lands with a
+  warning. Legacy days are skipped, not counted as slots. It needs at least 10
+  such days (`PLAUSIBLE_MIN_TRAILING`). Because the baseline reaches both ways, a
+  backfill day has one from the days landed after it.
 
-The 0.65 ratio was tuned on 112 full days, so the half-days 2026-11-27 and
-2026-12-24 will trip the row-ratio warning. They stay well above the floor and
-land; the warning on those two days is expected.
+The 0.65 ratio was tuned on 112 full days. A half day's tape is short by design,
+so on a day in `EARLY_CLOSE_DATES` (`nightly/src/calendar_nyse.py`) the ratio is
+scaled by the session's length against the regular 09:30 to 16:00 ET: a 13:00 ET
+close gives 0.65 x 210/390 = 0.35. A complete half day lands with no row-ratio
+warning, and one under the scaled bar still warns.
 
 ## Forcing a re-land
 

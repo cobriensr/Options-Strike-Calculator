@@ -692,6 +692,37 @@ def test_plausibility_ratio(rows: int, baseline: list[int], warns: bool) -> None
         assert warnings == []
 
 
+# NYSE closes at 13:00 ET: a 210-minute session, so the bar is 0.65 x 210/390 = 0.35.
+DEC_24 = date(2026, 12, 24)
+DEC_24_OPEN, DEC_24_CLOSE = _et(DEC_24, 9, 30), _et(DEC_24, 17)
+
+
+def _half_day_warnings(rows: int) -> list[str]:
+    return plausibility_warnings(rows, BASELINE, DEC_24_OPEN, DEC_24_CLOSE, DEC_24)
+
+
+def test_plausibility_half_day_scaled_bar_passes() -> None:
+    assert _half_day_warnings(500_000) == []
+
+
+def test_plausibility_half_day_truncated_tape_warns() -> None:
+    assert _half_day_warnings(200_000) == [
+        "rows 200,000 below 0.35 x the baseline median 1,000,000 of 10 day(s)"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rows", "warns"),
+    [
+        pytest.param(349_999, True, id="just-under-warns"),
+        pytest.param(350_000, False, id="exactly-does-not"),
+    ],
+)
+def test_plausibility_half_day_bar_edge(rows: int, warns: bool) -> None:
+    # The printed ratio is rounded to 2 places; this pins the unrounded bar.
+    assert bool(_half_day_warnings(rows)) is warns
+
+
 JUNE_START = "executed_at starts before the session window (2026-06-14T20:00-04:00)"
 JUNE_END = "executed_at ends at or after the session window end (2026-06-15T20:00-04:00)"
 

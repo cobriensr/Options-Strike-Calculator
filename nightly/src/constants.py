@@ -149,10 +149,12 @@ MAX_MARKERS_PER_RUN = 2
 REWRITE_RECHECK_DAYS = 5
 # Tuned on the 112 R2 days: the lowest ratio to the trailing-20 median was 0.835
 # (2026-02-19). Every day's executed_at fell between 09:30:00 and 18:04:15 ET.
+# This is the full-day ratio: on a day in calendar_nyse.EARLY_CLOSE_DATES the
+# row-ratio warning scales it by the session's length (0.35 for a 13:00 ET close).
 PLAUSIBLE_MIN_ROW_RATIO = 0.65
 PLAUSIBLE_MIN_TRAILING = 10
-# A tape with fewer rows fails and is retried: real days run 7.68M-14.93M rows, and
-# half-days about 4-5M.
+# A tape with fewer rows fails and is retried: real full days run 7.68M-14.93M rows,
+# and the 2026-12-24 half day landed 7.0M.
 MIN_TAPE_ROWS = 1_000_000
 ROW_GROUP_SIZE = 1_048_576
 SNIFF_MAX_BYTES = 65_536

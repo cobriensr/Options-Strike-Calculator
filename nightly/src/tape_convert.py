@@ -39,7 +39,7 @@ from pathlib import Path
 
 import polars as pl
 
-from calendar_nyse import EASTERN, TAPE_AVAILABLE_HOUR_ET
+from calendar_nyse import EARLY_CLOSE_DATES, EASTERN, TAPE_AVAILABLE_HOUR_ET
 from constants import PLAUSIBLE_MIN_ROW_RATIO, PLAUSIBLE_MIN_TRAILING, ROW_GROUP_SIZE
 
 # A copy of FULLTAPE_SCHEMA, scripts/ingest-fulltape.py:30-71, which wrote the 112
@@ -211,16 +211,23 @@ def plausibility_warnings(
     """Reasons a converted day looks off. Warnings only: a day that passed the gate
     still lands.
 
-    `baseline_rows` are the row counts of nearby landed days. The window is
+    `baseline_rows` are the row counts of nearby landed days. On an early-close day
+    the row-ratio bar is scaled by the session's length. The window is
     `session_window`. A warning names the edge that was crossed, never the observed
     timestamp: warnings reach logs and Sentry, and UW-derived values must not.
     """
     warnings: list[str] = []
     if len(baseline_rows) >= PLAUSIBLE_MIN_TRAILING:
         median = statistics.median(baseline_rows)
-        if rows < PLAUSIBLE_MIN_ROW_RATIO * median:
+        ratio = PLAUSIBLE_MIN_ROW_RATIO
+        close_hour = EARLY_CLOSE_DATES.get(session.isoformat())
+        if close_hour is not None:
+            # A half day's tape is short by design. In minutes after midnight ET the
+            # session opens at 570 (09:30) and regularly closes at 960 (16:00).
+            ratio *= (close_hour * 60 - 570) / (960 - 570)
+        if rows < ratio * median:
             warnings.append(
-                f"rows {rows:,} below {PLAUSIBLE_MIN_ROW_RATIO} x the baseline median "
+                f"rows {rows:,} below {ratio:.2f} x the baseline median "
                 f"{median:,.0f} of {len(baseline_rows)} day(s)"
             )
     start, end = session_window(session)
