@@ -63,6 +63,12 @@ EXACT_CHANNEL_NAMES: frozenset[str] = frozenset(
         # strategies). The per-symbol ``futures_blocks:<SYM>`` form is
         # deliberately unregistered, for the same reasons as above.
         "futures_blocks",
+        # UW's live implied-volatility channels, one handler each: the ticker of a
+        # row comes from the channel. No prefix, so other tickers stay unknown.
+        # ``:SPXW`` is on trial for the daily expiries (handlers.iv_feed).
+        "iv_term_structure:SPX",
+        "iv_term_structure:SPXW",
+        "interpolated_iv:SPX",
     },
 )
 
@@ -134,10 +140,15 @@ def handler_class_for_channel(channel: str) -> type[Handler]:
     from handlers.futures_blocks import FuturesBlocksHandler
     from handlers.futures_trades import FuturesTradesHandler
     from handlers.gex_strike_expiry import GexStrikeExpiryHandler
+    from handlers.interpolated_iv import SPXInterpolatedIvHandler
     from handlers.interval_ba import (
         QQQIntervalBAHandler,
         SPXWIntervalBAHandler,
         SPYIntervalBAHandler,
+    )
+    from handlers.iv_term_structure import (
+        SPXIvTermStructureHandler,
+        SPXWIvTermStructureHandler,
     )
     from handlers.net_flow import NetFlowHandler
     from handlers.off_lit_trades import OffLitTradesHandler
@@ -159,6 +170,10 @@ def handler_class_for_channel(channel: str) -> type[Handler]:
         "option_trades:SPY": SPYIntervalBAHandler,
         "option_trades:SPXW": SPXWIntervalBAHandler,
         "option_trades:QQQ": QQQIntervalBAHandler,
+        # One class each, so each channel has its own queue and its own ticker.
+        "iv_term_structure:SPX": SPXIvTermStructureHandler,
+        "iv_term_structure:SPXW": SPXWIvTermStructureHandler,
+        "interpolated_iv:SPX": SPXInterpolatedIvHandler,
     }
     if channel in exact:
         return exact[channel]

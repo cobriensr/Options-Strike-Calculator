@@ -1,0 +1,9 @@
+{
+  "ticker": "SPX",
+  "date": "2027-01-04",
+  "days": 30,
+  "volatility": 0.1234,
+  "implied_move": 40.5,
+  "implied_move_perc": 0.0067,
+  "is_exact": false
+}

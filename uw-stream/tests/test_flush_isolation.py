@@ -1551,6 +1551,18 @@ _ISOLATE_TABLE: dict[str, tuple[bool, str]] = {
         "folds frames into snapshot state, archives and alerts; _write_job already loses one "
         "snapshot at a time",
     ),
+    "handlers.iv_term_structure.SPXIvTermStructureHandler": (
+        True,
+        "dedupes inside the call, then a last-write-wins upsert: halves in order",
+    ),
+    "handlers.iv_term_structure.SPXWIvTermStructureHandler": (
+        True,
+        "as SPXIvTermStructureHandler",
+    ),
+    "handlers.interpolated_iv.SPXInterpolatedIvHandler": (
+        True,
+        "as SPXIvTermStructureHandler",
+    ),
 }
 
 

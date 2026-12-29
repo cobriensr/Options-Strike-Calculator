@@ -48,12 +48,20 @@ class ChannelMetrics:
     ``error`` payload, so only ``last_data_at`` says data is flowing; the
     stuck-sockets shard rule reads it. It is not in ``/metrics``, and None until
     the first data frame.
+
+    ``last_row_at`` is a ``time.monotonic()`` stamp of the channel's latest frame
+    that became a row, which only the IV handlers set (``handlers.iv_feed``).
+    ``last_data_at`` moves on any frame that is not an error, before the handler
+    sees it, so frames with a renamed field would keep it fresh while none made a
+    row; only ``last_row_at`` says rows are being made. It is not in
+    ``/metrics``, and None until the first row.
     """
 
     subscribed: bool = False
     last_message_ts: datetime | None = None
     subscribed_at: datetime | None = None
     last_data_at: float | None = None
+    last_row_at: float | None = None
 
 
 @dataclass
@@ -136,8 +144,10 @@ class HandlerMetrics:
     ``filtered`` counts payloads a handler discarded before its queue because
     they can never become rows. Like ``dupes_dropped`` it is not backpressure,
     so it is never part of ``drop_count``. Today ``gex_strike_expiry`` (frames
-    for an expiry other than today's) and ``periscope`` (frames for a ticker
-    outside the captured set) set it; it stays 0 for every other handler.
+    for an expiry other than today's), ``periscope`` (frames for a ticker
+    outside the captured set) and the three IV handlers (error frames, frames
+    outside their write window, past expiries and unusable frames) set it; it
+    stays 0 for every other handler.
 
     ``bad_stamps`` counts what a handler dropped because no usable timestamp was
     left: missing, unparseable, before 2000-01-01 or more than 5 minutes ahead of

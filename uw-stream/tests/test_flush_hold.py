@@ -33,7 +33,10 @@ import db
 import handlers.base as base_mod
 from conftest import retry_policy
 from handlers.base import Handler
+from handlers.interpolated_iv import SPXInterpolatedIvHandler
 from handlers.interval_ba import IntervalBAHandler, SPXWIntervalBAHandler
+from handlers.iv_feed import IvFeedHandler
+from handlers.iv_term_structure import SPXIvTermStructureHandler, SPXWIvTermStructureHandler
 from handlers.option_trades import OptionTradesHandler
 from state import state
 from tests.handler_scan import assert_table_has_every_handler, handler_classes
@@ -1983,6 +1986,18 @@ _HOLD_TABLE: dict[str, tuple[bool, str]] = {
         False,
         "night hold, own repair cron; gets refusal_retry",
     ),
+    "handlers.iv_term_structure.SPXIvTermStructureHandler": (
+        True,
+        "dedupe into a new list, then an upsert; enqueue built the rows",
+    ),
+    "handlers.iv_term_structure.SPXWIvTermStructureHandler": (
+        True,
+        "as SPXIvTermStructureHandler",
+    ),
+    "handlers.interpolated_iv.SPXInterpolatedIvHandler": (
+        True,
+        "as SPXIvTermStructureHandler",
+    ),
 }
 
 
@@ -2045,6 +2060,30 @@ def _gex_strike_expiry_batch(base: dict) -> list[dict]:
     return [{**base, "strike": strike, "call_gamma_oi": gamma} for strike, gamma in writes]
 
 
+# A made-up receive time inside the IV write window: 10:00:30 CT on a Monday.
+_IV_RECEIVED_AT = datetime(2027, 1, 4, 16, 0, 30, tzinfo=UTC)
+
+
+def _iv_batch(handler: type[IvFeedHandler], key: str, keys: tuple) -> Callable[[dict], list[dict]]:
+    """Three keys out of order, then a second write to the first one's key: it dedupes.
+
+    An IV handler builds its row on arrival and ``_transform`` only hands it over, so each
+    payload here is the queue item ``enqueue`` would have put there.
+    """
+
+    def build(base: dict) -> list[dict]:
+        builder = handler()
+        frames = [
+            {**base, key: value, "volatility": 0.15 + n / 100}
+            for n, value in enumerate((*keys, keys[0]))
+        ]
+        return [{"row": builder._build_row(frame, _IV_RECEIVED_AT)} for frame in frames]
+
+    return build
+
+
+_IV_EXPIRIES = ("2027-02-19", "2027-01-04", "2027-01-15")
+
 # Dotted name -> (fixture file, the batch builder). One entry per True row of the hold table:
 # the test below fails for a True row with no entry here, and for an entry with no True row.
 _REPLAY_BATCHES: dict[str, tuple[str, Callable[[dict], list[dict]]]] = {
@@ -2061,6 +2100,18 @@ _REPLAY_BATCHES: dict[str, tuple[str, Callable[[dict], list[dict]]]] = {
     "handlers.gex_strike_expiry.GexStrikeExpiryHandler": (
         "gex_strike_expiry_sample.json",
         _gex_strike_expiry_batch,
+    ),
+    "handlers.iv_term_structure.SPXIvTermStructureHandler": (
+        "iv_term_structure_sample.json",
+        _iv_batch(SPXIvTermStructureHandler, "expiry", _IV_EXPIRIES),
+    ),
+    "handlers.iv_term_structure.SPXWIvTermStructureHandler": (
+        "iv_term_structure_sample.json",
+        _iv_batch(SPXWIvTermStructureHandler, "expiry", _IV_EXPIRIES),
+    ),
+    "handlers.interpolated_iv.SPXInterpolatedIvHandler": (
+        "interpolated_iv_sample.json",
+        _iv_batch(SPXInterpolatedIvHandler, "days", (30, 1, 5)),
     ),
 }
 _HOLDING = sorted(name for name, (holds, _) in _HOLD_TABLE.items() if holds)
@@ -2125,9 +2176,14 @@ _STAMP_ATTRS = {
     "handlers.net_flow.NetFlowHandler": "flushed_through",
 }
 _BEFORE_THE_OUTAGE = datetime(2026, 1, 1, tzinfo=UTC)  # earlier than every fixture stamp
-# How many rows a write hands the database: every row of the batch, except gex_strike_expiry,
-# which keeps the last write to a conflict key (its four rows are three keys).
-_ROWS_WRITTEN = {"handlers.gex_strike_expiry.GexStrikeExpiryHandler": 3}
+# How many rows a write hands the database: every row of the batch, except for the handlers
+# that keep the last write to a conflict key (their four rows are three keys).
+_ROWS_WRITTEN = {
+    "handlers.gex_strike_expiry.GexStrikeExpiryHandler": 3,
+    "handlers.iv_term_structure.SPXIvTermStructureHandler": 3,
+    "handlers.iv_term_structure.SPXWIvTermStructureHandler": 3,
+    "handlers.interpolated_iv.SPXInterpolatedIvHandler": 3,
+}
 
 
 @pytest.mark.parametrize("name", _HOLDING)

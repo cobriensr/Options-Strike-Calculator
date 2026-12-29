@@ -21,6 +21,8 @@ boot fails (`config.py` validates every token against
 | `futures_trades`                                               | `handlers/futures_trades.py`, aggregated to 1-minute bars                                                    | `futures_bars` (#42)                                                                        | `ON CONFLICT (symbol, ts) DO NOTHING`                                                                         |
 | `futures_blocks`                                               | `handlers/futures_blocks.py` (every product, plus multi-leg strategies)                                      | `futures_blocks` (#196)                                                                     | `ON CONFLICT (trade_id, exchange, trade_date) DO UPDATE` (newest `reported_at` wins)                          |
 | `periscope:SPX`                                                | `handlers/periscope.py` (the front two expiries of each snapshot, inside the Neon window)                    | `ws_periscope_snapshots`, `ws_periscope_expiries` (#217)                                    | header: `ON CONFLICT (ticker, snapshot_ts) DO UPDATE` for a better version; its expiry rows replaced          |
+| `iv_term_structure:SPX`, `iv_term_structure:SPXW` (on trial)   | `handlers/iv_term_structure.py` (one handler a channel; see Schema)                                          | `ws_iv_term_structure` (#219)                                                               | `ON CONFLICT (ticker, ts_minute, expiry) DO UPDATE` (last write wins)                                         |
+| `interpolated_iv:SPX`                                          | `handlers/interpolated_iv.py`                                                                                | `ws_interpolated_iv` (#219)                                                                 | `ON CONFLICT (ticker, ts_minute, days) DO UPDATE` (last write wins)                                           |
 
 The three `*_lottery` shorthands each expand to one channel per ticker in
 the Lottery Finder universe: 86 tickers, `_LOTTERY_TICKERS` in
@@ -64,6 +66,9 @@ when the Periscope capture is switched on (spec
 then there is no Periscope socket: 266 channels on 8 sockets, 6 plus 2
 mirrors. Add it only after the handler is deployed (never before: a build
 that does not know the token rejects it at boot).
+
+The three IV channels are not in it either. They are added the same way, after
+their handlers are deployed.
 
 See `docs/superpowers/specs/uw-websocket-daemon-2026-05-02.md` for the
 phased build plan, `docs/superpowers/specs/lottery-finder-2026-05-02.md`
@@ -212,13 +217,13 @@ Single asyncio process:
      the flush and high-water numbers, `sockets` the per-socket counters and
      `memory` the memory numbers, explained under Pipeline diagnostics below.
      The three `held_*` fields are the rows a handler keeps overnight, which
-     Night mode (futures), below, explains, and on five handlers the rows an
+     Night mode (futures), below, explains, and on eight handlers the rows an
      outage hold keeps (Outage hold, below).
      `lost_rows` counts the rows of flushes that failed after the DB
      retries; ON CONFLICT dedup skips don't count. When a handler that
      sets `isolate_bad_rows` splits a batch that failed on bad rows, only
      the rows the split dropped or left unresolved count in `lost_rows`
-     (on the five `hold_on_outage` handlers, rows a split left unresolved
+     (on the eight `hold_on_outage` handlers, rows a split left unresolved
      because an outage error or a shutdown stopped it are held or handed
      back instead: Outage hold, below); the rows it wrote count in
      `write_count`. A night-hold write (Night mode, below) that failed on
@@ -276,8 +281,9 @@ Single asyncio process:
      when it is the one sent. `on_tick failed` keeps its own, slower throttle
      (one event per 600 s).
 
-     **Outage hold.** Five handlers (`option_trades`, `flow-alerts`,
-     `off_lit_trades`, `net_flow` and `gex_strike_expiry`) hold a batch whose
+     **Outage hold.** Eight handlers (`option_trades`, `flow-alerts`,
+     `off_lit_trades`, `net_flow`, `gex_strike_expiry` and the three IV
+     handlers) hold a batch whose
      write fails because Neon is down or out of connections or memory,
      instead of counting it in `lost_rows`. They set `hold_on_outage`, which
      is safe only where writing the same rows again leaves the same end
@@ -382,10 +388,12 @@ Single asyncio process:
      line, at info level about every 5 minutes (message
      `option_trades redundant-socket dedupe`), and never per frame.
      `filtered` counts payloads a handler discarded before its queue
-     because they can never become rows. Only `gex_strike_expiry` sets it,
-     for frames whose expiry is not today's (ET): they are about 85% of what
+     because they can never become rows. `gex_strike_expiry` sets it for
+     frames whose expiry is not today's (ET): they are about 85% of what
      UW sends on that channel, and queued they filled the 50,000-slot queue
-     and evicted today's frames. Like `dupes_dropped` it is not
+     and evicted today's frames. `periscope` sets it for frames of a ticker
+     outside the captured set, and the three IV handlers for the frames
+     they drop (see Schema). Like `dupes_dropped` it is not
      backpressure, so it never reaches `drop_count` or the drop reporter.
      `bad_stamps` counts what a handler dropped because no usable UW
      timestamp was left: missing, unparseable, before 2000-01-01 or more than
@@ -497,7 +505,7 @@ Single asyncio process:
 
 ## Schema
 
-The daemon writes to up to eleven tables, depending on `WS_CHANNELS` (see
+The daemon writes to up to thirteen tables, depending on `WS_CHANNELS` (see
 the channel table above):
 
 - `ws_flow_alerts`: flow-alerts channel (migration #108; the same DDL is
@@ -550,14 +558,35 @@ the channel table above):
   this slice. Every finalized snapshot, all expiries and any hour, also goes
   to R2 (see Periscope R2 archive). Spec:
   `docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md`.
+- `ws_iv_term_structure` and `ws_interpolated_iv`: the
+  `iv_term_structure:SPX`, `iv_term_structure:SPXW` and
+  `interpolated_iv:SPX` channels (migration #219): implied volatility and
+  implied move at the money per real expiry, and at fixed horizons (`days`).
+  `ticker` comes from the channel, never the payload. UW sends a frame only
+  when a value changes, so the tables hold changes, not one row for every
+  minute. The frames carry no timestamp: a row's `ts_minute` is the minute the
+  frame arrived, `trade_date` is the ET date then, and the last frame of a
+  minute wins. Written only from 08:00 CT to 30 minutes after the close
+  (15:30 CT, or 12:30 CT on an early close) on trading days. A frame outside
+  that window, an error frame, an expiry before the ET date, and a frame with
+  no expiry or `days` or no volatility above 0 are dropped and counted in
+  `filtered`. An unusable implied move is written as NULL, and a row whose
+  payload `date` is not the ET date is written under the ET date. A minute
+  with something to say logs one `iv feed minute` line per channel:
+  `outside_window`, `past_expiry`, `rejected`, `date_mismatch` and
+  `missing_move`. The first error frame of each channel since the process
+  started sends a Sentry error, and the handler's own alarm is
+  `iv_move_missing` (see Stuck trade sockets). Spec:
+  `docs/superpowers/specs/2026-12-11-uw-iv-capture-and-gexbot-strike-reader.md`.
 
 `ws_flow_alerts`, `ws_option_trades`, `ws_net_flow_per_ticker`,
 `ws_gex_strike_expiry` and `futures_blocks` carry typed columns for
 everything the daemon explicitly extracts plus a `raw_payload JSONB`
 copy of the WS message for forward-compat. `futures_bars` (an
 aggregate), `dark_pool_prints`, `interval_ba_alerts`,
-`interval_ba_live_settings`, `ws_periscope_snapshots` and
-`ws_periscope_expiries` have no `raw_payload`.
+`interval_ba_live_settings`, `ws_periscope_snapshots`,
+`ws_periscope_expiries`, `ws_iv_term_structure` and `ws_interpolated_iv`
+have no `raw_payload`.
 
 The REST-fed `flow_alerts` table is **not touched**. Its cron
 (`fetch-flow-alerts`) is retired, so the table holds history only, and
@@ -2184,8 +2213,9 @@ their own 300 s cooldown.
 
 **Who gets the email.** Every Sentry event tagged `component=stuck_sockets` (the
 stuck-shard alert and escalation, the silent-feed alert and escalation, the
-non-trade socket alerts `socket_silent` and `socket_down`, and the watchdog's own
-`check failed` errors) emails the owner through Sentry Alert
+non-trade socket alerts `socket_silent` and `socket_down`, the IV handlers'
+`iv_move_missing`, and the watchdog's own `check failed` errors) emails the owner
+through Sentry Alert
 6345235, at most once per issue per 5 minutes. The project's high-priority rule
 (3176627) cannot do it alone: it emails nobody for a repeat on an issue that is
 already open.
@@ -2387,10 +2417,15 @@ new `WS_CHANNELS` order moves it with them. A socket that holds Periscope next t
 another family is watched. A Periscope-only socket (`conn6`) is not: its handler
 heals it (see Not covered).
 
-| Alarm           | Fires when                                                                         | What goes out                                                                   | Once per |
-| --------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | -------- |
-| `socket_silent` | the socket is connected and no data frame has arrived for `SHARD_SILENT_S` (360 s) | one forced reconnect, then a Sentry warning `uw-stream socket silent: <shards>` | outage   |
-| `socket_down`   | the socket has not been connected for `SHARD_DOWN_S` (120 s)                       | a Sentry warning `uw-stream socket down: <shards>`, no reconnect                | outage   |
+| Alarm             | Fires when                                                                                                     | What goes out                                                                   | Once per |
+| ----------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | -------- |
+| `socket_silent`   | the socket is connected and no data frame has arrived for `SHARD_SILENT_S` (360 s)                             | one forced reconnect, then a Sentry warning `uw-stream socket silent: <shards>` | outage   |
+| `socket_down`     | the socket has not been connected for `SHARD_DOWN_S` (120 s)                                                   | a Sentry warning `uw-stream socket down: <shards>`, no reconnect                | outage   |
+| `iv_move_missing` | 100 rows in a row of one IV channel have no usable `implied_move` or `implied_move_perc` (`MOVE_MISSING_ROWS`) | a Sentry error `uw-stream <channel>: no implied move on 100 rows in a row`      | process  |
+
+`iv_move_missing` is not part of the shard rule: the IV handlers
+(`src/handlers/iv_feed.py`) send it, once per channel for each process, so that a
+renamed field does not leave the column NULL with nothing said.
 
 - **A data frame** is one the router passes on: a payload that is not a join ack and
   has no `error` key. It stamps `ChannelMetrics.last_data_at`, a monotonic time per
@@ -2659,7 +2694,10 @@ alone (`err` is `null`).
   `flow-alerts`, `off_lit_trades` and `gex_strike_expiry`, for its price and
   24 Greek columns; `net_flow` has no optional columns: an optional column
   written as NULL, with the `column` and the `raw` value, cut to 200
-  characters, in the context). A NaN is unusable everywhere, quiet or
+  characters, in the context). The IV handlers send it too, for `implied_move`,
+  `implied_move_perc` and `is_exact`, and for `volatility`, where the event
+  says NULL but the frame is dropped, because that column is NOT NULL.
+  A NaN is unusable everywhere, quiet or
   signalling, though Postgres would store it (owner decision 2026-12-18, the
   spec's open question 6): in a nullable column it is NULL, in a NOT NULL one
   the frame or alert row is rejected, each with the same event as any other
