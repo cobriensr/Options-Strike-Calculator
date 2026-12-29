@@ -45,6 +45,7 @@ vi.mock('../_lib/cron-instrumentation.js', () => ({
 }));
 
 import handler from '../cron/audit-takeit-health.js';
+import { reportCronRun } from '../_lib/axiom.js';
 import { Sentry } from '../_lib/sentry.js';
 
 const GUARD = { apiKey: '', today: '2026-05-27' };
@@ -270,6 +271,50 @@ describe('audit-takeit-health cron', () => {
 
     expect(res._status).toBe(500);
     expect(Sentry.captureException).toHaveBeenCalled();
+  });
+
+  it('reports an error, not ok, when a health-metrics write is rejected', async () => {
+    const failure = new Error('insert failed');
+    const healthy = {
+      rows_scored: '1000',
+      null_count: '30',
+      prob_p10: '0.45',
+      prob_p50: '0.71',
+      prob_p90: '0.85',
+      prob_p99: '0.93',
+      bundle_versions_seen: '1',
+    };
+    mockSql
+      .mockResolvedValueOnce([healthy]) // lottery agg
+      .mockResolvedValueOnce([healthy]) // silent_boom agg
+      .mockRejectedValueOnce(failure); // first INSERT
+
+    const res = mockResponse();
+    await handler(
+      mockRequest({
+        method: 'GET',
+        headers: { authorization: 'Bearer test-secret' },
+      }),
+      res,
+    );
+
+    // The third query is the one that failed, and it is a write.
+    expect(mockSql).toHaveBeenCalledTimes(3);
+    expect(String(mockSql.mock.calls[2]![0])).toContain(
+      'INSERT INTO takeit_health_daily',
+    );
+    expect(res._status).toBe(500);
+    expect(res._json).toEqual({ error: 'Internal server error' });
+    expect(Sentry.captureException).toHaveBeenCalledWith(failure);
+    // One report for the whole run, so no 'ok' went out.
+    expect(reportCronRun).toHaveBeenCalledTimes(1);
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'audit-takeit-health',
+      expect.objectContaining({
+        status: 'error',
+        error: 'Error: insert failed',
+      }),
+    );
   });
 
   // The audit judges the day before its clock. Only a trading day is expected
