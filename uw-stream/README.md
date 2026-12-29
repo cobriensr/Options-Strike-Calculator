@@ -608,8 +608,9 @@ the channel table above):
   `outside_window`, `past_expiry`, `rejected`, `date_mismatch` and
   `missing_move`. Each channel's first frame that is not an error frame also
   logs one `iv feed first frame` line per process, at any hour: its field names
-  (40 at most) and the type name of each value, never a value. The first error
-  frame of each channel since the process started sends a Sentry error. The
+  (40 at most, each cut to 64 characters) and the type name of each value, never
+  a value. The first error frame of each channel since the process started sends
+  a Sentry error. The
   handler's own alarm is `iv_move_missing`, and `iv_feed_silent` covers a
   channel that stops making rows (see Stuck trade sockets for both). Spec:
   `docs/superpowers/specs/2026-12-11-uw-iv-capture-and-gexbot-strike-reader.md`.

@@ -336,6 +336,17 @@ async def test_the_first_frame_line_names_40_fields_at_most(clock, service_log_r
     assert list(line.fields) == [f"field_{n:02d}" for n in range(40)]
 
 
+async def test_the_first_frame_line_cuts_a_long_field_name_to_64_characters(
+    clock, service_log_records
+):
+    handler = SPXIvTermStructureHandler()
+
+    await handler.enqueue({"k" * 1_000: 1})
+
+    (line,) = _first_frame_lines(service_log_records)
+    assert line.fields == {"k" * 64: "int"}
+
+
 @pytest.mark.parametrize("payload", [["made-up"], "made-up"], ids=repr)
 async def test_a_payload_that_is_no_dict_logs_no_shape_and_does_not_raise(
     clock, service_log_records, payload

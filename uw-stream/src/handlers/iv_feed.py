@@ -49,9 +49,11 @@ _WINDOW_AFTER_CLOSE: Final = timedelta(minutes=30)
 # without one cannot reach it; a renamed field does.
 MOVE_MISSING_ROWS: Final = 100
 
-# The most field names the first-frame line carries: a bound on one log line. UW documents
-# six or seven.
+# The first-frame line's two caps: how many field names it carries, and how many characters
+# of each. Together they bound the line, whatever a frame sends (the connector takes frames
+# of up to 4 MB). UW documents six or seven short names.
 _FIRST_FRAME_FIELDS: Final = 40
+_FIRST_FRAME_NAME_CHARS: Final = 64
 
 # The counts of the per-minute line.
 _COUNT_NAMES: Final = (
@@ -211,7 +213,7 @@ class IvFeedHandler(Handler):
             return
         self._first_frame_logged = True
         fields = {
-            name: type(value).__name__
+            name[:_FIRST_FRAME_NAME_CHARS]: type(value).__name__
             for name, value in itertools.islice(payload.items(), _FIRST_FRAME_FIELDS)
         }
         log.info("iv feed first frame", extra={"channel": self.name, "fields": fields})
