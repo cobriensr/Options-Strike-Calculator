@@ -895,8 +895,17 @@ Where the build departs from the tasks above, or adds to them. Full rulings and 
 - **The Neon clock:**
   - Every Neon reader checks its window before it connects and again before each statement. The readers are ws-check's probe and sample read, and fidelity's day read; the window is ws-check's, or `neon_is_awake` for fidelity.
   - A closed window raises `ClockWindowClosed`, which ends the run with exit 2.
+- **Printed figures:** the owner's rule (2026-12-07) is that a label agrees with its figure as printed, while verdicts, flags and gates stay on the raw value.
+  - A figure printed beside a raw-value verdict that would read at or across its threshold prints as `under X` or `over X` instead. This covers:
+    - the decision bounds;
+    - the fidelity Jaccard;
+    - `ids_match` (now with its bar);
+    - the millisecond mode;
+    - the `volume` and sub-millisecond shares;
+    - the low-fidelity per-day gap.
+  - The unpriced flags state their gap. When no pair is flagged, or a pair the table shows over 2 points apart is not flagged, a line names the widest such gap.
 - **Constants:** `ET` lives in `_cumvol_pricing.py`, and `EPOCH` in `_cumvol_engine.py`.
-- **Test time:** the six study test files run in about 10.9 s on a loaded machine, against Task 8 Step 4's 10 s. Nothing was trimmed. The constant's reason, the CI ML job near its 20-minute limit, went stale with c36b1fe21.
+- **Test time:** the six study test files (636 tests) run in about 14–15 s wall and 11 s CPU on a loaded machine, against Task 8 Step 4's 10 s. Nothing was trimmed. The constant's reason, the CI ML job near its 20-minute limit, went stale with c36b1fe21.
 
 ## Review log
 
