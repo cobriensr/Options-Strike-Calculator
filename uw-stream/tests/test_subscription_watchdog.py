@@ -20,8 +20,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import logger_setup
 import subscription_watchdog
-from logger_setup import RateLimitedLogger
 from state import ChannelMetrics
 from subscription_watchdog import (
     _CHECK_INTERVAL_S,
@@ -527,21 +527,21 @@ async def test_a_failing_iv_check_does_not_end_the_watchdog(monkeypatch):
         raise RuntimeError("calendar broke")
 
     monkeypatch.setattr(subscription_watchdog, "newly_silent", _broken)
-    # A limiter of its own (the module's windows outlive a test), and the Sentry events
-    # its ``error`` sends. A stuck-socket check that failed in the same minute has its
-    # own window: it must not mute this one.
-    limiter = RateLimitedLogger(clock=lambda: 0.0)
-    monkeypatch.setattr(subscription_watchdog, "rate_limited_log", limiter)
+    # The limiters' windows outlive a test, so both start empty. A stuck-socket check
+    # that failed just before, on the shared limiter, must not mute this failure.
+    shared = logger_setup.rate_limited_log
+    monkeypatch.setattr(shared, "_state", {})
+    monkeypatch.setattr(subscription_watchdog._iv_failure_log, "_state", {})
     sent = _Spy()
     monkeypatch.setattr("sentry_setup.capture_message", sent)
-    limiter.error(scope="stuck_sockets", kind="check", message="stuck-socket check failed")
+    shared.error(scope="stuck_sockets", kind="check", message="stuck-socket check failed")
 
     with pytest.raises(asyncio.CancelledError):
         await run_subscription_watchdog()
 
     # The stuck channel alerts in the same run.
     assert [args[0] for args, _ in capture_spy.calls] == ["uw-stream channels stuck unsubscribed"]
-    # Both passes failed: one event a window, tagged so that it emails.
+    # Both passes failed: one event, tagged so that it emails.
     assert [args[0] for args, _ in sent.calls] == [
         "stuck-socket check failed",
         "IV feed check failed",
@@ -553,6 +553,30 @@ async def test_a_failing_iv_check_does_not_end_the_watchdog(monkeypatch):
     assert kwargs["context"]["err"] == "calendar broke"
 
 
+def test_a_check_that_keeps_failing_reports_once_an_hour(monkeypatch):
+    def _broken(*_args, **_kwargs):
+        raise RuntimeError("calendar broke")
+
+    monkeypatch.setattr(subscription_watchdog, "newly_silent", _broken)
+    sent = _Spy()
+    monkeypatch.setattr("sentry_setup.capture_message", sent)
+    # The module's own limiter, with its real window, on a clock the test moves.
+    clock = [1_000.0]
+    limiter = subscription_watchdog._iv_failure_log
+    monkeypatch.setattr(limiter, "_state", {})
+    monkeypatch.setattr(limiter, "_clock", lambda: clock[0])
+
+    def _failing_pass(at: float) -> int:
+        clock[0] = at
+        subscription_watchdog._check_iv_feeds((_IV_QUIET,), {}, _IV_NOW)
+        return len(sent.calls)
+
+    assert _failing_pass(1_000.0) == 1
+    assert _failing_pass(1_000.0 + _CHECK_INTERVAL_S) == 1  # the next pass
+    assert _failing_pass(4_599.0) == 1  # a second short of an hour after the first
+    assert _failing_pass(4_601.0) == 2
+
+
 async def test_the_iv_alarm_goes_out_before_a_failing_subscription_check(monkeypatch):
     _, capture_spy = _patch_loop(
         monkeypatch, _iv_state(monkeypatch), iterations=2, configured=[_IV_QUIET]
@@ -562,7 +586,7 @@ async def test_the_iv_alarm_goes_out_before_a_failing_subscription_check(monkeyp
         raise RuntimeError("subscription check broke")
 
     monkeypatch.setattr(subscription_watchdog, "_evaluate", _broken)
-    with pytest.raises((RuntimeError, asyncio.CancelledError)):
+    with pytest.raises(RuntimeError, match="subscription check broke"):
         await run_subscription_watchdog()
 
     assert [args[0] for args, _ in capture_spy.calls] == [f"uw-stream IV feed silent: {_IV_QUIET}"]

@@ -1429,7 +1429,7 @@ class _TradeVolume:
 # api/_lib/uw-deltas.ts reads it, and so does the analyze prompt). The ``flow-alerts``
 # channel shares a socket with option_trades channels, so when only it stops, the
 # stuck-socket watchdog stays quiet: ``subscription_watchdog`` catches a missing ack or a
-# NACK, not a channel that went silent after joining. This pass alarms on that.
+# NACK for it, not a channel that went silent after joining. This pass alarms on that.
 #
 # The clock is the time the handler last wrote a flow-alert row (``last_written_at``, set
 # after a flush returns), whatever the ticker. A ticker's own gaps are long (SPXW alone goes

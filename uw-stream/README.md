@@ -2438,12 +2438,12 @@ new `WS_CHANNELS` order moves it with them. A socket that holds Periscope next t
 another family is watched. A Periscope-only socket (`conn6`) is not: its handler
 heals it (see Not covered).
 
-| Alarm             | Fires when                                                                                                     | What goes out                                                                   | Once per             |
-| ----------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | -------------------- |
-| `socket_silent`   | the socket is connected and no data frame has arrived for `SHARD_SILENT_S` (360 s)                             | one forced reconnect, then a Sentry warning `uw-stream socket silent: <shards>` | outage               |
-| `socket_down`     | the socket has not been connected for `SHARD_DOWN_S` (120 s)                                                   | a Sentry warning `uw-stream socket down: <shards>`, no reconnect                | outage               |
-| `iv_move_missing` | 100 rows in a row of one IV channel have no usable `implied_move` or `implied_move_perc` (`MOVE_MISSING_ROWS`) | a Sentry error `uw-stream <channel>: no implied move on 100 rows in a row`      | channel, per process |
-| `iv_feed_silent`  | an IV channel has made no row for `IV_SILENT_S` (900 s), counted and judged inside the session                 | a Sentry error `uw-stream IV feed silent: <channel>`                            | channel, per ET date |
+| Alarm             | Fires when                                                                                                     | What goes out                                                                   | Once per                         |
+| ----------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | -------------------------------- |
+| `socket_silent`   | the socket is connected and no data frame has arrived for `SHARD_SILENT_S` (360 s)                             | one forced reconnect, then a Sentry warning `uw-stream socket silent: <shards>` | outage                           |
+| `socket_down`     | the socket has not been connected for `SHARD_DOWN_S` (120 s)                                                   | a Sentry warning `uw-stream socket down: <shards>`, no reconnect                | outage                           |
+| `iv_move_missing` | 100 rows in a row of one IV channel have no usable `implied_move` or `implied_move_perc` (`MOVE_MISSING_ROWS`) | a Sentry error `uw-stream <channel>: no implied move on 100 rows in a row`      | channel, per process             |
+| `iv_feed_silent`  | an IV channel has made no row for `IV_SILENT_S` (900 s), counted and judged inside the session                 | a Sentry error `uw-stream IV feed silent: <channel>`                            | channel, per ET date and process |
 
 - **A data frame** is one the router passes on: a payload that is not a join ack and
   has no `error` key. It stamps `ChannelMetrics.last_data_at`, a monotonic time per
@@ -2528,13 +2528,17 @@ column NULL with nothing said. The subscription watchdog sends `iv_feed_silent`
   close), for the configured IV channels, once per channel per ET date. The
   watchdog looks every 120 s, so with a process up since before the open, a
   channel with no row since then is reported between 09:45 and 09:47 ET.
+- **After a restart.** The record of what has been reported is in memory, one
+  per process. So a restart in the session (a redeploy is one) can report a
+  channel that is still quiet a second time, 15 to 17 minutes after the new
+  process starts.
 - **The gate.** It runs after the watchdog's 5-minute startup grace and only while
   some socket is connected: with every socket down, `socket_down` reports it.
 - **The event** carries `channel` and `silent_s` (seconds since the latest of
   those three times).
 - **A failing check** logs `IV feed check failed` and sends a Sentry error tagged
-  `component=stuck_sockets`, one every 120 s for as long as it fails. The
-  subscription check carries on.
+  `component=stuck_sockets`, at most once an hour for as long as it fails (it
+  has a rate limiter of its own). The subscription check carries on.
 
 **Not covered:**
 

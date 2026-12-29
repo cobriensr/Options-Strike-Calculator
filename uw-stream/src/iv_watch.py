@@ -10,6 +10,10 @@ the process start and the channel's last row. It is judged only from the open to
 of a trading day (``market_calendar.session_bounds``), and reported once per ET date.
 ``subscription_watchdog`` calls this from its loop and sends the event.
 
+The record of what has been reported is in memory, one per process: a restart in the
+session (a redeploy is one) can report a channel that is still quiet a second time, once
+``IV_SILENT_S`` (15 minutes) has passed since the new process started.
+
 No I/O and no clock reads: the caller passes both clocks. The only thing changed is the
 caller's ``alerted``.
 """

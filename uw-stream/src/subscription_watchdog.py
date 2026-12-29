@@ -35,7 +35,7 @@ from datetime import UTC, date, datetime
 
 from config import settings
 from iv_watch import newly_silent, row_stamps
-from logger_setup import log, rate_limited_log
+from logger_setup import RateLimitedLogger, log
 from sentry_setup import capture_message
 from state import ChannelMetrics, state
 
@@ -49,6 +49,10 @@ _STRIKES_TO_ALERT = 2
 _STARTUP_GRACE_S = 300.0
 # Cap how many channel names we attach to the alert payload.
 _SAMPLE = 20
+# A broken IV check fails on every pass, and the shared ``rate_limited_log``'s 60 s
+# window is shorter than the loop's period: it would send one event a pass, around the
+# clock. So this failure has a limiter of its own, with a window of an hour.
+_iv_failure_log = RateLimitedLogger(interval_s=3600.0)
 
 
 def _configured_subscription_state(
@@ -99,9 +103,8 @@ def _check_iv_feeds(
     """Send one Sentry error for each IV channel that has just gone quiet.
 
     Never raises: the loop has no guard of its own, and a dead background task exits
-    the service. A failure goes through the rate limiter under
-    ``component=stuck_sockets``, in a window of its own. The window (60 s) is shorter
-    than the loop's period, so every failing pass sends one event.
+    the service. A failure is logged and sent under ``component=stuck_sockets``
+    through ``_iv_failure_log``, at most once an hour.
     """
     try:
         for channel, silent_s in newly_silent(
@@ -119,10 +122,9 @@ def _check_iv_feeds(
                 context={"channel": channel, "silent_s": round(silent_s, 3)},
             )
     except Exception as exc:
-        rate_limited_log.error(
+        _iv_failure_log.error(
             scope="stuck_sockets",
             kind="check",
-            key="iv_feed",
             message="IV feed check failed",
             extra={"err_type": type(exc).__name__, "err": str(exc)},
         )
