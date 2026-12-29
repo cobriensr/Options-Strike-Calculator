@@ -387,6 +387,12 @@ def test_the_decision_says_which_days_count_and_how_they_weigh(text):
 
     assert 'A day counts only when both versions have a priced first fire on it' in intro
     assert 'each such day weighs the same' in intro
+    # What one day's difference is: a difference of means, which day sums are not.
+    said = (
+        "the difference is the mean, over the paired days, of the version's mean known-at return of that day's "
+        "priced first fires minus `window7`'s"
+    )
+    assert said in intro
 
 
 @pytest.mark.parametrize(('days', 'none_shown'), [(1, True), (2, False)])

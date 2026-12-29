@@ -2505,8 +2505,10 @@ def test_fidelity_reports_a_day_meta_with_no_date_by_class(checking, capsys):
 @pytest.mark.parametrize('writer', ['write_csv_atomic', 'write_json_atomic'], ids=['the csv', 'the json'])
 def test_fidelity_leaves_no_result_when_a_file_cannot_be_written(checking, capsys, monkeypatch, writer):
     _populate(checking, DAY1, both='A')
-    # An earlier run's result: it must not stay to vouch for files it never saw.
+    # An earlier run's result: it must not stay to vouch for files it never saw, or to be read as this run's.
     (checking.out_dir / 'fidelity.json').write_text('{"passed": true}', encoding='utf-8')
+    table = checking.out_dir / 'fidelity_days.csv'
+    table.write_text('an earlier run', encoding='utf-8')
 
     def full_disk(*_args, **_kwargs):
         raise OSError(f'no space left on device: {checking.out_dir}')
@@ -2519,8 +2521,9 @@ def test_fidelity_leaves_no_result_when_a_file_cannot_be_written(checking, capsy
     assert 'writing the fidelity files failed: OSError' in captured.err.splitlines()
     assert str(checking.out_dir) not in captured.err + captured.out  # the class, not its text
     _nothing_written(checking, 'fidelity.json')
-    # The json goes last, so the csv is there only when it was the json that failed.
-    assert (checking.out_dir / 'fidelity_days.csv').exists() is (writer == 'write_json_atomic')
+    # The json goes last, so the csv is there only when it was the json that failed, and it is this run's.
+    assert table.exists() is (writer == 'write_json_atomic')
+    assert not table.exists() or table.read_text(encoding='utf-8') != 'an earlier run'
     assert _last_run(checking.ledger_store)[1]['attachments'] == []  # nothing was attached
 
 
@@ -2715,8 +2718,9 @@ def test_report_refuses_with_mixed_stamps(reporting, capsys):
 def test_report_refuses_when_fidelity_stamp_differs(reporting, capsys, stamp):
     reporting.change('fidelity.json', stamp=stamp)
 
-    # Either side can be the stale one, so both ways out are named.
-    said = 'rerun replay for 2026-12-01 to 2026-12-04, then fidelity'
+    # Either side can be the stale one, so both ways out are named. The verdict's own window is named too: when
+    # its days are the stale ones, replaying only the report's window could leave them as they are.
+    said = 'rerun replay for 2026-12-01 to 2026-12-04 and for 2026-12-01 to 2026-12-24, then fidelity'
     _refused(reporting, capsys, 'stamp', said, 'fidelity alone if its days were replayed since it ran')
 
 
@@ -2791,6 +2795,8 @@ def test_report_fails_by_class_when_it_cannot_be_built(reporting, monkeypatch, c
 @pytest.mark.parametrize('writer', ['write_csv_atomic', 'write_text_atomic'])
 def test_report_that_cannot_be_written_leaves_no_older_report(reporting, monkeypatch, capsys, writer):
     (reporting.out_dir / 'report.md').write_text('an earlier run', encoding='utf-8')
+    summary = reporting.out_dir / 'summary.csv'
+    summary.write_text('an earlier run', encoding='utf-8')
     monkeypatch.setattr(study, writer, mock.Mock(side_effect=OSError(SECRET_TEXT)))
 
     assert reporting.run() == 1
@@ -2799,4 +2805,7 @@ def test_report_that_cannot_be_written_leaves_no_older_report(reporting, monkeyp
     assert 'writing the report failed: OSError' in captured.err.splitlines()
     assert SECRET_TEXT not in captured.err + captured.out
     assert not (reporting.out_dir / 'report.md').exists()
+    # The report goes last, so the csv is there only when it was the report that failed, and it is this run's.
+    assert summary.exists() is (writer == 'write_text_atomic')
+    assert not summary.exists() or summary.read_text(encoding='utf-8') != 'an earlier run'
     assert _last_run(reporting.ledger_store)[1]['attachments'] == []

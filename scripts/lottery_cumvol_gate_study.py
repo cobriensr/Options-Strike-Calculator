@@ -892,12 +892,13 @@ def _fidelity_figure(value: float | None) -> str:
 
 def _write_fidelity(out_dir: Path, payload: Mapping[str, Any], run: Run) -> bool:
     """Write `fidelity_days.csv`, then `fidelity.json`, and attach both to `run`. The json goes last: it is
-    what marks the result as whole, so a write that fails leaves no `fidelity.json`: an earlier run's is
-    removed first. False (said on stderr, by class only: a write error's text can hold a path) when a write or
-    that removal fails."""
+    what marks the result as whole, so a write that fails leaves no `fidelity.json` and no earlier figures: an
+    earlier run's two files are removed first (the ledger keeps its copies). False (said on stderr, by class
+    only: a write error's text can hold a path) when a write or a removal fails."""
     csv_path, json_path = out_dir / 'fidelity_days.csv', out_dir / 'fidelity.json'
     try:
         json_path.unlink(missing_ok=True)  # an earlier run's: it must not stay to vouch for this run's csv
+        csv_path.unlink(missing_ok=True)
         write_csv_atomic(pd.DataFrame(payload['per_day'], columns=_FIDELITY_DAY_COLUMNS), csv_path)
         write_json_atomic(payload, json_path)
     except Exception as exc:
@@ -1051,12 +1052,13 @@ def _written_ct(path: Path) -> str:
 
 
 def _write_report(out_dir: Path, text: str, summary: pd.DataFrame, run: Run) -> bool:
-    """Write `summary.csv`, then `report.md`, and attach both to `run`. The report goes last: an earlier run's
-    is removed first, so a failed write leaves none. False (said on stderr, by class only) when a write or that
-    removal fails."""
+    """Write `summary.csv`, then `report.md`, and attach both to `run`. The report goes last, and an earlier
+    run's two files are removed first, so a failed write leaves no report and no earlier figures (the ledger
+    keeps the earlier copies). False (said on stderr, by class only) when a write or a removal fails."""
     csv_path, report_path = out_dir / 'summary.csv', out_dir / 'report.md'
     try:
         report_path.unlink(missing_ok=True)
+        csv_path.unlink(missing_ok=True)
         write_csv_atomic(summary, csv_path)
         write_text_atomic(text, report_path)
     except Exception as exc:
@@ -1094,10 +1096,12 @@ def run_report(args: argparse.Namespace, run: Run) -> int:
     run.observe_dates(days)
     stamp = fidelity.get('stamp')
     if stamp is None or stamp != metas[0].get('stamp'):
-        # Either side can be the stale one: the days (older code) or the verdict (days replayed after it).
+        # Either side can be the stale one: the days (older code) or the verdict (days replayed after it). The
+        # verdict's days are FIDELITY_WINDOW's, which the report's window need not touch.
         print(
-            f"fidelity.json's stamp is not the day files': rerun replay for {window[0]} to {window[1]}, then "
-            'fidelity (fidelity alone if its days were replayed since it ran)',
+            f"fidelity.json's stamp is not the day files': rerun replay for {window[0]} to {window[1]} and for "
+            f'{FIDELITY_WINDOW[0]} to {FIDELITY_WINDOW[1]}, then fidelity (fidelity alone if its days were '
+            'replayed since it ran)',
             file=sys.stderr,
         )
         return 2

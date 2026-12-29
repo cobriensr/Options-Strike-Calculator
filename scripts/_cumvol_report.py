@@ -420,8 +420,9 @@ def _decision_section(inputs: ReportInputs, tests: Tests) -> list[str]:
         '## 3. The decision',
         '',
         f'Each version minus `{BASELINE}`, in percentage points of known-at return on first fires. A day counts only '
-        'when both versions have a priced first fire on it, and each such day weighs the same: the difference is the '
-        "mean of the daily differences, and n_days is the number of those days. The pooled figure is over the same "
+        'when both versions have a priced first fire on it (a paired day), and each such day weighs the same: the '
+        "difference is the mean, over the paired days, of the version's mean known-at return of that day's priced "
+        f"first fires minus `{BASELINE}`'s. n_days is the number of paired days. The pooled figure is over the same "
         "days' fires with each fire weighing the same, so a busy day counts for more.",
         '',
         f'Intervals are {_INTERVAL} (Bonferroni over three versions), from {N_BOOT:,} resamples of '
