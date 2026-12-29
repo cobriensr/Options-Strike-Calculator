@@ -4,7 +4,7 @@ A write-once run log for the research studies, kept in the private R2 bucket und
 
 Every run of a wired study puts a **start record** in R2 before the study reads anything, and a **finish record** after it. The finish names every variant the run tried, the dates it actually read, its headline metrics, the repo files it loaded and the reports it kept. Nothing can edit or delete a record afterwards: the bucket's lock rule refuses it. So a result cannot be reported without the record of what was tried to get it.
 
-The design, the owner's decisions and the later phases (plans, confirmatory runs, the gate) are in [`docs/superpowers/specs/research-integrity-safeguards-2026-12-22.md`](../../../docs/superpowers/specs/research-integrity-safeguards-2026-12-22.md). This README is how to use what exists.
+The design, the owner's decisions and the phases not built yet (the forward test, the gate, the audit) are in [`docs/superpowers/specs/research-integrity-safeguards-2026-12-22.md`](../../../docs/superpowers/specs/research-integrity-safeguards-2026-12-22.md). This README is how to use what exists.
 
 ## Rules that hold everywhere
 
@@ -13,7 +13,7 @@ The design, the owner's decisions and the later phases (plans, confirmatory runs
 - **Records are write-once.** A mistake in a record is corrected by a [`note`](#the-command-line), never by an edit. A note is a record of its own.
 - **No secret reaches a record.** Every string passes through `redact.redact` first, then the bytes are scanned again and a record that still holds a secret value is refused, naming the variable. Errors name keys, variable names and error codes, never a value. The hosts of a URL-shaped secret are secrets too, since a driver's error text names the host and not the URL. The set is the union of what libpq, SQLAlchemy (which `make_engine` builds the engine with) and `urlsplit` read from the URL, because they differ: a password may hold a `?` or `#` that libpq reads past, and a `/` that only SQLAlchemy reads past, and libpq takes a `host=` of the query and decodes `%XX` escapes. So it holds the comma-separated lists at the start of the URL, after every `@` and in each `host=` of the query, each cut twice, at the first `/`, `?` or `#` (where `urlsplit` ends a host) and at the first `/` or `?` (where libpq and SQLAlchemy end it, so a `#` stays in the name: `user@db#x.example.test` is the host `db#x.example.test` to both), without its port, and a name with escapes both as written and decoded (and, when `%2C` decodes to a comma, part by part, as libpq splits it). A host counts when it has a dot, is not an IP address and has at least eight characters; but a host that holds an `@` (a password with an `@` makes both drivers read `pw@host`) is part of a secret, so the set holds the whole host the driver reads, with no filter but the length. The claim is pinned to a test: over the shapes `test_every_host_a_driver_reads_over_the_grid_is_held` generates (user information, host and ending shapes, each URL parsed by `psycopg2.extensions.parse_dsn` and `sqlalchemy.engine.make_url`, which only parse), the set holds every host either driver reads that passes the filters. Two limits stay: a `pw@host` shorter than eight characters is not held, so a short password fragment stays visible in a driver's error; and a keyword-form DSN (`host=... password=...`, no `://`) has only its whole value held, not its host. The nightly parent also learns the secrets of the environment it gives its child (`scheduled_run(child_environ=...)`: the direct database URL beside the pooled one it holds itself), and the child redacts its own summary before it writes it.
 - **The helper's own lines go to stderr**, so a study's stdout stays its own: `research-ledger: run <run_id> started (<study>, <mode>)` and `research-ledger: run <run_id> finished (<status>)`.
-- **Importing the package does no I/O.** It reads no environment variable or file and opens no client. The package never imports pandas or polars: it only looks them up in `sys.modules`, so it recognises their values when the study has imported them. numpy, scipy and statsmodels are imported only by `verdict`, which no module the nightly image runs imports. pyarrow is imported on first use, inside the functions that build or read the daily file.
+- **Importing the package does no I/O.** It reads no environment variable or file and opens no client. The package never imports pandas or polars: it only looks them up in `sys.modules`, so it recognises their values when the study has imported them. numpy, scipy and statsmodels are imported only by `verdict`. No file the nightly image copies imports it: the helper loads it, through `plan`, only in a [confirmatory run](#confirmatory-runs), which the nightly never makes. pyarrow is imported on first use, inside the functions that build or read the daily file.
 
 ## Wiring a study
 
@@ -72,7 +72,7 @@ The entry file must import `research_ledger` when a person runs it, without pyte
   - A `.md .txt .json .csv .tsv .html .yaml .yml .log` file is scanned for secret values. **`attach` refuses a secret in a file's name as well as in a text file's bytes**, with `SecretInAttachment` naming the variable.
   - **The finish scans again against the final secret set** (a secret that entered the environment mid-run counts): every attachment name, every text attachment's bytes and every variant name that has daily rows. A hit drops that file, or the whole `daily.parquet`, and ends the run `error`. The error's type is `SecretInAttachment` unless an earlier cause was already marked: the first cause wins, so a body that raised, or a `mark_error`, keeps its own type.
 - **`run.require_attachable_dir(folder)`** first thing in the block, for a study whose report folder is an argument, so it never writes reports somewhere the ledger would then refuse to keep. The folder need not exist yet.
-- **`run.add_daily(variant, frame)`** collects one declared variant's per-day results. The frame has exactly the columns `date`, `n_trades`, `sum_return_pct` and `n_wins`, and finish writes every row as one `daily.parquet` (at most 20 MiB) sorted by variant, then date. **`add_daily` keeps its own copy of the rows at the call**: a later edit of the caller's frame in place changes nothing. The daily file is meant for runs under a locked plan. Plans are a later phase, so no study calls `add_daily` yet; nothing in `add_daily` itself limits it to such a run.
+- **`run.add_daily(variant, frame)`** collects one declared variant's per-day results. The frame has exactly the columns `date`, `n_trades`, `sum_return_pct` and `n_wins`, and finish writes every row as one `daily.parquet` (at most 20 MiB) sorted by variant, then date. **`add_daily` keeps its own copy of the rows at the call**: a later edit of the caller's frame in place changes nothing. A [confirmatory run](#confirmatory-runs) must have it. No study calls `add_daily` yet, and nothing in `add_daily` itself limits it to such a run.
 
 ### The registry entry and the test
 
@@ -180,7 +180,7 @@ Exit codes: `0` ok, `1` a check failed, `2` the ledger was unavailable or the us
 
   Then it prints the family the plan would join, with this plan in it: its plans, `m` and the threshold, the holdout's state and the unpinned params. Every plan object that does not count, of any study, is listed as ignored under the report's warning; it blocks nothing. Then it asks for the plan id and then `yes`, signs, checks the signature against the stored signer, checks that redaction would leave the object as it is, and writes it. A plan id is used up only by a write.
 
-- **`checkout <study> <plan_id>`** reads the plan object, verifies its signature, and checks out the locked commit, detached, at `.worktrees/research.<study>.<plan_id>` under the main checkout. It locks the worktree (`git worktree lock`), so the prune hook keeps it. A repeat prints the path; a worktree there at another commit exits 1. It writes nothing to the ledger and signs nothing, so a Claude session may run it. It links no data and no venv: `ml/data/` and the venvs live in the main folder.
+- **`checkout <study> <plan_id>`** reads the plan object, verifies its signature, and checks out the locked commit, detached, at `.worktrees/research.<study>.<plan_id>` under the main checkout. It locks the worktree (`git worktree lock`), so the prune hook keeps it. A repeat prints the path; a worktree there at another commit exits 1. It writes nothing to the ledger and signs nothing, so a Claude session may run it. It links no data and no venv: `ml/data/` and the venvs live in the main folder. To run the study there, see [Confirmatory runs](#confirmatory-runs).
 
 ### Plans in the report
 
@@ -201,6 +201,48 @@ A stored plan is read by `parse_plan` alone, not by today's policy, with one flo
 - **The holdout** is `seen`, `unseen` or `n/a` (no holdout), with every reason: it starts before the ledger epoch, or a run of the family read one of its dates and started before the plan's first accountable run that ended `ok` with `code_check` passed. The plan's own accountable runs are no look when their finish says `code_check` passed, or when they left none.
 - **A confirmatory run is accountable** when it names this study and plan, has the locked `plan_sha256` and the locked SHA as its git head, ran on a clean tree and started after the lock. The **historical verdict** comes from the first accountable run that ended `ok` with `code_check` passed, and from no other. Its `daily.parquet` must be there, pass the store's integrity check and be the file the finish record lists. The verdict is printed with every number and each candidate's adjusted p; survivors are the verdict's own set, not a comparison of the printed p. A rule that bootstraps draws from the plan's first seed, so a plan of such a rule with no seed gets no verdict. It is computed by the checkout that runs, and the report says at which commit: the gate recomputes it at the locked one. Later accountable runs are listed, and flagged when their daily file differs.
 - **These add a problem (exit 1):** a plan object that does not count and an object under `plans/` that is not a plan (both in every report, whatever its study), a confirmatory run that cannot be accounted for (no plan object, a different `plan_sha256`, a head other than the locked SHA, a dirty or unknown tree, or a start before the lock), and a historical verdict that cannot be computed (the report names the run and why).
+
+## Confirmatory runs
+
+A confirmatory run is a study run under a locked plan, and the only kind of run a verdict reads. Its study passes `research_run(..., plan="<plan_id>")`; no study does yet. Run it in the plan's research checkout with the main folder's venv:
+
+```text
+python -m research_ledger checkout <study> <plan_id>      # from ml/src
+cd <main checkout>/.worktrees/research.<study>.<plan_id>/ml
+<main checkout>/ml/.venv/Scripts/python src/<study file>.py <arguments>
+```
+
+The research checkout links no `ml/data/`, so a study that reads files there takes the folder as an argument, listed in the plan's `unpinned_params`.
+
+**Before `start.json`**, each of these must hold, in this order. The first that does not raises `LedgerError`, and nothing is written:
+
+1. `plans/{study}/{plan_id}.json` exists, reads as a plan object, and its signature verifies against the stored signer. So a plan object written without the owner's key never gives a confirmatory run.
+2. This checkout's `ml/plans/{study}/{plan_id}.yaml` has the locked `plan_sha256`.
+3. `HEAD` is the locked SHA.
+4. No loaded module comes from outside this checkout and the interpreter's own install. This catches the main folder's edited `ml/src` reached through `PYTHONPATH`, `sys.path` or a `.pth` file. It also refuses whatever else loads from elsewhere, such as an editor's debugger or a package in the user site-packages folder. The refusal names the modules, never their paths.
+5. The tree is clean outside `constants.OUTPUT_PATHS`.
+6. `declared_window` runs from the first day of the tune window to the last day of the holdout, or of the tune window when there is none.
+7. The seeds are the plan's.
+8. Every param the plan pins is there with the same value, and every other one is listed in `unpinned_params` (the study's own plan argument among them, when `params` is `vars(args)`). Values compare as canonical JSON, so `5` and `5.0` differ. The refusal names the key, never a value.
+9. With a holdout, the NYSE calendar covers it.
+10. The lock check passes. An exploratory run only warns.
+
+**During the run:**
+
+- `run.variant` refuses a name past the plan's `max_variants`, and a name that is no rival past `max_variants` less the number of rivals. So a skipped rival's place cannot go to one more candidate.
+- The study calls `run.add_daily` for its variants. With a holdout, every variant needs a row for every holdout session, a session with no trades included (`n_trades` 0, `sum_return_pct` 0, `n_wins` 0).
+
+**At finish** the run ends `error` in these cases. A body that raised, or a `mark_error`, keeps its own type.
+
+| Type | When |
+| --- | --- |
+| `CodeNotLocked` | the code check did not pass |
+| `MissingDaily` | the run has no daily rows |
+| `DailyIncomplete` | a holdout session has no row for a variant, or a rival or every candidate is missing |
+
+**The code check** runs at finish, whether the body returned or raised, because a study can import a module mid-run. It passes when every repo file loaded as a module is in the locked commit byte for byte (`git ls-tree`), and no module came from outside (start check 4 again). `finish.json` holds `code_check`: `passed`, `failed: <what it named>` or `could not check: <exception type>`. When it is not `passed`, `daily.parquet` is not uploaded. A checkout with CRLF line endings fails it, since its files are then not the bytes git stored.
+
+A nightly child refuses `plan`: the nightly parent never runs one.
 
 ## Child mode (the nightly parent)
 
@@ -238,11 +280,12 @@ finish.json  {schema, run_id, study, status, error: {type, message} | null, metr
 note         {schema, study, run_id, text, author_kind, claudecode, hostname, client_time_utc}
 ```
 
-- `mode` is `exploratory` for a study run and `scheduled` for a nightly parent.
+- `mode` is `exploratory` for a study run, `confirmatory` for a study run under a locked plan, and `scheduled` for a nightly parent.
+- A confirmatory run's `start.json` also holds `plan_id` and `plan_sha256`, and its `finish.json` holds `code_check`. The other modes' records have none of the three.
 - `seeds` is a list, or `null`. `railway_deployment_id` is `RAILWAY_DEPLOYMENT_ID` or `null`.
 - Each `git` field is read from the checkout the package sits in, never the current folder, and is the string `"unknown"` when git cannot answer (as in the nightly image).
 - `lock_verified: false` means the lock check found a key that could be overwritten. The run still goes ahead, with a warning on stderr; run `verify-lock`.
 - `status` is `ok`, `error` or `interrupted`. **An `interrupted` run (a `KeyboardInterrupt`) carries an error object** too, `{type: "KeyboardInterrupt", message}`, as an `error` run does. The message is redacted, then cut to 2000 characters.
-- **`modules` hashes the bytes on disk.** It lists every repo file loaded as a module (outside `.venv` and `site-packages`) with the sha1 git would give a blob holding exactly those bytes (`git hash-object --no-filters`). On a CRLF checkout the bytes on disk are not the bytes git stored, so the hash can differ from git's blob. It is for review, and no rule compares it with git.
+- **`modules` hashes the bytes on disk.** It lists every repo file loaded as a module (outside `.venv` and `site-packages`) with the sha1 git would give a blob holding exactly those bytes (`git hash-object --no-filters`). On a CRLF checkout the bytes on disk are not the bytes git stored, so the hash can differ from git's blob. It is for review. Only a confirmatory run's code check compares these hashes with git, with the locked commit's.
 - `attachments` lists only the files that landed in R2. A file that fails to upload ends the run `error`, and the finish is still written.
 - A finish that cannot be written leaves the run with a start and no finish: `list` shows it `running`, then `abandoned`. The study's own exception, if it raised one, still propagates, with a note that the finish is missing. A clean body raises the failure instead (`LedgerUnavailable` when R2 was the cause).

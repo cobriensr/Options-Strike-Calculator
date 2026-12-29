@@ -15,13 +15,18 @@ bytes are scanned once more and refused if any secret value is still in them
 A run lives in the module-level `_active`. One run at a time per process: a nested
 `research_run` is refused, and a `finally` clears `_active` on every path.
 
+A run is `exploratory`, unless `research_run` is given `plan=`: then it is
+`confirmatory`, a run under a locked, signed plan. It starts only from the locked
+commit with the plan's settings (`_confirm`), and it ends `error` unless the code
+it loaded was that commit's (`_locked_code_problem`) and its daily rows cover
+every variant and holdout session a verdict needs.
+
 Reports and results go in as files under the run's own key prefix. `Run.attach`
 reads a report's bytes at the call and scans a text file's bytes, and every file's
 name, for secrets; `Run.add_daily` collects the per-day results of a variant,
-which finish writes as one `daily.parquet`. It is meant for a run under a locked
-plan, but plans are a later phase, so no study calls it yet and nothing in
-`add_daily` itself limits it to such a run. Finish scans again against every
-secret known by then, one that entered the environment mid-run included: each
+which finish writes as one `daily.parquet`. A confirmatory run must add them, and
+nothing in `add_daily` itself limits it to such a run. Finish scans again against
+every secret known by then, one that entered the environment mid-run included: each
 attachment's name (it becomes part of the R2 key), each text attachment's bytes,
 and each variant name that has daily rows (it sits inside the binary Parquet file,
 which no record scan reads). A hit drops that file, or the whole `daily.parquet`,
@@ -48,7 +53,9 @@ replace each one by module path.
 pandas, polars and numpy are never imported here. A value of one of their types can
 only reach this module if the caller already imported it, so the code asks
 `sys.modules` for each and recognises their values only when it is there. pyarrow
-is imported inside the functions that build the daily file.
+is imported inside the functions that build the daily file. The plan modules, and
+numpy with them, are imported only inside the functions a confirmatory run reaches:
+the nightly image copies none of them.
 """
 
 from __future__ import annotations
@@ -66,19 +73,30 @@ import socket
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+import sysconfig
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePath
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from zoneinfo import ZoneInfo
 
 from . import constants, redact, registry, store
 from .redact import JsonValue
 from .store import LedgerError
 
-Mode = Literal["exploratory", "scheduled"]
+if TYPE_CHECKING:
+    from .plan import Plan
+
+Mode = Literal["exploratory", "scheduled", "confirmatory"]
 DateLike = date | datetime | str
 
 _MESSAGE_LIMIT = 2000  # characters of an error message kept in finish.json
@@ -104,6 +122,9 @@ _SUMMARY_ERROR_TYPE_LIMIT = 200  # characters of a child's error type; a class n
 _TEXT_TYPE = "text/plain; charset=utf-8"
 _BINARY_TYPE = "application/octet-stream"
 _FINISHED_LINE_NOTE = "research-ledger: the finished line could not be printed ({name})"
+# `verdict.DailyIncomplete`'s name, written out: no module of the nightly image may
+# import `verdict`.
+_DAILY_INCOMPLETE = "DailyIncomplete"
 
 # The run this process is in, if any. One slot, set once a start record is
 # written and cleared by a `finally`: nothing else lives between runs.
@@ -459,15 +480,15 @@ def _git(*args: str) -> str | None:
     return done.stdout.decode("utf-8", errors="replace")
 
 
-def _split_status(output: str) -> tuple[list[str], list[str]]:
+def _split_status(output: str) -> tuple[list[JsonValue], list[JsonValue]]:
     """Paths from `git status --porcelain=v1 -z`: (modified, untracked).
 
     Each entry is `XY path`; `??` marks an untracked file and every other entry a
     change to a tracked one. A rename or copy is followed by one more field, the
     path it came from, which is also a tracked path that changed.
     """
-    modified: list[str] = []
-    untracked: list[str] = []
+    modified: list[JsonValue] = []
+    untracked: list[JsonValue] = []
     fields = iter(output.split("\0"))
     for entry in fields:
         if not entry:
@@ -569,7 +590,8 @@ def _clean_body(
     record is permanent. A value that is still there raises `LedgerError` naming
     the variable, never the value.
     """
-    body = _canonical_json(redact.redact(dict(record), known_secrets))
+    clean = redact.redact(dict(record), known_secrets)
+    body = _canonical_json(cast(dict[str, JsonValue], clean))
     # One scan of everything: a NUL cannot be inside an environment value, so no
     # secret can match across two of the joined strings.
     everything = "\0".join((key, *_strings_of(json.loads(body))))
@@ -930,6 +952,218 @@ def _read_summary(path: Path) -> bytes:
     return raw
 
 
+# ── a run under a locked plan ───────────────────────────────────────────────
+#
+# Only a confirmatory run reaches these, so they import the plan modules inside.
+
+
+@dataclass(frozen=True)
+class _Confirmation:
+    """A locked plan that passed every start check, and what the checks read."""
+
+    plan: Plan
+    plan_sha256: str
+    locked_sha: str
+    git: dict[str, JsonValue]  # the state the checks passed on; start.json records it
+    holdout_sessions: tuple[date, ...]  # empty with no holdout
+
+
+def _refusal(why: str) -> LedgerError:
+    return LedgerError(f"confirmatory run refused: {why}")
+
+
+def _confirm(
+    ledger_store: store.LedgerStore,
+    study: str,
+    plan_id: str,
+    *,
+    window: tuple[date | None, date | None],
+    params: Mapping[str, JsonValue],
+    seeds: list[int] | None,
+) -> _Confirmation:
+    """Every check a confirmatory run passes before its start record, in order: the
+    plan object, its signature, the checkout's plan file, HEAD, the loaded modules,
+    a clean tree, then the run's window, seeds and params. Any failure raises a
+    `LedgerError`, with nothing written.
+
+    The holdout's sessions are read last, once HEAD is the locked commit and the
+    tree is clean, so the calendar they come from is that commit's own copy.
+    """
+    from . import family, records, sessions, signing
+    from . import plan as plan_module
+
+    key = records.plan_key(study, plan_id)
+    if ledger_store.head(key) is None:
+        raise _refusal(f"no locked plan at {key}")
+    try:
+        stored = json.loads(ledger_store.get(key))
+    except (ValueError, RecursionError):
+        raise _refusal(f"{key} is not JSON") from None
+    locked = plan_module.parse_plan_object(stored, study=study, plan_id=plan_id)
+
+    if ledger_store.head(constants.SIGNER_KEY) is None:
+        raise _refusal("no signer key is stored, so no plan can be verified")
+    signer = ledger_store.get(constants.SIGNER_KEY)
+    message = signing.lock_message(
+        study, plan_id, locked.plan_sha256, locked.locked_sha
+    )
+    if not signing.verify(message, locked.signature, signer):
+        raise _refusal(f"the signature of {key} does not verify")
+
+    where = f"ml/plans/{study}/{plan_id}.yaml"
+    try:
+        text = (constants.REPO_ROOT / where).read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise _refusal(f"{where} cannot be read ({type(error).__name__})") from None
+    if plan_module.plan_sha256(plan_module.parse_plan(text)) != locked.plan_sha256:
+        raise _refusal(f"{where} is not the locked plan: its plan_sha256 differs")
+
+    state = _git_state()
+    if state["head"] != locked.locked_sha:
+        raise _refusal(
+            f"HEAD is {str(state['head'])[:12]}, not the locked commit "
+            f"{locked.locked_sha[:12]}: run from its checkout "
+            "(python -m research_ledger checkout)"
+        )
+    foreign = _foreign_modules()
+    if foreign:
+        raise _refusal(
+            "modules are loaded from outside this checkout and the interpreter's "
+            f"own install: {', '.join(foreign)}"
+        )
+    if not family._is_clean(state):
+        raise _refusal(
+            f"the tree is not clean outside {', '.join(constants.OUTPUT_PATHS)} "
+            "(see git status), or git could not say"
+        )
+
+    plan = locked.plan
+    holdout = plan.holdout
+    end = (holdout or plan.tune).end
+    if window != (plan.tune.start, end):
+        raise _refusal(f"declared_window must be {plan.tune.start} to {end}")
+    if (seeds or []) != list(plan.seeds):
+        raise _refusal("the seeds are not the plan's")
+    _check_params(plan, params)
+    return _Confirmation(
+        plan=plan,
+        plan_sha256=locked.plan_sha256,
+        locked_sha=locked.locked_sha,
+        git=state,
+        holdout_sessions=()
+        if holdout is None
+        else tuple(sessions.trading_days(holdout.start, holdout.end)),
+    )
+
+
+def _check_params(plan: Plan, params: Mapping[str, JsonValue]) -> None:
+    """The run's params are the plan's (plan decision P4): each pinned one is there
+    and equal as canonical JSON, so 5 and 5.0 differ, and any other is listed in
+    `unpinned_params`, because studies pass `vars(args)` with this machine's paths
+    in it. A refusal names a key, never a value."""
+    for key, pinned in plan.params.items():
+        if key not in params:
+            raise _refusal(f"the pinned param {key!r:.80} is missing")
+        if _canonical_json({key: params[key]}) != _canonical_json({key: pinned}):
+            raise _refusal(f"the param {key!r:.80} differs from the plan's")
+    for key in params:
+        if key not in plan.params and key not in plan.unpinned_params:
+            raise _refusal(
+                f"the param {key!r:.80} is not one the plan pins or lists in "
+                "unpinned_params"
+            )
+
+
+def _foreign_modules() -> tuple[str, ...]:
+    """The loaded modules whose file lies outside this checkout and the
+    interpreter's own install, by name (plan decision P8).
+
+    A study's own edited code reached through `PYTHONPATH`, `sys.path` or a `.pth`
+    file shows here and nowhere else, because `_repo_modules` drops what is outside
+    `REPO_ROOT` without a word. A built-in or frozen module has no file, or one
+    that is not a path.
+    """
+    paths = sysconfig.get_paths()
+    roots = tuple(
+        Path(root).resolve()
+        for root in (
+            constants.REPO_ROOT,
+            sys.base_prefix,
+            paths["stdlib"],
+            paths["platstdlib"],
+            paths["purelib"],
+            paths["platlib"],
+        )
+    )
+    found: list[str] = []
+    for name, module in list(sys.modules.items()):
+        try:
+            file = module.__file__
+        except Exception:  # a lazy module can raise on any attribute
+            continue
+        if not isinstance(file, str):
+            continue
+        if not (os.path.isabs(file) or os.path.exists(file)):
+            continue
+        try:
+            inside = _inside_a_root(Path(file).resolve(), roots)
+        except (OSError, RuntimeError, ValueError):
+            inside = False  # not shown to be inside
+        if not inside:
+            found.append(name)
+    return tuple(sorted(found))
+
+
+def _locked_code_problem(locked_sha: str) -> str | None:
+    """Why the code this process loaded is not the locked commit's, or None (plan
+    decision P7).
+
+    Every repo file loaded as a module must be in `locked_sha` as the same blob,
+    and no module may come from outside (`_foreign_modules`). A git that fails or
+    hangs raises, so the check never passes by default.
+    """
+    from . import cli
+
+    loaded = _repo_modules()
+    listed = cli._git_run(
+        "ls-tree", "-z", locked_sha, "--", *loaded, timeout=cli._GIT_SECONDS
+    )
+    locked: dict[str, str] = {}
+    for entry in listed.decode("utf-8", errors="replace").split("\0"):
+        about, tab, path = entry.partition("\t")  # `<mode> <type> <blob>\t<path>`
+        if tab:
+            locked[path] = about.split()[-1]
+    changed = [path for path, blob in loaded.items() if locked.get(path) != blob]
+    if changed:
+        return f"not the locked commit's copy: {', '.join(changed)}"
+    foreign = _foreign_modules()
+    if foreign:
+        return f"loaded from outside the checkout: {', '.join(foreign)}"
+    return None
+
+
+def _code_check(locked_sha: str) -> tuple[str, BaseException | None]:
+    """A finish record's `code_check`, and the interrupt to raise once the record
+    is written (None almost always). Nothing the check raises may cost the finish.
+    """
+    try:
+        problem = _locked_code_problem(locked_sha)
+    except BaseException as failure:
+        stopped = None if isinstance(failure, Exception) else failure
+        return f"could not check: {type(failure).__name__}", stopped
+    return ("passed" if problem is None else f"failed: {problem}"), None
+
+
+def _absent_part(rivals: Collection[str], names: Collection[str]) -> str | None:
+    """What a verdict's variants lack among `names`: a rival, or any candidate."""
+    for rival in rivals:
+        if rival not in names:
+            return f"the rival {rival!r} is not"
+    if all(name in rivals for name in names):
+        return "no candidate is"
+    return None
+
+
 # ── the run ─────────────────────────────────────────────────────────────────
 
 
@@ -1038,10 +1272,12 @@ class Run:
         known_secrets: Mapping[str, str],
         environ: Mapping[str, str],
         attach_root: Path | None = None,
+        confirmation: _Confirmation | None = None,
     ) -> None:
         self.run_id = run_id
         self.study = study
         self.mode = mode
+        self._confirmation = confirmation  # set for a confirmatory run only
         self._window = window
         self._store = ledger_store
         self._attach_root = attach_root  # a scheduled run's one root, resolved
@@ -1140,9 +1376,31 @@ class Run:
         )
         known = self._variants.get(name)
         if known is None:
+            self._check_room_for(name)
             self._variants[name] = recorded
         elif known != recorded:
             raise LedgerError(f"variant {name!r} is already recorded with other params")
+
+    def _check_room_for(self, name: str) -> None:
+        """A confirmatory run records at most the plan's `max_variants` names, and
+        at most `max_variants - len(rivals)` that are not rivals, so that a skipped
+        rival cannot give its slot to one more candidate."""
+        if self._confirmation is None:
+            return
+        plan = self._confirmation.plan
+        if len(self._variants) >= plan.max_variants:
+            raise LedgerError(
+                f"variant {name!r} is one too many: the plan's max_variants is "
+                f"{plan.max_variants}"
+            )
+        rivals = dict(plan.rivals)
+        room = plan.max_variants - len(rivals)
+        taken = sum(known not in rivals for known in self._variants)
+        if name not in rivals and taken >= room:
+            raise LedgerError(
+                f"variant {name!r} is one too many: the plan leaves room for {room} "
+                "variants that are not rivals"
+            )
 
     @_fails_the_run
     def metrics(self, values: Mapping[str, Any]) -> None:
@@ -1420,8 +1678,52 @@ class Run:
             return None
         return constants.DAILY_NAME, body, _BINARY_TYPE
 
+    def _daily_gap(self) -> tuple[str, str] | None:
+        """(type, message) for the first thing a verdict would miss in a
+        confirmatory run's daily rows, or None. A run with a gap ends `error`, so
+        it is never the first `ok` run that a verdict reads."""
+        confirmation = self._confirmation
+        assert confirmation is not None
+        if not self._daily:
+            return "MissingDaily", "a confirmatory run needs add_daily rows"
+        rivals = dict(confirmation.plan.rivals)
+        part = _absent_part(rivals, self._variants)
+        if part is not None:
+            return _DAILY_INCOMPLETE, f"{part} among the run's variants"
+        for name in self._variants:
+            have = self._daily_days.get(name, set())
+            for session in confirmation.holdout_sessions:
+                if (session - date(1970, 1, 1)).days not in have:
+                    return _DAILY_INCOMPLETE, (
+                        f"variant {name!r} has no daily row for the holdout session "
+                        f"{session.isoformat()}"
+                    )
+        # With no holdout, a variant may be recorded and still have no row.
+        part = _absent_part(rivals, self._daily_days)
+        if part is not None:
+            return _DAILY_INCOMPLETE, f"{part} among the variants with daily rows"
+        return None
+
+    def _mark_unconfirmed(self, error: BaseException | None, code_check: str) -> None:
+        """Mark the causes only a confirmatory run has: first the code it loaded,
+        then its daily rows. The run's first cause still wins."""
+        if code_check != "passed":
+            self._mark_late(
+                error,
+                "CodeNotLocked",
+                f"the code this run loaded is not shown to be the locked code, so "
+                f"{constants.DAILY_NAME} was not uploaded ({code_check})",
+            )
+        gap = self._daily_gap()
+        if gap is not None:
+            self._mark_late(error, *gap)
+
     def _files_to_store(
-        self, known: Mapping[str, str], error: BaseException | None
+        self,
+        known: Mapping[str, str],
+        error: BaseException | None,
+        *,
+        with_daily: bool,
     ) -> list[tuple[str, bytes, str]]:
         """The files finish uploads, in order: `daily.parquet`, then the attachments.
 
@@ -1429,8 +1731,9 @@ class Run:
         or an attachment whose name, or text, holds a secret value known by now
         (one that entered the environment after the file was attached). A name
         becomes part of the R2 key, so every name is checked, text or not.
+        `with_daily` is False for a confirmatory run that failed its code check.
         """
-        daily = self._daily_file(known, error)
+        daily = self._daily_file(known, error) if with_daily else None
         files = [] if daily is None else [daily]
         for name, item in self._attachments.items():
             found = redact.find_secret(name, known)
@@ -1487,8 +1790,26 @@ class Run:
         return landed, None
 
     def _finish(self, error: BaseException | None) -> None:
-        """Upload the run's files, then write finish.json for a body that ended
-        with `error` (None: it returned).
+        """Finish a run whose body ended with `error` (None: it returned).
+
+        Every confirmatory run checks its code here, however its body ended,
+        because a study may import modules after the start.
+        """
+        if self._confirmation is None:
+            self._write_finish(error, None)
+            return
+        code_check, stopped = _code_check(self._confirmation.locked_sha)
+        try:
+            self._write_finish(error, code_check)
+        finally:
+            if stopped is not None:
+                raise stopped  # a Ctrl+C during the check still stops the process
+
+    def _write_finish(
+        self, error: BaseException | None, code_check: str | None
+    ) -> None:
+        """Upload the run's files, then write finish.json. `code_check` is None
+        outside confirmatory mode.
 
         A file that fails to upload stops the uploads and ends the run `error`;
         finish.json is still written and lists the files that landed. A finish.json
@@ -1509,7 +1830,11 @@ class Run:
         try:
             self._learn_secrets(force=True)
             known = self._secrets
-            files = self._files_to_store(known, error)
+            if code_check is not None:
+                self._mark_unconfirmed(error, code_check)
+            files = self._files_to_store(
+                known, error, with_daily=code_check in (None, "passed")
+            )
             landed, upload_failure = self._upload(ledger_store, files, error)
             status, cause = self._outcome(error)
             record: dict[str, JsonValue] = {
@@ -1530,10 +1855,15 @@ class Run:
                     for name, params in self._variants.items()
                 ],
                 "observed_window": self._observed_window(),
-                "modules": _repo_modules(),
+                "modules": cast(JsonValue, _repo_modules()),
                 "attachments": landed,
                 "client_time_utc": utc_text(datetime.now(UTC)),
             }
+            if code_check is not None:
+                # Redacted before it is cut, as the message is.
+                record["code_check"] = str(redact.redact(code_check, known))[
+                    :_MESSAGE_LIMIT
+                ]
             put_record(ledger_store, f"{self._key_prefix}finish.json", record, known)
         except Exception as failure:
             problems: list[tuple[str, Exception]] = [
@@ -1666,20 +1996,39 @@ def _recorded_run(
     seeds: list[int] | None,
     attach_root: Path | None,
     child_environ: Mapping[str, str] | None = None,
+    plan_id: str | None = None,
 ) -> Iterator[Run]:
     """The recorded half of `research_run` and `scheduled_run`, once the input is
     checked: open the store, check the lock, put `start.json`, run the body, put
     `finish.json`. `child_environ` is the environment of the child process that
     this run records: its secrets are known to the run, with this process's own
-    winning where both name a value."""
+    winning where both name a value. With `plan_id` the run is confirmatory: the
+    plan's checks come first (`_confirm`), and a failed lock check refuses it."""
     global _active
     environ = dict(os.environ)  # what `known` was read from, for `_learn_secrets`
     known = redact.secret_values()
     if child_environ is not None:
         known = {**redact.environ_secret_values(child_environ), **known}
     ledger_store = store.open_store()
+    confirmation = (
+        None
+        if plan_id is None
+        else _confirm(
+            ledger_store,
+            slug,
+            plan_id,
+            window=window,
+            params=recorded_params,
+            seeds=seeds,
+        )
+    )
     lock_verified = store.check_lock(ledger_store)
     if not lock_verified:
+        if confirmation is not None:
+            raise _refusal(
+                "the lock check failed: ledger objects can be overwritten "
+                "(run verify-lock)"
+            )
         _say(
             "WARNING the lock check failed: ledger objects can be overwritten "
             "(run verify-lock)"
@@ -1695,20 +2044,21 @@ def _recorded_run(
         known_secrets=known,
         environ=environ,
         attach_root=attach_root,
+        confirmation=confirmation,
     )
     start: dict[str, JsonValue] = {
         "schema": constants.SCHEMA_VERSION,
         "run_id": run.run_id,
         "study": slug,
         "mode": run.mode,
-        "argv": argv,
+        "argv": cast(JsonValue, argv),
         "params": recorded_params,
         "declared_window": {
             "start": None if window[0] is None else window[0].isoformat(),
             "end": None if window[1] is None else window[1].isoformat(),
         },
-        "seeds": seeds,
-        "git": _git_state(),
+        "seeds": cast(JsonValue, seeds),
+        "git": _git_state() if confirmation is None else confirmation.git,
         "python": platform.python_version(),
         "hostname": socket.gethostname(),
         "claudecode": os.environ.get("CLAUDECODE"),
@@ -1716,6 +2066,9 @@ def _recorded_run(
         "lock_verified": lock_verified,
         "client_time_utc": utc_text(moment),
     }
+    if confirmation is not None:
+        start["plan_id"] = plan_id
+        start["plan_sha256"] = confirmation.plan_sha256
     put_record(ledger_store, f"{run._key_prefix}start.json", start, known)
 
     _active = run
@@ -1778,8 +2131,13 @@ def research_run(
     params: Mapping[str, Any],
     declared_window: tuple[DateLike | None, DateLike | None],
     seed: int | Sequence[int] | None,
+    plan: str | None = None,
 ) -> Iterator[Run]:
     """Record a study run: `start.json` before the body, `finish.json` after it.
+
+    With `plan`, a plan id of this study, the run is confirmatory: before anything
+    is written the locked plan must verify, the checkout must be its locked commit,
+    clean, and the window, params and seed must be the plan's (`_confirm`).
 
     1. Validate the slug and check it is in `registry.STUDIES`, then validate the
        window and the params and read the seed; any failure raises here, before
@@ -1808,14 +2166,25 @@ def research_run(
     window = _parse_window(declared_window)
     recorded_params = _normalise_mapping(params, "params")
     seeds = _seeds(seed)
+    if plan is not None and not (
+        isinstance(plan, str) and constants.PLAN_ID_RE.fullmatch(plan)
+    ):
+        raise LedgerError(
+            f"plan id {str(plan)[:60]!r} must match {constants.PLAN_ID_RE.pattern}"
+        )
     parent_id = os.environ.get(constants.PARENT_RUN_ENV)
     if parent_id is not None:
+        if plan is not None:
+            raise LedgerError(
+                "a nightly child runs no plan: the nightly parent never runs one"
+            )
         with _child_run(slug, window, parent_id) as run:
             yield run
         return
+    mode: Mode = "exploratory" if plan is None else "confirmatory"
     arguments = [str(argument) for argument in sys.argv]
     with _recorded_run(
-        slug, "exploratory", arguments, recorded_params, window, seeds, None
+        slug, mode, arguments, recorded_params, window, seeds, None, plan_id=plan
     ) as run:
         yield run
 
