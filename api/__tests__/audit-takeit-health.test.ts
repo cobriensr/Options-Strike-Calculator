@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { mockRequest, mockResponse } from './helpers';
 
@@ -272,12 +272,19 @@ describe('audit-takeit-health cron', () => {
     expect(Sentry.captureException).toHaveBeenCalled();
   });
 
-  it('emits an empty-trading-day warning when one feed has 0 rows on a weekday', async () => {
-    // Pin Date.now() so yesterday is a known weekday (Wed 2026-05-27).
-    // 2026-05-28 is a Thursday → yesterday-in-UTC = 2026-05-27 (Wed).
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-05-28T12:00:00Z'));
-    try {
+  // The audit judges the day before its clock. Only a trading day is expected
+  // to have rows, so a weekend or a NYSE full-day holiday stays quiet.
+  describe('empty-day warning', () => {
+    const EMPTY_DAY_WARNING =
+      'takeit-health: silent_boom alerts: rows_scored=0 on a trading day (possible scoring outage)';
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function auditWithEmptySilentBoom(nowIso: string) {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date(nowIso));
       mockSql
         .mockResolvedValueOnce([
           {
@@ -289,7 +296,7 @@ describe('audit-takeit-health cron', () => {
             prob_p99: '0.93',
             bundle_versions_seen: '1',
           },
-        ]) // lottery — healthy
+        ]) // lottery: healthy
         .mockResolvedValueOnce([
           {
             rows_scored: '0',
@@ -300,30 +307,71 @@ describe('audit-takeit-health cron', () => {
             prob_p99: null,
             bundle_versions_seen: '0',
           },
-        ]); // silent_boom — empty, weekday → should alert
+        ]); // silent_boom: empty
 
-      const req = mockRequest({
-        method: 'GET',
-        headers: { authorization: 'Bearer test-secret' },
-      });
       const res = mockResponse();
-      await handler(req, res);
-
+      await handler(
+        mockRequest({
+          method: 'GET',
+          headers: { authorization: 'Bearer test-secret' },
+        }),
+        res,
+      );
       expect(res._status).toBe(200);
-      // Only the silent_boom feed triggered captureMessage (lottery is healthy).
+      return res;
+    }
+
+    function expectEmptyDayWarning() {
+      // Only the silent_boom feed warns; the lottery feed is healthy.
       expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
-        expect.stringContaining('silent_boom'),
+        EMPTY_DAY_WARNING,
         expect.objectContaining({
           level: 'warning',
-          tags: expect.objectContaining({ 'takeit.feed': 'silent_boom' }),
+          tags: {
+            'takeit.feed': 'silent_boom',
+            'cron.anomaly': 'takeit-health',
+          },
         }),
       );
-      // The message text mentions the rows_scored=0 trigger specifically.
-      const messageArg = vi.mocked(Sentry.captureMessage).mock.calls[0]![0];
-      expect(messageArg).toContain('rows_scored=0');
-    } finally {
-      vi.useRealTimers();
     }
+
+    it('emits an empty-trading-day warning when one feed has 0 rows on a weekday', async () => {
+      // Thursday's run judges Wed 2026-05-27.
+      const res = await auditWithEmptySilentBoom('2026-05-28T12:00:00Z');
+
+      expect(res._json).toMatchObject({ date: '2026-05-27' });
+      expectEmptyDayWarning();
+    });
+
+    it('raises no empty-day warning for a market holiday', async () => {
+      // Judges Fri 2026-12-25, Christmas.
+      const res = await auditWithEmptySilentBoom('2026-12-26T23:30:00Z');
+
+      expect(res._json).toMatchObject({
+        date: '2026-12-25',
+        silent_boom: { rows_scored: 0, alerts: [] },
+      });
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('still warns for an empty half day', async () => {
+      // Judges Thu 2026-12-24, an early close that is still a trading day.
+      const res = await auditWithEmptySilentBoom('2026-12-25T12:00:00Z');
+
+      expect(res._json).toMatchObject({ date: '2026-12-24' });
+      expectEmptyDayWarning();
+    });
+
+    it('raises no empty-day warning for a Saturday', async () => {
+      // Judges Sat 2026-12-26.
+      const res = await auditWithEmptySilentBoom('2026-12-27T12:00:00Z');
+
+      expect(res._json).toMatchObject({
+        date: '2026-12-26',
+        silent_boom: { rows_scored: 0, alerts: [] },
+      });
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    });
   });
 });

@@ -15,8 +15,9 @@
  * Alerts (via Sentry captureMessage at 'warning'):
  *   - null_rate_pct > NULL_RATE_ALERT_PCT (5%)
  *   - bundle_versions_seen > BUNDLE_VERSION_MAX_PER_DAY (1)
- *   - rows_scored === 0 on a weekday (possible scoring outage or holiday;
- *     weekends are intentionally skipped — those are normal empty days)
+ *   - rows_scored === 0 on a trading day (possible scoring outage). Weekends
+ *     and NYSE full-day holidays are skipped, since those are normal empty
+ *     days; half days are trading days
  */
 
 import { cronGuard } from '../_lib/api-helpers.js';
@@ -25,6 +26,7 @@ import { getDb, withDbRetry } from '../_lib/db.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 import logger from '../_lib/logger.js';
+import { isTradingDay } from '../../src/data/marketHours.js';
 
 const NULL_RATE_ALERT_PCT = 5.0;
 const BUNDLE_VERSION_MAX_PER_DAY = 1;
@@ -46,17 +48,6 @@ interface FeedSummary extends FeedAgg {
 
 /** Raw DB column value — Neon driver returns numeric columns as strings. */
 type DbNumeric = string | number | null;
-
-/**
- * True when `dateStr` (YYYY-MM-DD, UTC) is a Mon–Fri. Used by applyAlerts to
- * suppress empty-day warnings on weekends — Sat/Sun produce zero fires by
- * design, so they should not page. Holidays will produce ~9 false positives
- * a year (manageable; the alert is informational, not paging).
- */
-function isWeekday(dateStr: string): boolean {
-  const day = new Date(`${dateStr}T00:00:00Z`).getUTCDay();
-  return day >= 1 && day <= 5;
-}
 
 async function summarizeFeed(
   sql: ReturnType<typeof getDb>,
@@ -119,10 +110,8 @@ function applyAlerts(
       `bundle_versions_seen=${agg.bundle_versions_seen} > ${BUNDLE_VERSION_MAX_PER_DAY}`,
     );
   }
-  if (agg.rows_scored === 0 && isWeekday(dateStr)) {
-    alerts.push(
-      'rows_scored=0 on a weekday (possible scoring outage or holiday)',
-    );
+  if (agg.rows_scored === 0 && isTradingDay(dateStr)) {
+    alerts.push('rows_scored=0 on a trading day (possible scoring outage)');
   }
 
   if (alerts.length > 0) {
@@ -199,8 +188,8 @@ export default withCronCheckin('audit-takeit-health', async (req, res) => {
 
     const sql = getDb();
     try {
-      // Yesterday's date (UTC YYYY-MM-DD — matches how the fires/alerts
-      // tables store `date`).
+      // Yesterday's date (UTC YYYY-MM-DD). The fires/alerts tables store the
+      // ET date, which is the same day at this run's 23:30 UTC.
       const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000)
         .toISOString()
         .slice(0, 10);
