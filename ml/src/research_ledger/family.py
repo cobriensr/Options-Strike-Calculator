@@ -144,6 +144,36 @@ def read_facts(
     return run_facts(view, now=now)
 
 
+def unaccountable_reasons(
+    run: RunFacts,
+    study: str,
+    plan_id: str,
+    locked: LockedPlan | None,
+    locked_at: datetime | None,
+) -> list[str]:
+    """Why `run` is not a confirmatory run of this plan that ran it exactly as
+    locked, after the lock; empty when it is one (`accountable`). The report prints
+    these, so a clause added here is named there.
+
+    The lock time and the start time are R2's. The other fields are JSON that
+    anyone with the R2 key could write before the lock, from the plan's file.
+    """
+    if locked is None or locked_at is None:
+        return ["no locked plan"]
+    clauses = (
+        (run.mode != "confirmatory", "not a confirmatory run"),
+        (
+            (run.study, run.plan_id) != (study, plan_id),
+            "it names another study or plan",
+        ),
+        (run.plan_sha256 != locked.plan_sha256, "a different plan_sha256"),
+        (run.head != locked.locked_sha, "a head other than the locked SHA"),
+        (not run.clean, "a dirty or unknown tree"),
+        (run.started <= locked_at, "started before the lock"),
+    )
+    return [reason for failed, reason in clauses if failed]
+
+
 def accountable(
     run: RunFacts,
     study: str,
@@ -152,20 +182,8 @@ def accountable(
     locked_at: datetime | None,
 ) -> bool:
     """Whether `run` is a confirmatory run of this plan that ran it exactly as
-    locked, after the lock. False for a plan that is not locked.
-
-    The lock time and the start time are R2's. The other fields are JSON that
-    anyone with the R2 key could write before the lock, from the plan's file.
-    """
-    if locked is None or locked_at is None:
-        return False
-    return (
-        run.mode == "confirmatory"
-        and (run.study, run.plan_id) == (study, plan_id)
-        and (run.plan_sha256, run.head) == (locked.plan_sha256, locked.locked_sha)
-        and run.clean
-        and run.started > locked_at
-    )
+    locked, after the lock. False for a plan that is not locked."""
+    return not unaccountable_reasons(run, study, plan_id, locked, locked_at)
 
 
 # ── families ────────────────────────────────────────────────────────────────

@@ -478,6 +478,43 @@ def test_accountable_needs_every_field(changes, lock):
     assert family.accountable(run, STUDY, PLAN_ID, **{**given, **lock}) is False
 
 
+@pytest.mark.parametrize(
+    ("changes", "lock", "reasons"),
+    [
+        pytest.param({}, {}, [], id="as-locked"),
+        pytest.param(
+            {"mode": "exploratory"}, {}, ["not a confirmatory run"], id="mode"
+        ),
+        pytest.param(
+            {"plan_id": "v9"}, {}, ["it names another study or plan"], id="plan-id"
+        ),
+        pytest.param({}, {"locked_at": None}, ["no locked plan"], id="no-lock-time"),
+        pytest.param(
+            {
+                "plan_sha256": "e" * 64,
+                "head": "b" * 40,
+                "clean": False,
+                "started": LOCKED_AT,
+            },
+            {},
+            [
+                "a different plan_sha256",
+                "a head other than the locked SHA",
+                "a dirty or unknown tree",
+                "started before the lock",
+            ],
+            id="every-field",
+        ),
+    ],
+)
+def test_the_reasons_a_run_is_not_accountable(changes, lock, reasons):
+    given = {"locked": locked(a_plan()), "locked_at": LOCKED_AT, **lock}
+
+    found = family.unaccountable_reasons(own_run(**changes), STUDY, PLAN_ID, **given)
+
+    assert found == reasons
+
+
 def test_a_run_started_before_the_lock_is_not_accountable():
     early = own_run(started=LOCKED_AT - timedelta(seconds=1))
     later = a_run("later")

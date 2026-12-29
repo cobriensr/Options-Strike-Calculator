@@ -19,10 +19,11 @@ Three rules of that second kind are `parse_plan`'s all the same:
 refuses, a later change may allow more there and must not refuse more.
 
 `load_plan_file` (what `lock` uses) applies both. `parse_plan_object`, which reads
-a stored plan, applies only `parse_plan`: a plan held to today's policy would
-become unreadable when a rule changes, drop out of its family and lower the
-family's m, which loosens the threshold. So a change to `parse_plan` must still
-accept every plan a past `lock` wrote.
+a stored plan, applies only `parse_plan` and the floor of 1 on
+`forward_candidates`: a plan held to today's policy would become unreadable when a
+rule changes, drop out of its family and lower the family's m, which loosens the
+threshold. So a change to `parse_plan` must still accept every plan a past `lock`
+wrote.
 
 Importing this module reads no file. yaml is imported inside `_load_yaml`.
 """
@@ -814,6 +815,10 @@ def parse_plan_object(
     Integrity only: the record and its text name that study and plan, and its text,
     its `plan` field and its `plan_sha256` agree. Never `check_policy`. The
     signature is not verified here. Anything wrong raises `PlanInvalid`.
+
+    One floor besides: `forward_candidates` at least 1, because the family's m is
+    their sum. `check_policy` has required it since the first lock, so this refuses
+    no plan a lock wrote.
     """
     if not isinstance(record, Mapping):
         raise PlanInvalid("the plan object: must be a mapping")
@@ -852,6 +857,8 @@ def parse_plan_object(
         agrees = False
     if not agrees:
         raise PlanInvalid(mismatch)
+    if plan.forward_candidates < 1:
+        raise PlanInvalid("forward_candidates: at least 1")
     return LockedPlan(
         plan,
         record["raw_text"],

@@ -823,3 +823,19 @@ def test_a_plan_object_that_is_not_one_raises_plan_invalid(record):
 def test_a_stored_text_that_is_not_yaml_raises_plan_invalid():
     with pytest.raises(PlanInvalid, match="not valid YAML"):
         read_object({**stored(), "raw_text": "study: [unclosed\n"})
+
+
+# The one floor a stored plan is held to: the family's m sums these counts, and
+# `check_policy` has refused anything below 1 since the first lock.
+@pytest.mark.parametrize("count", [0, -4], ids=["zero", "negative"])
+def test_a_stored_plan_with_no_forward_candidate_is_refused(count):
+    record = stored(changed({"forward_candidates": count}))
+
+    with pytest.raises(PlanInvalid, match="^forward_candidates: at least 1$"):
+        read_object(record)
+
+
+def test_a_stored_plan_with_five_forward_candidates_is_read():
+    record = stored(changed({"forward_candidates": 5}))
+
+    assert read_object(record).plan.forward_candidates == 5
