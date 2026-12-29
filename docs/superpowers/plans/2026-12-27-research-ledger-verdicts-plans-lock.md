@@ -567,7 +567,7 @@ Built <YYYY-MM-DD HH:MM> CT from ledger objects only, by checkout <HEAD 12 chars
   - It returns `n/a` with no holdout.
   - It returns `seen` when the holdout starts before `epoch`, with the reason "holdout starts <d>, before the ledger epoch <epoch>".
   - It also returns `seen` when any family run, other than this plan's own accountable confirmatory runs, has a window that overlaps the holdout and started before the cut. A `None` window is taken as (−∞, the ET date of `started`). Each such run adds the reason "run `<run_id>` (`<study>`, `<mode>`) read `<start>..<end>`".
-    - **The cut** is the start of this plan's first accountable confirmatory run whose status is `ok`. With none yet, there is no cut and every family run counts. **Builder call:** the spec's cut is the plan's first confirmatory run. This one is never earlier, so it can only add to seen.
+    - **The cut** is the start of this plan's first accountable confirmatory run whose status is `ok` and whose finish says `code_check: "passed"`. With none yet, there is no cut and every family run counts. **Builder call:** the spec's cut is the plan's first confirmatory run. This one is never earlier, so it can only add to seen. (Ruling R11, 2026-12-28: an `ok` run whose code check failed or can't be read must not set the cut, or it would skip itself and every later run, though P7 makes it a look.)
     - A confirmatory run that names this `plan_id` but is not accountable counts like any other family run, so it can make the holdout seen. Its window is the plan's, which holds the holdout.
     - The plan's own accountable runs don't count when their finish says `code_check: "passed"`, whatever their status, or when they have no finish at all (`running` or `abandoned`). They ran the locked code, so re-running it gives the same answer and peeking buys nothing. A run with no finish passed Task 8's start check, which refuses a run that has already loaded a module from outside its checkout (plan decision P8).
     - An own run counts as a look when its finish says `failed: ...` or `could not check: ...`, or when its finish can't be read (`code_check == "unreadable"`): nothing shows what code such a run loaded (plan decision P7).
@@ -720,7 +720,7 @@ Built <YYYY-MM-DD HH:MM> CT from ledger objects only, by checkout <HEAD 12 chars
   7. The plan file and every `code` path are tracked at `sha` (`git ls-tree -r --name-only <sha> -- <paths>` lists each) and clean (`git status --porcelain -- <paths>` is empty).
   8. `git cat-file -e <sha>:ml/src/research_ledger/forward.py`. This refuses every lock until Plan 3's Phase 5a lands, as the spec requires.
   9. The plan object's key is absent (`head`).
-  10. A `supersedes` id names a plan object that exists.
+  10. A `supersedes` id names a plan object that exists in the plan's own study, `plans/{study}/{supersedes}.json`. An id found only under another study is refused. (Ruling R9, 2026-12-28: `families` links `supersedes` only within a study.)
   11. `check_lock_windows(plan, <America/New_York date of now>)`.
   12. **The holdout fits the calendar.** With a holdout, `sessions.trading_days(holdout.start, holdout.end)` must not raise `CalendarOutOfRange` and must hold at least the rule's `min_n` sessions. Each session gives at most one observation, so a shorter holdout could never reach `enough_n`.
   13. `SIGNER_KEY` exists.
