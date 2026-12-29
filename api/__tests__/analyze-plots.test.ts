@@ -1605,9 +1605,16 @@ describe('POST /api/ml/analyze-plots', () => {
         expect(mockDbFn).toHaveBeenCalledTimes(2);
         expect(storedAnalysis()).toBe(GOOD);
         expect(Sentry.captureException).not.toHaveBeenCalled();
+        // The warning is the only record of what was wrong with the first reply.
         expect(logger.warn).toHaveBeenCalledTimes(1);
         expect(logger.warn).toHaveBeenCalledWith(
-          { plot: 'correlations' },
+          {
+            plot: 'correlations',
+            err: expect.objectContaining({
+              name: 'SyntaxError',
+              message: expect.stringContaining(NOT_JSON),
+            }),
+          },
           'Plot reply was not JSON; retrying',
         );
       });
@@ -1750,7 +1757,7 @@ describe('POST /api/ml/analyze-plots', () => {
         );
       });
 
-      // An SDK failure has had the client's own retries. A SyntaxError from
+      // SDK errors are left to the client's maxRetries. A SyntaxError from
       // inside the SDK is not the reply failing to parse.
       it.each<[string, Error]>([
         ['an API error', new Error('upstream 529')],

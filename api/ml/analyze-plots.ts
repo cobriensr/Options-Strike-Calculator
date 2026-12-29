@@ -169,7 +169,8 @@ function getPlotFindings(
  * Analyze a single plot with Claude vision.
  *
  * A reply that is not JSON comes back as `retryable` when another call as long
- * as this one would still end by `deadlineMs`, and is thrown otherwise.
+ * as this one would still end RETRY_MARGIN_MS before `deadlineMs`, and is
+ * thrown otherwise.
  */
 async function analyzePlot(
   plotName: MLPlotName,
@@ -249,8 +250,9 @@ async function analyzePlot(
       .map((c) => ('text' in c ? c.text : ''))
       .join('') ?? '';
 
-  // Parse JSON response. Only a parse failure is retried here: a call that
-  // failed has had the client's own retries.
+  // Parse JSON response. Only a parse failure is retried here. SDK errors are
+  // left to the client's maxRetries, which covers a stream only up to its
+  // response headers: an error after them gets no retry.
   const jsonStr = extractJson(text);
   try {
     return { analysis: JSON.parse(jsonStr) as Record<string, string> };
@@ -422,7 +424,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         analyzePlot(plotName, findings, systemPrompt, deadlineMs);
       let reply = await ask();
       if ('retryable' in reply && turn !== 'retry') {
-        logger.warn({ plot: plotName }, 'Plot reply was not JSON; retrying');
+        logger.warn(
+          { plot: plotName, err: reply.retryable },
+          'Plot reply was not JSON; retrying',
+        );
         if (turn === 'first') return false;
         reply = await ask();
       }
