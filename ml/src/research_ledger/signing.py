@@ -33,6 +33,14 @@ _SIGNER_LINE_RE = re.compile(
     rf'{SIGNER_PRINCIPAL} namespaces="[^"\s]*" ssh-ed25519 ({_BASE64})\r?\n?'.encode()
 )
 _SIGNATURE_HEADER = b"-----BEGIN SSH SIGNATURE-----"
+# The one armored block `sign` writes, its body unbroken base64 lines. ssh-keygen
+# ignores text after the END line, and spaces or blank lines inside the block, so a
+# stored signature holding any of them would still verify.
+_SIGNATURE_BLOCK_RE = re.compile(
+    r"-----BEGIN SSH SIGNATURE-----\r?\n"
+    r"(?:[A-Za-z0-9+/=]+\r?\n)+"
+    r"-----END SSH SIGNATURE-----(?:\r?\n)?"
+)
 # For the calls that ask nothing of anyone, so only a hang lasts this long.
 _TIMEOUT_SECONDS = 60
 
@@ -163,13 +171,18 @@ def sign(message: bytes, key_path: Path) -> str:
 def verify(message: bytes, signature: str, allowed_signers: bytes) -> bool:
     """Whether `signature` is the stored signer's signature of `message`.
 
-    True only when ssh-keygen exits 0 and names the signer. The exit code of a failed
-    check differs by build (255, or 4294967295), so no failure code is compared.
-    A missing or hung ssh-keygen raises `SigningError`: that is no answer, and False
-    would read as a bad signature.
+    True only when `signature` is one armored block as `sign` writes it (the final
+    newline is optional, and CRLF line endings pass), `allowed_signers` is the one
+    signer line, and ssh-keygen exits 0 and names the signer. The exit code of a
+    failed check differs by build (255, or 4294967295), so no failure code is
+    compared. A missing or hung ssh-keygen raises `SigningError`: that is no answer,
+    and False would read as a bad signature.
     """
     ssh_keygen = find_ssh_keygen()
-    if not signature.isascii() or _signer_key(allowed_signers) is None:
+    if (
+        not _SIGNATURE_BLOCK_RE.fullmatch(signature)
+        or _signer_key(allowed_signers) is None
+    ):
         return False
     good = f'Good "{SIGN_NAMESPACE}" signature for {SIGNER_PRINCIPAL}'.encode("ascii")
     with tempfile.TemporaryDirectory() as folder:
