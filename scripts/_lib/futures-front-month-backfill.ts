@@ -43,9 +43,10 @@
  * failed. `--dry-run` does steps 1-4, prints what it would write, and does
  * neither the inserts nor the read-back.
  *
- * The current trade date gets a decision row, unless it is a Saturday or a
- * Sunday: no CME session has one (the Sunday 17:00 CT open is Monday's date),
- * so a run on a weekend before that open writes none for it. A row already
+ * The current trade date gets a decision row, unless it is a Saturday, a
+ * Sunday or a CME full-closure day (`CME_FULL_CLOSURE_DATES`): no CME session
+ * has one (the Sunday 17:00 CT open is Monday's date), so a run on a weekend
+ * before that open, or on a closed day, writes none for it. A row already
  * stored on such a date is kept as an incumbent and a ceiling, and never
  * written again. The first run, on Sunday 2026-11-08, wrote six (one per
  * root); they stay, harmless: only the latest decision before a date is read,
@@ -55,6 +56,7 @@
  */
 
 import {
+  CME_FULL_CLOSURE_DATES,
   FUTURES_ROOTS,
   cmeTradeDate,
   compareExpiry,
@@ -346,8 +348,9 @@ export interface Walk {
  * The rule `ensureFrontMonth` applies, run in memory over the sessions
  * from the day after `SEED_START` to `today`, oldest first. The dates are
  * every trade date with candle volume after the seed start, the current
- * trade date, and any date with a stored row, except a Saturday or Sunday
- * with no stored row (no CME session has one). For a date D:
+ * trade date, and any date with a stored row, except a Saturday, a Sunday or
+ * a CME full-closure day (`CME_FULL_CLOSURE_DATES`) with no stored row (no
+ * CME session has one). For a date D:
  *
  *   - V is the volume of the latest candle date before D (so the current
  *     date reads the last full session, and the first date reads
@@ -390,10 +393,15 @@ export function walkFrontMonths(
   const candleDates = new Set(volumeDates);
   candleDates.add(today);
   // No CME session has a Saturday or Sunday trade date (the Sunday 17:00 CT
-  // open is Monday's), so no such date is decided. A stored row on one stays a
-  // date of the walk: it is an incumbent and a ceiling, only never rewritten.
+  // open is Monday's) or a full-closure one, so no such date is decided. A
+  // stored row on one stays a date of the walk: it is an incumbent and a
+  // ceiling, only never rewritten.
   const dates = [...new Set([...candleDates, ...stored.keys()])]
-    .filter((d) => d > SEED_START && (stored.has(d) || !isWeekend(d)))
+    .filter(
+      (d) =>
+        d > SEED_START &&
+        (stored.has(d) || (!isWeekend(d) && !CME_FULL_CLOSURE_DATES.has(d))),
+    )
     .sort();
 
   // The contract of the earliest stored row after each date.

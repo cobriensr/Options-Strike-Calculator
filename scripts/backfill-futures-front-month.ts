@@ -22,9 +22,9 @@
  * Flags: --dry-run (read, fetch and walk; write nothing, no read-back) ·
  *        --roots ES,NQ,... (default all six).
  *
- * The current trade date always gets a decision row. Run on a weekday, or
- * after the Sunday 17:00 CT open, to avoid a row for a date with no
- * session; the row is harmless if you do not.
+ * The current trade date gets a decision row only if it has a CME session:
+ * not on a Saturday, a Sunday or a CME full-closure day. A run then writes
+ * none for it (the Sunday 17:00 CT open is already Monday's date).
  *
  * Exit code 1 when any root failed (named in the log, with the arguments
  * that re-run it); the other roots still run.

@@ -385,8 +385,9 @@ describe('walkFrontMonths', () => {
   it.each([
     ['a Saturday', '2026-08-01'],
     ['a Sunday', '2026-08-02'],
+    ['a CME full-closure day', '2027-01-01'],
   ])(
-    'writes no row for the current trade date when it is %s: no CME session has one',
+    'writes no row for a current trade date with no CME session: %s',
     (_label, today) => {
       const walk = walkFrontMonths(
         'ES',
@@ -409,6 +410,24 @@ describe('walkFrontMonths', () => {
       ]);
     },
   );
+
+  it('keeps a stored row on a closed day: the incumbent of the next session, never written again', () => {
+    const walk = walkFrontMonths(
+      'ES',
+      [
+        ...vol(SEED_START, ['ESH7', 100], ['ESM7', 10]),
+        ...vol('2026-12-31', ['ESH7', 100], ['ESM7', 10]),
+      ],
+      // The volumes alone would keep ESH7.
+      new Map([['2027-01-01', 'ESM7']]),
+      '2027-01-04',
+    );
+
+    expect(walk.rows).toEqual([
+      row('2026-12-31', 'ESH7'),
+      row('2027-01-04', 'ESM7'),
+    ]);
+  });
 
   it('writes no row for a weekend date that has candle volume, which still counts as the volume of the session after it', () => {
     const walk = walkFrontMonths(
