@@ -19,10 +19,11 @@ existing warnings and send nothing.
 ``nullable_decimal`` and ``nullable_int`` are for the nullable columns, one error kind
 for them all, ``unusable_value_nulled``, with the column and the raw value (cut to 200
 characters) in the event's context. ``report_nulled`` is that report alone, for a
-handler that parses a column itself because ``to_decimal`` needs a precision and the
-column has none (``gex_strike_expiry``'s unconstrained NUMERIC). The NOT NULL columns
-report from their handler's own reject, under a kind named for it, with ``was_sent`` to
-tell the cases apart.
+handler that parses a column itself: ``gex_strike_expiry``'s unconstrained NUMERIC
+(``to_decimal`` needs a precision and the column has none), and the IV handlers' two
+moves (DOUBLE PRECISION) and boolean ``is_exact``. The NOT NULL columns report from
+their handler's own reject, under a kind named for it, with ``was_sent`` to tell the
+cases apart.
 """
 
 from __future__ import annotations

@@ -40,11 +40,14 @@ option_trades_lottery, gex_strike_expiry:SPY, gex_strike_expiry:QQQ,
 gex_strike_expiry:SPX, gex_strike_expiry:NDX, gex_strike_expiry:RUT,
 net_flow_lottery, net_flow:SPX, gex_strike_expiry_lottery, futures_trades,
 futures_blocks, periscope:SPX`, with `INTERVAL_BA_ENABLED=true` and
-`INTERVAL_BA_TICKERS_CSV=SPY,SPXW,QQQ`. That expands to 267 channels: 86
-`option_trades`, 87 `net_flow` (the 86 Lottery tickers plus `net_flow:SPX`,
-which the universe lacks: it holds SPXW, not SPX), 89 `gex_strike_expiry`
-(SPX, NDX and RUT are not in the Lottery universe either), `periscope:SPX` and
-the four global channels. They run on 9 sockets: 7, plus 2 mirror sockets
+`INTERVAL_BA_TICKERS_CSV=SPY,SPXW,QQQ`. Once the IV feeds are switched on
+(below), `iv_term_structure:SPX`, `iv_term_structure:SPXW` and
+`interpolated_iv:SPX` follow that list. It expands to 267 channels without
+those three and 270 with them: 86 `option_trades`, 87 `net_flow` (the 86
+Lottery tickers plus `net_flow:SPX`, which the universe lacks: it holds SPXW,
+not SPX), 89 `gex_strike_expiry` (SPX, NDX and RUT are not in the Lottery
+universe either), `periscope:SPX`, the four global channels, and the three IV
+channels when on. Either way they run on 9 sockets: 7, plus 2 mirror sockets
 that join the 86 `option_trades` channels a second time (see
 Architecture).
 
@@ -60,18 +63,26 @@ measurably does so for SPXW (rows land under `SPX`) and NDXP (under `NDX`).
 before `:RUT` was joined. The Greek Heatmap already reads RUTW under `RUT`
 (`GEX_STORED_TICKER` in `api/_lib/db-greek-heatmap.ts`).
 
-`periscope:SPX` goes last in `WS_CHANNELS`, and it is appended there only
-when the Periscope capture is switched on (spec
+`periscope:SPX` is the last channel in `WS_CHANNELS` that opens a socket, and
+it is appended there only when the Periscope capture is switched on (spec
 `docs/superpowers/specs/2026-12-07-uw-periscope-capture-design.md`). Until
-then there is no Periscope socket: 266 channels on 8 sockets, 6 plus 2
+then there is no Periscope socket: one channel fewer, on 8 sockets, 6 plus 2
 mirrors. Add it only after the handler is deployed (never before: a build
 that does not know the token rejects it at boot).
 
-The three IV channels are not in it either. They are added the same way, after
-their handlers are deployed. They also need the shard fold (Architecture,
-below): without it their two families would open two more sockets, 11 in all,
-and the boot would fail. Where they sit in the list moves no other channel, so
-they can follow `periscope:SPX`.
+The three IV channels are added the same way, after their handlers are
+deployed. They also need the shard fold (Architecture, below): without it their
+two families would open two more sockets, 11 in all, and the boot would fail.
+Where they sit in the list moves no other channel, so they can follow
+`periscope:SPX`.
+
+To switch the IV feeds off, remove the three names from `WS_CHANNELS`. That
+alone is the rollback. Never revert or roll back the handler code while
+`WS_CHANNELS` still names them: a build that does not know a channel refuses to
+boot, which stops every feed. It fails before Sentry starts, so the service
+sends no alert. The same holds for any channel `WS_CHANNELS` names: reverting
+the Periscope handler while `periscope:SPX` is still there stops every feed
+too.
 
 See `docs/superpowers/specs/uw-websocket-daemon-2026-05-02.md` for the
 phased build plan, `docs/superpowers/specs/lottery-finder-2026-05-02.md`
@@ -581,22 +592,26 @@ the channel table above):
   `iv_term_structure:SPX`, `iv_term_structure:SPXW` and
   `interpolated_iv:SPX` channels (migration #219): implied volatility and
   implied move at the money per real expiry, and at fixed horizons (`days`).
-  `ticker` comes from the channel, never the payload. UW sends a frame only
-  when a value changes, so the tables hold changes, not one row for every
-  minute. The frames carry no timestamp: a row's `ts_minute` is the minute the
-  frame arrived, `trade_date` is the ET date then, and the last frame of a
-  minute wins. Written only from 08:00 CT to 30 minutes after the close
-  (15:30 CT, or 12:30 CT on an early close) on trading days. A frame outside
-  that window, an error frame, an expiry before the ET date, and a frame with
-  no expiry or `days` or no volatility above 0 are dropped and counted in
-  `filtered`. An unusable implied move is written as NULL, and a row whose
-  payload `date` is not the ET date is written under the ET date. A minute
+  `ticker` comes from the channel, never the payload. UW sends an
+  `iv_term_structure` frame for an expiry only when its values change, so that
+  table holds changes. UW documents an `interpolated_iv` frame for every
+  horizon at each update of a ticker (at most every ~5 s). Neither table is
+  promised a row for every minute. The frames carry no timestamp: a row's
+  `ts_minute` is the minute the frame arrived, `trade_date` is the ET date then,
+  and the last frame of a minute wins. Written only from 08:00 CT to 30 minutes
+  after the close (15:30 CT, or 12:30 CT on an early close) on trading days. A
+  frame outside that window, an error frame, an expiry before the ET date, and a
+  frame with no expiry or `days` or no volatility above 0 are dropped and
+  counted in `filtered`. An unusable implied move is written as NULL, and a row
+  whose payload `date` is not the ET date is written under the ET date. A minute
   with something to say logs one `iv feed minute` line per channel:
   `outside_window`, `past_expiry`, `rejected`, `date_mismatch` and
-  `missing_move`. The first error frame of each channel since the process
-  started sends a Sentry error. The handler's own alarm is `iv_move_missing`,
-  and `iv_feed_silent` covers a channel that stops making rows (see Stuck trade
-  sockets for both). Spec:
+  `missing_move`. Each channel's first frame that is not an error frame also
+  logs one `iv feed first frame` line per process, at any hour: its field names
+  (40 at most) and the type name of each value, never a value. The first error
+  frame of each channel since the process started sends a Sentry error. The
+  handler's own alarm is `iv_move_missing`, and `iv_feed_silent` covers a
+  channel that stops making rows (see Stuck trade sockets for both). Spec:
   `docs/superpowers/specs/2026-12-11-uw-iv-capture-and-gexbot-strike-reader.md`.
 
 `ws_flow_alerts`, `ws_option_trades`, `ws_net_flow_per_ticker`,
@@ -2450,13 +2465,13 @@ heals it (see Not covered).
   channel. A connect brings up to 45 join acks, and an `{"error": ...}` payload
   from UW would not mean the channel is alive, so neither counts.
 - **IV frames don't count as data** for `socket_silent` on a socket shared with
-  another family. The IV channels (`SNAPSHOT_FAMILIES`) send only when a value
-  changes, and their frames would keep the socket's clock fresh after net_flow on
-  it stopped. They don't re-arm the alarm there either. A socket that holds only IV
-  channels is judged by their stamps, under the same 360 s: a quiet spell that long
-  gets it one forced reconnect and one `socket_silent` warning, then nothing until
-  a frame arrives. No socket is IV-only with the production list; it takes an IV
-  group that fits no family socket (Architecture, above).
+  another family. The frames of the IV channels (`SNAPSHOT_FAMILIES`) would keep
+  the socket's clock fresh after net_flow on it stopped. They don't re-arm the
+  alarm there either. A socket that holds only IV channels is judged by their
+  stamps, under the same 360 s: a quiet spell that long gets it one forced
+  reconnect and one `socket_silent` warning, then nothing until a frame arrives.
+  No socket is IV-only with the production list; it takes an IV group that fits no
+  family socket (Architecture, above).
 - **The clock for silence** is the newest data frame that counts on any of the
   socket's channels, but never earlier than the start of the process or the start
   of the socket's current connection. So a reconnect restarts it. A socket that was dead

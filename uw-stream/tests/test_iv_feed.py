@@ -8,6 +8,7 @@ touches a database: ``db.bulk_upsert_replace`` is replaced.
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import date
 from unittest.mock import AsyncMock, MagicMock
@@ -21,17 +22,37 @@ from handlers import iv_feed
 from handlers.interpolated_iv import SPXInterpolatedIvHandler
 from handlers.iv_feed import iv_window
 from handlers.iv_term_structure import SPXIvTermStructureHandler, SPXWIvTermStructureHandler
+from logger_setup import JsonFormatter
 from state import state
 from tests.iv_support import (
     as_dict,
     ct,
     install_clock,
+    interp_frame,
     queued_rows,
     renamed,
     term_frame,
 )
 
 _CHANNEL = "iv_term_structure:SPX"
+# ``term_frame`` and ``interp_frame`` as the first-frame line describes them.
+_TERM_SHAPE = {
+    "ticker": "str",
+    "date": "str",
+    "expiry": "str",
+    "volatility": "float",
+    "implied_move": "float",
+    "implied_move_perc": "float",
+}
+_INTERP_SHAPE = {
+    "ticker": "str",
+    "date": "str",
+    "days": "int",
+    "volatility": "float",
+    "implied_move": "float",
+    "implied_move_perc": "float",
+    "is_exact": "bool",
+}
 
 
 @pytest.fixture(autouse=True)
@@ -68,6 +89,10 @@ def warnings(monkeypatch) -> MagicMock:
 
 def _minute_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
     return [record for record in records if record.getMessage() == "iv feed minute"]
+
+
+def _first_frame_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [record for record in records if record.getMessage() == "iv feed first frame"]
 
 
 def _counts(record: logging.LogRecord) -> dict[str, int]:
@@ -206,6 +231,126 @@ async def test_payload_date_mismatch_is_written_under_the_et_date_and_counted(
     await handler._on_tick()
     (line,) = _minute_lines(service_log_records)
     assert line.date_mismatch == 2
+
+
+# ----------------------------------------------------------------------
+# The first frame's shape
+# ----------------------------------------------------------------------
+
+
+async def test_the_first_frame_logs_its_shape_once_even_before_the_window(
+    clock, service_log_records
+):
+    clock.now = ct(7, 59)
+    handler = SPXIvTermStructureHandler()
+
+    await handler.enqueue(term_frame())
+
+    (line,) = _first_frame_lines(service_log_records)
+    assert line.levelno == logging.INFO
+    assert line.channel == _CHANNEL
+    assert line.fields == _TERM_SHAPE
+    assert queued_rows(handler) == []  # outside the window: dropped, as before
+    assert state.handler(handler.name).filtered == 1
+
+    clock.now = ct(10, 0)
+    await handler.enqueue(term_frame())
+    await handler.enqueue(renamed(term_frame(), "volatility", "vol"))
+
+    assert len(_first_frame_lines(service_log_records)) == 1
+    assert len(queued_rows(handler)) == 1
+
+
+async def test_each_iv_channel_logs_its_own_first_frame(clock, service_log_records):
+    term, weekly = SPXIvTermStructureHandler(), SPXWIvTermStructureHandler()
+    interpolated = SPXInterpolatedIvHandler()
+
+    for handler, frame in (
+        (term, term_frame()),
+        (weekly, term_frame()),
+        (interpolated, interp_frame()),
+    ):
+        await handler.enqueue(frame)
+        await handler.enqueue(frame)
+        assert len(queued_rows(handler)) == 2  # inside the window: both written, as before
+
+    lines = _first_frame_lines(service_log_records)
+    assert [line.channel for line in lines] == [term.name, weekly.name, interpolated.name]
+    assert lines[-1].fields == _INTERP_SHAPE
+
+
+async def test_an_error_frame_is_not_the_first_frame(
+    clock, warnings, captures, service_log_records
+):
+    handler = SPXIvTermStructureHandler()
+
+    await handler.enqueue({"error": "made-up refusal"})
+    assert _first_frame_lines(service_log_records) == []
+
+    await handler.enqueue(term_frame())
+
+    (line,) = _first_frame_lines(service_log_records)
+    assert line.fields == _TERM_SHAPE
+
+
+async def test_the_first_frame_line_holds_names_and_types_and_no_value(clock, service_log_records):
+    handler = SPXIvTermStructureHandler()
+    frame = {
+        "ticker": "MADEUPTICKER",
+        "vol_renamed": 987654.5,
+        "count": 424242,
+        "is_exact": True,
+        "implied_move": None,
+        "nested": {"madeup_inner_key": "MADEUPINNER"},
+        "rows": ["MADEUPROW"],
+    }
+
+    await handler.enqueue(frame)
+
+    (record,) = _first_frame_lines(service_log_records)
+    line = json.loads(JsonFormatter().format(record))  # the line as Railway gets it
+    del line["time"]
+    assert line == {
+        "level": "info",
+        "service": "uw-stream",
+        "msg": "iv feed first frame",
+        "channel": _CHANNEL,
+        "fields": {
+            "ticker": "str",
+            "vol_renamed": "float",
+            "count": "int",
+            "is_exact": "bool",
+            "implied_move": "NoneType",
+            "nested": "dict",
+            "rows": "list",
+        },
+    }
+
+
+async def test_the_first_frame_line_names_40_fields_at_most(clock, service_log_records):
+    handler = SPXIvTermStructureHandler()
+
+    await handler.enqueue({f"field_{n:02d}": n for n in range(41)})
+
+    (line,) = _first_frame_lines(service_log_records)
+    assert list(line.fields) == [f"field_{n:02d}" for n in range(40)]
+
+
+@pytest.mark.parametrize("payload", [["made-up"], "made-up"], ids=repr)
+async def test_a_payload_that_is_no_dict_logs_no_shape_and_does_not_raise(
+    clock, service_log_records, payload
+):
+    # The router passes on dicts only. Outside the window, so nothing past the line reads it.
+    clock.now = ct(7, 59)
+    handler = SPXIvTermStructureHandler()
+
+    await handler.enqueue(payload)
+
+    assert _first_frame_lines(service_log_records) == []
+    assert state.handler(handler.name).filtered == 1
+
+    await handler.enqueue(term_frame())  # the line is still to come
+    assert len(_first_frame_lines(service_log_records)) == 1
 
 
 # ----------------------------------------------------------------------

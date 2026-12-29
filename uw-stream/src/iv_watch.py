@@ -1,9 +1,9 @@
 """Which of UW's IV feeds have just gone quiet.
 
-The IV channels (``SNAPSHOT_FAMILIES``) send only when a value changes and ride a socket
-with other channels, so the socket rules (``stuck_sockets``) cannot tell that one of them
-has stopped. The clock here is rows (``ChannelMetrics.last_row_at``), not frames: frames
-whose field UW renamed keep arriving and make none.
+The IV channels (``SNAPSHOT_FAMILIES``) ride a socket with other channels, and the socket
+rules (``stuck_sockets``) keep one clock a socket, so they cannot tell that one of them has
+stopped. The clock here is each channel's rows (``ChannelMetrics.last_row_at``), not
+frames: frames whose field UW renamed keep arriving and make none.
 
 A channel is quiet when ``IV_SILENT_S`` has passed since the latest of the session's open,
 the process start and the channel's last row. It is judged only from the open to the close

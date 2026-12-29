@@ -828,9 +828,9 @@ def _newest_data(channels: list[str]) -> float | None:
     """The newest ``last_data_at`` over ``channels``, or ``None`` if none has had a data frame.
 
     On a socket that also holds another family, the ``SNAPSHOT_FAMILIES`` channels don't
-    count: they send only when a value changes, so their frames would keep the socket's
-    clock fresh after net_flow on it stopped (``iv_watch`` watches them by their rows). A
-    socket that holds nothing else is judged by their stamps.
+    count: their frames would keep the socket's clock fresh after net_flow on it stopped
+    (``iv_watch`` watches them by their rows). A socket that holds nothing else is judged by
+    their stamps.
 
     Reads ``state.channels`` without creating entries. The channels of one in-scope
     shard belong to it alone: only ``option_trades:`` channels are on two shards.

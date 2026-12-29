@@ -162,10 +162,11 @@ UW_MAX_CONNECTIONS = 10
 
 _OPTION_TRADES_PREFIX = "option_trades:"
 
-# Channel families that send a snapshot only when a value changes, on a few quiet
-# channels. They open no socket per family: ``channel_shards`` folds them together
-# onto a family's socket where one has room, since two more sockets would pass the
-# cap above.
+# The families of UW's live IV feeds: a few channels, each updated at most every ~5 s.
+# ``iv_term_structure`` sends an expiry only when its values change, ``interpolated_iv``
+# every horizon at each update. They open no socket per family: ``channel_shards`` folds
+# them together onto a family's socket where one has room, since two more sockets would
+# pass the cap above.
 SNAPSHOT_FAMILIES: frozenset[str] = frozenset({"iv_term_structure", "interpolated_iv"})
 
 

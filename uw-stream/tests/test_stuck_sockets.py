@@ -2847,8 +2847,8 @@ class TestTheAlertFloor:
 
 
 class TestIvChannelsOnAShard:
-    """``channel_shards`` folds the IV channels onto a net_flow socket. They send on change,
-    so their frames must not keep that socket's clock fresh once net_flow has stopped."""
+    """``channel_shards`` folds the IV channels onto a net_flow socket. Their frames must not
+    keep that socket's clock fresh once net_flow has stopped."""
 
     def test_dead_net_flow_is_silent_while_iv_on_the_same_socket_sends(
         self, wall_clock, events, logs

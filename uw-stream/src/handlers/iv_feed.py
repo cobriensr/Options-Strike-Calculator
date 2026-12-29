@@ -3,10 +3,11 @@
 Three channels carry it, one handler class each, so a row's ticker comes from the channel:
 ``iv_term_structure:SPX`` and ``:SPXW`` (the second on trial; ``handlers.iv_term_structure``)
 write ``ws_iv_term_structure``, and ``interpolated_iv:SPX`` (``handlers.interpolated_iv``)
-writes ``ws_interpolated_iv`` (api migration 219). UW sends a frame only when a value
-changes, and the frames carry no timestamp, so a row's minute is the minute the frame
-arrived, and the last frame of a minute wins (an upsert on the ticker, the minute and the
-expiry or horizon).
+writes ``ws_interpolated_iv`` (api migration 219). UW sends an ``iv_term_structure`` frame
+for an expiry only when its values change, and an ``interpolated_iv`` frame for every
+horizon at each update. Neither carries a timestamp, so a row's minute is the minute the
+frame arrived, and the last frame of a minute wins (an upsert on the ticker, the minute and
+the expiry or horizon).
 
 ``enqueue`` therefore builds the row as the frame arrives. A handler that holds a batch
 through a Neon outage (``hold_on_outage``) stops transforming while it holds, so a row built
@@ -16,12 +17,14 @@ hands the built row over.
 
 Frames outside the write window (08:00 CT to 30 minutes after the close, on trading days)
 are dropped, so nothing overnight wakes Neon. Every dropped frame adds to ``filtered``, and
-once a minute the handler logs that minute's counts. Spec:
+once a minute the handler logs that minute's counts. Each channel also logs, once, the
+field names and value types of its first data frame. Spec:
 docs/superpowers/specs/2026-12-11-uw-iv-capture-and-gexbot-strike-reader.md, "Handlers".
 """
 
 from __future__ import annotations
 
+import itertools
 import math
 from abc import abstractmethod
 from datetime import UTC, date, datetime, time, timedelta
@@ -45,6 +48,10 @@ _WINDOW_AFTER_CLOSE: Final = timedelta(minutes=30)
 # How many rows in a row may miss a move before Sentry hears of it. A few far expiries
 # without one cannot reach it; a renamed field does.
 MOVE_MISSING_ROWS: Final = 100
+
+# The most field names the first-frame line carries: a bound on one log line. UW documents
+# six or seven.
+_FIRST_FRAME_FIELDS: Final = 40
 
 # The counts of the per-minute line.
 _COUNT_NAMES: Final = (
@@ -134,6 +141,7 @@ class IvFeedHandler(Handler):
 
     def __init__(self) -> None:
         super().__init__(name=self.CHANNEL)
+        self._first_frame_logged = False
         self._error_frame_reported = False
         self._move_missing_reported = False
         self._rows_without_move = 0
@@ -147,6 +155,7 @@ class IvFeedHandler(Handler):
             self._reject_error_frame(payload)
             self._drop()
             return
+        self._log_first_frame(payload)  # before the window: any hour shows the shape
         now = _now()
         today = et_date(now)
         window = iv_window(today)
@@ -189,6 +198,23 @@ class IvFeedHandler(Handler):
             log.info("iv feed minute", extra={"channel": self.name, **self._counts})
             self._counts = dict.fromkeys(_COUNT_NAMES, 0)
         self._tick_minute = minute
+
+    def _log_first_frame(self, payload: dict) -> None:
+        """Log the shape of this channel's first data frame, once for the process.
+
+        The parsers are written from UW's docs, and without this a renamed field would show at
+        most as a count, such as ``rejected``. The line holds the field names and the type
+        name of each value, never a value. The router passes on dicts only; anything else is
+        left unlogged here.
+        """
+        if self._first_frame_logged or not isinstance(payload, dict):
+            return
+        self._first_frame_logged = True
+        fields = {
+            name: type(value).__name__
+            for name, value in itertools.islice(payload.items(), _FIRST_FRAME_FIELDS)
+        }
+        log.info("iv feed first frame", extra={"channel": self.name, "fields": fields})
 
     def _drop(self, count: str | None = None) -> None:
         """Count a frame that never becomes a row: ``filtered``, and ``count`` for the line."""
