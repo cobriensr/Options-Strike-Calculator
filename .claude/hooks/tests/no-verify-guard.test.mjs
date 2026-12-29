@@ -587,6 +587,143 @@ function pushWindowUnicodeCases(v) {
   ];
 }
 
+// Rule 3 with bytes at or above 0x80 that are not part of one of the Unicode spaces above: letters and signs of other
+// scripts, in an assignment's value or right after the name. The hook reads bytes and writes its character sets as
+// ASCII lists, so to it every such byte is neither a word character nor a space, on every platform. Under Git Bash the
+// POSIX classes read bytes as Latin-1 even in the C locale ([[:alnum:]] took aa, b5, ba, c0 to d6, d8 to f6 and f8 to
+// ff, and [[:space:]] took a0), while glibc took none of them. So a value holding an a0 byte (à is c3 a0, Р is d0 a0,
+// † is e2 80 a0) ended at it, and a Latin-1 letter byte right after the name made it look longer: the hook stayed
+// silent under Git Bash on every case below, and asked on Linux.
+function pushWindowHighByteCases(v) {
+  const who = v === NIGHTLY ? 'NIGHTLY' : 'UW_STREAM';
+  const ask = asks(v);
+  const tag = (text) => `${text} [${who}]`;
+  const a = ch(0xe0);
+  const nbsp = ch(0xa0);
+  return [
+    [
+      tag('ask: a value with à before the assignment'),
+      'Bash',
+      `A=${a}b ${v}=1 git push`,
+      ask,
+    ],
+    [
+      tag('ask: env, a value with à, then the assignment'),
+      'Bash',
+      `env A=${a}b ${v}=1 git push`,
+      ask,
+    ],
+    [
+      tag('ask: export of a value with à, then the assignment'),
+      'Bash',
+      `export A=${a}b ${v}=1 && git push`,
+      ask,
+    ],
+    [
+      tag('ask: a value with à mid-word'),
+      'Bash',
+      `MSG=voil${a}-done ${v}=1 git push`,
+      ask,
+    ],
+    [
+      tag('ask: a Cyrillic value after ;'),
+      'Bash',
+      `cd x; LABEL=${ch(0x420)}${ch(0x435)}${ch(0x43b)}${ch(0x438)}${ch(0x437)} ${v}=1 git push`,
+      ask,
+    ],
+    [
+      tag('ask: a quoted value with à'),
+      'Bash',
+      `A="${a}b" ${v}=1 git push`,
+      ask,
+    ],
+    [
+      tag('ask: a value with †'),
+      'Bash',
+      `A=x${ch(0x2020)}y ${v}=1 git push`,
+      ask,
+    ],
+    [
+      tag('ask: a value with U+00A0 inside'),
+      'Bash',
+      `A=x${nbsp}y ${v}=1 git push`,
+      ask,
+    ],
+    [
+      tag('ask: a value with an emoji (U+1F620, f0 9f 98 a0)'),
+      'Bash',
+      `A=x${ch(0x1f620)}y ${v}=1 git push`,
+      ask,
+    ],
+    [
+      tag('ask: a value with à, then export of the name'),
+      'Bash',
+      `A=${a}b export ${v}`,
+      ask,
+    ],
+    // Right after the name, such a byte ends the name, as a space or a sign would.
+    [
+      tag('ask: export of the name, then U+2003'),
+      'Bash',
+      `export ${v}${ch(0x2003)}`,
+      ask,
+    ],
+    [
+      tag('ask: export of the name between two U+00A0, then a command'),
+      'PowerShell',
+      `export${nbsp}${v}${nbsp}git push`,
+      ask,
+    ],
+    [
+      tag('ask: export of the lower-case name, then U+3000'),
+      'Bash',
+      `export ${v.toLowerCase()}${ch(0x3000)}`,
+      ask,
+    ],
+    [
+      tag('ask: export of the name, then é (accepted false positive)'),
+      'Bash',
+      `export ${v}${ch(0xe9)}`,
+      ask,
+    ],
+  ];
+}
+
+// Rule 3 with each whitespace byte of ASP (the hook's ASCII list for [[:space:]]) raw in the payload, where JSON would
+// write an escape: between two assignments it is whitespace (ask), and inside a value it ends the value, so the word
+// after it is not an assignment (silent). Claude Code writes the escapes; the rewrite puts the raw byte back. Every
+// other case writes these bytes as escapes, so without these a byte could drop out of ASP and no case would notice.
+// Of these five, bash splits words only on a tab and a newline, so for the other three the ask is a false prompt and
+// the silence a miss; the cases pin them because [[:space:]] took all five in the C locale, and the hook keeps its
+// answers.
+function pushWindowRawWhitespaceCases(v) {
+  const who = v === NIGHTLY ? 'NIGHTLY' : 'UW_STREAM';
+  const tag = (text) => `${text} [${who}]`;
+  const RAW = [
+    ['tab', '\t', '\\t'],
+    ['newline', '\n', '\\n'],
+    ['vertical tab (as [[:space:]] took it)', '\v', '\\u000b'],
+    ['form feed (as [[:space:]] took it)', '\f', '\\f'],
+    ['carriage return (as [[:space:]] took it)', '\r', '\\r'],
+  ];
+  return RAW.flatMap(([label, raw, escape]) => [
+    [
+      tag(`ask: a raw ${label} between an assignment and the assignment`),
+      'Bash',
+      `A=1${raw}${v}=1 git push`,
+      asks(v),
+      (text) => text.replace(`A=1${escape}`, `A=1${raw}`),
+    ],
+    [
+      tag(`silent: a raw ${label} inside a value, then the assignment`),
+      'Bash',
+      `A=x${raw}y ${v}=1 git push`,
+      'silent',
+      (text) => text.replace(`A=x${escape}`, `A=x${raw}`),
+    ],
+  ]);
+}
+
 // Rule 3 on a large payload, for one variable (the patterns are the same for both, so one is enough). The hook
 // must stay fast whatever shape the payload has: it is linear in the payload, so each case is about 250 KB and
 // takes about 1 s on a development machine under Git Bash, and about 0.1 s on Linux. A CI runner is several times
@@ -1310,6 +1447,13 @@ const cases = [
     nonAsciiLetterBeforeC,
     'override',
   ],
+  // U+212A ends in the byte aa, which Git Bash's [[:alnum:]] took as a Latin-1 letter (see pushWindowHighByteCases).
+  [
+    'U+212A (Kelvin sign) before -c is a separator',
+    'Bash',
+    `git ${ch(0x212a)}-c core.hooksPath=/x push`,
+    'override',
+  ],
   [
     '-c on another program',
     'Bash',
@@ -1573,6 +1717,8 @@ const cases = [
   // ---- rule 3: a command that sets a push-window override asks the owner ----
   ...OVERRIDE_VARS.flatMap(pushWindowCases),
   ...OVERRIDE_VARS.flatMap(pushWindowUnicodeCases),
+  ...OVERRIDE_VARS.flatMap(pushWindowHighByteCases),
+  ...OVERRIDE_VARS.flatMap(pushWindowRawWhitespaceCases),
   ...pushWindowSizeCases(UW_STREAM),
   // Both variables in one command: one static reason, naming the first one the hook looks for (NIGHTLY).
   [
@@ -1813,6 +1959,46 @@ const utf8Cases = [
 ];
 for (const c of utf8Cases) runCase(c, ' [UTF-8 caller]', utf8Env);
 
+// A lone a0 byte is not UTF-8 (U+00A0 is c2 a0), so to the hook it is no space, like any other byte at or above 0x80
+// that is not part of one of the Unicode spaces (see pushWindowHighByteCases): each of these stays silent. Git Bash's
+// [[:space:]] took a0 as Latin-1 space, and the hook asked on all four there. JSON.stringify can't write a lone byte,
+// so the payload is written with a placeholder and turned into bytes.
+const LONE_A0 = '\u0001';
+for (const [name, tool, command] of [
+  [
+    '$env:NAME, a lone a0 byte, then =',
+    'PowerShell',
+    `$env:${UW_STREAM}${LONE_A0}=1`,
+  ],
+  [
+    'a lone a0 byte after ;, then the assignment',
+    'Bash',
+    `a;${LONE_A0}${UW_STREAM}=1`,
+  ],
+  [
+    'export, a lone a0 byte, then the name',
+    'Bash',
+    `export${LONE_A0}${UW_STREAM}`,
+  ],
+  [
+    'export, a space and a lone a0 byte, then the name',
+    'Bash',
+    `export ${LONE_A0}${UW_STREAM}`,
+  ],
+]) {
+  const text = payload(tool, command);
+  check(
+    `the payload for ${name} holds the placeholder`,
+    true,
+    text.includes('\\u0001'),
+  );
+  check(
+    `silent: ${name}`,
+    'silent',
+    decide(hook, Buffer.from(text.replace('\\u0001', '\xa0'), 'latin1')),
+  );
+}
+
 // The same-size comparison. Both payloads name one variable (NIGHTLY, whose patterns find nothing) and set the other
 // after a long run of separators: a run of one kind in one, spaces of the same size in bytes in the other. A linear
 // matcher does the same work on both. Two kinds of run: JSON tab escapes, and U+2003 (three bytes). glibc's regex
@@ -1914,6 +2100,20 @@ const unspell = (pattern) =>
   pattern.replace(/\[([A-Za-z])([A-Za-z])\]/g, (pair, a, b) =>
     a !== b && a.toLowerCase() === b.toLowerCase() ? a.toUpperCase() : pair,
   );
+// The patterns of the `[[ =~ ]]` tests in a `bash -x` trace, each from ` =~ ` on. bash prints a pattern's bytes as
+// they are, and the hook's space set holds a raw newline (and vertical tab, form feed and carriage return), so one
+// test can run over several lines. Every trace entry starts with `+`, and no line inside a pattern does (the byte after
+// the newline is the vertical tab), so a line that does not start with `+` belongs to the entry before it.
+const regexTests = (stderr) => {
+  const entries = [];
+  for (const line of stderr.split('\n')) {
+    if (line.startsWith('+') || entries.length === 0) entries.push(line);
+    else entries.push(`${entries.pop()}\n${line}`);
+  }
+  return entries
+    .filter((entry) => entry.includes(' =~ '))
+    .map((entry) => entry.slice(entry.indexOf(' =~ ')));
+};
 for (const [own, other] of [
   [NIGHTLY, UW_STREAM],
   [UW_STREAM, NIGHTLY],
@@ -1927,10 +2127,7 @@ for (const [own, other] of [
       encoding: 'utf8',
       env: spawnEnv,
     }).stderr;
-    const patterns = trace
-      .split('\n')
-      .filter((line) => line.includes(' =~ '))
-      .map((line) => unspell(line.slice(line.indexOf(' =~ '))));
+    const patterns = regexTests(trace).map(unspell);
     check(
       `rule 3 runs ${own}'s patterns on a payload that ${form} ${own}`,
       true,
@@ -1963,14 +2160,13 @@ for (const [label, command, wantHigh] of [
     true,
   ],
 ]) {
-  const patterns = spawnSync('bash', ['-x', hook], {
-    input: payload('Bash', command),
-    encoding: 'utf8',
-    env: spawnEnv,
-  })
-    .stderr.split('\n')
-    .filter((line) => line.includes(' =~ '))
-    .map((line) => line.slice(line.indexOf(' =~ ')));
+  const patterns = regexTests(
+    spawnSync('bash', ['-x', hook], {
+      input: payload('Bash', command),
+      encoding: 'utf8',
+      env: spawnEnv,
+    }).stderr,
+  );
   check(`the hook ran patterns for ${label}`, true, patterns.length > 0);
   check(
     `the patterns for ${label} ${wantHigh ? 'hold' : 'hold no'} high bytes`,

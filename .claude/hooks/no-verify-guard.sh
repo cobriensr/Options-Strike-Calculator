@@ -53,8 +53,9 @@
 #     accepted:
 #       before the option: the start of the text; any character that is not an
 #         ASCII letter, digit, underscore or hyphen (a space, a quote, `;`, `(`,
-#         and, because the hook reads bytes in the C locale, any multibyte
-#         character: a no-break space, but also a letter such as é); or one of the
+#         and, because the hook reads bytes and lists its character sets in ASCII
+#         (see LC_ALL below), any multibyte character: a no-break space, but also
+#         a letter such as é or the Kelvin sign); or one of the
 #         escapes above, so the option may start a line, after a backslash-newline, a
 #         CRLF or a PowerShell backtick-newline, and PowerShell's form feed and
 #         vertical tab (both count as whitespace there) work as separators.
@@ -158,11 +159,22 @@
 # backslashes after `-c`) it took 59 s in an ubuntu:26.04 container (bash 5.3.9, glibc 2.43) under C.UTF-8 and
 # 0.14 s under C, and the hook's timeout is 30 s, after which Claude Code lets the command through. With the
 # locale pinned, the hook gives the same answers at the same speed whatever its caller exports (a mintty
-# terminal often exports a UTF-8 LANG). The patterns below read bytes, so a character outside ASCII counts as
-# non-word characters, not as a letter: `é-c core.hooksPath` is denied. That is a false positive on a word that
-# ends in a non-ASCII letter and is followed by `-c` and a key; it is accepted like rule 2's other false
-# positives.
+# terminal often exports a UTF-8 LANG).
+# The C locale alone does not make every C library read a byte the same way, so the patterns do not use the
+# POSIX classes ([[:space:]], [[:alnum:]], [[:alpha:]]): they list their characters in ASCII (ASP and ALN
+# below). Under Git Bash, msys-2.0.dll's regex functions read the classes as Latin-1 even in the C locale:
+# [[:space:]] took the byte a0 and [[:alnum:]] took aa, b5, ba, c0 to d6, d8 to f6 and f8 to ff, where glibc
+# (ubuntu:24.04 and 26.04) took none of them (probed 2026-12-28, Git Bash 5.3.15). So an assignment's value
+# ended at the a0 inside à (c3 a0), Р (d0 a0) or † (e2 80 a0), and `A=àb VAR=1 git push` was silent under Git
+# Bash and asked on Linux. With the lists, the patterns read bytes alike everywhere: a byte at or above 0x80 is
+# neither a word character nor whitespace, unless it is part of one of the Unicode spaces of UNI_SP below. So a
+# character outside ASCII counts as non-word characters, not as a letter: `é-c core.hooksPath` is denied. That
+# is a false positive on a word that ends in a non-ASCII letter and is followed by `-c` and a key; it is
+# accepted like rule 2's other false positives.
 LC_ALL=C
+ASP=$' \t\n\v\f\r'                                              # whitespace: space, tab, newline, VT, FF, CR
+ALN=0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz # letters and digits
+LETTERS=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 
 INPUT=$(cat)
 
@@ -177,11 +189,13 @@ fi
 # characters and regex syntax (`(`, `|`, `[0-9]`, `\.`), which pass through, but no escape or class that
 # holds a letter (`\n`, `[[:alpha:]]`): those would be spelled too. It also builds the glob of the fast
 # exit below, where `[nN]` is a glob bracket. NAME is not one of spell's own locals (text, out, c, i).
+# The letters are the ASCII list, for the reason above LC_ALL (bash's own glob took no byte above 0x7f as
+# [[:alpha:]] in the probe, but the list leaves nothing to the library).
 spell() {
   local text=$2 out='' c i
   for ((i = 0; i < ${#text}; i++)); do
     c=${text:i:1}
-    if [[ $c == [[:alpha:]] ]]; then out+="[${c,,}${c^^}]"; else out+=$c; fi
+    if [[ $c == ["$LETTERS"] ]]; then out+="[${c,,}${c^^}]"; else out+=$c; fi
   done
   printf -v "$1" '%s' "$out"
 }
@@ -212,10 +226,10 @@ override_denied() {
 # `$env:NAME<char>= 7`, `${env:NAME}<char>= 7` and `;<char>$env:NAME= 7`: all five agreed
 # on each of these 19 characters and on none of U+180E, U+200B and U+FEFF, which are not
 # whitespace there (PowerShell 7 was not installed to probe). JSON leaves all of them raw.
-# The patterns run in the C locale, where [[:space:]] knows only ASCII, so the sequences are
-# written as bytes: `$'\xHH'` gives a byte whatever the locale. A UTF-8 reader's [[:space:]]
-# took only some of them (U+2003 and U+3000, not U+00A0), which is why the list is explicit
-# and not left to the caller's locale. The bytes after a shared prefix sit in a bracket set
+# The patterns' own whitespace set (ASP) is ASCII, so the sequences are written as bytes:
+# `$'\xHH'` gives a byte whatever the locale. A UTF-8 reader's [[:space:]] took only some
+# of them (U+2003 and U+3000, not U+00A0), which is why the list is explicit and not left to
+# the caller's locale. The bytes after a shared prefix sit in a bracket set
 # that names each byte (no ranges, so it reads the same under glibc and under Git Bash's
 # regex library).
 # Under Git Bash, the regex library slows down as a pattern grows, and it is quadratic on
@@ -241,9 +255,9 @@ if [[ "$INPUT" == *$'\xc2'* || "$INPUT" == *$'\xe1'* || "$INPUT" == *$'\xe2'* ||
   UNI_ALT="|${UNI_SP}"
 fi
 
-BEFORE='(^|[^[:alnum:]_-]|\\[nrtf]|\\u000[bB])'
+BEFORE='(^|[^'"${ALN}"'_-]|\\[nrtf]|\\u000[bB])'
 Q="[\\\"'\$]*"
-S='([[:space:],`]|\\\\|\\[nrtf]|\\u000[bB]'"${UNI_ALT}"')+'
+S='(['"${ASP}"',`]|\\\\|\\[nrtf]|\\u000[bB]'"${UNI_ALT}"')+'
 spell KEY '(core\.hooksPath|hook\.)'
 RE_C="${BEFORE}-c${Q}${S}${Q}${KEY}"
 RE_CONFIG_ENV="${BEFORE}--config-env${Q}(=|${S})${Q}${KEY}"
@@ -315,11 +329,11 @@ spell PUSH_OK '_PUSH_WINDOW_OK'
 spell COMMAND command
 spell ENV env
 spell EXPORT export
-LEAD='("'"${COMMAND}"'"[[:space:]]*:[[:space:]]*"|[;&|]|\\[nNrR])'
-SP='([[:space:]]|\\[tTfF]|\\[uU]000[bB]'"${UNI_ALT}"')'
-WORD='[[:alnum:]_]+=([^[:space:]\\]|\\["\\])*'
+LEAD='("'"${COMMAND}"'"['"${ASP}"']*:['"${ASP}"']*"|[;&|]|\\[nNrR])'
+SP='(['"${ASP}"']|\\[tTfF]|\\[uU]000[bB]'"${UNI_ALT}"')'
+WORD='['"${ALN}"'_]+=([^'"${ASP}"'\\]|\\["\\])*'
 PRE="((${WORD}|${ENV}|${EXPORT})${SP}+)*"
-END='([^[:alnum:]_]|$)'
+END='([^'"${ALN}"'_]|$)'
 
 # True when the payload sets the variable named in $1: an assignment, `export NAME`
 # with no value, or PowerShell `$env:NAME =` (also `${env:NAME} =`).
