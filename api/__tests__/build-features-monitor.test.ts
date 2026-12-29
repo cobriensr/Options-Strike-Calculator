@@ -33,6 +33,7 @@ vi.mock('../_lib/sentry.js', async (importOriginal) => {
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
+  coversSession,
   engineerMonitorFeatures,
   MIN_PCR_ROWS_10CT,
   pcrFeaturesAt10ct,
@@ -59,7 +60,7 @@ interface RatioRow {
 const DATE_STR = '2026-04-02';
 
 /**
- * Create an IV monitor row at a given ET minute.
+ * Create an IV monitor row at a given ET minute of `date`.
  * Converts ET minutes-after-midnight to a UTC timestamp
  * (ET + 4h = UTC for the crude mock above).
  */
@@ -67,17 +68,45 @@ function makeIvRow(
   minutesET: number,
   volatility: number,
   spxPrice = 6600,
+  date = DATE_STR,
 ): IvRow {
   const hours = Math.floor(minutesET / 60);
   const mins = minutesET % 60;
   const utcH = String(hours + 4).padStart(2, '0');
   const utcM = String(mins).padStart(2, '0');
-  const ts = `2026-04-02T${utcH}:${utcM}:00Z`;
+  const ts = `${date}T${utcH}:${utcM}:00Z`;
   return {
     timestamp: ts,
     volatility: String(volatility),
     spx_price: String(spxPrice),
   };
+}
+
+/**
+ * One IV reading a minute from `from` to `to`, both ends included, all alike.
+ * 570 to 959 is a full session.
+ */
+function minutes(
+  from: number,
+  to: number,
+  volatility = 0.2,
+  spxPrice = 6600,
+  date = DATE_STR,
+): IvRow[] {
+  return Array.from({ length: to - from + 1 }, (_, i) =>
+    makeIvRow(from + i, volatility, spxPrice, date),
+  );
+}
+
+/**
+ * `base` with each of `rows` in place of the reading at its time, or added to
+ * it, in time order as the query returns them.
+ */
+function withReadings(base: IvRow[], rows: IvRow[]): IvRow[] {
+  const byTime = new Map([...base, ...rows].map((r) => [r.timestamp, r]));
+  return [...byTime.values()].sort((a, b) =>
+    a.timestamp.localeCompare(b.timestamp),
+  );
 }
 
 /** Create a flow_ratio_monitor row at a given ET minute. */
@@ -164,6 +193,89 @@ const PCR_10CT_KEYS = [
   'pcr_spike_count_10ct',
 ] as const;
 
+describe('coversSession', () => {
+  /** An early close (13:00 ET), in daylight time, as the mock above assumes. */
+  const HALF_DAY = '2025-07-03';
+
+  /** 116 minutes with a reading, at both ends of the day. */
+  const sparse = [...minutes(570, 680), ...minutes(955, 959)];
+
+  it.each([
+    ['a full day', minutes(570, 959), true],
+    ['one reading', minutes(571, 571), false],
+    ['a feed that dies at 10:05 ET', minutes(570, 605), false],
+    ['a feed that dies at 14:40 ET', minutes(570, 880), false],
+    ['a feed that starts at 11:00 ET', minutes(660, 959), false],
+    [
+      'both ends but few between',
+      [...minutes(570, 580), ...minutes(950, 959)],
+      false,
+    ],
+    // Each of the three limits, on both of its sides.
+    ['a first reading 30 minutes after the open', minutes(600, 959), true],
+    ['a first reading 31 minutes after the open', minutes(601, 959), false],
+    ['a last reading 5 minutes before the close', minutes(570, 955), true],
+    ['a last reading 6 minutes before the close', minutes(570, 954), false],
+    [
+      'readings in 195 of the 390 minutes',
+      [...minutes(570, 763), ...minutes(955, 955)],
+      true,
+    ],
+    [
+      'readings in 194 of the 390 minutes',
+      [...minutes(570, 762), ...minutes(955, 955)],
+      false,
+    ],
+    // Only the session's own minutes count.
+    [
+      'a pre-open reading before a feed that starts at 11:00 ET',
+      [...minutes(560, 560), ...minutes(660, 959)],
+      false,
+    ],
+    [
+      'post-close readings after a feed that dies at 14:40 ET',
+      [...minutes(570, 880), ...minutes(960, 965)],
+      false,
+    ],
+    [
+      'two readings a minute, in under half of the minutes',
+      [
+        ...sparse,
+        ...sparse.map((r) => ({
+          ...r,
+          timestamp: r.timestamp.replace(':00Z', ':30Z'),
+        })),
+      ],
+      false,
+    ],
+    [
+      'timestamps as the Date objects the driver returns',
+      minutes(570, 959).map((r) => ({ timestamp: new Date(r.timestamp) })),
+      true,
+    ],
+  ])('%s', (_name, rows, expected) => {
+    expect(coversSession(rows, DATE_STR)).toBe(expected);
+  });
+
+  it('covers an early-close day with readings to 12:59 ET', () => {
+    const rows = minutes(570, 779, 0.2, 6600, HALF_DAY);
+
+    expect(coversSession(rows, HALF_DAY)).toBe(true);
+  });
+
+  it.each([
+    ['a holiday', '2026-04-03'],
+    ['a Saturday', '2026-04-04'],
+  ])('is false on %s, which has no session', (_name, date) => {
+    expect(coversSession(minutes(570, 959, 0.2, 6600, date), date)).toBe(false);
+  });
+
+  it('counts no reading of another date', () => {
+    // A full day of 2026-04-02 asked about the Monday after it.
+    expect(coversSession(minutes(570, 959), '2026-04-06')).toBe(false);
+  });
+});
+
 describe('engineerMonitorFeatures', () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -205,11 +317,11 @@ describe('engineerMonitorFeatures', () => {
     });
 
     it('sets iv_max to the highest volatility', async () => {
-      const ivRows = [
+      const ivRows = withReadings(minutes(570, 959), [
         makeIvRow(570, 0.18),
         makeIvRow(575, 0.25),
         makeIvRow(580, 0.22),
-      ];
+      ]);
       const mockSql = vi.fn();
       mockSql.mockResolvedValueOnce(ivRows);
       mockSql.mockResolvedValueOnce([]);
@@ -221,11 +333,11 @@ describe('engineerMonitorFeatures', () => {
     });
 
     it('sets iv_range to max - min volatility', async () => {
-      const ivRows = [
+      const ivRows = withReadings(minutes(570, 959), [
         makeIvRow(570, 0.18),
         makeIvRow(575, 0.25),
         makeIvRow(580, 0.2),
-      ];
+      ]);
       const mockSql = vi.fn();
       mockSql.mockResolvedValueOnce(ivRows);
       mockSql.mockResolvedValueOnce([]);
@@ -273,11 +385,11 @@ describe('engineerMonitorFeatures', () => {
     it('computes iv_crush_rate as last_iv - iv_at_2:30PM', async () => {
       // Crush start = 870 min ET = 2:30 PM
       // Last row represents final reading
-      const ivRows = [
+      const ivRows = withReadings(minutes(570, 959), [
         makeIvRow(570, 0.25),
-        makeIvRow(869, 0.22), // near 870 — crush start
+        makeIvRow(870, 0.22), // crush start
         makeIvRow(960, 0.15), // last reading (4:00 PM)
-      ];
+      ]);
       const mockSql = vi.fn();
       mockSql.mockResolvedValueOnce(ivRows);
       mockSql.mockResolvedValueOnce([]);
@@ -290,11 +402,8 @@ describe('engineerMonitorFeatures', () => {
     });
 
     it('sets iv_crush_rate to null when no reading near 2:30 PM', async () => {
-      const ivRows = [
-        makeIvRow(570, 0.25),
-        makeIvRow(600, 0.22),
-        // Nothing near 870
-      ];
+      // A covered day with no reading from 2:24 PM to 2:36 PM.
+      const ivRows = [...minutes(570, 864), ...minutes(876, 959)];
       const mockSql = vi.fn();
       mockSql.mockResolvedValueOnce(ivRows);
       mockSql.mockResolvedValueOnce([]);
@@ -304,11 +413,13 @@ describe('engineerMonitorFeatures', () => {
 
       // crushStart is null → feature not set (remains undefined)
       expect(features.iv_crush_rate).toBeUndefined();
+      // The day itself is covered.
+      expect(features.iv_spike_count).toBe(0);
     });
 
     it('counts iv spikes where vol jumped >= IV_JUMP_MIN with SPX < 5 pts', async () => {
-      // Need >= 6 rows. Spike at index 5: vol[5] - vol[0] >= IV_JUMP_MIN (0.01)
-      const ivRows = [
+      // Spike at index 5: vol[5] - vol[0] >= IV_JUMP_MIN (0.01)
+      const ivRows = withReadings(minutes(570, 959), [
         makeIvRow(570, 0.2, 6600),
         makeIvRow(571, 0.2, 6600),
         makeIvRow(572, 0.2, 6600),
@@ -316,7 +427,7 @@ describe('engineerMonitorFeatures', () => {
         makeIvRow(574, 0.2, 6601),
         makeIvRow(575, 0.24, 6602), // +0.04 vol, +2 pts SPX → spike
         makeIvRow(576, 0.25, 6602), // +0.05 from [1], +2 → spike
-      ];
+      ]);
       const mockSql = vi.fn();
       mockSql.mockResolvedValueOnce(ivRows);
       mockSql.mockResolvedValueOnce([]);
@@ -329,14 +440,9 @@ describe('engineerMonitorFeatures', () => {
 
     it('excludes vol jump when SPX moved >= 5 pts', async () => {
       // Vol jumps but SPX also moves >= 5 pts → not a spike
-      const ivRows = [
-        makeIvRow(570, 0.2, 6600),
-        makeIvRow(571, 0.2, 6600),
-        makeIvRow(572, 0.2, 6600),
-        makeIvRow(573, 0.2, 6600),
-        makeIvRow(574, 0.2, 6600),
+      const ivRows = withReadings(minutes(570, 959), [
         makeIvRow(575, 0.24, 6606), // +0.04 vol, +6 pts SPX → excluded
-      ];
+      ]);
       const mockSql = vi.fn();
       mockSql.mockResolvedValueOnce(ivRows);
       mockSql.mockResolvedValueOnce([]);
@@ -347,7 +453,7 @@ describe('engineerMonitorFeatures', () => {
       expect(features.iv_spike_count).toBe(0);
     });
 
-    it('returns iv_spike_count 0 when fewer than 6 rows', async () => {
+    it('leaves iv_spike_count unset on three readings, too few to cover a day', async () => {
       const ivRows = [
         makeIvRow(570, 0.2),
         makeIvRow(571, 0.25),
@@ -360,7 +466,7 @@ describe('engineerMonitorFeatures', () => {
       const features: FeatureRow = {};
       await engineerMonitorFeatures(mockSql as never, DATE_STR, features);
 
-      expect(features.iv_spike_count).toBe(0);
+      expect(features.iv_spike_count).toBeUndefined();
     });
 
     /** Six rows: five flat at 0.2, then index 5 jumps to 0.24 (SPX +2). */
@@ -385,7 +491,9 @@ describe('engineerMonitorFeatures', () => {
     }
 
     it('counts the jump as a spike when its reading is there', async () => {
-      expect((await ivFeatures(spikeRows())).iv_spike_count).toBe(1);
+      const ivRows = withReadings(minutes(570, 959), spikeRows());
+
+      expect((await ivFeatures(ivRows)).iv_spike_count).toBe(1);
     });
 
     it.each([
@@ -394,32 +502,50 @@ describe('engineerMonitorFeatures', () => {
     ])(
       'skips a spike pair whose %s reading is null',
       async (_which, nullIndex) => {
-        const ivRows = spikeRows();
-        ivRows[nullIndex] = { ...ivRows[nullIndex]!, volatility: null };
+        const jump = spikeRows();
+        jump[nullIndex] = { ...jump[nullIndex]!, volatility: null };
+        const ivRows = withReadings(minutes(570, 959), jump);
 
         expect((await ivFeatures(ivRows)).iv_spike_count).toBe(0);
       },
     );
 
     it('sets no iv_open, iv_max or iv_range when every reading is null', async () => {
-      const features = await ivFeatures([
-        { ...makeIvRow(570, 0.2), volatility: null },
-        { ...makeIvRow(575, 0.2), volatility: null },
-      ]);
+      const features = await ivFeatures(
+        minutes(570, 959).map((row) => ({ ...row, volatility: null })),
+      );
 
       expect(features.iv_open).toBeUndefined();
       expect(features.iv_max).toBeUndefined();
       expect(features.iv_range).toBeUndefined();
-      expect(features.iv_spike_count).toBe(0);
+      expect(features.iv_spike_count).toBeUndefined();
     });
 
     it('sets iv_crush_rate to null when the reading near 2:30 PM is null', async () => {
-      const features = await ivFeatures([
-        { ...makeIvRow(870, 0.2), volatility: null },
-        makeIvRow(960, 0.18),
-      ]);
+      const features = await ivFeatures(
+        withReadings(minutes(570, 959), [
+          { ...makeIvRow(870, 0.2), volatility: null },
+          makeIvRow(960, 0.18),
+        ]),
+      );
 
       expect(features.iv_crush_rate).toBeNull();
+    });
+
+    it('leaves the four full-day IV features unset on a day it does not cover', async () => {
+      const features = await ivFeatures(minutes(570, 605));
+
+      expect(features.iv_open).toBeCloseTo(0.2, 4);
+      expect(features.iv_max).toBeUndefined();
+      expect(features.iv_range).toBeUndefined();
+      expect(features.iv_spike_count).toBeUndefined();
+      expect(features.iv_crush_rate).toBeUndefined();
+    });
+
+    it('leaves iv_crush_rate unset on an uncovered day with a reading at 2:30 PM', async () => {
+      const features = await ivFeatures(minutes(865, 875));
+
+      expect(features.iv_crush_rate).toBeUndefined();
     });
   });
 
@@ -896,7 +1022,9 @@ describe('engineerMonitorFeatures', () => {
 
     it('leaves the PCR group unset when its read rejects, and says so', async () => {
       const failure = new Error('flow_ratio_monitor read failed');
-      const iv = [makeIvRow(570, 0.22), makeIvRow(575, 0.26)];
+      const iv = withReadings(minutes(570, 959, 0.22, 6600, DATE), [
+        makeIvRow(575, 0.26, 6600, DATE),
+      ]);
       const mockSql = mockMonitorSql(iv, failure);
 
       const features: FeatureRow = {};
@@ -960,18 +1088,15 @@ describe('engineerMonitorFeatures', () => {
     it('computes all 12 features when both tables are populated', async () => {
       // Build realistic IV rows covering the full session:
       // open at 9:30 (570), T2 at 10:30 (630), crush start at 2:30 (870),
-      // close at 4:00 (960). Need >= 6 for spike counting.
-      const ivRows = [
+      // close at 4:00 (960). Flat at 0.22 and 6601 between the named readings.
+      const ivRows = withReadings(minutes(570, 959, 0.22, 6601), [
         makeIvRow(570, 0.22, 6600), // open
-        makeIvRow(575, 0.22, 6601),
-        makeIvRow(580, 0.22, 6601),
-        makeIvRow(585, 0.22, 6602),
         makeIvRow(590, 0.22, 6602),
-        makeIvRow(595, 0.26, 6603), // +0.04 vol, +3 SPX → spike
+        makeIvRow(595, 0.26, 6603), // +0.04 vol, +1 SPX → spike
         makeIvRow(630, 0.24, 6605), // T2 reading
         makeIvRow(870, 0.2, 6610), // crush start
         makeIvRow(960, 0.14, 6615), // last (close)
-      ];
+      ]);
 
       // Build ratio rows: T1=600, T2=630, with spike data
       const ratioRows = [
@@ -1002,8 +1127,9 @@ describe('engineerMonitorFeatures', () => {
       // crush: endVol(0.14) - startVol(0.20) = -0.06
       expect(features.iv_crush_rate).toBeCloseTo(-0.06, 4);
       // Spikes detected with IV_JUMP_MIN=0.01 (lowered 2026-04-07):
-      //   index 5: vol 0.26-0.22=0.04 ≥ 0.01, price 6603-6600=3 < 5 ✓
-      //   index 6: vol 0.24-0.22=0.02 ≥ 0.01, price 6605-6601=4 < 5 ✓
+      //   595 against 590: vol 0.26-0.22=0.04 ≥ 0.01, price 6603-6602=1 < 5 ✓
+      //   630 against 625: vol 0.24-0.22=0.02 ≥ 0.01, price 6605-6601=4 < 5 ✓
+      // 875 climbs back 0.02 from the 870 dip, but SPX moved 9 points.
       expect(features.iv_spike_count).toBe(2);
 
       // PCR features

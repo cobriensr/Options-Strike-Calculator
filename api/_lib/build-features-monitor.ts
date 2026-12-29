@@ -17,6 +17,10 @@ import {
   setFitted,
 } from './build-features-types.js';
 import { getETTime, getETDateStr } from '../../src/utils/timezone.js';
+import {
+  CASH_OPEN_MIN_ET,
+  cashSessionMinutes,
+} from '../../src/data/marketHours.js';
 import { ALERT_THRESHOLDS } from './alert-thresholds.js';
 import { reportFailedMorningRead } from './build-features-report.js';
 import logger from './logger.js';
@@ -64,6 +68,47 @@ function findNearest<T extends { timestamp: string | Date }>(
   return best;
 }
 
+/** The latest a session's first reading can be, in minutes after the open. */
+const MAX_LATE_START_MINUTES = 30;
+
+/**
+ * Whether the readings cover the session of `dateStr`, so that a value over the
+ * whole day can be taken from them: the first is at most 30 minutes after the
+ * open, the last at most `TOLERANCE_MINUTES` before the close, and at least
+ * half of the session's minutes have one.
+ *
+ * Only the session's own minutes count, from the open to the minute before the
+ * close (early on a half day), each once. A reading of another ET date counts
+ * for nothing. False on a date with no session.
+ */
+export function coversSession(
+  readings: readonly { timestamp: string | Date }[],
+  dateStr: string,
+): boolean {
+  const sessionMinutes = cashSessionMinutes(dateStr);
+  const closeMin = CASH_OPEN_MIN_ET + sessionMinutes;
+  const covered = new Set<number>();
+
+  for (const reading of readings) {
+    const ts = new Date(reading.timestamp);
+    if (getETDateStr(ts) !== dateStr) continue;
+
+    const { hour, minute } = getETTime(ts);
+    const totalMin = hour * 60 + minute;
+    if (totalMin >= CASH_OPEN_MIN_ET && totalMin < closeMin) {
+      covered.add(totalMin);
+    }
+  }
+
+  // With no minute, as on a date with no session, Math.min is Infinity and the
+  // first test fails.
+  return (
+    Math.min(...covered) <= CASH_OPEN_MIN_ET + MAX_LATE_START_MINUTES &&
+    Math.max(...covered) >= closeMin - TOLERANCE_MINUTES &&
+    covered.size >= sessionMinutes / 2
+  );
+}
+
 /**
  * Count "spikes" — readings where a value jumped by at least `threshold`
  * compared to the reading ~5 minutes prior in the sorted array.
@@ -71,7 +116,6 @@ function findNearest<T extends { timestamp: string | Date }>(
  * ALERT_THRESHOLDS.IV_PRICE_MAX_MOVE.
  */
 function countIvSpikes(rows: IvRow[]): number {
-  if (rows.length < 6) return 0;
   let count = 0;
 
   for (let i = 5; i < rows.length; i++) {
@@ -191,6 +235,11 @@ export function pcrFeaturesAt10ct(
 /**
  * Sets the IV and PCR features of `dateStr` on `features`.
  *
+ * `iv_max`, `iv_range`, `iv_crush_rate` and `iv_spike_count` speak for the
+ * whole day, so they are left unset unless the readings with a volatility cover
+ * the session (`coversSession`). Unset is not cleared: the upsert keeps a
+ * stored value.
+ *
  * `morningReadOk` is false when a read of the 10:00 CT features failed (the
  * flow_ratio_monitor one): that group is left unset, Sentry has the error, and
  * the cron reports the date `partial` instead of `success`. The date is still
@@ -214,29 +263,32 @@ export async function engineerMonitorFeatures(
       .map((r) => num(r.volatility))
       .filter((v): v is number => v != null);
 
-    if (vols.length > 0) {
-      features.iv_open = vols[0]!;
-      features.iv_max = Math.max(...vols);
-      features.iv_range = Math.max(...vols) - Math.min(...vols);
-    }
+    if (vols.length > 0) features.iv_open = vols[0]!;
 
     // IV at T2 checkpoint (10:30 AM = 630 min). A tuple index, so `tsc` fails
     // if CHECKPOINTS loses it; build-features-types.test.ts pins the labels.
     const t2Row = findNearest(ivRows, CHECKPOINTS[1].minutes, dateStr);
     features.iv_at_t2 = t2Row ? num(t2Row.volatility) : null;
 
-    // IV crush rate: change in final 90 min (2:30 PM = 870 min to close)
-    const crushStart = findNearest(ivRows, 870, dateStr);
-    const lastIv = ivRows.at(-1);
-    if (crushStart && lastIv) {
-      const startVol = num(crushStart.volatility);
-      const endVol = num(lastIv.volatility);
-      features.iv_crush_rate =
-        startVol != null && endVol != null ? endVol - startVol : null;
-    }
+    // The values over the whole day.
+    const withVol = ivRows.filter((r) => num(r.volatility) != null);
+    if (coversSession(withVol, dateStr)) {
+      features.iv_max = Math.max(...vols);
+      features.iv_range = Math.max(...vols) - Math.min(...vols);
 
-    // IV spike count
-    features.iv_spike_count = countIvSpikes(ivRows);
+      // IV crush rate: change in final 90 min (2:30 PM = 870 min to close)
+      const crushStart = findNearest(ivRows, 870, dateStr);
+      const lastIv = ivRows.at(-1);
+      if (crushStart && lastIv) {
+        const startVol = num(crushStart.volatility);
+        const endVol = num(lastIv.volatility);
+        features.iv_crush_rate =
+          startVol != null && endVol != null ? endVol - startVol : null;
+      }
+
+      // IV spike count
+      features.iv_spike_count = countIvSpikes(ivRows);
+    }
   }
 
   // ── Flow ratio monitor features ────────────────────────
