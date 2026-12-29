@@ -1,11 +1,12 @@
 // @vitest-environment node
 
 /**
- * REAL-SQL check of the keys of ws_iv_term_structure and ws_interpolated_iv
- * (migration #219; spec
+ * REAL-SQL check of the keys and columns of ws_iv_term_structure and
+ * ws_interpolated_iv (migration #219; spec
  * docs/superpowers/specs/2026-12-11-uw-iv-capture-and-gexbot-strike-reader.md,
- * "Storage"). db.test.ts mocks `sql`, so it can't see a wrong key: a key one
- * column short would let one horizon silently overwrite another.
+ * "Storage"). db.test.ts mocks `sql`, so it can't see a wrong key (a key one
+ * column short would let one horizon silently overwrite another), nor a wrong
+ * type or a missing NOT NULL.
  *
  * pglite is real Postgres in WASM, and both tables come from #219's own
  * statements. Every value here is made up.
@@ -93,9 +94,46 @@ async function primaryKey(feed: Feed): Promise<string | undefined> {
   return rows[0]?.def;
 }
 
+/** The columns as information_schema lists them: `name type nullability`. */
+async function columns(feed: Feed): Promise<string[]> {
+  const { rows } = await pg.query<{ line: string }>(
+    `SELECT concat_ws(' ', column_name, data_type,
+              CASE is_nullable WHEN 'NO' THEN 'NOT NULL' ELSE 'NULL' END) AS line
+       FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = $1
+      ORDER BY ordinal_position`,
+    [feed.table],
+  );
+  return rows.map((r) => r.line);
+}
+
 describe('migration #219: the live IV tables', () => {
   it('applies twice without error', async () => {
     await expect(applyMigration(pg, 219)).resolves.toBeUndefined();
+  });
+
+  it("holds the spec's columns, with their types and nullability", async () => {
+    expect(await columns(TERM)).toEqual([
+      'ticker text NOT NULL',
+      'trade_date date NOT NULL',
+      'expiry date NOT NULL',
+      'ts_minute timestamp with time zone NOT NULL',
+      'volatility double precision NOT NULL',
+      'implied_move double precision NULL',
+      'implied_move_perc double precision NULL',
+      'received_at timestamp with time zone NOT NULL',
+    ]);
+    expect(await columns(INTERPOLATED)).toEqual([
+      'ticker text NOT NULL',
+      'trade_date date NOT NULL',
+      'days smallint NOT NULL',
+      'is_exact boolean NULL',
+      'ts_minute timestamp with time zone NOT NULL',
+      'volatility double precision NOT NULL',
+      'implied_move double precision NULL',
+      'implied_move_perc double precision NULL',
+      'received_at timestamp with time zone NOT NULL',
+    ]);
   });
 
   it('keeps every expiry of a minute, and one row per ticker, minute and expiry', async () => {
