@@ -699,6 +699,7 @@ def test_a_websocket_without_volume_means_a_live_fix_could_not_read_it(present, 
         (1 - 1 / 20_000, 'over 99.99%', True),  # two decimals would say 100.00% above the line on holes
         (1 - 1 / 10_000, '99.99%', True),
         (1.0, '100.00%', False),
+        (1e-5, 'under 0.01%', True),  # two decimals would say 0.00%, as if the websocket lacked it
         (None, 'none', False),
     ],
 )
@@ -863,6 +864,7 @@ def test_an_unpriced_flag_gives_a_gap_that_reads_over_the_limit(monkeypatch, sha
         # 15 and 23 of 400 unpriced: exactly 2 points, so no flag, but one decimal prints them 2.1 apart.
         (1.0 - 385 / 400, 1.0 - 377 / 400, ('3.7%', '5.8%'), ': the widest gap is 2.00.'),
         (0.037, 0.057, ('3.7%', '5.7%'), '.'),
+        (0.024, 0.044, ('2.4%', '4.4%'), '.'),  # 2 apart as printed, though 4.4 - 2.4 comes to 2.0000000000000004
     ],
 )
 def test_no_unpriced_flag_says_the_gap_when_the_table_reads_past_the_limit(monkeypatch, low, high, shown, said):
@@ -873,6 +875,35 @@ def test_no_unpriced_flag_says_the_gap_when_the_table_reads_past_the_limit(monke
 
     assert (_rows(block, 'window7')[0][2], _rows(block, 'uw-volume')[0][2]) == shown
     assert f'No two versions differ by more than 2 points{said}' in block.splitlines()
+
+
+@pytest.mark.parametrize(
+    ('unpriced', 'cells', 'flags', 'rest'),
+    [
+        # Unpriced first fires of 400, in the versions' order. day-sum is flagged against the other three; window7
+        # and uw-volume are exactly 2 points apart, and one decimal prints them 2.1 apart.
+        (
+            (15, 23, 40, 15),
+            ('3.7%', '5.8%'),
+            3,
+            ['No other pair differs by more than 2 points: the widest of them is 2.00.'],
+        ),
+        ((15, 22, 40, 15), ('3.7%', '5.5%'), 3, []),
+        ((0, 40, 80, 120), ('0.0%', '10.0%'), 6, []),  # every pair is flagged, so there is no other
+    ],
+)
+def test_beside_a_flag_an_unflagged_pair_that_reads_past_the_limit_is_explained(
+    monkeypatch, unpriced, cells, flags, rest
+):
+    shares = {version: 1.0 - (400 - n) / 400 for version, n in zip(ALL_VERSIONS, unpriced, strict=True)}
+    monkeypatch.setattr(report, 'unpriced_share', lambda first, rule: shares[first['version'].iloc[0]])
+
+    block = '\n'.join(report._unpriced_lines(report_fires()))
+
+    assert (_rows(block, 'window7')[0][2], _rows(block, 'uw-volume')[0][2]) == cells
+    notes = [line for line in block.splitlines() if line.startswith(('- FLAG:', 'No '))]
+    assert all(line.startswith('- FLAG:') for line in notes[:flags])
+    assert notes[flags:] == rest  # after the flags, and nothing but this
 
 
 def test_no_flag_when_every_first_fire_is_priced(text):

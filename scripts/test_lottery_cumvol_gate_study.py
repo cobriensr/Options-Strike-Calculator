@@ -1929,13 +1929,15 @@ def test_ws_check_does_not_print_a_tiny_sub_ms_share_as_zero(checking, capsys, m
         ),
     ],
 )
-def test_ws_check_prints_its_shares_on_the_side_its_words_read(checking, capsys, monkeypatch, figures, said):
-    # Shares that close to a threshold need more rows than a made-up sample holds, so they are put into the
-    # measured result.
-    measure = study.measure_ws_check
-    monkeypatch.setattr(study, 'measure_ws_check', lambda ws, tape: {**measure(ws, tape), **figures})
+def test_ws_check_prints_its_shares_on_the_side_its_words_read(capsys, figures, said):
+    # Shares that close to a threshold need more rows than a made-up sample holds, so the result is made up too.
+    result = {
+        'n_ws_rows': 140, 'n_joined': 139, 'join': 'id', 'ids_match_share': 1.0, 'ids_match': True,
+        'volume_present_share': 1.0, 'volume_equal_share': 1.0, 'ms_trunc_share': 1.0, 'ms_round_share': 0.0,
+        'ms_mode': 'truncate', 'sub_ms_share': 0.0, 'mismatch': {'price': 0.0}, **figures,
+    }  # fmt: skip
 
-    assert checking.ws_run() == 0
+    study._print_ws_check(SESSION.isoformat(), result)
 
     [line] = [line for line in capsys.readouterr().out.splitlines() if line.startswith(f'ws-check {SESSION}: ')]
     assert said in line

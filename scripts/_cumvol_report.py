@@ -304,6 +304,8 @@ def _ws_lines(ws: Mapping[str, Any]) -> list[str]:
     present_shown = _share(present, 2)
     if present_shown == _share(1, 2) and present < 1:
         present_shown = 'over 99.99%'  # some rows lack it, and the note below says so
+    elif present_shown == _share(0, 2) and present > 0:
+        present_shown = 'under 0.01%'  # some rows carry it, and the note below says so
     ids_shown, ids_bar = _share(ws.get('ids_match_share'), 2), _share(IDS_MATCH_MIN, 2)
     if not ws.get('ids_match'):
         ids_shown = past_limit(ids_shown, ids_bar, 'under')
@@ -457,6 +459,7 @@ def _unpriced_lines(fires: pd.DataFrame) -> list[str]:
     compared = [version for version in ALL_VERSIONS if len(firsts[version])]
     empty = [version for version in ALL_VERSIONS if version not in compared]
     notes = []
+    unflagged = {}  # the gap, in points, of each pair the limit lets through
     for a, b in itertools.combinations(compared, 2):
         gap = abs(shares[a] - shares[b]) * 100
         # Rounded before the comparison, so that a gap of exactly the limit is not flagged by float noise.
@@ -466,15 +469,21 @@ def _unpriced_lines(fires: pd.DataFrame) -> list[str]:
                 f'- FLAG: {a} ({_share(shares[a])}) and {b} ({_share(shares[b])}) differ by {shown} points, '
                 f'more than {UNPRICED_FLAG_PP:g}.'
             )
-    if not notes and len(compared) > 1:
+        else:
+            unflagged[a, b] = gap
+    # One decimal can print two shares further apart than the limit when their gap is not over it: whichever
+    # line says that they are not then gives the widest such gap.
+    printed = {version: float(_share(shares[version]).rstrip('%')) for version in compared}
+    reads_over = any(round(abs(printed[a] - printed[b]), 9) > UNPRICED_FLAG_PP for a, b in unflagged)
+    widest = f'{max(unflagged.values(), default=0):.2f}'
+    if notes and reads_over:
+        notes.append(
+            f'No other pair differs by more than {UNPRICED_FLAG_PP:g} points: the widest of them is {widest}.'
+        )
+    elif not notes and len(compared) > 1:
         others = 'of the other ' if empty else ''
-        # One decimal can print two shares further apart than the limit when their gap is not over it.
-        printed = [float(_share(shares[version]).rstrip('%')) for version in compared]
-        widest = ''
-        if round(max(printed) - min(printed), 9) > UNPRICED_FLAG_PP:
-            raw = [shares[version] for version in compared]
-            widest = f': the widest gap is {(max(raw) - min(raw)) * 100:.2f}'
-        notes = [f'No two {others}versions differ by more than {UNPRICED_FLAG_PP:g} points{widest}.']
+        given = f': the widest gap is {widest}' if reads_over else ''
+        notes = [f'No two {others}versions differ by more than {UNPRICED_FLAG_PP:g} points{given}.']
     return [
         '### Unpriced first fires (known-at entry)',
         '',
