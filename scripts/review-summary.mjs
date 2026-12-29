@@ -7,17 +7,18 @@
  *   npm run review 2>&1 | node scripts/review-summary.mjs
  *
  * Prints pass, fail, not reached or `skipped (not in this plan)` for
- * type-check, eslint, prettier, vite build, the build-output check, vitest, the
- * coverage floor, the scripts tests and the seal; a failed stage is followed by
- * its first few error lines, and the seal line ends the output when the log has
- * one. The run's plan line (`review-gate: plan scripts [scripts-vitest], ...`)
+ * type-check, eslint, prettier, the tooling syntax check, vite build, the
+ * build-output check, vitest, the coverage floor, the scripts tests and the
+ * seal; a failed stage is followed by its first few error lines, and the seal
+ * line ends the output when the log has one. The run's plan line
+ * (`review-gate: plan scripts [scripts-vitest], ...`)
  * says which stages the plan ran: the others are skipped. A log with no plan
  * line reads as a full plan, and so does one whose line the parser refuses
  * (an unknown area, or brackets where the gate prints none). A `scripts` or
  * `guarded` line with no brackets is from a gate before the scripts tests had
  * their own run, and reads as that gate's plan: one app Vitest run, which
  * included them, so a failing test still fails `vitest` and the stages it never
- * ran read as skipped. A run with nothing to check shows eight skipped stages
+ * ran read as skipped. A run with nothing to check shows nine skipped stages
  * and the seal, and a failure of `run` after that plan line is the seal's. An
  * `install check` line comes first when the gate stopped at the `prereview`
  * script (node_modules out of step with package-lock.json, or the check

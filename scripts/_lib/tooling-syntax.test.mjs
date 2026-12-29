@@ -5,13 +5,13 @@
  * its command, scripts/check-tooling-syntax.mjs). Spec:
  * docs/superpowers/specs/2026-12-28-hooks-gate-area-design.md, Design 2.
  *
- * Every case runs the real tools (bash, node, python3) over made-up files in a
- * fresh temp folder that is a `git init` repo, with the files committed unless
- * the case is about a file git does not hold. Two cases stand in for the OS:
- * one answers a child killed at its limit with a mock of `child_process`, and
- * one empties PATH. "The real tree passes" is no case here: it is a run of the
- * command on this repo, which `npm run review` makes once the command is in
- * its chain.
+ * Each case that checks real files runs the real tools (bash, node, python3)
+ * over made-up files in a fresh temp folder that is a `git init` repo, with the
+ * files committed unless the case is about a file git does not hold. Two cases
+ * stand in for the OS: one answers a child killed at its limit with a mock of
+ * `child_process`, and one empties PATH. "The real tree passes" is no case
+ * here: it is a run of the command on this repo, which `npm run review` makes
+ * as a step of its chain.
  */
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -267,10 +267,11 @@ describe('checkTooling', () => {
   it('a file whose name has a space and a non-ASCII letter is checked', () => {
     const root = makeRepo({
       '.claude/hooks/my hook é.sh': GOOD_SH,
+      '.claude/hooks/my hook é.py': GOOD_PY,
       '.claude/hooks/my broken hook é.sh': 'fi\n',
     });
     const { checked, failures } = checkTooling({ root, shell: SHELL });
-    expect(checked).toBe(2);
+    expect(checked).toBe(3);
     expect(failures.map(({ file }) => file)).toEqual([
       '.claude/hooks/my broken hook é.sh',
     ]);
@@ -301,6 +302,21 @@ describe('checkTooling', () => {
       checked: 1,
       failures: [],
     });
+  });
+
+  it('a file with a merge conflict is listed once', () => {
+    const root = makeRepo({ '.claude/hooks/x.sh': GOOD_SH });
+    git(root, 'switch', '-q', '-c', 'other');
+    writeTree(root, { '.claude/hooks/x.sh': '#!/bin/bash\necho theirs\n' });
+    git(root, 'commit', '-q', '-a', '-m', 'theirs');
+    git(root, 'switch', '-q', 'main');
+    writeTree(root, { '.claude/hooks/x.sh': '#!/bin/bash\necho ours\n' });
+    git(root, 'commit', '-q', '-a', '-m', 'ours');
+    expect(() => git(root, 'merge', '-q', 'other')).toThrow();
+    // Three index entries, one per stage, and git lists the path for each.
+    expect(git(root, 'ls-files', '-u').split('\n')).toHaveLength(3);
+
+    expect(listToolingFiles(root)).toEqual(['.claude/hooks/x.sh']);
   });
 
   it('every message is one line', () => {

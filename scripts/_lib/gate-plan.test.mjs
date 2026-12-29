@@ -1283,7 +1283,7 @@ describe('stagesFor', () => {
       ALL_STAGES,
     ],
     ['app', { full: false, areas: ['app'], vitest: [] }, ALL_STAGES],
-    // an app plan runs all nine, whatever its vitest field says: what each
+    // an app plan runs all ten, whatever its vitest field says: what each
     // gate-select walk selects is known only when it runs
     [
       'app with both Vitest stages, as the builder names them',
@@ -1521,7 +1521,7 @@ describe('isSmallPlan', () => {
       false,
     ],
     [
-      'is not small for app: all nine stages',
+      'is not small for app: all ten stages',
       ['src/App.tsx'],
       ['app'],
       null,
@@ -1739,6 +1739,7 @@ describe('shouldClearCaches', () => {
 describe('chainFor', () => {
   const scriptsPlan = planFor(['scripts/a.mjs']);
   const guardedPlan = planFor(['nightly/src/constants.py']);
+  const TOOLING_SYNTAX = 'node scripts/check-tooling-syntax.mjs';
 
   /** The ESLint and Prettier segments of the real review:steps. */
   function segmentOf(tool) {
@@ -1779,6 +1780,14 @@ describe('chainFor', () => {
     expect(chain).not.toContain('vite build');
     expect(chain).not.toContain('--coverage');
     expect(chain).not.toContain('npm run type-check &&');
+  });
+
+  it("a scripts plan's chain has no tooling syntax check", () => {
+    // The step is in review:steps, so a chain that leaves it out chose to.
+    expect(REVIEW_STEPS.split(' && ')).toContain(TOOLING_SYNTAX);
+    expect(chainFor(scriptsPlan, PACKAGE_JSON.scripts)).not.toContain(
+      TOOLING_SYNTAX,
+    );
   });
 
   it('copies the segments from the scripts it is given, not from a constant', () => {
@@ -1961,6 +1970,7 @@ describe('chainFor', () => {
       'npm run type-check',
       segmentOf('eslint'),
       segmentOf('prettier'),
+      TOOLING_SYNTAX,
       VITE_BUILD,
       BUILD_OUTPUT,
       `${GATE_SELECT} vitest`,
@@ -1969,8 +1979,20 @@ describe('chainFor', () => {
     const appChain = () =>
       [...appHead(), `${GATE_SELECT} scripts-vitest`, SEAL].join(' && ');
 
-    it('copies vite build, the build-output check and the type-check from a review:steps that has them as segments', () => {
-      // The expected chain above names all three, so they must be whole segments.
+    it('the app chain runs the tooling syntax check right after Prettier', () => {
+      const steps = chainFor(planFor(['api/x.ts']), PACKAGE_JSON.scripts).split(
+        ' && ',
+      );
+
+      expect(steps[steps.indexOf(segmentOf('prettier')) + 1]).toBe(
+        TOOLING_SYNTAX,
+      );
+      expect(steps.filter((step) => step === TOOLING_SYNTAX)).toHaveLength(1);
+    });
+
+    it('copies vite build, the build-output check, the tooling syntax check and the type-check from a review:steps that has them as segments', () => {
+      // The expected chain above names all four, so they must be whole segments.
+      expect(REVIEW_STEPS.split(' && ')).toContain(TOOLING_SYNTAX);
       expect(REVIEW_STEPS.split(' && ')).toContain(VITE_BUILD);
       expect(REVIEW_STEPS.split(' && ')).toContain(BUILD_OUTPUT);
       expect(REVIEW_STEPS.split(' && ')).toContain('npm run type-check');
@@ -2088,6 +2110,7 @@ describe('chainFor', () => {
         'npm run type-check',
         'eslint . --max-warnings 0',
         'prettier --check "x/**"',
+        `${TOOLING_SYNTAX} --quiet`,
         VITE_BUILD,
         BUILD_OUTPUT,
         'vitest run --coverage',
@@ -2106,6 +2129,7 @@ describe('chainFor', () => {
           'npm run type-check',
           'eslint . --max-warnings 0',
           'prettier --check "x/**"',
+          `${TOOLING_SYNTAX} --quiet`,
           VITE_BUILD,
           BUILD_OUTPUT,
           `${GATE_SELECT} vitest`,
@@ -2173,6 +2197,7 @@ describe('chainFor', () => {
       ['npm run type-check', 'npm run type-check'],
       ['eslint', 'eslint'],
       ['prettier', 'prettier'],
+      ['node scripts/check-tooling-syntax.mjs', TOOLING_SYNTAX],
       ['vite build', VITE_BUILD],
       ['node scripts/check-build-output.mjs', BUILD_OUTPUT],
     ])('throws when review:steps has no %s step', (missing, segment) => {

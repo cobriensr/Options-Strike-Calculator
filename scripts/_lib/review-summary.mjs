@@ -56,6 +56,13 @@
  * failed:` line counts only before any stage has printed, since `clear` is the
  * chain's first step.
  *
+ * The tooling syntax check (scripts/check-tooling-syntax.mjs) starts every line
+ * with `tooling syntax: `. Its first, `checking <n> files`, opens its zone
+ * after Prettier's, so a crash or a hold-cap kill during the check is charged
+ * to it and not to Prettier. Its total, `<n> files, <k> failed`, passes only
+ * with a `k` of 0. Every other line is a problem that fails the stage and is
+ * shown under it, the one line of a check that could not start among them.
+ *
  * The chain runs Vitest twice: the app run (`vitest`) and the scripts run
  * (`scripts-vitest`). Both print the same `RUN` banner and totals, and an app
  * test can quote a banner of a child run in a failure message, so the scripts
@@ -147,9 +154,14 @@ const PRETTIER_TIMING = /^\S+ \d+(?:\.\d+)?ms(?: \([a-z]+\))*$/;
 const PRETTIER_DIAGNOSTIC = /^\[(?:error|warn)\] /;
 const VITE_BANNER = /^vite v\S+ building\b/;
 const VITE_FAILED = /^(?:error during build:|✗ Build failed\b)/;
-// The stages that fail through `console.error` (build-output, the coverage
-// floor, the review gate) allow the `npm : ` that Windows PowerShell 5.1 puts
-// in front of the first stderr line it merges with `2>&1`.
+// The stages that fail through `console.error` (tooling syntax, build-output,
+// the coverage floor, the review gate) allow the `npm : ` that Windows
+// PowerShell 5.1 puts in front of the first stderr line it merges with `2>&1`.
+const TOOLING_SYNTAX = /^(?:\S+ : )?tooling syntax: (.*)$/;
+// What check-tooling-syntax.mjs prints after `tooling syntax: `: first, before
+// any file is checked, `checking <n> files`, and last the total.
+const TOOLING_CHECKING = /^checking \d+ files$/;
+const TOOLING_TOTAL = /^(\d+) files, (\d+) failed$/;
 const BUILD_OUTPUT = /^(?:\S+ : )?build output: (.*)$/;
 const VITEST_RUN = /^\s*RUN\s+v\d/;
 // vitest's totals, `Tests  1 failed | 16014 passed (16019)`: a count and a
@@ -231,6 +243,7 @@ const ZONE_STARTS = [
     ZONE.prettier,
     (line) => PRETTIER_TIMING.test(line) || PRETTIER_DIAGNOSTIC.test(line),
   ],
+  [ZONE['tooling-syntax'], (line) => TOOLING_SYNTAX.test(line)],
   [ZONE.vite, (line) => VITE_BANNER.test(line)],
   [ZONE['build-output'], (line) => BUILD_OUTPUT.test(line)],
   [
@@ -334,6 +347,8 @@ function emptyScan() {
     eslintSummaryErrors: 0,
     eslintSummaryLine: '',
     prettier: [],
+    toolingProblems: [],
+    toolingTotal: '',
     vite: [],
     buildOutputProblems: [],
     buildOutputFooter: '',
@@ -470,6 +485,28 @@ function scanVite(scan, line, state) {
     scan.vite.push(line);
     state.viteReasonLines -= 1;
   }
+}
+
+/**
+ * Scan the tooling syntax check: `checking <n> files`, a line per failing file,
+ * then the total. Every other line is a problem too, so a check that could not
+ * start (`no Git Bash at ...`) or crashed reads as failed with its reason.
+ */
+function scanToolingSyntax(scan, line) {
+  const match = TOOLING_SYNTAX.exec(line);
+  if (!match) return;
+  const [, text = ''] = match;
+  if (TOOLING_CHECKING.test(text)) return;
+  const evidence = scan.evidence['tooling-syntax'];
+  const total = TOOLING_TOTAL.exec(text);
+  if (total === null) {
+    evidence.failed = true;
+    scan.toolingProblems.push(text);
+    return;
+  }
+  if (total[2] === '0') evidence.passed = true;
+  else evidence.failed = true;
+  scan.toolingTotal = text;
 }
 
 /** Scan the build-output check: problem lines, then `OK` or `FAILED, ...`. */
@@ -614,6 +651,7 @@ function scanLine(scan, line, state, root) {
 
   if (state.zone === ZONE['type-check']) scanLint(scan, line, state, root);
   else if (state.zone === ZONE.prettier) scanPrettier(scan, line);
+  else if (state.zone === ZONE['tooling-syntax']) scanToolingSyntax(scan, line);
   else if (state.zone === ZONE.vite) scanVite(scan, line, state);
   else if (state.zone === ZONE['build-output']) scanBuildOutput(scan, line);
   else if (state.zone >= ZONE.vitest) scanResultLines(scan, line, state);
@@ -764,6 +802,15 @@ function detailsFor(id, scan) {
     }
     case 'prettier':
       return capped(scan.prettier.map(clip));
+    case 'tooling-syntax':
+      return capped(
+        (scan.toolingProblems.length > 0
+          ? scan.toolingProblems
+          : [scan.toolingTotal]
+        )
+          .filter(Boolean)
+          .map(clip),
+      );
     case 'vite':
       return capped(scan.vite.map(clip));
     case 'build-output':

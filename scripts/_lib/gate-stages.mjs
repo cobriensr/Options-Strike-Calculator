@@ -14,6 +14,7 @@ export const STAGES = Object.freeze([
   { id: 'type-check', label: 'type-check' },
   { id: 'eslint', label: 'eslint' },
   { id: 'prettier', label: 'prettier' },
+  { id: 'tooling-syntax', label: 'tooling syntax' },
   { id: 'vite', label: 'vite build' },
   { id: 'build-output', label: 'build-output check' },
   { id: 'vitest', label: 'vitest' },

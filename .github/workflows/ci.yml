@@ -390,6 +390,15 @@ jobs:
       - name: Prettier
         run: npx prettier --check --cache --cache-location .cache/prettier/.prettier-cache "**/*.{ts,tsx,js,jsx,mjs,cjs}"
 
+      # The hooks run under Python 3.14 on the owner's box. Ubuntu's own
+      # python3 is 3.12, which would reject 3.13+ syntax that works live.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+
+      - name: Tooling syntax
+        run: node scripts/check-tooling-syntax.mjs
+
       - name: Build
         run: npx vite build
 
@@ -453,7 +462,7 @@ jobs:
           overwrite: true
 
   # The scripts/_lib/ tests, in a job of their own under vitest.scripts.config.ts
-  # (review:steps segment 10). They run beside the shards, which cover src/ and
+  # (review:steps segment 11). They run beside the shards, which cover src/ and
   # api/ only, and the app job below waits for this one too, so a failing
   # scripts test holds the Deploy Gate as it did when the shards ran it.
   # No coverage: the scripts tests earn none of the app's floors.

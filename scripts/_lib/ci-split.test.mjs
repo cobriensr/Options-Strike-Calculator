@@ -670,48 +670,62 @@ const SHARED_IF =
   "(github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.app == 'true'";
 
 describe('.github/workflows/ci.yml against review:steps', () => {
-  it('review:steps is eleven segments, from clear to seal', () => {
-    expect(SEGMENTS).toHaveLength(11);
+  it('review:steps is twelve segments, from clear to seal', () => {
+    expect(SEGMENTS).toHaveLength(12);
     expect(SEGMENTS[0]).toBe('node scripts/review-gate.mjs clear');
-    expect(SEGMENTS[10]).toBe('node scripts/review-gate.mjs seal');
+    expect(SEGMENTS[11]).toBe('node scripts/review-gate.mjs seal');
   });
-  // Segments 9 and 10: the marker that opens the summary's scripts zone, then
+  it('segment 5 is the tooling syntax check', () => {
+    expect(SEGMENTS[4]).toBe('node scripts/check-tooling-syntax.mjs');
+  });
+  // Segments 10 and 11: the marker that opens the summary's scripts zone, then
   // the scripts run under its own config. The marker has no CI step: CI shows
   // each job on its own.
-  it('segment 9 is the scripts stage marker and segment 10 the scripts run', () => {
-    expect(SEGMENTS[8]).toBe(
+  it('segment 10 is the scripts stage marker and segment 11 the scripts run', () => {
+    expect(SEGMENTS[9]).toBe(
       'node scripts/review-gate.mjs stage scripts-vitest',
     );
-    expect(SEGMENTS[9]).toBe('vitest run --config vitest.scripts.config.ts');
+    expect(SEGMENTS[10]).toBe('vitest run --config vitest.scripts.config.ts');
   });
-  it('checks runs segments 2-6', () => {
+  it('checks runs segments 2-7', () => {
     expect(stepRuns(ciJob('checks')).map(npx)).toEqual([
       'npm ci',
-      ...SEGMENTS.slice(1, 6).map((segment) =>
+      ...SEGMENTS.slice(1, 7).map((segment) =>
         segment.replace('prettier --write', 'prettier --check'),
       ),
     ]);
   });
-  it('each vitest shard runs segment 7 with the shard flags', () => {
+  // The hooks run under Python 3.14 on the owner's box, and ubuntu's own
+  // `python3` is older: without this step the check would reject syntax that
+  // works live.
+  it('checks sets up Python 3.14 right before the tooling syntax check', () => {
+    const { steps } = ciJob('checks');
+    const at = steps.findIndex((step) => step.run === SEGMENTS[4]);
+    expect(steps[at - 1]).toMatchObject({
+      uses: 'actions/setup-python@v6',
+      with: { 'python-version': '3.14' },
+    });
+  });
+  it('each vitest shard runs segment 8 with the shard flags', () => {
     const n = ciJob('vitest').shards?.length;
     expect(stepRuns(ciJob('vitest'))).toEqual([
       'npm ci',
-      `npx ${SEGMENTS[6]} --config vitest.shard.config.ts --shard=\${{ matrix.shard }}/${n} --reporter=default --reporter=blob --reporter=github-actions`,
+      `npx ${SEGMENTS[7]} --config vitest.shard.config.ts --shard=\${{ matrix.shard }}/${n} --reporter=default --reporter=blob --reporter=github-actions`,
     ]);
   });
-  it('the scripts-vitest job runs segment 10', () => {
+  it('the scripts-vitest job runs segment 11', () => {
     expect(stepRuns(ciJob('scripts-vitest')).map(npx)).toEqual([
       'npm ci',
-      SEGMENTS[9],
+      SEGMENTS[10],
     ]);
   });
-  it('app counts the blobs, merges them, then runs segment 8', () => {
+  it('app counts the blobs, merges them, then runs segment 9', () => {
     const n = ciJob('vitest').shards?.length;
     expect(stepRuns(ciJob('app'))).toEqual([
       'npm ci',
       `test "$(ls .vitest-reports | wc -l)" -eq ${n}`,
-      `npx ${SEGMENTS[6]} --merge-reports`,
-      SEGMENTS[7],
+      `npx ${SEGMENTS[7]} --merge-reports`,
+      SEGMENTS[8],
     ]);
   });
   it('the shard lists run 1..N', () => {

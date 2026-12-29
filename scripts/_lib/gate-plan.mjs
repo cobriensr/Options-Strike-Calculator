@@ -17,9 +17,10 @@
  * handles the forms this file uses itself and leaves only the rest to it.
  *
  * An `app` path (`src/`, `api/` and the files the app build reads) gives a
- * plan of its own, not the full one: its chain type-checks, lints and builds
- * as a full run does, then runs `scripts/gate-select.mjs` once per Vitest
- * config, which selects the tests the change reaches (Design 3).
+ * plan of its own, not the full one: its chain type-checks, lints, checks the
+ * Claude Code tooling's syntax and builds as a full run does, then runs
+ * `scripts/gate-select.mjs` once per Vitest config, which selects the tests the
+ * change reaches (Design 3).
  *
  * The chain runs Vitest twice (gate-stages.mjs `VITEST_STAGES`): the app run
  * (`vitest`, over `src/` and `api/`) and the scripts run (`scripts-vitest`,
@@ -947,7 +948,7 @@ function runsEverything(plan) {
 /**
  * The stage ids the plan runs, from gate-stages.mjs's STAGES. A stage a plan
  * leaves out shows in the summary as skipped. A full plan, and an `app` plan,
- * run all nine: the `app` chain has every step of the full one, with
+ * run all ten: the `app` chain has every step of the full one, with
  * `gate-select` in the two Vitest places. Any other plan runs the type-check,
  * ESLint and Prettier when `scripts` is among its areas, then the Vitest
  * stages its `vitest` field names, then the seal.
@@ -1129,6 +1130,7 @@ const SCRIPTS_MARKER_STEP = 'node scripts/review-gate.mjs stage scripts-vitest';
  */
 const TYPE_CHECK_TOOL = 'npm run type-check';
 /** The `review:steps` segments an `app` chain copies after Prettier. */
+const TOOLING_SYNTAX_TOOL = 'node scripts/check-tooling-syntax.mjs';
 const VITE_BUILD_TOOL = 'vite build';
 const BUILD_OUTPUT_TOOL = 'node scripts/check-build-output.mjs';
 /**
@@ -1199,12 +1201,12 @@ function scriptsVitestSegment(steps) {
 
 /**
  * The chain of an `app` plan (one that is not full): `clear && npm run
- * type-check && eslint && prettier && vite build && check-build-output &&
- * gate-select vitest && stage marker && <scripts part> && seal`. Every step
- * before `gate-select` is copied from `review:steps`, except `clear`, which is
- * a fixed one as the full chain has it. `gate-select` takes the Vitest stage's
- * own tests and the changed paths from the plan record, so the plan's
- * `extraTests` never reach the command line.
+ * type-check && eslint && prettier && check-tooling-syntax && vite build &&
+ * check-build-output && gate-select vitest && stage marker && <scripts part>
+ * && seal`. Every step before `gate-select` is copied from `review:steps`,
+ * except `clear`, which is a fixed one as the full chain has it.
+ * `gate-select` takes the Vitest stage's own tests and the changed paths from
+ * the plan record, so the plan's `extraTests` never reach the command line.
  *
  * The scripts part is `gate-select scripts-vitest`. When the plan's areas
  * include `scripts`, it is the scripts segment of `review:steps` with the
@@ -1227,6 +1229,7 @@ function appChainFor(plan, scripts) {
     segmentFor(steps, TYPE_CHECK_TOOL),
     segmentFor(steps, 'eslint'),
     segmentFor(steps, 'prettier'),
+    segmentFor(steps, TOOLING_SYNTAX_TOOL),
     segmentFor(steps, VITE_BUILD_TOOL),
     segmentFor(steps, BUILD_OUTPUT_TOOL),
     `${GATE_SELECT_STEP} vitest`,
