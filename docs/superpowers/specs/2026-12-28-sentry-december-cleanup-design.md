@@ -1,7 +1,7 @@
 # Sentry December cleanup: stop the floods, fix what's broken (design)
 
-**Date:** 2026-12-28. **Status:** Draft, revised after adversarial reviews 1 and 2 the same
-day; with the owner.
+**Date:** 2026-12-28. **Status:** Approved by the owner 12-28 (20:02 CT), after adversarial
+reviews 1 and 2 the same day. The build plan is next.
 
 **Source:** the 2026-12-28 triage of the 49 Sentry issues with activity from 12-01 to 12-28
 (project `sentry-emerald-desert`, org `no-org-jc`). Five read-only agents traced each issue
