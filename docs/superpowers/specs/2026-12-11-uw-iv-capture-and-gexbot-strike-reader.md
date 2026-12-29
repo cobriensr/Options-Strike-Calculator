@@ -57,32 +57,32 @@ Two tables from one numbered migration. Main's latest is #218; take the next fre
 
 - **`ws_iv_term_structure`:**
 
-  | Column              | Type                  |
-  | ------------------- | --------------------- |
-  | `ticker`            | TEXT NOT NULL         |
-  | `trade_date`        | DATE NOT NULL         |
-  | `expiry`            | DATE NOT NULL         |
-  | `ts_minute`         | TIMESTAMPTZ NOT NULL  |
-  | `volatility`        | DOUBLE PRECISION NULL |
-  | `implied_move`      | DOUBLE PRECISION NULL |
-  | `implied_move_perc` | DOUBLE PRECISION NULL |
-  | `received_at`       | TIMESTAMPTZ NOT NULL  |
+  | Column              | Type                      |
+  | ------------------- | ------------------------- |
+  | `ticker`            | TEXT NOT NULL             |
+  | `trade_date`        | DATE NOT NULL             |
+  | `expiry`            | DATE NOT NULL             |
+  | `ts_minute`         | TIMESTAMPTZ NOT NULL      |
+  | `volatility`        | DOUBLE PRECISION NOT NULL |
+  | `implied_move`      | DOUBLE PRECISION NULL     |
+  | `implied_move_perc` | DOUBLE PRECISION NULL     |
+  | `received_at`       | TIMESTAMPTZ NOT NULL      |
 
   Primary key `(ticker, ts_minute, expiry)`, so "the curve at minute m" and "day d" are prefix scans. One expiry's history is the rarer query and scans by ticker and time.
 
 - **`ws_interpolated_iv`:**
 
-  | Column              | Type                  |
-  | ------------------- | --------------------- |
-  | `ticker`            | TEXT NOT NULL         |
-  | `trade_date`        | DATE NOT NULL         |
-  | `days`              | SMALLINT NOT NULL     |
-  | `is_exact`          | BOOLEAN NULL          |
-  | `ts_minute`         | TIMESTAMPTZ NOT NULL  |
-  | `volatility`        | DOUBLE PRECISION NULL |
-  | `implied_move`      | DOUBLE PRECISION NULL |
-  | `implied_move_perc` | DOUBLE PRECISION NULL |
-  | `received_at`       | TIMESTAMPTZ NOT NULL  |
+  | Column              | Type                      |
+  | ------------------- | ------------------------- |
+  | `ticker`            | TEXT NOT NULL             |
+  | `trade_date`        | DATE NOT NULL             |
+  | `days`              | SMALLINT NOT NULL         |
+  | `is_exact`          | BOOLEAN NULL              |
+  | `ts_minute`         | TIMESTAMPTZ NOT NULL      |
+  | `volatility`        | DOUBLE PRECISION NOT NULL |
+  | `implied_move`      | DOUBLE PRECISION NULL     |
+  | `implied_move_perc` | DOUBLE PRECISION NULL     |
+  | `received_at`       | TIMESTAMPTZ NOT NULL      |
 
   Primary key `(ticker, ts_minute, days)`.
 
