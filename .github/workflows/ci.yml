@@ -178,6 +178,14 @@ jobs:
               # (api/** and src/** don't start it).
               - 'api/_lib/lottery-ticker-refit.ts'
               - 'src/components/LotteryFinder/types.ts'
+              # ml/tests/test_spread_regime_extract.py holds its early-close copy,
+              # EARLY_CLOSE_CT, to the days in this file.
+              - 'src/data/marketHours.ts'
+              # ml/tests/test_spread_regime_features.py holds its reading
+              # constants to REGIME_0DTE in this file.
+              - 'api/_lib/regime-0dte.ts'
+              # scripts/test_lottery_exit_study.py reads MIN_ALERT_ENTRY_PRICE here.
+              - 'api/_lib/constants.ts'
               - '.github/workflows/ci.yml'
             sidecar:
               - 'sidecar/**'
@@ -214,9 +222,10 @@ jobs:
             # (scripts/fixtures/legacy-chains-schema.parquet), so the list names it.
             # Pytest run from the root loads scripts/conftest.py for the scripts
             # tests, and ml/conftest.py and ml/pyproject.toml for the ml tests.
-            # Those tests also read five api files and one src file, so the list
-            # names them. Keep this list, that tuple, the Dockerfile COPY lines and
-            # the five root-level steps in the nightly job below in step.
+            # Those tests and nightly's own also read five api files and two src
+            # files, so the list names them. Keep this list, that tuple, the
+            # Dockerfile COPY lines and the five root-level steps in the nightly job
+            # below in step.
             nightly:
               - 'nightly/**'
               - 'scripts/_tape_reader.py'

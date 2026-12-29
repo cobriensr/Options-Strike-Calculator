@@ -18,6 +18,12 @@
  * nightly service cannot import this file either).
  * nightly/tests/test_calendar_nyse.py reads this file the same way and fails
  * when the two differ.
+ *
+ * A third Python copy is EARLY_CLOSE_CT in ml/src/spread_regime/extract.py:
+ * the 2026 early closes of its study window, as the CT close time.
+ * test_early_close_map_matches_the_app_calendar
+ * (ml/tests/test_spread_regime_extract.py) reads this file and fails when the
+ * 2026 days differ.
  */
 
 /**
@@ -25,9 +31,9 @@
  * Currently always `13` (1 PM ET / 12 PM CT) — the only NYSE early-close
  * variant in modern practice.
  *
- * Exported so the TRACE Live daemon (`daemon/src/scheduler.ts`) can read
- * the same source of truth as the frontend. Cross-package imports use
- * the explicit `.js` convention per CLAUDE.md.
+ * The frontend reads it through the helpers below. `api/_lib/market-events.ts`
+ * and `scripts/_lib/strike-iv-half-day.ts` import the map itself, with the
+ * explicit `.js` extension (see CLAUDE.md).
  */
 export const EARLY_CLOSE_DATES: ReadonlyMap<string, number> = new Map([
   // 2025
@@ -49,8 +55,9 @@ export const EARLY_CLOSE_DATES: ReadonlyMap<string, number> = new Map([
 ]);
 
 /**
- * NYSE full-day market closures. Same exported-for-the-daemon contract
- * as `EARLY_CLOSE_DATES` above.
+ * NYSE full-day market closures. Code outside this file asks through the
+ * helpers below (`isHoliday`, `isTradingDay`, `getMarketCloseHourET` and the
+ * rest); only tests import the set itself.
  */
 export const MARKET_CLOSED_DATES: ReadonlySet<string> = new Set([
   // 2025
