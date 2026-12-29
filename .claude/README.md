@@ -67,7 +67,7 @@ In a worktree the weekly-review run has one failure and a set of skips, and both
 
 Run these two alone, on a quiet machine, because both missed a timing budget under load and passed when run alone:
 
-- `hooks/tests/no-verify-guard.test.mjs`: its per-case 5 s budget and the same-size comparison of a run of tab escapes (and of U+2003) against spaces, which times the hook.
+- `hooks/tests/no-verify-guard.test.mjs`: its per-case 5 s budget, the same-size comparison of a run of tab escapes (and of U+2003) against spaces, and the export comparison of a payload that exports the variable against the same payload with the name broken. All three time the hook.
 - `hooks/tests/main-ff-after-push.test.mjs`: it has 8 s budgets. That is why the `node:test` hook files above leave it out of the combined command.
 
 ## What isn't published, and why

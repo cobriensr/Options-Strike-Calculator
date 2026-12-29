@@ -1,0 +1,5 @@
+#!/bin/sh
+# A stand-in for grep in no-verify-guard.test.mjs, which puts this folder first on PATH: it reads nothing and exits
+# with STUB_GREP_STATUS (2, grep's status for an error, when unset), so the test can see what the hook does when its
+# rule 3 check fails.
+exit "${STUB_GREP_STATUS:-2}"

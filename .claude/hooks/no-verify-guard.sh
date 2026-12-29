@@ -24,12 +24,12 @@
 # SubagentHandback calls.
 # Spec: docs/superpowers/specs/commit-gate-2026-10-28.md
 #
-# How: bash tests on the raw payload (command, description, cwd...), no python
-# and no lib, so it can't break on a parser. Rule 1 is one substring test. It
-# matches `--no-verify`, not bare `no-verify`, so commands that only name this
-# file (cat, git log -- hooks/no-verify-guard.sh) pass. Any other mention is
-# denied, e.g. a commit message or grep that contains `--no-verify`; that
-# false positive is the price of not parsing the shell.
+# How: bash tests on the raw payload (command, description, cwd...), and grep
+# for rule 3; no python and no lib, so it can't break on a parser. Rule 1 is one
+# substring test. It matches `--no-verify`, not bare `no-verify`, so commands
+# that only name this file (cat, git log -- hooks/no-verify-guard.sh) pass. Any
+# other mention is denied, e.g. a commit message or grep that contains
+# `--no-verify`; that false positive is the price of not parsing the shell.
 #
 # Rule 2, a one-command override of git's hook configuration (owner decision,
 # 2026-12-22). Git can replace its configuration for a single command without
@@ -105,27 +105,22 @@
 # action; this rule and that entry go together, and the entry is outside this
 # repository.
 # Rules 1 and 2 (deny) run first and win. Rule 3 runs after them, on the raw
-# payload, and its patterns ignore case, because Windows environment names do (in
-# Git Bash a lower-case assignment keeps its lower-case key, but node's
-# process.env lookup ignores case on Windows, so the guard finds it under the
-# upper-case name; rule 2 matches GIT_CONFIG_* the same way). They do it with
-# bracket pairs, `[nN]` for n (see `spell` below), not with `shopt -s nocasematch`:
-# the hook never turns that option on. Under it bash compiles every regex with
-# REG_ICASE, and glibc's search is then quadratic on rule 3's LEAD and SP pieces
-# over a long run of tab escapes (ubuntu:26.04 container: a payload that names one
-# variable and sets the other after 256K tab escapes took 1.0 s, against 0.13 s for
-# the same bytes in spaces). A figure from the CI runner, 8.9 s for 250 KB of tab
-# escapes, is another shape and an older hook: `echo hi;<tabs>VAR=1`, measured before
-# the skip check below (fa790c230) existed, where the other variable's patterns did
-# the scan. It does not compare with the container numbers.
+# payload, with grep (the comment above its matcher says why), and its patterns
+# ignore case, because Windows environment names do (in Git Bash a lower-case
+# assignment keeps its lower-case key, but node's process.env lookup ignores case
+# on Windows, so the guard finds it under the upper-case name; rule 2 matches
+# GIT_CONFIG_* the same way). They do it with bracket pairs, `[nN]` for n (see
+# `spell` below), not with bash's `shopt -s nocasematch` (rule 2's `-c` must stay
+# case-sensitive) or grep's -i: a bracket pair reads the same in either matcher.
 # What counts as setting the variable:
 #   - an assignment `VAR=` at the start of the command, or right after `;`, `&`
 #     (so `&&` and a background `&`), `|` (so `||`) or a newline, with any
 #     whitespace between, or after `env ` or `export `; any number of other
 #     assignments, `env ` and `export ` words may come before it (`A=1 VAR=1 git
-#     push`, `env A=1 VAR=1 git push`). The start of the command is the text right
-#     after `"command":"` in the payload, and a newline is backslash + n there (or
-#     backslash + r + n for CRLF), as for rule 2.
+#     push`, `env A=1 VAR=1 git push`); their names may hold characters outside ASCII,
+#     which env passes on (`env CAFÉ=1 VAR=1 git push`). The start of the command is
+#     the text right after `"command":"` in the payload, and a newline is backslash + n
+#     there (or backslash + r + n for CRLF), as for rule 2.
 #   - `export VAR` with no `=`: it exports a value set earlier.
 #   - PowerShell `$env:VAR =` or `${env:VAR} =`, anywhere, with any whitespace
 #     round the `=`.
@@ -134,14 +129,16 @@
 # Stays silent: a command that only NAMES the variable, such as a grep, a cat of a
 # file, or a `git commit -m "..."` whose text holds it mid-line or opens with it
 # (`-m "VAR=1 skips ..."`). A payload that holds no `_PUSH_WINDOW_OK` at all
-# leaves the hook right there, before any pattern runs, and a variable's patterns
-# run only on a payload that holds that variable's name.
+# leaves the hook right there, before grep runs, and grep runs once for each
+# variable whose name the payload holds, and not for the other.
 # Accepted false prompts, like rule 1's: the hook reads the whole payload and does
 # not parse the shell, so a multi-line message with a line that starts with the
 # assignment (a heredoc commit body) asks, and so does a message or a description
-# with `;`, `&` or `|` right before the assignment, and a Bash command that holds one
+# with `;`, `&` or `|` right before the assignment, a Bash command that holds one
 # of the Unicode spaces where the patterns take whitespace (Bash does not split
-# there, PowerShell does).
+# there, PowerShell does), and a word with a name outside ASCII before the
+# assignment with no `env` or `export` in front (`Bê=1 VAR=1 git push`: bash runs
+# `Bê=1` as a command).
 #
 # Known limits: a deliberate skip of a rule is possible, and the guard can't
 # close every route; it catches forgetting, not circumvention. The owner keeps
@@ -154,7 +151,8 @@
 
 # The C locale, for the whole hook, set before the input is read. A bash regex test (`[[ =~ ]]`) hands the
 # pattern and the text to the C library, which reads them in the locale bash has at that moment, and bash takes
-# that from this assignment (it needs no `export`: nothing the hook starts reads a locale). glibc's regex search
+# that from this assignment. The assignment is not exported (unless the caller exported LC_ALL), so rule 3 also
+# puts LC_ALL=C on grep's command line, the one program the hook starts that reads a locale. glibc's regex search
 # is slow at every start position in a UTF-8 locale: on the 1 MB `-c` case of rule 2 (a long run of spaces and
 # backslashes after `-c`) it took 59 s in an ubuntu:26.04 container (bash 5.3.9, glibc 2.43) under C.UTF-8 and
 # 0.14 s under C, and the hook's timeout is 30 s, after which Claude Code lets the command through. With the
@@ -167,10 +165,10 @@
 # (ubuntu:24.04 and 26.04) took none of them (probed 2026-12-28, Git Bash 5.3.15). So an assignment's value
 # ended at the a0 inside à (c3 a0), Р (d0 a0) or † (e2 80 a0), and `A=àb VAR=1 git push` was silent under Git
 # Bash and asked on Linux. With the lists, the patterns read bytes alike everywhere: a byte at or above 0x80 is
-# neither a word character nor whitespace, unless it is part of one of the Unicode spaces of UNI_SP below. So a
-# character outside ASCII counts as non-word characters, not as a letter: `é-c core.hooksPath` is denied. That
-# is a false positive on a word that ends in a non-ASCII letter and is followed by `-c` and a key; it is
-# accepted like rule 2's other false positives.
+# neither a word character nor whitespace, unless it is part of one of the Unicode spaces of UNI_SP below, or of
+# the name of an assignment in rule 3 (NAME_HIGH below). So a character outside ASCII counts as non-word
+# characters, not as a letter: `é-c core.hooksPath` is denied. That is a false positive on a word that ends in a
+# non-ASCII letter and is followed by `-c` and a key; it is accepted like rule 2's other false positives.
 LC_ALL=C
 ASP=$' \t\n\v\f\r'                                              # whitespace: space, tab, newline, VT, FF, CR
 ALN=0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz # letters and digits
@@ -232,27 +230,33 @@ override_denied() {
 # the caller's locale. The bytes after a shared prefix sit in a bracket set
 # that names each byte (no ranges, so it reads the same under glibc and under Git Bash's
 # regex library).
-# Under Git Bash, the regex library slows down as a pattern grows, and it is quadratic on
-# a match that ends a long run of whitespace after `export` (`export`, 8 KB of spaces and
-# the name took about 15 s before this change; the hook's timeout is 30 s; the figures are
-# below).
-# With the sequences written as 19 alternatives in every pattern, the same payloads took
-# about twice as long; with the bracket sets, 1.2 to 1.5 times as long. So a payload
-# without any of the four lead bytes below (0xc2, 0xe1, 0xe2, 0xe3: every sequence starts
-# with one, so a payload with none cannot hold one) gets the patterns exactly as they were
-# before: UNI_ALT is empty for it. Only a payload with a lead byte pays for the longer
-# patterns. The test is four literal-byte globs, like rule 1's: a literal glob is exact (it
-# matches that byte and no other) and costs next to nothing. The gate earns its place by
-# what it avoids: with the Unicode alternatives forced on for ASCII payloads, a reviewer
-# measured 1.32 to 1.39 times the run time under Git Bash 5.3.15.
+# Under Git Bash, the regex library behind `[[ =~ ]]` slows down as a pattern grows. When
+# rule 3 also ran on it, the sequences written as 19 alternatives in every pattern made
+# rule 3's slow shapes (see the comment above its matcher) take about twice as long, and
+# the bracket sets 1.2 to 1.5 times as long. So a payload without any of the four lead
+# bytes below (0xc2, 0xe1, 0xe2, 0xe3: every sequence starts with one, so a payload with
+# none cannot hold one) gets the patterns without the sequences: UNI_ALT is empty for it.
+# The test is four literal-byte globs, like rule 1's: a literal glob is exact (it matches
+# that byte and no other). They run only on a payload that holds a byte at or above 0x80,
+# which one range glob finds first; that glob also turns on rule 3's NAME_HIGH (see WORD
+# below). On 1 MB of ASCII the range glob took 12 ms under Git Bash and 9 ms on Linux, and
+# the four literal globs 29 and 15 ms (2026-12-29). With the Unicode alternatives forced
+# on for ASCII payloads, a reviewer measured 1.32 to 1.39 times the run time under Git
+# Bash 5.3.15 while rule 3 ran on `[[ =~ ]]`. With rule 3 on grep the gate saves less:
+# forced on, rule 2's 1 MB `-c` case took 0.89 s against 0.81 s, and rule 3's shapes
+# showed no difference (2026-12-29).
 UNI_SP=$'\xc2[\x85\xa0]'                                                 # U+0085 next line, U+00A0 no-break space
 UNI_SP+=$'|\xe1\x9a\x80'                                                 # U+1680 ogham space mark
 UNI_SP+=$'|\xe2\x80[\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\xa8\xa9\xaf]' # U+2000 to U+200A, U+2028, U+2029, U+202F
 UNI_SP+=$'|\xe2\x81\x9f'                                                 # U+205F medium mathematical space
 UNI_SP+=$'|\xe3\x80\x80'                                                 # U+3000 ideographic space
 UNI_ALT=''
-if [[ "$INPUT" == *$'\xc2'* || "$INPUT" == *$'\xe1'* || "$INPUT" == *$'\xe2'* || "$INPUT" == *$'\xe3'* ]]; then
-  UNI_ALT="|${UNI_SP}"
+NAME_HIGH=''
+if [[ "$INPUT" == *[$'\x80'-$'\xff']* ]]; then
+  NAME_HIGH=$'\x80'-$'\xff'
+  if [[ "$INPUT" == *$'\xc2'* || "$INPUT" == *$'\xe1'* || "$INPUT" == *$'\xe2'* || "$INPUT" == *$'\xe3'* ]]; then
+    UNI_ALT="|${UNI_SP}"
+  fi
 fi
 
 BEFORE='(^|[^'"${ALN}"'_-]|\\[nrtf]|\\u000[bB])'
@@ -281,82 +285,148 @@ ASK_UW_STREAM='{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDe
 spell PUSH_OK '_PUSH_WINDOW_OK'
 [[ "$INPUT" == *${PUSH_OK}* ]] || exit 0
 
-# The patterns are POSIX ERE for `[[ =~ ]]`, put together from pieces. Backslashes
-# are literal in the single-quoted values, so `\\` is one backslash for the regex.
-# Every letter in LEAD, SP and PRE is spelled as a bracket pair (`spell`, and by hand
-# for the JSON escape letters), so the patterns match exactly what they matched under
-# nocasematch: the `command` key and the escape letters too. JSON writes those in
-# lower case, but a path such as C:\Nightly puts backslash + N in a command, and the
-# tests pin both.
+# Rule 3's pattern is POSIX ERE, put together from pieces, one pattern per variable that
+# joins the three forms with `|`, and grep runs it (why, below). Backslashes are literal
+# in the single-quoted values, so `\\` is one backslash for the regex. Every letter in
+# LEAD, SP and PRE is spelled as a bracket pair (`spell`, and by hand for the JSON escape
+# letters): the `command` key and the escape letters too. JSON writes those in lower
+# case, but a path such as C:\Nightly puts backslash + N in a command, and the tests pin
+# both.
 #   LEAD  where a command starts: right after `"command":"`, after `;`, `&` or `|`,
 #         or after the JSON escape of a newline or CR (backslash + n or r)
-#   SP    whitespace: a space or raw tab, the JSON escapes of a tab, form feed
-#         or vertical tab (a newline escape is not here: it starts a new command),
-#         or one of the Unicode spaces of UNI_SP
+#   SP    whitespace: a space or a raw tab, newline, vertical tab, form feed or CR
+#         (ASP_RANGE), the JSON escapes of a tab, form feed or vertical tab (a newline
+#         escape is not here: it starts a new command), or one of the Unicode spaces of
+#         UNI_SP
 #   WORD  an assignment `NAME=value`; the value runs to whitespace, and may hold
 #         a quote or a backslash as JSON writes them (backslash + quote, two
 #         backslashes). The escape of a tab, form feed or vertical tab ends it, as
-#         whitespace does.
+#         whitespace does. The name may hold bytes at or above 0x80 (NAME_HIGH below).
 #   PRE   what may stand between the command start and the variable: any number of
 #         assignment words, `env` and `export`, each followed by whitespace
-#   END   the end of a name: not a name character, or the end of the text
-# The matcher is linear in the payload on glibc, whatever the shape. Measured in an
-# ubuntu:26.04 container (bash 5.3.9, glibc 2.43, one CPU), under the C locale: a
-# payload that names one variable and sets the other after 256K tab escapes (512 KB)
-# takes 0.12 s, as long as the same bytes in spaces take (0.13 s), and the same bytes
-# as 170K U+2003 take 0.1 s; 128K tab escapes take 0.07 s under C.UTF-8 too, and 1.5 MB
-# of `-c` junk 0.14 s under either. Under Git Bash on a development machine the 512 KB
-# payloads take 2.4 s, tabs, spaces or U+2003 (3 s on a busy one). One shape is not
-# linear under Git Bash's library, and was not before the Unicode spaces were added: the
-# word `export`, a long run of whitespace, and then the name of the variable. This comment
-# holds the one set of figures for it; the tests point here. Under Git Bash on Windows, for
-# the hook at 035010b31 (before the Unicode spaces), 1, 2, 4 and 8 KB of spaces took 0.3,
-# 0.9, 3.6 and 15.2 s, and on a busier machine 12 KB passed the hook's 30 s timeout; tab
-# escapes took 2 s at 4 KB and 31 s at 16 KB. glibc is linear: about 0.1 to 0.3 s for
-# 512 KB of it. A payload with no non-ASCII byte gets the patterns it had before, so
-# this change made no payload of that kind slower: the old and the new hook took the same
-# time on the same bytes of spaces and of tab escapes. A run of U+2003 there is new work:
-# the hook before this change did not see U+2003 as whitespace and answered 128 KB of it in
-# 0.3 s, and now it pays the same quadratic: about three times as much per character as a
-# space costs, and less per byte (8 KB of U+2003 took 6.6 s, 12 KB 13 s, and 16 KB 20 to
-# 25 s).
-# Probed with long runs of assignment, env and export words, of lines that are
-# assignments, of separators and of whitespace. Only a payload that holds one of the
-# names pays for it, and only for the patterns of the names it holds: sets_override
-# leaves at once for a variable whose name is not in the payload, so a payload that
-# sets one variable and does not name the other does not also pay for the other's
-# scan.
+#   END   the end of a name: a character that is not part of a name (see -z below)
+# Why grep, and not `[[ =~ ]]` as rule 2 uses. This comment holds the one set of figures;
+# the tests point here. bash hands a `[[ =~ ]]` test to the C library's regex functions
+# and asks them for the groups too (BASH_REMATCH). Git Bash's library (msys-2.0.dll)
+# works the groups out after a match by trying shorter and shorter submatches, and on
+# some shapes that is quadratic in the payload: the word `export`, a long run of
+# whitespace, then the name (8 KB of spaces took 15 s with the hook at 035010b31, and the
+# hook's timeout is 30 s, after which Claude Code lets the command through). glibc tries
+# every start position, which made long `;` chains quadratic on Linux (250 KB of `A=;`
+# before the name took 53 s to more than 60 s in an ubuntu:24.04 container). Each rewrite
+# that worked round one such shape made another slow: in an earlier rewrite of the
+# anchored patterns, which was not merged, a 1 MB heredoc that ends in
+# `A="x" export VAR` took 9 to 16 s, against 2 to 4 s before. grep works out no
+# groups: with -q it only asks whether the payload matches, which its DFA answers in one
+# pass, linear in the payload whatever the shape.
+# The call is `GREP_OPTIONS= LC_ALL=C grep -Ezqv -- "$re" <<<"$INPUT"`:
+#   LC_ALL=C  grep reads its locale from its environment, and the hook's LC_ALL is a shell
+#             variable (see LC_ALL above). In a UTF-8 locale grep reads characters, not
+#             bytes, and UNI_SP's byte sets and a byte that is not valid UTF-8 (a lone
+#             a0) no longer read as the patterns mean them.
+#   GREP_OPTIONS=
+#             grep also reads options from its environment: Git Bash's grep 3.0 puts the
+#             ones in a caller's exported GREP_OPTIONS ahead of the hook's own
+#             (grep 3.6 dropped the variable, and ubuntu's 3.11 and 3.12 ignore it). With
+#             GREP_OPTIONS=-x the pattern had to match the whole payload, so grep found no
+#             setting and the hook stayed silent on every command. Empty, the variable adds
+#             no option, and grep prints no warning.
+#   -E -z     ERE, and the payload is one record: grep ends a record at a NUL byte, and
+#             the payload holds none (JSON writes one as an escape, and `$(cat)` drops
+#             it). So a raw newline is an ordinary byte, as it was for `[[ =~ ]]`. The
+#             here-string adds one newline at the end, so a name that ends the payload
+#             is followed by a character that is not part of a name, and END needs no
+#             `$`.
+#   -q -v     no output; the exit status is 0 only when grep read the payload and it does
+#             not match, which is the one status that stays silent. 1 means it matched,
+#             and asks. Anything else, 2 for an error, 126 or 127 when grep cannot run or
+#             is not on PATH, above 128 for a signal, asks with a reason that says the
+#             check did not run. With -v no failure reads as "no match": a here-string
+#             that bash cannot write gives 1, and that asks too.
+#   <<<       a here-string, not `printf | grep`: no subshell to fork for printf. Under
+#             Git Bash a call took 15 to 18 ms that way and 23 to 27 ms through a pipe,
+#             for a payload under 64 KB; bash writes a larger one to a temporary file,
+#             and then the two cost about the same (25 to 33 ms up to 1 MB).
+# A pattern cannot hold a raw newline (GNU grep reads one as the start of another
+# pattern), so ASP_RANGE writes the whitespace set ASP as a space and the range tab to CR,
+# which in the C locale is exactly tab, newline, vertical tab, form feed and CR. Turning
+# raw whitespace into spaces first, with ${INPUT//[...]/ }, would give the same answers,
+# but bash's substitution is quadratic in the number of replacements: under Git Bash 256 KB
+# of newlines took 5.7 s, and 1 MB with a newline every 64 bytes 1.4 s.
+# Cost, measured 2026-12-29 from Node as Claude Code runs the hook (fastest of 3 to 9
+# runs; Git Bash 5.3.15 with grep 3.0 on Windows, and ubuntu:24.04 and 26.04 containers on
+# one CPU). grep starts once for each variable whose name the payload holds, and not at
+# all for any other payload. That start is the fixed cost: about 20 ms under Git Bash (a
+# small command that names one variable took 62 ms against 40 ms before, and one that
+# names both 79 ms) and 1 to 3 ms on Linux. Under Git Bash the 1 MB heredoc that ends in
+# `A="x" export VAR` takes 0.6 to 0.9 s, `export`, 256 KB of spaces and the name 0.14 to
+# 0.31 s across three timing runs, the slowest on a busy machine (more than 60 s before),
+# and each of the review's 40 shapes of 250 KB 0.2 to 0.8 s; on Linux every one of them
+# takes under 0.1 s. No shape grows faster than its size. NAME_HIGH costs nothing that
+# shows: with and without it, each size case of the test took the same time within 1.03
+# times under Git Bash and 1.08 times on Linux (fastest of 5 or 7 runs, in turn).
+# Answers, against d6bd8f85c:
+#   - a payload on which the hook ran past its 30 s timeout, which let the command
+#     through, now gets its answer in time: the export shapes above under Git Bash and
+#     the `;` chains on Linux, which ask where the command sets the variable;
+#   - under Git Bash, its Latin-1 classes no longer count (the ASCII sets, see LC_ALL
+#     above): the byte a0, alone or inside a character such as à (c3 a0), is not
+#     whitespace, and outside an assignment's name a byte above 0x7f is not a name
+#     character. Most such payloads were silent there and now get the Linux answer, ask
+#     or deny: `A=àb VAR=1 git push` (bash sets VAR there), `export VAR` with most
+#     characters outside ASCII right after the name (the lead byte made the name look
+#     longer), and a Kelvin sign (e2 84 aa) right before `-c core.hooksPath` (a false
+#     positive, as the comment above LC_ALL says). A few asked there and are now silent,
+#     as on Linux and as bash runs them: `A=àexport VAR` (bash sets A and runs VAR as a
+#     command) and a lone a0 byte where whitespace would be (`export<a0>VAR` is one word);
+#   - on both, a name that holds a byte above 0x7f in an assignment before the variable
+#     (NAME_HIGH) now asks: `env CAFÉ=1 VAR=1 git push` and `export ИМЯ=1 VAR=1` set
+#     VAR, and were silent on Linux and under Git Bash (whose [[:alnum:]] took only some
+#     of those bytes: `env Bê=1 VAR=1 git push` asked there already). The bytes of a
+#     Unicode space count as name bytes too, so `echo hi;git<U+2003>a=1 VAR=1` asks, a
+#     false prompt like the bare `Bê=1 VAR=1 git push`. On Linux these are the only
+#     answers that changed apart from the timeouts, and each changed from silent to ask.
 spell COMMAND command
 spell ENV env
 spell EXPORT export
-LEAD='("'"${COMMAND}"'"['"${ASP}"']*:['"${ASP}"']*"|[;&|]|\\[nNrR])'
-SP='(['"${ASP}"']|\\[tTfF]|\\[uU]000[bB]'"${UNI_ALT}"')'
-WORD='['"${ALN}"'_]+=([^'"${ASP}"'\\]|\\["\\])*'
+ASP_RANGE=$' \t-\r' # ASP for grep: the space, and tab to CR (tab, newline, VT, FF, CR) as a range
+LEAD='("'"${COMMAND}"'"['"${ASP_RANGE}"']*:['"${ASP_RANGE}"']*"|[;&|]|\\[nNrR])'
+SP='(['"${ASP_RANGE}"']|\\[tTfF]|\\[uU]000[bB]'"${UNI_ALT}"')'
+# NAME_HIGH: the bytes 0x80 to 0xff, which WORD's name takes as well as ALN and the
+# underscore. bash takes no such name for an assignment, but `env Bê=1 VAR=1 git push`
+# passes VAR to git (env takes any name), and `export Bê=1 VAR=1` exports VAR (export
+# refuses `Bê=1` as "not a valid identifier" and goes on). The same name with no `env`
+# or `export` before it asks too, though bash runs `Bê=1` as a command there and does
+# not set VAR: a false prompt, accepted. As with UNI_ALT, and set beside it, a payload
+# with no byte at or above 0x80 gets WORD without the range, so its grep call stays the
+# one it was.
+WORD='['"${ALN}"'_'"${NAME_HIGH}"']+=([^'"${ASP_RANGE}"'\\]|\\["\\])*'
 PRE="((${WORD}|${ENV}|${EXPORT})${SP}+)*"
-END='([^'"${ALN}"'_]|$)'
+END='[^'"${ALN}"'_]'
 
-# True when the payload sets the variable named in $1: an assignment, `export NAME`
-# with no value, or PowerShell `$env:NAME =` (also `${env:NAME} =`).
-sets_override() {
-  local re name
+# check_override NAME ASK prints ASK and exits when the payload sets the variable NAME:
+# an assignment, `export NAME` with no value, or PowerShell `$env:NAME =` (also
+# `${env:NAME} =`). It asks with a reason of its own when the check cannot run, and
+# returns when the payload does not set NAME.
+check_override() {
+  local re name status
   spell name "$1"
-  # Each pattern below holds the name, so a payload without it cannot match; skip the
-  # scans. The unquoted ${name} is a glob on purpose: it holds the bracket pairs.
-  [[ "$INPUT" == *${name}* ]] || return 1
+  # The pattern holds the name, so a payload without it cannot match; skip grep. The
+  # unquoted ${name} is a glob on purpose: it holds the bracket pairs.
+  [[ "$INPUT" == *${name}* ]] || return 0
   re="${LEAD}${SP}*${PRE}${name}="
-  [[ "$INPUT" =~ $re ]] && return 0
-  re="${LEAD}${SP}*${PRE}${EXPORT}${SP}+${name}${END}"
-  [[ "$INPUT" =~ $re ]] && return 0
-  re="[\$][{]?${ENV}:${name}[}]?${SP}*="
-  [[ "$INPUT" =~ $re ]]
+  re+="|${LEAD}${SP}*${PRE}${EXPORT}${SP}+${name}${END}"
+  re+="|[\$][{]?${ENV}:${name}[}]?${SP}*="
+  GREP_OPTIONS= LC_ALL=C grep -Ezqv -- "$re" <<<"$INPUT"
+  status=$?
+  case $status in
+    0) return 0 ;;
+    1) printf '%s\n' "$2" ;;
+    *) printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"no-verify-guard: could not check whether this command sets '"$1"' (grep exited '"$status"'). Setting it skips a push-window guard (.githooks/pre-push), which Claude may do only with the owner'\''s go for this one push. Approve only if the command does not set it, or if you mean to skip the guard for this push."}}' ;;
+  esac
+  exit 0
 }
 
-if sets_override NIGHTLY_PUSH_WINDOW_OK; then
-  printf '%s\n' "$ASK_NIGHTLY"
-  exit 0
-fi
-if sets_override UW_STREAM_PUSH_WINDOW_OK; then
-  printf '%s\n' "$ASK_UW_STREAM"
-  exit 0
-fi
+check_override NIGHTLY_PUSH_WINDOW_OK "$ASK_NIGHTLY"
+check_override UW_STREAM_PUSH_WINDOW_OK "$ASK_UW_STREAM"
 exit 0
