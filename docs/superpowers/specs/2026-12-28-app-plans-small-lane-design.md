@@ -2,11 +2,11 @@
 
 **Goal:** an `app` gate (a change under `src/` or `api/`) that finds a full gate holding the main lock, and whose tests are few, runs beside it in the small lane instead of waiting 20-odd minutes.
 
-**Status:** draft, revision 3, 2026-12-28.
+**Status:** APPROVED by the owner 2026-12-29, about 14:15 CT ("Approve with defaults"), revision 3. The three open questions below take their defaults.
 - **Origin:** written at the owner's request ("Write the spec", 2026-12-28, about 01:00 CT), after the log estimate below.
 - **Review 1:** verdict revise, 15 findings. Four were the owner's, answered on 2026-12-28 at about 13:20 CT ("Owner decisions" below).
 - **Review 2:** verdict revise, no blockers. One finding was the owner's, answered the same afternoon (owner decision 5); this revision settles the rest. Both allowed reviews are done.
-- **Next:** the owner reads it.
+- **Next:** the build plan, in `docs/superpowers/plans/`.
 
 ## Owner decisions (2026-12-28)
 
@@ -396,7 +396,7 @@ No tables, migrations, env vars or APIs. Two new local files:
 
 The lane kind travels in the plan record, and the leave request is a file in the git dir.
 
-## Open questions for the owner (defaults in bold)
+## Open questions for the owner (defaults in bold; all three taken as the default, 2026-12-29)
 
 1. `APP_LANE_HOLD_CAP_MS` 8 min, and `APP_LANE_MAX_FILES` 60 app / 30 scripts: **yes**.
 2. The revert rule for the first week (Phase 8): **revert at once on two overlapped spawn time-limit failures in full gates; otherwise the owner decides from the numbers**.
