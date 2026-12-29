@@ -667,7 +667,7 @@ Built <YYYY-MM-DD HH:MM> CT from ledger objects only, by checkout <HEAD 12 chars
   - A plan whose signature is `FAILED` or `not checked` is listed under "Plan objects that do not count", with its key, its state and its text, and adds a problem. It is left out of m and out of every family, so a junk object written with the shared R2 key can neither loosen nor tighten any plan's bar. `lock` refuses to sign while no signer is stored, so a plan object with no signer to check it was written some other way.
   - A verified plan that `parse_plan_object` refuses (say, a later code change no longer reads it) adds a problem, and `lock` refuses every new lock until the code is fixed (Task 7, step 14), because its forward candidates can't be counted.
 - **The historical verdict:**
-  - It comes from the plan's first accountable (`family.accountable`) confirmatory run with status `ok`, by `started`. That run's `daily.parquet` is read in three steps:
+  - It comes from the plan's first accountable (`family.accountable`) confirmatory run with status `ok` and `code_check: "passed"`, by `started`: the same run that sets the holdout cut (Ruling R12, 2026-12-28, following R11). That run's `daily.parquet` is read in three steps:
     1. `store.head` the key. A missing object is a per-plan problem ("daily file missing"), not exit 2: `store.get` would raise `LedgerUnavailable`, which means R2 itself failed.
     2. `store.get` it. A `LedgerIntegrityError` is a per-plan problem too.
     3. Its sha256 must equal the finish's `attachments` entry for `daily.parquet`. A mismatch, or a finish with no such entry, is a per-plan problem. Then `verdict.read_daily`.
