@@ -314,11 +314,24 @@ class PlanView:
 class PlanScan:
     plans: tuple[PlanView, ...]  # oldest first by LastModified
     strays: int  # keys under plans/ that are no plan's
+    signer_unreadable: bool = False  # then no plan's signature could be checked
 
     def counted(self) -> list[tuple[PlanView, plan.LockedPlan]]:
         """The plans that count in m and link families: verified and readable.
         `locked` is set for no other (see `scan_plans`)."""
         return [(view, view.locked) for view in self.plans if view.locked is not None]
+
+    def unplaceable(self) -> list[PlanView]:
+        """The plan objects whose family cannot be known, so a family's m may be
+        understated while there is one: a verified plan this code cannot read, and
+        every plan when the stored signer cannot be read. Never one the signer
+        rejected: whoever holds the R2 key can write that."""
+        return [
+            view
+            for view in self.plans
+            if view.locked is None
+            and (view.signature == "verified" or self.signer_unreadable)
+        ]
 
 
 def plan_key(study: str, plan_id: str) -> str:
@@ -446,7 +459,7 @@ def scan_plans(ledger_store: store.LedgerStore) -> PlanScan:
                 signature_reason=reason,
             )
         )
-    return PlanScan(tuple(views), strays)
+    return PlanScan(tuple(views), strays, signer_unreadable is not None)
 
 
 # ── fields ──────────────────────────────────────────────────────────────────

@@ -9,14 +9,16 @@ every study in the study's families. The caller prints nothing until the whole
 report is built: a ledger that fails part-way gives no half report.
 
 Only a verified, readable plan (`records.PlanScan.counted`) counts in a family's m,
-links families and can have a historical verdict. Every other plan object is listed
-with its text and is a problem. A counted plan shows its text, lock time, locked SHA
-and signature, its family's plans, m and the forward threshold, the holdout register
-and the historical verdict. That verdict is computed from the daily file of the
-plan's first accountable run (`family.accountable`) that ended `ok` with
-`code_check` passed, the run that also cuts the holdout (rulings R11 and R12). A
-confirmatory run the report cannot account for is listed with why, is never the
-verdict's run, and is a problem.
+links families and can have a historical verdict. Every other plan object of a
+reported study is listed with its text and is a problem. So is one of any study
+whose family cannot be known (`records.PlanScan.unplaceable`), and while there is
+one, every Summary and every m says that m may be understated. A counted plan shows
+its text, lock time, locked SHA and signature, its family's plans, m and the forward
+threshold, the holdout register and the historical verdict. That verdict is computed
+from the daily file of the plan's first accountable run (`family.accountable`) that
+ended `ok` with `code_check` passed, the run that also cuts the holdout (rulings R11
+and R12). A confirmatory run the report cannot account for is listed with why, is
+never the verdict's run, and is a problem.
 
 This is the owner's check before a finding is traded: it shows every run behind a
 study and how many candidates they tried. The text is markdown-shaped and is
@@ -48,6 +50,7 @@ import json
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
@@ -534,10 +537,21 @@ def _plan_text(view: records.PlanView) -> list[str]:
     return ["- plan text:", "", *_fenced(text), ""]
 
 
-def _family_lines(
-    one: family.Family, views: dict[tuple[str, str], records.PlanView]
-) -> list[str]:
+def _understated_lines(book: _Book) -> list[str]:
+    """The warning, under a Summary and under each m, while some plan object's
+    family cannot be known (`PlanScan.unplaceable`); nothing otherwise."""
+    count = len(book.scan.unplaceable())
+    if not count:
+        return []
+    return [
+        f"- m may be understated: {count} plan object(s) that this report cannot "
+        'read could belong to a family here (see "Plan objects that do not count")'
+    ]
+
+
+def _family_lines(one: family.Family, book: _Book) -> list[str]:
     """The family's plans in lock order, then m and the forward threshold."""
+    views = {(view.study, view.plan_id): view for view in book.scan.plans}
     rows = [
         f"| {_cell(plan.study)} | {_cell(plan.plan_id)} | {_central_time(locked_at)} "
         f"| {plan.forward_candidates} "
@@ -553,6 +567,7 @@ def _family_lines(
         *rows,
         "",
         f"- m = {m}, forward p ≤ {bar:.6g}",
+        *_understated_lines(book),
     ]
 
 
@@ -560,22 +575,6 @@ def _run_label(run: family.RunFacts) -> str:
     return (
         f"run `{run.run_id}`, started {_central_time(run.started)}, status {run.status}"
     )
-
-
-def _why_unaccountable(
-    run: family.RunFacts, locked: plan_module.LockedPlan, locked_at: datetime
-) -> str:
-    """Why `family.accountable` refuses a confirmatory run of this plan."""
-    why = []
-    if run.plan_sha256 != locked.plan_sha256:
-        why.append("a different plan_sha256")
-    if run.head != locked.locked_sha:
-        why.append("a head other than the locked SHA")
-    if not run.clean:
-        why.append("a dirty or unknown tree")
-    if run.started <= locked_at:
-        why.append("started before the lock")
-    return "; ".join(why)
 
 
 def _unaccounted_lines(found: list[tuple[family.RunFacts, str]]) -> list[str]:
@@ -629,6 +628,9 @@ def _historical_verdict(
         raise store.LedgerError("daily.parquet is not the file its finish record lists")
     if run.variants is None:
         raise store.LedgerError("the variants of its finish record cannot be read")
+    rule = verdict.RULES.get(plan.rule)  # an unknown rule is the verdict's to name
+    if rule is not None and rule.bootstrap and not plan.seeds:
+        raise store.LedgerError("the rule bootstraps and the plan gives no seed")
     return verdict.historical_verdict(
         verdict.read_daily(body),
         rule=plan.rule,
@@ -638,7 +640,9 @@ def _historical_verdict(
         candidates=plan_module.candidates(plan, run.variants),
         rivals=[name for name, _ in plan.rivals],
         holdout_sessions=sessions.trading_days(holdout.start, holdout.end),
-        # A rule that draws no bootstrap needs no seed, and reads none.
+        # A bootstrap rule draws from the plan's first seed, and one with none was
+        # refused above. A rule that draws no bootstrap reads no seed, so a plan
+        # of one may give none and 0 stands in.
         seed=plan.seeds[0] if plan.seeds else 0,
         seen=seen,
     )
@@ -750,10 +754,13 @@ def _counted_section(
     accounted: list[_Confirmatory] = []
     odd: list[tuple[family.RunFacts, str]] = []
     for run in runs:
-        if family.accountable(run.facts, view.study, view.plan_id, locked, locked_at):
-            accounted.append(run)
+        why = family.unaccountable_reasons(
+            run.facts, view.study, view.plan_id, locked, locked_at
+        )
+        if why:
+            odd.append((run.facts, "; ".join(why)))
         else:
-            odd.append((run.facts, _why_unaccountable(run.facts, locked, locked_at)))
+            accounted.append(run)
     # The run that cuts the holdout: `accounted` is in start order.
     first = next(
         (
@@ -772,14 +779,13 @@ def _counted_section(
         seen=holdout.state == "seen",
         head=book.head,
     )
-    views = {(one.study, one.plan_id): one for one in book.scan.plans}
     lines = [
         f"### Plan {view.study} / {view.plan_id}",
         f"- locked: {_central_time(locked_at)}",
         f"- locked SHA: {locked.locked_sha}",
         f"- signature: {_signature_text(view)}",
         *_plan_text(view),
-        *_family_lines(mine, views),
+        *_family_lines(mine, book),
         f"- holdout: {holdout.state}",
         *(f"  - {_inline(reason)}" for reason in holdout.reasons),
         *judged,
@@ -805,10 +811,15 @@ def _uncounted_section(
 
 
 def _plan_lines(
-    ledger_store: store.LedgerStore, study: str, runs: _Runs, book: _Book
+    ledger_store: store.LedgerStore,
+    study: str,
+    runs: _Runs,
+    book: _Book,
+    elsewhere: list[records.PlanView],
 ) -> tuple[list[str], int]:
     """The study's "Plans" section, then its confirmatory runs that name no plan
-    object, and the problems both add."""
+    object, and the problems both add. `elsewhere` are other studies' plan objects
+    this report must also list."""
     views = [view for view in book.scan.plans if view.study == study]
     counted = {(view.study, view.plan_id): one for view, one in book.scan.counted()}
     sections: list[str] = []
@@ -824,7 +835,11 @@ def _plan_lines(
             section, found = _counted_section(ledger_store, view, locked, of_it, book)
             sections += ["", *section]
         problems += found
-    lines = ["", "## Plans", *sections] if views else []
+    for view in elsewhere:  # its confirmatory runs are its own study's to report
+        section, found = _uncounted_section(view, [])
+        uncounted += ["", *section]
+        problems += found
+    lines = ["", "## Plans", *sections] if views or elsewhere else []
     if uncounted:
         lines += ["", "### Plan objects that do not count", *uncounted]
     named = {view.plan_id for view in views}
@@ -844,14 +859,15 @@ def _facts_of(
     scan: records.PlanScan,
     now: datetime,
     *,
-    skip: str | None = None,
+    skip: AbstractSet[str],
 ) -> list[family.RunFacts]:
-    """The facts of every run in the ledger (but `skip`'s, already read), one run
-    read and dropped at a time."""
+    """The facts of every run in the ledger but those of the `skip` studies, which
+    are already read, one run read and dropped at a time. A set, never one slug as
+    a string: `in` would then skip every study whose name sits inside it."""
     planned = {view.study for view, _ in scan.counted()}
     facts = []
     for keys in records.list_runs(ledger_store).runs:
-        if keys.started is None or keys.study == skip:
+        if keys.started is None or keys.study in skip:
             continue
         one = family.read_facts(ledger_store, keys, planned_studies=planned, now=now)
         if one is not None:
@@ -922,16 +938,19 @@ def _study_body(
     book: _Book,
     *,
     plan_strays: int,
+    elsewhere: list[records.PlanView],
 ) -> tuple[list[str], int]:
     """One study's report under its title, and the problems it shows. `plan_strays`
-    is for the summary only: the caller counts it once."""
-    plans, found = _plan_lines(ledger_store, study, runs, book)
+    is for the summary only: the caller counts it once. `elsewhere` is as in
+    `_plan_lines`."""
+    plans, found = _plan_lines(ledger_store, study, runs, book, elsewhere)
     summary = _summary(runs.tally, len(runs.sections), runs.strays)
     if plan_strays:
         summary.append(f"- Objects under plans/ the helper never writes: {plan_strays}")
     lines = [
         "## Summary",
         *summary,
+        *_understated_lines(book),
         *plans,
         "",
         "## Candidates tried",
@@ -960,12 +979,18 @@ def study_report(
     facts, families = runs.facts, []
     if any(view.study == study for view, _ in scan.counted()):
         # A family, and a look at a holdout, can come from any study's run.
-        facts = [*facts, *_facts_of(ledger_store, scan, now, skip=study)]
+        facts = [*facts, *_facts_of(ledger_store, scan, now, skip={study})]
         families = _families(scan, facts)
     head = _head()
     book = _Book(scan, facts, families, head)
+    elsewhere = [view for view in scan.unplaceable() if view.study != study]
     body, problems = _study_body(
-        ledger_store, study, runs, book, plan_strays=scan.strays
+        ledger_store,
+        study,
+        runs,
+        book,
+        plan_strays=scan.strays,
+        elsewhere=elsewhere,
     )
     lines = [f"# Research ledger report: {study}", _built(now, head), "", *body]
     return Report(text="\n".join(lines) + "\n", problems=problems + scan.strays)
@@ -977,10 +1002,22 @@ def family_report(
     """The report on every study in `study`'s families, `study` first. A family's
     studies are those with a plan in it and those its plans name as related; a
     study in none is reported alone. `LedgerUnavailable` propagates and nothing is
-    returned."""
+    returned.
+
+    Each run is read once, and its facts come from the read that renders it, so a
+    run written meanwhile cannot show under Runs and be missing from the holdout
+    register. Only a run of a planned study can add code to a plan
+    (`family.families`), so those studies' runs settle which studies are reported.
+    """
+
+    def read_study(slug: str) -> _Runs:
+        listing = records.list_runs(ledger_store, study=slug)
+        return _read_runs(ledger_store, listing, now)
+
     scan = records.scan_plans(ledger_store)
-    facts = _facts_of(ledger_store, scan, now)
-    families = _families(scan, facts)
+    planned = {view.study for view, _ in scan.counted()}
+    read = {slug: read_study(slug) for slug in sorted(planned | {study})}
+    families = _families(scan, [one for runs in read.values() for one in runs.facts])
     mine = [one for one in families if study in one.studies | one.related]
     linked = {slug for one in mine for slug in one.studies | one.related}
     studies = [
@@ -989,6 +1026,12 @@ def family_report(
             slug for slug in linked - {study} if constants.STUDY_SLUG_RE.fullmatch(slug)
         ),
     ]
+    for slug in studies:
+        if slug not in read:
+            read[slug] = read_study(slug)
+    facts = [one for runs in read.values() for one in runs.facts]
+    facts += _facts_of(ledger_store, scan, now, skip=read.keys())
+    facts.sort(key=lambda run: (run.started, run.run_id))  # as a listing orders them
     head = _head()
     book = _Book(scan, facts, families, head)
     lines = [
@@ -1001,10 +1044,18 @@ def family_report(
     if scan.strays:
         lines.append(f"- Objects under plans/ the helper never writes: {scan.strays}")
     problems = scan.strays
+    # A reported study's own section lists its plan objects: these are the rest.
+    elsewhere = [view for view in scan.unplaceable() if view.study not in studies]
+    if elsewhere:
+        lines += ["", "## Plan objects that do not count"]
+        for view in elsewhere:
+            section, found = _uncounted_section(view, [])
+            lines += ["", *section]
+            problems += found
     for one in studies:
-        listing = records.list_runs(ledger_store, study=one)
-        runs = _read_runs(ledger_store, listing, now)
-        body, found = _study_body(ledger_store, one, runs, book, plan_strays=0)
+        body, found = _study_body(
+            ledger_store, one, read[one], book, plan_strays=0, elsewhere=[]
+        )
         lines += ["", f"# Study {one}", *body]
         problems += found
     return Report(text="\n".join(lines) + "\n", problems=problems)

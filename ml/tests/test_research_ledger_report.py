@@ -20,6 +20,7 @@ import json
 import subprocess
 import sys
 import unicodedata
+from collections import Counter
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1203,6 +1204,7 @@ def test_read_run_reads_the_start_then_the_finish(seeded, fake):
         run_key(run_id, "finish.json"),
     ]
     assert (view.start_state, view.finish_state) == ("present", "present")
+    assert view.start is not None and view.finish is not None
     assert view.start["study"] == STUDY and view.finish["status"] == "ok"
     assert (view.notes, view.note_count) == ((), 0)
 
@@ -1237,6 +1239,7 @@ def test_read_run_reads_notes_only_when_asked(seeded, fake):
     assert with_notes.note_count == 1
     [note] = with_notes.notes
     assert (note.key, note.last_modified) == (key, NOTE_AT)
+    assert note.record is not None
     assert note.record["text"] == "made up"
     assert [k for op, k, _ in fake.calls if op == "get_object"][-1] == key
 
@@ -1891,19 +1894,27 @@ def test_a_missing_or_tampered_daily_file_is_a_problem_not_an_outage(
         ("repeated-names", "variant 'v1' is named twice"),
         ("calendar", "2030-01-02: "),
         ("not-parquet", "the daily file is not readable Parquet"),
+        ("no-seed", "the rule bootstraps and the plan gives no seed"),
+        ("unknown-rule", "unknown rule 'no_such_rule'"),
     ],
 )
 def test_a_verdict_that_cannot_be_computed_is_a_problem_that_names_the_run(
     how, why, fake, verifies
 ):
-    text = plan_text()
-    if how == "calendar":
-        text = plan_text(windows=windows(date(2030, 1, 2), date(2030, 1, 8)))
+    bootstrap = {
+        "rule": "mean_return_above",
+        "thresholds": {"min_mean": 0.0, "min_n": 5, "block_days": 2},
+    }
+    plan_changes: dict[str, Any] = {
+        "calendar": {"windows": windows(date(2030, 1, 2), date(2030, 1, 8))},
+        "no-seed": {"verdict": bootstrap},  # `plan_text` gives no seed
+        "unknown-rule": {"verdict": {"rule": "no_such_rule", "thresholds": {}}},
+    }.get(how, {})
+    text = plan_text(**plan_changes)
     changes: dict[str, Any] = {
         "repeated-names": {"variants": ("v1", "v1")},
-        "calendar": {},
         "not-parquet": {"body": b"not parquet"},
-    }[how]
+    }.get(how, {})
     run_id = seed_run(fake, seed_plan(fake, text=text), **changes)
 
     result = study_report_now()
@@ -2074,14 +2085,17 @@ def test_a_related_study_that_is_no_slug_is_not_reported(fake, verifies):
     assert "# Study Not a slug" not in lines
 
 
+@pytest.mark.parametrize(
+    "other", [OTHER, "demo"], ids=["another-name", "a-name-inside-this-one"]
+)
 def test_a_look_by_another_study_that_loaded_the_code_is_a_holdout_reason(
-    fake, verifies
+    other, fake, verifies
 ):
     seed_plan(fake)
     run_id = seed_run(
         fake,
         "c" * 64,
-        study=OTHER,
+        study=other,
         plan_id=None,
         mode="exploratory",
         modules=("ml/src/demo_study/load.py",),
@@ -2091,7 +2105,7 @@ def test_a_look_by_another_study_that_loaded_the_code_is_a_holdout_reason(
 
     # That study has no plan, so its start is not read (Ruling R10).
     assert (
-        f"  - run `{run_id}` (`{OTHER}`, `mode not read`) read "
+        f"  - run `{run_id}` (`{other}`, `mode not read`) read "
         "`2027-01-04..2027-01-08`" in block
     )
 
@@ -2288,3 +2302,146 @@ def test_a_plan_saved_with_crlf_shows_as_lines(fake, verifies):
 def test_report_family_needs_a_registered_study(argv, fake, capsys):
     assert cli.main(argv) == 2
     assert fake.calls == []
+
+
+# ── plan objects whose links the report cannot know ─────────────────────────
+
+# The two report forms, as arguments after `report <study>`.
+BOTH_REPORTS = pytest.mark.parametrize(
+    "argv", [(), ("--family",)], ids=["report", "family-report"]
+)
+UNDERSTATED = (
+    "- m may be understated: 1 plan object(s) that this report cannot read could "
+    'belong to a family here (see "Plan objects that do not count")'
+)
+
+
+@BOTH_REPORTS
+def test_another_studys_unreadable_plan_is_listed_and_m_is_flagged(
+    argv, fake, verifies, capsys
+):
+    seed_plan(fake, text=plan_text(forward_candidates=2))
+    theirs = plan_text(OTHER, forward_candidates=3, related_studies=[STUDY])
+    seed_plan(fake, study=OTHER, text=theirs, plan={})  # signed, and unreadable here
+
+    code, out, err = run_report(capsys, *argv)
+
+    assert code == 1
+    assert "found 1 problem(s)" in err
+    block = plan_block(out)
+    at = block.index("- m = 2, forward p ≤ 0.025")
+    assert block[at + 1] == UNDERSTATED
+    lines = out.split("\n")
+    assert lines.count(UNDERSTATED) == 2  # under Summary and under m
+    assert lines.count(f"#### {plan_key(OTHER)}") == 1
+    listed = object_block(out, OTHER)
+    assert "- signature: verified" in listed
+    assert "- unreadable: plan: does not match the plan's text" in listed
+    assert fenced(theirs) in "\n".join(listed)
+
+
+@BOTH_REPORTS
+def test_an_unreadable_signer_lists_every_studys_plan(argv, fake, verifies, capsys):
+    # This study is linked only by the other study's plan.
+    seed_plan(fake, study=OTHER, text=plan_text(OTHER, related_studies=[STUDY]))
+    fake.objects[constants.SIGNER_KEY].metadata["sha256"] = "0" * 64
+
+    code, out, err = run_report(capsys, *argv)
+
+    assert code == 1
+    assert "found 1 problem(s)" in err
+    lines = out.split("\n")
+    assert lines.count(f"#### {plan_key(OTHER)}") == 1
+    assert UNDERSTATED in lines
+    [state] = [x for x in object_block(out, OTHER) if x.startswith("- signature: ")]
+    assert state.startswith("- signature: FAILED (stored signer unreadable: ")
+    if argv:
+        assert "- families that hold demo-study: 0" in lines
+
+
+def test_a_reported_studys_unreadable_plan_is_listed_once(fake, verifies, capsys):
+    seed_plan(fake, text=plan_text(related_studies=[OTHER]))
+    seed_plan(fake, study=OTHER, text=plan_text(OTHER), plan={})
+
+    code, out, err = run_report(capsys, "--family")
+
+    assert code == 1
+    assert "found 1 problem(s)" in err
+    lines = out.split("\n")
+    assert f"# Study {OTHER}" in lines
+    assert lines.count(f"#### {plan_key(OTHER)}") == 1
+
+
+@pytest.mark.parametrize(
+    "counts, shown",
+    [((0,), []), ((5, -4), ["- m = 5, forward p ≤ 0.01"])],
+    ids=["zero-alone", "five-beside-minus-four"],
+)
+def test_a_plan_with_no_forward_candidate_never_counts(counts, shown, fake, verifies):
+    for number, count in enumerate(counts):
+        plan_id = f"count-{number}"
+        text = plan_text(plan_id=plan_id, forward_candidates=count)
+        at = LOCKED_AT + timedelta(hours=number)
+        seed_plan(fake, plan_id=plan_id, text=text, at=at)
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    listed = object_block(result.text, plan_id=f"count-{len(counts) - 1}")
+    assert "- unreadable: forward_candidates: at least 1" in listed
+    assert [x for x in result.text.split("\n") if x.startswith("- m = ")] == shown
+
+
+# ── one read of each run ────────────────────────────────────────────────────
+
+
+def test_a_family_report_reads_each_run_once(fake, verifies):
+    digest = seed_plan(fake, text=plan_text(related_studies=[OTHER]))
+    third = seed_plan(fake, study="third-study", text=plan_text("third-study"))
+    seed_run(fake, digest)
+    seed_run(fake, "c" * 64, study=OTHER, plan_id=None, mode="exploratory")
+    seed_run(fake, third, study="third-study")
+    seed_run(fake, "c" * 64, study="fourth-study", plan_id=None, mode="exploratory")
+    fake.calls.clear()
+
+    report.family_report(store.open_store(), STUDY, now=PLANS_BUILT)
+
+    reads = Counter(
+        key
+        for op, key, _ in fake.calls
+        if op == "get_object"
+        and key.startswith(constants.RUNS_PREFIX)
+        and key.endswith(".json")
+    )
+    assert sum(key.endswith("/finish.json") for key in reads) == 4
+    assert set(reads.values()) == {1}
+
+
+def test_a_family_report_takes_code_links_from_every_planned_studys_runs(
+    fake, verifies
+):
+    seed_plan(fake)
+    later = LOCKED_AT + timedelta(hours=1)
+    theirs = seed_plan(fake, study=OTHER, text=plan_text(OTHER), at=later)
+    # Their confirmatory run loaded this study's code: the two plans are one family.
+    seed_run(fake, theirs, study=OTHER, modules=("ml/src/demo_study/load.py",))
+
+    result = report.family_report(store.open_store(), STUDY, now=PLANS_BUILT)
+
+    assert f"- studies reported: {STUDY}, {OTHER}" in result.text.split("\n")
+    assert "- m = 2, forward p ≤ 0.025" in plan_block(result.text)
+
+
+def test_a_family_report_lists_holdout_looks_oldest_first(fake, verifies):
+    seed_plan(fake, text=plan_text(related_studies=[OTHER]))
+    look: dict[str, Any] = {"plan_id": None, "mode": "exploratory"}
+    newer = seed_run(fake, "c" * 64, **look)
+    older = seed_run(
+        fake, "c" * 64, study=OTHER, at=RUN_AT - timedelta(hours=1), **look
+    )
+
+    result = report.family_report(store.open_store(), STUDY, now=PLANS_BUILT)
+
+    block = plan_block(result.text)
+    named = [line.split("`")[1] for line in block if line.startswith("  - run `")]
+    assert named == [older, newer]
