@@ -221,7 +221,7 @@ The research checkout links no `ml/data/`, so a study that reads files there tak
 3. `HEAD` is the locked SHA.
 4. No loaded module comes from outside this checkout and the interpreter's own install. This catches the main folder's edited `ml/src` reached through `PYTHONPATH`, `sys.path` or a `.pth` file. It also refuses whatever else loads from elsewhere, such as an editor's debugger or a package in the user site-packages folder. The refusal names the modules, never their paths.
 5. The tree is clean outside `constants.OUTPUT_PATHS`.
-6. The code check below passes on what is loaded by then. So a gitignored `.py` the study imports, a module from a nested worktree or a checkout with CRLF line endings is refused before the study reads anything, and no holdout is used up.
+6. The code check below passes on what is loaded by then. So a gitignored `.py` the study has already imported, a module from a nested worktree or a checkout with CRLF line endings is refused before the study reads anything, and no holdout is used up. A module first imported inside the run's body is compared at the finish only, after the data was read, so a mismatch there does use the holdout up: import everything at the top of the script.
 7. `declared_window` runs from the first day of the tune window to the last day of the holdout, or of the tune window when there is none.
 8. The seeds are the plan's.
 9. Every param the plan pins is there with the same value, and every other one is listed in `unpinned_params` (the study's own plan argument among them, when `params` is `vars(args)`). Values compare as canonical JSON, so `5` and `5.0` differ. The refusal names the key, never a value.

@@ -902,10 +902,13 @@ def test_a_module_from_outside_the_checkout_is_named(monkeypatch, tmp_path):
     assert str(tmp_path) not in problem and tmp_path.name not in problem
 
 
-def test_a_loaded_module_whose_file_is_gone_is_named(monkeypatch):
-    gone = types.ModuleType("made_up_gone")
-    gone.__file__ = str(constants.REPO_ROOT / "ml" / "src" / "made_up_gone.py")
-    monkeypatch.setitem(sys.modules, "made_up_gone", gone)
+def test_a_loaded_module_whose_file_cannot_be_read_is_named(monkeypatch):
+    # One file removed after its import (an OSError on the read), and one whose
+    # name `resolve` takes and no read does (a ValueError).
+    for name, file in (("made_up_gone", "gone.py"), ("made_up_nul", "a\0nul.py")):
+        module = types.ModuleType(name)
+        module.__file__ = str(constants.REPO_ROOT / "ml" / "src" / f"made_up_{file}")
+        monkeypatch.setitem(sys.modules, name, module)
     # A name that is not a path is no missing file, even read from in the checkout.
     frozen = types.ModuleType("made_up_frozen")
     frozen.__file__ = "<frozen made_up_frozen>"
@@ -914,9 +917,10 @@ def test_a_loaded_module_whose_file_is_gone_is_named(monkeypatch):
     monkeypatch.setattr(cli, "_git_run", agreeing)
 
     assert ledger._foreign_modules() == ()
-    assert ledger._locked_code_problem(SHA) == "cannot be read: ml/src/made_up_gone.py"
-    # The finish's `modules` lists what was hashed, as before.
-    assert "ml/src/made_up_gone.py" not in ledger._repo_modules()
+    unread = ["ml/src/made_up_a\0nul.py", "ml/src/made_up_gone.py"]
+    assert ledger._locked_code_problem(SHA) == f"cannot be read: {', '.join(unread)}"
+    # The finish's `modules` lists what was hashed, and scanning does not raise.
+    assert not set(unread) & set(ledger._repo_modules())
 
 
 class _Unreadable(types.ModuleType):

@@ -563,7 +563,7 @@ def _repo_modules() -> dict[str, str]:
     for relative, path in _repo_files():
         try:
             data = path.read_bytes()
-        except OSError:
+        except (OSError, ValueError):  # ValueError: a NUL in the name
             continue
         blob = hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False)
         found[relative] = blob.hexdigest()
@@ -577,7 +577,7 @@ def _unread_repo_files() -> tuple[str, ...]:
     for relative, path in _repo_files():
         try:
             path.read_bytes()
-        except OSError:
+        except (OSError, ValueError):
             unread.add(relative)
     return tuple(sorted(unread))
 
