@@ -10,9 +10,12 @@ made up. Run:
 
 from __future__ import annotations
 
+import csv
+import functools
 import gzip
 import itertools
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -32,10 +35,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _cumvol_engine as engine  # noqa: E402
+import _cumvol_report  # noqa: E402
 import ledger_fakes  # noqa: E402
 import lottery_cumvol_gate_study as study  # noqa: E402
 import research_ledger.ledger  # noqa: E402
-from _cumvol_stats import BOOTSTRAP_SEED  # noqa: E402
+from _cumvol_stats import BOOTSTRAP_SEED, compare  # noqa: E402
 from _tape_reader import TapeReader, TapeReadError  # noqa: E402
 from research_ledger import registry  # noqa: E402
 from research_ledger.store import LedgerError  # noqa: E402
@@ -65,6 +69,17 @@ from test_cumvol_checks import (  # noqa: E402
     _us,
     _ws_rows,
     _ws_tuple,
+)
+
+# The made-up replayed days and the results of the checks a report reads are built in test_cumvol_report.py,
+# which tests the report's figures on them; this file tests the command around them.
+from test_cumvol_report import (  # noqa: E402
+    REPORT_DAYS,
+    day_fires,
+    day_meta,
+    fidelity_result,
+    port_parity_result,
+    ws_check_result,
 )
 
 SLUG = 'lottery-cumvol-gate'
@@ -445,6 +460,11 @@ def test_read_days_ignores_the_stamp_of_a_day_outside_its_window(tmp_path):
         pytest.param(['fidelity', '--from', '2026-12-05', '--to', '2026-12-01'], id='fidelity from after to'),
         pytest.param(['fidelity', '--from', '2026-12-01', '--to', '2026-12-25'], id='fidelity to after the window'),
         pytest.param(['fidelity', '--dates', '2026-12-01'], id='fidelity takes no --dates'),
+        pytest.param(['report'], id='report with no window'),
+        pytest.param(['report', '--from', '2026-12-01'], id='report with a from and no to'),
+        pytest.param(['report', '--from', '2026-12-05', '--to', '2026-12-01'], id='report from after to'),
+        pytest.param(['report', '--from', '2026-12-01', '--to', '2026-12-25'], id='report to after the window'),
+        pytest.param(['report', '--dates', '2026-12-01'], id='report takes no --dates'),
         pytest.param(['ws-check', '--from', '2026-12-01'], id='ws-check takes no dates'),
     ],
 )
@@ -2531,3 +2551,230 @@ def test_fidelity_refuses_a_meta_that_names_another_day(checking, capsys):
     assert DAY2 in err
     assert checking.db.connections == []
     _nothing_written(checking, 'fidelity.json', 'fidelity_days.csv')
+
+
+# ── report ──────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture(scope='module')
+def report_template(tmp_path_factory):
+    """A study folder after `replay` of the three made-up days and after both checks, written once: tests
+    copy it."""
+    folder = tmp_path_factory.mktemp('report-template')
+    (folder / 'days').mkdir()
+    for day in REPORT_DAYS:
+        study.write_parquet_atomic(day_fires(day), study.day_path(folder, day))
+        study.write_json_atomic(day_meta(day), study.meta_path(folder, day))
+    study.write_json_atomic(fidelity_result(), folder / 'fidelity.json')
+    study.write_json_atomic(ws_check_result(), folder / 'ws_check.json')
+    study.write_json_atomic(port_parity_result(), folder / 'port_parity.json')
+    return folder
+
+
+@pytest.fixture
+def reporting(report_template, tmp_path, ledger_store, monkeypatch):
+    """A copy of the template folder. `run()` reports 12-01 to 12-04 (12-04 is not replayed) and checks
+    that the run was recorded. No test here reads an interval, so the bootstrap draws 200 resamples, not
+    10,000: test_cumvol_report.py checks the figures."""
+    monkeypatch.setattr(_cumvol_report, 'compare', functools.partial(compare, n_boot=200))
+    out_dir = tmp_path / 'out'
+    shutil.copytree(report_template, out_dir)
+
+    def change(name: str, **fields) -> None:
+        path = out_dir / name
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding='utf-8')), **fields}), encoding='utf-8')
+
+    def run(start: str = REPORT_DAYS[0], end: str = '2026-12-04') -> int:
+        return _recorded(ledger_store, ['--out-dir', str(out_dir), 'report', '--from', start, '--to', end])
+
+    return SimpleNamespace(
+        out_dir=out_dir,
+        ledger_store=ledger_store,
+        change=change,
+        run=run,
+        text=lambda: (out_dir / 'report.md').read_text(encoding='utf-8'),
+    )
+
+
+SIX_TESTS = [
+    (
+        f'test={version}-vs-window7-{cohort}',
+        {'version': version, 'baseline': 'window7', 'cohort': cohort, 'entry': 'known_at', 'seed_key': key},
+    )
+    for key, (version, cohort) in enumerate(
+        (version, cohort) for version in ('uw-volume', 'day-sum', 'streaming') for cohort in ('feed', 'added')
+    )
+]
+
+
+def _refused(reporting, capsys, *said: str) -> None:
+    """`report` refuses (exit 2, a run recorded as an error), says why, and writes, declares and attaches
+    nothing."""
+    assert reporting.run() == 2
+
+    err = capsys.readouterr().err
+    for text in said:
+        assert text in err
+    assert not (reporting.out_dir / 'report.md').exists()
+    assert not (reporting.out_dir / 'summary.csv').exists()
+    finish = _last_run(reporting.ledger_store)[1]
+    assert finish['variants'] == []
+    assert finish['attachments'] == []
+
+
+def test_report_records_fifteen_variants_metric_keys_and_two_attachments(reporting):
+    assert reporting.run() == 0
+
+    start, finish = _last_run(reporting.ledger_store)
+    assert start['declared_window'] == {'start': '2026-12-01', 'end': '2026-12-04'}
+    assert start['seeds'] == [BOOTSTRAP_SEED]
+    assert start['params'] == {
+        'out_dir': str(reporting.out_dir),
+        'env_file': None,
+        'command': 'report',
+        'from_date': '2026-12-01',
+        'to_date': '2026-12-04',
+    }
+    assert finish['observed_window'] == {'start': REPORT_DAYS[0], 'end': REPORT_DAYS[-1]}
+    assert [(item['name'], item['params']) for item in finish['variants']] == NINE_VARIANTS + SIX_TESTS
+    assert len(finish['variants']) == 15
+    assert set(finish['metrics']) == {
+        'fidelity_jaccard',
+        'fidelity_passed',
+        *(
+            f'{version}.{name}'
+            for version in ('uw-volume', 'day-sum', 'streaming')
+            for name in ('feed_diff', 'feed_lo', 'feed_hi', 'feed_reading', 'feed_days', 'added_diff', 'added_days')
+        ),
+    }
+    assert finish['metrics']['day-sum.feed_days'] == 3
+    assert finish['metrics']['fidelity_passed'] is True
+    assert [item['name'] for item in finish['attachments']] == ['report.md', 'summary.csv']
+    assert reporting.text().startswith('# Lottery Finder volume-gate study')
+
+
+def test_summary_csv_columns(reporting):
+    assert reporting.run() == 0
+
+    with (reporting.out_dir / 'summary.csv').open(encoding='utf-8', newline='') as handle:
+        rows = list(csv.reader(handle))
+    assert rows[0] == [
+        'group', 'version', 'rule', 'first_fires', 'all_fires', 'priced', 'unpriced_share', 'mean_ret',
+        'median_ret', 'stopped_share', 'stopped_on_entry_share', 'share_ge_50', 'peak_mean',
+    ]  # fmt: skip
+    assert len(rows) == 1 + 2 * 9
+    assert rows[1][:6] == ['main', 'window7', 'known_at', '6', '6', '6']
+
+
+def test_report_names_its_runs_the_verdict_time_and_the_folders_no_tape_days(reporting):
+    study.write_json_atomic({'date': '2026-12-04'}, study.no_tape_path(reporting.out_dir, '2026-12-04'))
+    reporting.change('fidelity.json', no_tape_days=['2026-12-11'])  # the verdict's own list is not the report's
+    # The verdict file's own write time stands in for a run time, which it does not record.
+    written = datetime(2026, 12, 28, 22, 3, tzinfo=UTC).timestamp()  # 16:03 CT
+    os.utime(reporting.out_dir / 'fidelity.json', (written, written))
+
+    assert reporting.run() == 0
+
+    text = reporting.text()
+    assert '- verdict file written 2026-12-28 16:03 CT' in text
+    assert '- `fidelity` run id: fidelity-run' in text
+    assert '- `replay` run ids behind the verdict: replay-run-a' in text
+    assert f'- this `report` run: {_last_run(reporting.ledger_store)[0]["run_id"]}' in text
+    assert '- trading days with no tape (1): 2026-12-04' in text
+    assert '- trading days not replayed (0): none' in text
+
+
+def test_report_refuses_without_fidelity(reporting, capsys):
+    (reporting.out_dir / 'fidelity.json').unlink()
+
+    _refused(reporting, capsys, 'fidelity.json', 'run fidelity first')
+
+
+def test_report_refuses_without_ws_check(reporting, capsys):
+    (reporting.out_dir / 'ws_check.json').unlink()
+
+    _refused(reporting, capsys, 'ws_check.json', 'run ws-check first')
+
+
+@pytest.mark.parametrize('window', [['2026-12-01', '2026-12-23'], ['2026-12-02', '2026-12-24'], None])
+def test_report_refuses_with_a_fidelity_window_other_than_dec(reporting, capsys, window):
+    reporting.change('fidelity.json', window=window)
+
+    _refused(reporting, capsys, '2026-12-01 to 2026-12-24')
+
+
+def test_report_refuses_with_mixed_stamps(reporting, capsys):
+    meta = study.meta_path(reporting.out_dir, REPORT_DAYS[1])
+    study.write_json_atomic(day_meta(REPORT_DAYS[1], stamp='s2'), meta)
+
+    _refused(reporting, capsys, '2 stamps')
+
+
+@pytest.mark.parametrize('stamp', ['s2', None])
+def test_report_refuses_when_fidelity_stamp_differs(reporting, capsys, stamp):
+    reporting.change('fidelity.json', stamp=stamp)
+
+    _refused(reporting, capsys, 'stamp', 'run fidelity again')
+
+
+def test_report_refuses_a_misdated_meta(reporting, capsys):
+    meta = study.meta_path(reporting.out_dir, REPORT_DAYS[1])
+    study.write_json_atomic(day_meta(REPORT_DAYS[0]), meta)
+
+    _refused(reporting, capsys, f'replay --dates {REPORT_DAYS[1]}')
+
+
+def test_report_refuses_when_no_day_of_its_window_is_replayed(reporting, capsys):
+    assert reporting.run('2026-12-07', '2026-12-08') == 2
+
+    assert 'no replayed day' in capsys.readouterr().err
+    assert not (reporting.out_dir / 'report.md').exists()
+
+
+@pytest.mark.parametrize(
+    ('written', 'read'),
+    [(None, None), ('{not json', {}), ('[1]', {}), ('{"ok": true, "days": {}}', {'ok': True, 'days': {}})],
+    ids=['absent', 'not JSON', 'not an object', 'readable'],
+)
+def test_an_absent_port_parity_is_told_apart_from_a_damaged_one(tmp_path, written, read):
+    if written is not None:
+        (tmp_path / 'port_parity.json').write_text(written, encoding='utf-8')
+
+    assert study._read_port_parity(tmp_path) == read
+
+
+def test_report_fails_by_class_when_a_day_file_cannot_be_read(reporting, capsys):
+    study.day_path(reporting.out_dir, REPORT_DAYS[1]).write_bytes(b'not parquet')
+
+    assert reporting.run() == 1
+
+    captured = capsys.readouterr()
+    assert 'reading the replayed days failed: ArrowInvalid' in captured.err.splitlines()
+    assert str(reporting.out_dir) not in captured.err + captured.out
+    assert not (reporting.out_dir / 'report.md').exists()
+
+
+def test_report_fails_by_class_when_it_cannot_be_built(reporting, monkeypatch, capsys):
+    monkeypatch.setattr(study, 'build_report', mock.Mock(side_effect=KeyError(SECRET_TEXT)))
+
+    assert reporting.run() == 1
+
+    captured = capsys.readouterr()
+    assert 'building the report failed: KeyError' in captured.err.splitlines()
+    assert SECRET_TEXT not in captured.err + captured.out
+    assert not (reporting.out_dir / 'report.md').exists()
+    assert _last_run(reporting.ledger_store)[1]['attachments'] == []
+
+
+@pytest.mark.parametrize('writer', ['write_csv_atomic', 'write_text_atomic'])
+def test_report_that_cannot_be_written_leaves_no_older_report(reporting, monkeypatch, capsys, writer):
+    (reporting.out_dir / 'report.md').write_text('an earlier run', encoding='utf-8')
+    monkeypatch.setattr(study, writer, mock.Mock(side_effect=OSError(SECRET_TEXT)))
+
+    assert reporting.run() == 1
+
+    captured = capsys.readouterr()
+    assert 'writing the report failed: OSError' in captured.err.splitlines()
+    assert SECRET_TEXT not in captured.err + captured.out
+    assert not (reporting.out_dir / 'report.md').exists()
+    assert _last_run(reporting.ledger_store)[1]['attachments'] == []

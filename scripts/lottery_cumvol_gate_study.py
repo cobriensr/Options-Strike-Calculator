@@ -6,12 +6,14 @@ four versions of that counter (window7, uw-volume, day-sum, streaming), prices e
 fire under each entry rule, and writes one Parquet file a day. Its helpers are the engine
 (_cumvol_engine.py), the pricing (_cumvol_pricing.py), the statistics (_cumvol_stats.py) and the two
 checks (_cumvol_checks.py: the websocket join and the fidelity comparison). This file keeps the
-command line, the Neon and R2 reads and the files it writes.
+command line, the Neon and R2 reads and the files it writes; the report's figures and text are
+_cumvol_report.py's.
 
     port-parity   check the Python port of the detector against three saved TypeScript replays
     ws-check      measure how the websocket rows live reads line up with the Full Tape (Tue-Fri, 15:00-18:00 CT)
     replay        replay Full Tape days under every version; resumable, one file per day
     fidelity      check that the replay's window7 version reproduces live's stored fires (Neon awake only)
+    report        write report.md and summary.csv from the replayed days and the checks' results (no new reads)
 
 Run it from the repo root with the ml venv, for example:
 
@@ -65,6 +67,16 @@ from _cumvol_engine import (  # noqa: E402
     walk_windowed,
 )
 from _cumvol_pricing import KNOWN_AT_DELAY_MS  # noqa: E402
+from _cumvol_report import (  # noqa: E402
+    BASELINE,
+    DECISION_RULE,
+    PLANNED,
+    ReportInputs,
+    build_report,
+    report_metrics,
+    run_tests,
+    summary_frame,
+)
 from _cumvol_stats import BOOTSTRAP_SEED  # noqa: E402
 from _tape_reader import TapeReader, TapeReadError  # noqa: E402
 from lottery_exit_study import (  # noqa: E402
@@ -77,6 +89,7 @@ from lottery_exit_study import (  # noqa: E402
     write_csv_atomic,
     write_json_atomic,
     write_parquet_atomic,
+    write_text_atomic,
 )
 from research_ledger import research_run  # noqa: E402
 from research_ledger.ledger import Run  # noqa: E402
@@ -484,6 +497,16 @@ def _note_failure(failed: list[str], text: str, exc: Exception) -> None:
     print(f'{text} FAILED: {type(exc).__name__}', file=sys.stderr, flush=True)
 
 
+def _declare_gate_variants(run: Run) -> None:
+    """One ledger variant for each version and entry rule, the same names for `replay` and `report`."""
+    for version in ALL_VERSIONS:
+        for rule in RULES[version]:
+            run.variant(
+                f'gate={version}:entry={rule}',
+                params={'version': version, 'entry': rule, 'known_at': _known_at_text(version, rule)},
+            )
+
+
 def _replay_days(
     args: argparse.Namespace,
     run: Run,
@@ -493,12 +516,7 @@ def _replay_days(
     stamp: str,
     ws_check: Mapping[str, Any],
 ) -> int:
-    for version in ALL_VERSIONS:
-        for rule in RULES[version]:
-            run.variant(
-                f'gate={version}:entry={rule}',
-                params={'version': version, 'entry': rule, 'known_at': _known_at_text(version, rule)},
-            )
+    _declare_gate_variants(run)
     git_sha = _git_sha()
     fires_total: Counter[str] = Counter()
     replayed = skipped = no_tape = 0
@@ -1001,6 +1019,127 @@ def run_fidelity(args: argparse.Namespace, run: Run) -> int:
     return 0
 
 
+# ── report ──────────────────────────────────────────────────────────────────
+
+
+def _read_verdicts(out_dir: Path) -> tuple[dict[str, Any], dict[str, Any]] | str:
+    """`ws_check.json` and `fidelity.json` of `out_dir`, or why a report cannot be written from them: the
+    first is unusable, or the second is missing or covers another window than FIDELITY_WINDOW."""
+    ws_check = _read_ws_check(out_dir)
+    if ws_check is None:
+        return f'no usable ws_check.json in {out_dir}: run ws-check first'
+    fidelity = _read_json_object(out_dir / 'fidelity.json')
+    if fidelity is None:
+        return f'no usable fidelity.json in {out_dir}: run fidelity first'
+    if fidelity.get('window') != list(FIDELITY_WINDOW):
+        first, last = FIDELITY_WINDOW
+        return f'fidelity.json covers another window than {first} to {last}: run fidelity over it first'
+    return ws_check, fidelity
+
+
+def _read_port_parity(out_dir: Path) -> dict[str, Any] | None:
+    """`port_parity.json` of `out_dir`: None when absent, {} when it cannot be read (the report says which)."""
+    path = out_dir / 'port_parity.json'
+    if not path.exists():
+        return None
+    return _read_json_object(path) or {}
+
+
+def _written_ct(path: Path) -> str:
+    """The file's own write time, in Central time (`fidelity.json` records no run time of its own)."""
+    return datetime.fromtimestamp(path.stat().st_mtime, CT).strftime('%Y-%m-%d %H:%M CT')
+
+
+def _write_report(out_dir: Path, text: str, summary: pd.DataFrame, run: Run) -> bool:
+    """Write `summary.csv`, then `report.md`, and attach both to `run`. The report goes last: an earlier run's
+    is removed first, so a failed write leaves none. False (said on stderr, by class only) when a write or that
+    removal fails."""
+    csv_path, report_path = out_dir / 'summary.csv', out_dir / 'report.md'
+    try:
+        report_path.unlink(missing_ok=True)
+        write_csv_atomic(summary, csv_path)
+        write_text_atomic(text, report_path)
+    except Exception as exc:
+        print(f'writing the report failed: {type(exc).__name__}', file=sys.stderr)
+        return False
+    run.attach(report_path)
+    run.attach(csv_path)
+    return True
+
+
+def run_report(args: argparse.Namespace, run: Run) -> int:
+    """Write `report.md` and `summary.csv` for `--from` to `--to`, from the day files and the checks' results:
+    nothing is fetched. Exit 2 when it is refused (no usable ws_check.json or fidelity.json, a fidelity window
+    other than FIDELITY_WINDOW, a meta that names another day, mixed stamps, a fidelity stamp other than the
+    day files', no replayed day); 1 when a day file cannot be read, the report cannot be built or a file cannot
+    be written."""
+    verdicts = _read_verdicts(args.out_dir)
+    if isinstance(verdicts, str):
+        print(verdicts, file=sys.stderr)
+        return 2
+    ws_check, fidelity = verdicts
+    window = (args.from_date, args.to_date)
+    try:
+        fires, metas, not_replayed, no_tape = read_days(args.out_dir, window)
+        days = [meta['date'] for meta in metas]
+    except (MisdatedMeta, MixedStamps) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f'reading the replayed days failed: {type(exc).__name__}', file=sys.stderr)
+        return 1
+    if not metas:
+        print(f'no replayed day from {window[0]} to {window[1]}: run replay first', file=sys.stderr)
+        return 2
+    run.observe_dates(days)
+    stamp = fidelity.get('stamp')
+    if stamp is None or stamp != metas[0].get('stamp'):
+        print(
+            "fidelity.json's stamp is not the day files': they were replayed by other code or settings; "
+            'run fidelity again',
+            file=sys.stderr,
+        )
+        return 2
+
+    # Every candidate and test is declared before any figure is computed.
+    _declare_gate_variants(run)
+    for planned in PLANNED:
+        run.variant(
+            planned.name,
+            params={
+                'version': planned.version,
+                'baseline': BASELINE,
+                'cohort': planned.cohort,
+                'entry': DECISION_RULE,
+                'seed_key': planned.seed_key,
+            },
+        )
+    try:
+        tests = run_tests(fires)
+        summary = summary_frame(fires)
+        inputs = ReportInputs(
+            window=window,
+            run_id=run.run_id,
+            fires=fires,
+            metas=metas,
+            not_replayed=not_replayed,
+            no_tape=no_tape,
+            fidelity=fidelity,
+            fidelity_written=_written_ct(args.out_dir / 'fidelity.json'),
+            ws_check=ws_check,
+            port_parity=_read_port_parity(args.out_dir),
+        )
+        text = build_report(inputs, tests, summary)
+    except Exception as exc:
+        print(f'building the report failed: {type(exc).__name__}', file=sys.stderr)
+        return 1
+    if not _write_report(args.out_dir, text, summary, run):
+        return 1
+    run.metrics(report_metrics(fidelity, tests))
+    print(f'report: {len(days)} day(s), report.md and summary.csv in {args.out_dir}', flush=True)
+    return 0
+
+
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
 _COMMANDS = {
@@ -1008,6 +1147,7 @@ _COMMANDS = {
     'ws-check': run_ws_check,
     'replay': run_replay,
     'fidelity': run_fidelity,
+    'report': run_report,
 }
 
 
@@ -1057,12 +1197,7 @@ def _build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argumen
     fidelity = commands.add_parser(
         'fidelity', help="check that the replay's window7 reproduces live's stored fires"
     )
-    fidelity.add_argument(
-        '--from', dest='from_date', type=_study_date, metavar='DATE', required=True, help='first day, YYYY-MM-DD'
-    )
-    fidelity.add_argument(
-        '--to', dest='to_date', type=_study_date, metavar='DATE', required=True, help='last day, YYYY-MM-DD'
-    )
+    _add_range(fidelity)
     fidelity.add_argument(
         '--bad-runs',
         type=Path,
@@ -1071,7 +1206,21 @@ def _build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argumen
         help='a CSV with a date column: days live ran badly, read but left out of the figures',
     )
     subparsers['fidelity'] = fidelity
+
+    report = commands.add_parser('report', help='write the report from the replayed days and the checks')
+    _add_range(report)
+    subparsers['report'] = report
     return parser, subparsers
+
+
+def _add_range(parser: argparse.ArgumentParser) -> None:
+    """The `--from` and `--to` of a command that needs both."""
+    parser.add_argument(
+        '--from', dest='from_date', type=_study_date, metavar='DATE', required=True, help='first day, YYYY-MM-DD'
+    )
+    parser.add_argument(
+        '--to', dest='to_date', type=_study_date, metavar='DATE', required=True, help='last day, YYYY-MM-DD'
+    )
 
 
 def _check_window(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -1092,8 +1241,8 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.command == 'replay':
         _check_window(subparsers['replay'], args)
-    elif args.command == 'fidelity' and args.from_date > args.to_date:
-        subparsers['fidelity'].error('--from is after --to')
+    elif args.command in ('fidelity', 'report') and args.from_date > args.to_date:
+        subparsers[args.command].error('--from is after --to')
     return args
 
 

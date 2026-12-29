@@ -107,7 +107,8 @@ def _refuse_repeated_contract_day(frame: pd.DataFrame) -> None:
         )
 
 
-def _is_priced(frame: pd.DataFrame, rule: str) -> pd.Series:
+def is_priced(frame: pd.DataFrame, rule: str) -> pd.Series:
+    """Which rows the rule priced, as a plain boolean Series."""
     # `.eq(...).fillna(False)`: a null status is not priced in any dtype (under
     # the nullable `string` dtype the comparison itself returns NA).
     return frame[f"{rule}_status"].eq("priced").fillna(False).astype(bool)
@@ -116,7 +117,7 @@ def _is_priced(frame: pd.DataFrame, rule: str) -> pd.Series:
 def _by_day(frame: pd.DataFrame, rule: str) -> pd.DataFrame:
     """Per date, the sum and count of the priced first fires' returns."""
     _refuse_repeated_contract_day(frame)
-    rows = frame[_is_priced(frame, rule)]
+    rows = frame[is_priced(frame, rule)]
     no_date = rows["date"].isna()
     if no_date.any():
         # groupby would drop the row without a trace
@@ -224,4 +225,4 @@ def unpriced_share(first: pd.DataFrame, rule: str) -> float:
     """The share of first fires the rule left unpriced (NaN for no fires)."""
     if len(first) == 0:
         return float("nan")
-    return float(1.0 - _is_priced(first, rule).mean())
+    return float(1.0 - is_priced(first, rule).mean())

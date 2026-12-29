@@ -1,0 +1,794 @@
+"""Tests for _cumvol_report: the pre-declared comparisons, the per-version summary and the text of report.md.
+
+The days are made up: hand-built `DayFrame`s replayed by the engine's own `replay_day`, so the frame's
+schema cannot drift from the one `replay` writes. The entry script's tests
+(test_lottery_cumvol_gate_study.py) write these same days to disk. Run:
+
+    ml/.venv/Scripts/python -m pytest scripts/test_cumvol_report.py -q
+"""
+
+from __future__ import annotations
+
+import functools
+import math
+import re
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _cumvol_report as report  # noqa: E402
+from _cumvol_engine import SCAN_OFFSET_MS, ChainDay, DayFrame, cron_scan_ends, replay_day  # noqa: E402
+from _cumvol_stats import compare, first_fires  # noqa: E402
+
+ET = ZoneInfo('America/New_York')
+EPOCH = datetime(1970, 1, 1, tzinfo=ZoneInfo('UTC'))
+REPORT_DAYS = ('2026-12-01', '2026-12-02', '2026-12-03')  # a Tuesday to a Thursday
+STAMP = 's1'
+
+# ── the made-up days ────────────────────────────────────────────────────────
+#
+# Open interest is 1,000 everywhere, so the cumulative gate is 100 contracts and the 5-minute window gate
+# 50. A burst is five prints 30 s apart; the fifth is the trigger. The cron's run that sees it stands 16 s
+# past the minute, and a known-at entry waits 5 s more.
+#
+#   W  SPY call, 25-lots at 10:00 ET: every version fires. A print 10 s after the trigger makes streaming's
+#      own entry (trigger + 5 s) cheaper than the cron's.
+#   M  QQQ call, 300 lots at 09:00 then 10-lots at 11:00: day-sum and streaming only (no UW counter).
+#   U  IWM call, 10-lots at 12:00 with UW's counter far ahead: uw-volume only.
+#   D  SPY put, 25-lots at 13:00 with no UW counter: every version but uw-volume.
+#   S  SPY call, 300 lots at 09:00, 10-lots at 11:00, 25-lots at 11:20: window7 fires 20 minutes after the
+#      others, which fire again then.
+#   X  an SPXW call shaped like W: the index group. No NDXP contract trades.
+
+
+def _ms(day: date, hour: int, minute: int = 0, second: int = 0) -> int:
+    moment = datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=ET)
+    return (moment - EPOCH) // timedelta(milliseconds=1)
+
+
+def _chain(
+    day: date, root: str, strike: float, prints: list[tuple], *, cp: str = 'C', uw_ahead: int | None = 0
+) -> ChainDay:
+    """One contract's prints, each ((hour, minute, second) ET, size, price), every one an ask-side print whose
+    ask is its price. UW's counter runs `uw_ahead` contracts ahead of the day's count; None is no counter."""
+    size = np.array([n for _, n, _ in prints], dtype=np.int64)
+    price = np.array([p for _, _, p in prints], dtype=np.float64)
+    count = len(prints)
+    day_cum = np.cumsum(size, dtype=np.int64)
+    return ChainDay(
+        chain=f'{root}{day:%y%m%d}{cp}{round(strike * 1000):08d}',
+        root=root,
+        option_type=cp,  # type: ignore[arg-type]
+        strike=strike,
+        expiry=day,
+        dte=0,
+        group='index' if root == 'SPXW' else 'main',
+        t_ms=np.array([_ms(day, *when) for when, _, _ in prints], dtype=np.int64),
+        price=price,
+        size=size,
+        spot=np.full(count, strike + 1.0),
+        iv=np.full(count, 0.4),
+        delta=np.full(count, 0.3),
+        oi=np.full(count, 1000.0),
+        side=np.full(count, 'ask', dtype=object),
+        ask=price.copy(),
+        day_cum=day_cum,
+        uw_cum=np.zeros(count) if uw_ahead is None else day_cum + float(uw_ahead),
+    )
+
+
+def _burst(hour: int, minute: int, size: int, price: float = 1.0) -> list[tuple]:
+    seconds = (0, 30, 60, 90, 120)
+    return [((hour, minute + s // 60, s % 60), size, price) for s in seconds]
+
+
+def _w(day: date, last: float, root: str = 'SPY', strike: float = 600.0) -> ChainDay:
+    after = [((10, 2, 10), 1, 0.8), ((10, 3, 0), 1, 1.0), ((10, 10, 0), 1, 1.6), ((10, 20, 0), 1, last)]
+    return _chain(day, root, strike, [*_burst(10, 0, 25), *after])
+
+
+def _m(day: date, then: float, last: float) -> ChainDay:
+    after = [((11, 3, 0), 1, 1.0), ((11, 10, 0), 1, then), ((11, 20, 0), 1, last)]
+    return _chain(day, 'QQQ', 500.0, [((9, 0, 0), 300, 2.0), *_burst(11, 0, 10), *after], uw_ahead=None)
+
+
+def _u(day: date) -> ChainDay:
+    after = [((12, 3, 0), 1, 1.0), ((12, 10, 0), 1, 1.5)]
+    return _chain(day, 'IWM', 200.0, [*_burst(12, 0, 10), *after], uw_ahead=500)
+
+
+def _d(day: date, then: float) -> ChainDay:
+    after = [((13, 3, 0), 1, 1.0), ((13, 10, 0), 1, then)]
+    return _chain(day, 'SPY', 590.0, [*_burst(13, 0, 25), *after], cp='P', uw_ahead=None)
+
+
+def _s(day: date) -> ChainDay:
+    prints = [((9, 0, 0), 300, 2.0), *_burst(11, 0, 10), ((11, 3, 0), 1, 1.0), *_burst(11, 20, 25, 1.2)]
+    return _chain(day, 'SPY', 601.0, [*prints, ((11, 23, 0), 1, 1.2), ((11, 30, 0), 1, 1.5)])
+
+
+def _chains_of(day_text: str) -> list[ChainDay]:
+    day = date.fromisoformat(day_text)
+    if day_text == REPORT_DAYS[0]:
+        return [_w(day, 1.4), _m(day, 0.6, 0.6), _u(day), _d(day, 0.65), _w(day, 1.4, 'SPXW', 6000.0)]
+    if day_text == REPORT_DAYS[1]:
+        return [_w(day, 1.3), _m(day, 1.1, 1.2), _s(day)]
+    return [_w(day, 1.45), _d(day, 1.1)]
+
+
+@functools.cache
+def day_fires(day_text: str) -> pd.DataFrame:
+    """The frame `replay` would write for the made-up `day_text`. Never change it in place."""
+    day = date.fromisoformat(day_text)
+    chains = _chains_of(day_text)
+    rows = sum(len(chain.t_ms) for chain in chains)
+    frame = DayFrame(
+        day=day,
+        chains={chain.chain: chain for chain in chains},
+        rows_read=rows,
+        rows_kept=rows,
+        null_volume=0,
+        off_date_rows=0,
+        bad_size_rows=0,
+        dup_id_rows=0,
+    )
+    return replay_day(frame, cron_scan_ends(day, SCAN_OFFSET_MS))
+
+
+def report_fires() -> pd.DataFrame:
+    """The fires of the three made-up days, a new frame each call."""
+    return pd.concat([day_fires(day) for day in REPORT_DAYS], ignore_index=True)
+
+
+def day_meta(day: str, *, run_id: str = 'replay-run-a', stamp: str = STAMP) -> dict:
+    """A replayed day's meta, with made-up counters."""
+    return {
+        'date': day,
+        'stamp': stamp,
+        'run_id': run_id,
+        'ms_mode': 'truncate',
+        'ids_match': True,
+        'rows_kept': 1000,
+        'null_volume': 7,
+        'off_date_rows': 3,
+        'bad_size_rows': 1,
+        'dup_id_rows': 2,
+    }
+
+
+def fidelity_result(**over) -> dict:
+    """A made-up fidelity.json over the declared window, passed."""
+    return {
+        'window': ['2026-12-01', '2026-12-24'],
+        'bad_days': ['2026-12-04'],
+        'no_tape_days': [],
+        'days': list(REPORT_DAYS),
+        'stamp': STAMP,
+        'replay_run_ids': ['replay-run-a'],
+        'contract_day_jaccard': 0.9712,
+        'passed': True,
+        'per_day': [{'date': REPORT_DAYS[0], 'jaccard': 0.9, 'live': 10, 'replay': 9, 'both': 9}],
+        'fire_key_jaccard': 0.9104,
+        'inserted_minus_scan_end_s': {'p10': 4.2, 'median': 5.1, 'p90': 7.3},
+        'first_fire_within_1min_share': 0.981,
+        'entry_price_match_rate': 0.993,
+        'run_id': 'fidelity-run',
+        **over,
+    }
+
+
+def ws_check_result(**over) -> dict:
+    return {
+        'session': '2026-12-29',
+        'chains': [],
+        'n_ws_rows': 140,
+        'n_joined': 139,
+        'join': 'id',
+        'ids_match_share': 1.0,
+        'ids_match': True,
+        'volume_present_share': 1.0,
+        'volume_equal_share': 0.9928,
+        'ms_trunc_share': 1.0,
+        'ms_round_share': 0.0,
+        'ms_mode': 'truncate',
+        'mismatch': {'price': 0.0, 'side': 0.0072},
+        'run_id': 'ws-run',
+        **over,
+    }
+
+
+def port_parity_result() -> dict:
+    day = {'port_fires': 2, 'reference_fires': 2, 'mismatched_minutes': [], 'sample_misses': [], 'ok': True}
+    return {'days': {'2026-10-26': day, '2026-10-27': day, '2026-10-28': day}, 'ok': True}
+
+
+# ── building a report ───────────────────────────────────────────────────────
+
+
+def _inputs(fires: pd.DataFrame | None = None, **over) -> report.ReportInputs:
+    fields = {
+        'window': ('2026-12-01', '2026-12-04'),
+        'run_id': 'report-run',
+        'fires': report_fires() if fires is None else fires,
+        'metas': [day_meta(day) for day in REPORT_DAYS],
+        'not_replayed': ['2026-12-04'],
+        'no_tape': [],
+        'fidelity': fidelity_result(),
+        'fidelity_written': '2026-12-28 16:03 CT',
+        'ws_check': ws_check_result(),
+        'port_parity': port_parity_result(),
+        **over,
+    }
+    return report.ReportInputs(**fields)
+
+
+@functools.cache
+def _unchanged_figures() -> tuple[report.Tests, pd.DataFrame]:
+    """The comparisons and the summary of the made-up days as they are, computed once. A test that changes the
+    fires, or patches what they are computed with, passes `fires` to `_build`, which computes its own."""
+    fires = report_fires()
+    return report.run_tests(fires), report.summary_frame(fires)
+
+
+def _build(fires: pd.DataFrame | None = None, **over) -> str:
+    inputs = _inputs(fires, **over)
+    if fires is None:
+        tests, summary = _unchanged_figures()
+    else:
+        tests, summary = report.run_tests(fires), report.summary_frame(fires)
+    return report.build_report(inputs, tests, summary)
+
+
+def _data(**over) -> str:
+    """Section 2 alone: it needs no comparison, and a whole report would cost one."""
+    return '\n'.join(report._data_section(_inputs(**over)))
+
+
+@pytest.fixture(scope='module')
+def text() -> str:
+    """The report of the made-up days, built once."""
+    return _build()
+
+
+def _section(text: str, number: int) -> str:
+    """The lines of section `number`, its heading included, up to the next section's."""
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if re.match(rf'#+ {number}\. ', line))
+    end = next((i for i in range(start + 1, len(lines)) if re.match(r'#+ \d\. ', lines[i])), len(lines))
+    return '\n'.join(lines[start:end])
+
+
+def _line(text: str, start: str) -> str:
+    """The one line of `text` that begins with `start`."""
+    [line] = [line for line in text.splitlines() if line.startswith(start)]
+    return line
+
+
+def _rows(text: str, first_cell: str) -> list[list[str]]:
+    """The cells of each table row of `text` whose first cell is `first_cell`."""
+    lines = [line for line in text.splitlines() if line.startswith('|')]
+    cells = [[cell.strip() for cell in line.strip('|').split('|')] for line in lines]
+    return [row for row in cells if row[0] == first_cell]
+
+
+def _sub(text: str, heading: str) -> str:
+    """The lines under the `### heading` or deeper one, up to the next heading of any level."""
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if re.fullmatch(rf'#+ {re.escape(heading)}', line))
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith('#')), len(lines))
+    return '\n'.join(lines[start:end])
+
+
+def _edit(fires: pd.DataFrame, version: str, chain_start: str, day: str, **values) -> pd.DataFrame:
+    """`fires` with `values` set on `version`'s first fire of the contract starting `chain_start` on `day`."""
+    mask = (
+        (fires['version'] == version)
+        & fires['option_chain_id'].str.startswith(chain_start)
+        & (fires['date'] == day)
+        & fires['is_first']
+    )
+    assert mask.sum() == 1
+    for column, value in values.items():
+        fires.loc[mask, column] = value
+    return fires
+
+
+# ── the made-up days are what the figures below assume ──────────────────────
+
+
+def test_the_made_up_days_fire_as_designed():
+    fires = report_fires()
+    main = fires[(fires['group'] == 'main') & fires['is_first']]
+
+    def contracts(version: str) -> list[str]:
+        return [f'{r.date[-2:]} {r.root} {r.strike:g}' for r in main[main['version'] == version].itertuples()]
+
+    assert sorted(contracts('window7')) == [
+        '01 SPY 590', '01 SPY 600', '02 SPY 600', '02 SPY 601', '03 SPY 590', '03 SPY 600',
+    ]  # fmt: skip
+    assert sorted(contracts('uw-volume')) == ['01 IWM 200', '01 SPY 600', '02 SPY 600', '02 SPY 601', '03 SPY 600']
+    both = ['01 QQQ 500', '01 SPY 590', '01 SPY 600', '02 QQQ 500', '02 SPY 600', '02 SPY 601']
+    assert sorted(contracts('day-sum')) == [*both, '03 SPY 590', '03 SPY 600']
+    assert sorted(contracts('streaming')) == [*both, '03 SPY 590', '03 SPY 600']
+    index = fires[fires['group'] == 'index']
+    assert set(index['root']) == {'SPXW'}
+    assert set(index['version']) == {'window7', 'uw-volume', 'day-sum', 'streaming'}
+
+
+# ── the pre-declared tests ──────────────────────────────────────────────────
+
+
+def test_the_six_tests_are_declared_in_order_with_their_seed_keys():
+    assert [(p.name, p.seed_key) for p in report.PLANNED] == [
+        ('test=uw-volume-vs-window7-feed', 0),
+        ('test=uw-volume-vs-window7-added', 1),
+        ('test=day-sum-vs-window7-feed', 2),
+        ('test=day-sum-vs-window7-added', 3),
+        ('test=streaming-vs-window7-feed', 4),
+        ('test=streaming-vs-window7-added', 5),
+    ]
+
+
+def test_each_test_compares_main_first_fires_at_known_at_under_its_seed_key(monkeypatch):
+    calls = []
+
+    def spy(x, w, rule, seed_key):
+        calls.append((len(x), len(w), rule, seed_key))
+        return compare(x, w, rule, seed_key)
+
+    monkeypatch.setattr(report, 'compare', spy)
+    report.run_tests(report_fires())
+
+    # The feed tests take every first fire, the added tests the version's own contract-days; window7 has six.
+    assert calls == [
+        (5, 6, 'known_at', 0),
+        (1, 6, 'known_at', 1),
+        (8, 6, 'known_at', 2),
+        (2, 6, 'known_at', 3),
+        (8, 6, 'known_at', 4),
+        (2, 6, 'known_at', 5),
+    ]
+
+
+def test_report_decision_numbers_match_stats_compare(text):
+    fires = report_fires()
+    expected = compare(first_fires(fires, 'day-sum'), first_fires(fires, 'window7'), 'known_at', 2)
+    # Hand-checked: the days' differences are -14.17, +5.83 and 0.00 points.
+    assert expected.diff == pytest.approx(-2.7778, abs=1e-4)
+    assert expected.n_days == 3
+
+    line = _line(_section(text, 3), '- **day-sum**')
+
+    assert f'{expected.reading}, n_days 3.' in line
+    assert f'Difference {expected.diff:+.2f} ({expected.lo:+.2f} to {expected.hi:+.2f})' in line
+    assert f'smallest detectable {expected.mde:.2f}' in line
+    pooled = f'{expected.pooled_diff:+.2f} ({expected.pooled_lo:+.2f} to {expected.pooled_hi:+.2f})'
+    assert f'Pooled per trade {pooled}' in line
+    uw = _line(_section(text, 3), '- **uw-volume**')
+    assert 'Difference +24.17' in uw
+
+
+def test_every_line_that_reads_a_test_carries_its_n_days(text):
+    readings = [line for line in text.splitlines() if re.search(r'\*\*: (better|no worse|worse|inconclusive)', line)]
+    assert len(readings) == 3
+    assert all('n_days ' in line for line in readings)
+
+
+def test_report_gives_no_reading_for_added_fires(text):
+    added = _section(text, 4)
+    assert not re.search(r'better|worse|inconclusive|reading', added, re.IGNORECASE)
+    # The figures are there all the same: the two added day-sum fires, and the day count beside them.
+    day_sum = _sub(added, 'day-sum')
+    assert '- added first fires: 2 (2 priced)' in day_sum
+    assert 'n_days 2' in day_sum
+    assert 'difference -25.00' in day_sum
+    assert '- added first fires: 1 (1 priced)' in _sub(added, 'uw-volume')
+
+
+def test_added_fires_are_split_by_lag_and_by_the_re_check():
+    fires = report_fires()
+    _edit(fires, 'day-sum', 'QQQ', REPORT_DAYS[0], lag_s=300.0, recheck=False)
+    _edit(fires, 'day-sum', 'QQQ', REPORT_DAYS[1], lag_s=120.0, recheck=pd.NA)
+
+    added = _sub(_section(_build(fires), 4), 'day-sum')
+
+    assert '- by lag: 1 at 120 s or less, 1 over' in added
+    assert '- full-window re-check: 0 pass, 1 fail, 1 unknown; share failing 50.0%' in added
+
+
+def test_kept_and_dropped_fires(text):
+    section = _section(text, 5)
+    uw = _sub(section, 'uw-volume')
+    # W on three days and S: S fires 20 minutes sooner than under window7, and W at the same time.
+    assert '- kept contract-days: 4' in uw
+    assert '- trigger-time shift, minutes: median +0.00, interquartile range -5.00 to +0.00' in uw
+    assert '- return difference on the kept fires priced under both (4): mean +6.25, median +0.00' in uw
+    assert "- dropped contract-days: 2; by CT hour of window7's trigger: 12 h: 2" in uw
+    day_sum = _sub(section, 'day-sum')
+    assert '- kept contract-days: 6' in day_sum
+    assert '- dropped contract-days: 0; by CT hour of window7\'s trigger: none' in day_sum
+
+
+# ── the sections ────────────────────────────────────────────────────────────
+
+
+def test_report_sections_in_order_and_peak_label(text):
+    headings = [line for line in text.splitlines() if re.match(r'## ', line)]
+    assert headings == [
+        '## 1. Fidelity',
+        '## 2. Data',
+        '## 3. The decision',
+        '## 4. Added fires (descriptive)',
+        '## 5. Kept and dropped',
+        '## 6. Per version',
+        "## 7. Streaming's entries",
+        '## 8. Index group (SPXW, NDXP), descriptive',
+        '## 9. PEAK CEILING (no stop)',
+    ]
+    # The peak figure appears under that label alone.
+    assert 'peak' not in text.split('## 9. PEAK CEILING (no stop)')[0].lower()
+    assert _rows(_section(text, 9), 'main')
+
+
+def test_the_fidelity_figures_come_first_with_the_run_ids(text):
+    section = _section(text, 1)
+    assert 'Contract-day Jaccard 0.9712, bar 0.95: **passed**.' in section
+    assert '- fire-key Jaccard (trigger times within 1 ms): 0.9104' in section
+    assert '- live insert time minus the replay\'s scan end, seconds: p10 4.2, median 5.1, p90 7.3' in section
+    assert "- first fire within 1 minute of live's: 98.1%" in section
+    assert "- entry price within 0.005 of live's: 99.3%" in section
+    assert '- window 2026-12-01 to 2026-12-24: 3 days compared; bad days left out: 2026-12-04' in section
+    assert '- verdict file written 2026-12-28 16:03 CT' in section
+    assert '- `fidelity` run id: fidelity-run' in section
+    assert '- `replay` run ids behind the verdict: replay-run-a' in section
+    assert '- `replay` run ids of the days in this report: replay-run-a' in section
+
+
+def test_the_replay_run_ids_of_the_report_days_are_listed_once_each():
+    metas = [day_meta(REPORT_DAYS[0], run_id='run-b'), day_meta(REPORT_DAYS[1], run_id='run-a')]
+    metas.append(day_meta(REPORT_DAYS[2], run_id='run-b'))
+
+    lines = report._fidelity_section(_inputs(metas=metas))
+
+    assert '- `replay` run ids of the days in this report: run-a, run-b' in lines
+
+
+def test_report_low_fidelity_heading_when_failed():
+    jaccards = {'01': 0.9, '02': 0.4, '03': 1.0, '04': 0.7, '07': 0.2, '08': 0.5, '09': 0.95, '10': 0.3}
+    per_day = [
+        {'date': f'2026-12-{day}', 'jaccard': jaccard, 'live': 10, 'replay': 9, 'both': 4}
+        for day, jaccard in jaccards.items()
+    ]
+    failed = fidelity_result(passed=False, contract_day_jaccard=0.6, per_day=per_day)
+
+    text = _build(fidelity=failed)
+
+    headings = [line for line in text.splitlines() if re.match(r'## ', line)]
+    assert headings == ['## 1. Fidelity', '## Low fidelity']
+    # Every section after it runs under that heading, one level down, in the same order.
+    assert [line for line in text.splitlines() if re.match(r'### \d\. ', line)] == [
+        '### 2. Data',
+        '### 3. The decision',
+        '### 4. Added fires (descriptive)',
+        '### 5. Kept and dropped',
+        '### 6. Per version',
+        "### 7. Streaming's entries",
+        '### 8. Index group (SPXW, NDXP), descriptive',
+        '### 9. PEAK CEILING (no stop)',
+    ]
+    assert 'UNDER THE BAR' in _section(text, 1)
+    gaps = text.split('## Low fidelity')[1].split('### 2. Data')[0]
+    # The five largest gaps, largest first.
+    assert [row for row in re.findall(r'^\| (2026-12-\d\d) ', gaps, re.MULTILINE)] == [
+        '2026-12-07', '2026-12-10', '2026-12-02', '2026-12-08', '2026-12-04',
+    ]  # fmt: skip
+    assert _rows(gaps, '2026-12-07') == [['2026-12-07', '0.2000', '10', '9', '4']]
+
+
+def test_a_passed_report_has_no_low_fidelity_heading(text):
+    assert 'Low fidelity' not in text
+
+
+def test_the_data_section_lists_the_days_and_the_dropped_rows():
+    section = _data(no_tape=['2026-12-07'])
+
+    assert '- this `report` run: report-run; days asked for: 2026-12-01 to 2026-12-04' in section
+    assert '- sessions read (3): 2026-12-01, 2026-12-02, 2026-12-03' in section
+    assert '- trading days not replayed (1): 2026-12-04' in section
+    assert '- trading days with no tape (1): 2026-12-07' in section
+    rows = _sub(section, 'Rows per day')
+    assert _rows(rows, '2026-12-01') == [['2026-12-01', '1000', '2', '1', '3', '7']]
+    assert _rows(rows, 'total') == [['total', '3000', '6', '3', '9', '21']]
+    assert 'null volumes (kept, filled forward)' in rows
+    assert 'Zero ingest lag' in section
+    assert 'Print order is the best available match' in section
+    assert "This is not the feed's default view" in section
+    assert 'an entry of 0.10 or more' in section
+
+
+def test_a_meta_without_a_counter_is_shown_as_unknown_not_zero():
+    metas = [day_meta(day) for day in REPORT_DAYS]
+    del metas[1]['dup_id_rows']
+
+    rows = _sub(_data(metas=metas), 'Rows per day')
+
+    assert _rows(rows, '2026-12-02') == [['2026-12-02', '1000', 'n/a', '1', '3', '7']]
+    assert _rows(rows, 'total') == [['total', '3000', 'n/a', '3', '9', '21']]
+
+
+@pytest.mark.parametrize(
+    ('ids_match', 'ms_mode', 'said'),
+    [
+        (True, 'truncate', 'the time truncated to the millisecond, then the tape `id`'),
+        (False, 'round', "the time rounded to the millisecond, then, as the tape `id` does not equal `ws_trade_id`"),
+    ],
+)
+def test_the_print_order_limit_says_what_the_replay_used(ids_match, ms_mode, said):
+    metas = [{**day_meta(day), 'ids_match': ids_match, 'ms_mode': ms_mode} for day in REPORT_DAYS]
+
+    assert said in _sub(_data(metas=metas), 'Limits of the replay')
+
+
+def test_the_ws_check_figures_are_shown(text):
+    ws = _sub(_section(text, 2), 'ws-check')
+    assert '- session 2026-12-29: 139 of 140 websocket rows joined to the tape by id' in ws
+    assert 'millisecond mode truncate' in ws
+    assert "- `volume`: on 100.00% of the websocket rows, equal to the tape's on 99.28% of the joined rows" in ws
+    assert '- mismatching shares of the joined rows: price 0.00%, side 0.72%' in ws
+    assert 'could not read' not in ws
+
+
+@pytest.mark.parametrize(('present', 'said'), [(0.0, True), (0.4, False)])  # 1.0 is the test above
+def test_a_websocket_without_volume_means_a_live_fix_could_not_read_it(present, said):
+    ws = _sub(_data(ws_check=ws_check_result(volume_present_share=present)), 'ws-check')
+
+    assert ("a live fix could not read UW's counter" in ws) is said
+    assert f'on {100 * present:.2f}% of the websocket rows' in ws
+
+
+def test_report_says_port_parity_not_run_when_absent():
+    assert 'port-parity: not run' in _data(port_parity=None)
+
+
+def test_the_port_parity_result_is_shown(text):
+    assert 'port-parity: passed, 3 of 3 days match' in text
+
+
+def test_a_failed_port_parity_names_the_days():
+    parity = port_parity_result()
+    parity['ok'] = False
+    parity['days']['2026-10-26'] = {
+        'port_fires': 1, 'reference_fires': 2, 'mismatched_minutes': [{}], 'sample_misses': [{}, {}], 'ok': False,
+    }  # fmt: skip
+    parity['days']['2026-10-27'] = {'error': 'ValueError', 'ok': False}
+
+    section = _sub(_data(port_parity=parity), 'port-parity')
+
+    assert 'port-parity: FAILED, 1 of 3 days match' in section
+    assert '- 2026-10-26: port 1 fires, reference 2; 1 run minutes differ, 2 sampled fires missed' in section
+    assert '- 2026-10-27: could not be read (ValueError)' in section
+    assert '2026-10-28' not in section
+
+
+def test_a_port_parity_file_that_cannot_be_read_is_not_called_not_run():
+    section = _sub(_data(port_parity={}), 'port-parity')
+
+    assert 'port-parity: port_parity.json could not be read' in section
+    assert 'not run' not in section
+
+
+# ── unpriced fires ──────────────────────────────────────────────────────────
+
+
+def test_unpriced_shares_more_than_two_points_apart_are_flagged():
+    fires = report_fires()
+    _edit(fires, 'uw-volume', 'IWM', REPORT_DAYS[0], known_at_status='no_ask', known_at_ret_pct=math.nan)
+
+    section = _section(_build(fires), 3)
+
+    unpriced = _sub(section, 'Unpriced first fires (known-at entry)')
+    assert _rows(unpriced, 'uw-volume') == [['uw-volume', '5', '20.0%']]
+    assert _rows(unpriced, 'window7') == [['window7', '6', '0.0%']]
+    assert '- FLAG: window7 (0.0%) and uw-volume (20.0%) differ by more than 2 points.' in unpriced
+    # uw-volume against each of the three others, and no pair without it.
+    assert unpriced.count('FLAG:') == 3
+    assert 'No two versions' not in unpriced
+
+
+@pytest.mark.parametrize(('share', 'flagged'), [(0.02, False), (0.0201, True)])
+def test_the_unpriced_flag_is_strictly_over_two_points(monkeypatch, share, flagged):
+    shares = {'window7': 0.05, 'uw-volume': 0.05 + share, 'day-sum': 0.05, 'streaming': 0.05}
+    monkeypatch.setattr(report, 'unpriced_share', lambda first, rule: shares[first['version'].iloc[0]])
+
+    # The block of section 3 that holds the flags, built alone: a whole report would cost its comparisons too.
+    lines = report._unpriced_lines(report_fires())
+
+    assert any(line.startswith('- FLAG:') for line in lines) is flagged
+
+
+def test_no_flag_when_every_first_fire_is_priced(text):
+    assert 'No two versions differ by more than 2 points.' in _section(text, 3)
+
+
+# ── per version, streaming, the index group ─────────────────────────────────
+
+
+def test_the_per_version_table_is_the_summary_rows_of_the_main_group(text):
+    section = _section(text, 6)
+    [day_sum] = [row for row in _rows(section, 'day-sum') if row[1] == 'known_at']
+    assert day_sum == ['day-sum', 'known_at', '8', '9', '8', '0.0%', '+15.00', '+25.00', '25.0%', '0.0%', '12.5%']
+    assert [row[1] for row in _rows(section, 'streaming')][:3] == ['known_at', 'cron', 'detector']
+
+
+def test_fires_per_session_by_ticker_mode_and_hour(text):
+    section = _section(text, 6)
+    by_ticker = _sub(section, 'By ticker')
+    header = ['ticker', 'window7', 'uw-volume', 'day-sum', 'streaming']
+    assert _rows(by_ticker, 'ticker') == [header]
+    # Three sessions: day-sum's SPY has 6 first fires and 7 in all, the second of S's counted once.
+    assert _rows(by_ticker, 'SPY') == [['SPY', '2.00 / 2.00', '1.33 / 1.67', '2.00 / 2.33', '2.00 / 2.33']]
+    assert _rows(by_ticker, 'QQQ') == [['QQQ', '0.00 / 0.00', '0.00 / 0.00', '0.67 / 0.67', '0.67 / 0.67']]
+    assert _rows(by_ticker, 'all') == [['all', '2.00 / 2.00', '1.67 / 2.00', '2.67 / 3.00', '2.67 / 3.00']]
+    assert _rows(_sub(section, 'By mode'), 'A_intraday_0DTE')
+    by_hour = _sub(section, 'By CT hour')
+    hours = [line.split('|')[1].strip() for line in by_hour.splitlines() if line.startswith('|')]
+    assert hours[2:] == ['9', '10', '11', '12', 'all']  # after the header and its rule
+
+
+def test_the_known_at_delays_are_of_priced_fires_beside_the_late_count():
+    fires = report_fires()
+    _edit(
+        fires, 'streaming', 'QQQ', REPORT_DAYS[0],
+        known_at_status='no_timely_entry', known_at_ret_pct=math.nan, known_at_delay_ms=pd.NA,
+    )  # fmt: skip
+
+    delays = _sub(_section(_build(fires), 6), 'Known-at entry delay, seconds')
+
+    assert _rows(delays, 'version') == [['version', 'priced fires', 'median', 'p90', 'max', 'no_timely_entry']]
+    # Streaming waits from the trigger: three 5 s delays and four 55 s ones are left.
+    assert _rows(delays, 'streaming') == [['streaming', '7', '55.0', '55.0', '55.0', '1']]
+    assert _rows(delays, 'window7') == [['window7', '6', '39.0', '39.0', '39.0', '0']]
+
+
+def test_uw_volume_against_day_sum(text):
+    overlap = _sub(_section(text, 6), 'uw-volume against day-sum')
+
+    assert 'under both: 4; under uw-volume alone: 1; under day-sum alone: 4; Jaccard 0.4444' in overlap
+
+
+def test_streaming_entries_set_the_three_entries_side_by_side(text):
+    section = _section(text, 7)
+    assert _rows(section, 'known_at') == [['known_at', '8', '0.0%', '+27.97', '+35.00', '25.0%', '50.0%']]
+    assert _rows(section, 'cron') == [['cron', '8', '0.0%', '+15.00', '+25.00', '25.0%', '12.5%']]
+    assert _rows(section, 'detector')[0][3] == '+27.97'
+    assert '- known_at minus cron: mean +12.97, median +0.00 (n 8)' in section
+    assert '- known_at minus detector: mean +0.00, median +0.00 (n 8)' in section
+
+
+def test_report_says_when_an_index_root_is_empty(text):
+    section = _section(text, 8)
+    assert '- NDXP: no fires' in section
+    assert '- SPXW, first / all fires: window7 1 / 1, uw-volume 1 / 1, day-sum 1 / 1, streaming 1 / 1' in section
+    assert "the tape's own UW `underlying_price`" in section
+    assert 'Schwab' in section
+    assert _rows(section, 'window7')[0][:5] == ['window7', 'known_at', '1', '1', '1']
+
+
+def test_report_survives_a_version_with_no_fires():
+    fires = report_fires()
+    fires = fires[fires['version'] != 'streaming']
+
+    text = _build(fires)
+
+    line = _line(_section(text, 3), '- **streaming**')
+    assert 'inconclusive, n_days 0.' in line
+    assert 'Difference none (none to none)' in line
+    assert '- added first fires: 0 (0 priced)' in _sub(_section(text, 4), 'streaming')
+    assert '- kept contract-days: 0' in _sub(_section(text, 5), 'streaming')
+    assert '- known_at minus cron: mean none, median none (n 0)' in _section(text, 7)
+
+
+def test_report_survives_a_day_with_no_fire_at_all():
+    text = _build(report_fires().iloc[0:0])
+
+    assert 'inconclusive, n_days 0.' in _line(_section(text, 3), '- **day-sum**')
+    assert '- NDXP: no fires' in _section(text, 8)
+
+
+# ── summary.csv and the metrics ─────────────────────────────────────────────
+
+
+def test_summary_rows_per_group_version_and_entry():
+    summary = report.summary_frame(report_fires())
+
+    assert list(summary.columns) == list(report.SUMMARY_COLUMNS)
+    assert list(summary.columns) == [
+        'group', 'version', 'rule', 'first_fires', 'all_fires', 'priced', 'unpriced_share', 'mean_ret',
+        'median_ret', 'stopped_share', 'stopped_on_entry_share', 'share_ge_50', 'peak_mean',
+    ]  # fmt: skip
+    assert [(r.group, r.version, r.rule) for r in summary.itertuples()] == [
+        (group, version, rule)
+        for group in ('main', 'index')
+        for version, rules in (
+            ('window7', ('known_at', 'detector')),
+            ('uw-volume', ('known_at', 'detector')),
+            ('day-sum', ('known_at', 'detector')),
+            ('streaming', ('known_at', 'cron', 'detector')),
+        )
+        for rule in rules
+    ]
+    window7 = summary.iloc[0]
+    assert (window7['first_fires'], window7['all_fires'], window7['priced']) == (6, 6, 6)
+    assert window7['mean_ret'] == pytest.approx(115 / 6)
+    assert window7['median_ret'] == pytest.approx(27.5)
+    assert window7['stopped_share'] == pytest.approx(1 / 6)
+    assert window7['stopped_on_entry_share'] == 0.0
+    assert window7['share_ge_50'] == 0.0
+    assert window7['unpriced_share'] == 0.0
+    # W peaks at +60 on three days, S at +25; a stopped D never rose above its entry, the other at +10.
+    assert window7['peak_mean'] == pytest.approx((60 * 3 + 25 + 0 + 10) / 6)
+
+
+def test_the_return_figures_leave_the_unpriced_fires_out():
+    # window7's stopped put of the first day has no ask; streaming's first fire of W has no cron entry.
+    fires = report_fires()
+    _edit(
+        fires, 'window7', 'SPY261201P', REPORT_DAYS[0],
+        known_at_status='no_ask', known_at_ret_pct=math.nan, known_at_stopped=pd.NA,
+        known_at_stopped_on_entry=pd.NA, known_at_peak_pct=math.nan,
+    )  # fmt: skip
+    _edit(fires, 'streaming', 'SPY261201C', REPORT_DAYS[0], cron_status='no_timely_entry', cron_ret_pct=math.nan)
+
+    window7 = report.summary_frame(fires).iloc[0]
+    text = _build(fires)
+
+    assert (window7['first_fires'], window7['priced']) == (6, 5)
+    assert window7['unpriced_share'] == pytest.approx(1 / 6)
+    assert window7['mean_ret'] == pytest.approx(30.0)
+    assert window7['stopped_share'] == 0.0
+    assert window7['peak_mean'] == pytest.approx(43.0)
+    # day-sum keeps six contract-days, one of them unpriced under window7.
+    assert '- return difference on the kept fires priced under both (5):' in _sub(_section(text, 5), 'day-sum')
+    streaming = _section(text, 7)
+    assert re.search(r'- known_at minus cron: .*\(n 7\)', streaming)
+    assert re.search(r'- known_at minus detector: .*\(n 8\)', streaming)
+
+
+def test_summary_figures_of_a_version_with_no_fire_are_blank_not_zero():
+    summary = report.summary_frame(report_fires().iloc[0:0])
+
+    assert (summary['first_fires'] == 0).all()
+    assert (summary['priced'] == 0).all()
+    for column in ('unpriced_share', 'mean_ret', 'median_ret', 'stopped_share', 'share_ge_50', 'peak_mean'):
+        assert summary[column].isna().all(), column
+
+
+def test_the_metrics_are_the_fidelity_and_each_tests_figures():
+    fires = report_fires()
+    tests = report.run_tests(fires)
+
+    metrics = report.report_metrics(fidelity_result(), tests)
+
+    assert set(metrics) == {
+        'fidelity_jaccard',
+        'fidelity_passed',
+        *(
+            f'{version}.{name}'
+            for version in ('uw-volume', 'day-sum', 'streaming')
+            for name in ('feed_diff', 'feed_lo', 'feed_hi', 'feed_reading', 'feed_days', 'added_diff', 'added_days')
+        ),
+    }
+    assert (metrics['fidelity_jaccard'], metrics['fidelity_passed']) == (0.9712, True)
+    feed, added = tests['day-sum', 'feed'], tests['day-sum', 'added']
+    assert (metrics['day-sum.feed_diff'], metrics['day-sum.feed_lo'], metrics['day-sum.feed_hi']) == (
+        feed.diff, feed.lo, feed.hi,
+    )  # fmt: skip
+    assert (metrics['day-sum.feed_reading'], metrics['day-sum.feed_days']) == (feed.reading, 3)
+    assert (metrics['day-sum.added_diff'], metrics['day-sum.added_days']) == (added.diff, 2)
