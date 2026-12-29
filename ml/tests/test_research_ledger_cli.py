@@ -910,7 +910,8 @@ def stray_line(count: int, prefix: str = constants.RUNS_PREFIX) -> str:
         "folder with no start.json, or a key the helper never writes. That is "
         "tampering or a bug; look in the bucket (the keys are not shown). list "
         "checks key names only: a forgery under a name the helper does write is for "
-        "the later audit, and a key outside runs/ is out of scope until plans/ exists"
+        "the later audit. It checks only keys under runs/: report counts the strays "
+        "under plans/"
     )
 
 
