@@ -162,6 +162,11 @@ UW_MAX_CONNECTIONS = 10
 
 _OPTION_TRADES_PREFIX = "option_trades:"
 
+# Channel families that send a snapshot only when a value changes, on a few quiet
+# channels. They open no socket per family: ``channel_shards`` folds them together
+# onto one that is already open, since two more sockets would pass the cap above.
+SNAPSHOT_FAMILIES: frozenset[str] = frozenset({"iv_term_structure", "interpolated_iv"})
+
 
 class Settings(BaseSettings):
     """All environment variables required by uw-stream."""
@@ -493,13 +498,21 @@ class Settings(BaseSettings):
 
         - **family-contiguous** — a shard holds channels from a single
           per-ticker family (``option_trades:``/``net_flow:``/...), so a socket
-          drop degrades one family's ticker-slice, not "whichever sorts first";
+          drop degrades one family's ticker-slice, not "whichever sorts first"
+          (the ``SNAPSHOT_FAMILIES`` group, below, is the exception);
         - **deterministic** — derived from the already-sorted ``channels``, so a
           reconnect re-subscribes the exact same set and ops can map a shard to
           a known channel range;
         - global exact channels (``flow-alerts``, ``off_lit_trades``) fold into
           the first shard with room; if they don't all fit anywhere they are
-          chunked onto their own shard(s) — never an over-cap shard.
+          chunked onto their own shard(s) — never an over-cap shard;
+        - then the ``SNAPSHOT_FAMILIES`` channels, as one group: onto the first
+          family shard that fits them all and holds no ``periscope:`` channel
+          (that handler forces a reconnect of its socket, which it may only do
+          while no other family is on it), else onto their own shard(s), chunked
+          at the cap. A shard the globals opened is not a candidate. So adding
+          these channels moves no other channel to another shard, though a
+          shard of their own moves the mirrors' ``conn`` numbers up.
 
         With ``ws_redundant_option_trades`` on (the default), mirror shards are
         APPENDED after all of the above: the per-ticker ``option_trades:``
@@ -507,8 +520,9 @@ class Settings(BaseSettings):
         keeps every other shard's index and channel set unchanged, so
         ``conn0``-``conn5`` still mean what the README says, and the mirrors
         come after every other shard. In production that is ``conn7`` and
-        ``conn8``: ``periscope:SPX`` is the last family in ``WS_CHANNELS``, so
-        its shard is ``conn6``, between the six and the mirrors (see
+        ``conn8``: ``periscope:SPX`` is the last family in ``WS_CHANNELS`` with a
+        shard of its own, so its shard is ``conn6``, between the six and the
+        mirrors (see
         ``test_periscope_gets_its_own_shard_before_the_mirrors``). Each
         mirrored channel is joined on two sockets, so the router sees every
         trade twice; ``OptionTradesHandler.enqueue`` drops the second copy.
@@ -521,15 +535,23 @@ class Settings(BaseSettings):
         globals_ = [c for c in chans if ":" not in c]
         per_ticker = [c for c in chans if ":" in c]
 
-        # Group per-ticker channels by family, preserving channels' order.
+        # Group per-ticker channels by family, preserving channels' order. The
+        # snapshot channels are set aside: their families get no shard.
         families: dict[str, list[str]] = {}
+        snapshot: list[str] = []
         for c in per_ticker:
-            families.setdefault(c.split(":", 1)[0], []).append(c)
+            family = c.split(":", 1)[0]
+            if family in SNAPSHOT_FAMILIES:
+                snapshot.append(c)
+            else:
+                families.setdefault(family, []).append(c)
 
         shards: list[list[str]] = []
         for fam_channels in families.values():
             for i in range(0, len(fam_channels), cap):
                 shards.append(fam_channels[i : i + cap])
+        # The family shards alone: the globals may open more below.
+        family_shards = list(shards)
 
         # Fold globals into the first family shard that fits them all; else
         # chunk them onto their own shard(s) so no shard ever exceeds the cap.
@@ -541,6 +563,19 @@ class Settings(BaseSettings):
             else:
                 for i in range(0, len(globals_), cap):
                     shards.append(globals_[i : i + cap])
+
+        # Then the snapshot channels, all on one family shard that is not
+        # Periscope's; else chunked onto their own shard(s).
+        if snapshot:
+            for shard in family_shards:
+                if len(shard) + len(snapshot) <= cap and not any(
+                    c.startswith("periscope:") for c in shard
+                ):
+                    shard.extend(snapshot)
+                    break
+            else:
+                for i in range(0, len(snapshot), cap):
+                    shards.append(snapshot[i : i + cap])
 
         if self.ws_redundant_option_trades:
             mirrored = [c for c in per_ticker if c.startswith(_OPTION_TRADES_PREFIX)]

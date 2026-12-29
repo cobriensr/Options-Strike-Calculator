@@ -68,7 +68,10 @@ mirrors. Add it only after the handler is deployed (never before: a build
 that does not know the token rejects it at boot).
 
 The three IV channels are not in it either. They are added the same way, after
-their handlers are deployed.
+their handlers are deployed. They also need the shard fold (Architecture,
+below): without it their two families would open two more sockets, 11 in all,
+and the boot would fail. Where they sit in the list moves no other channel, so
+they can follow `periscope:SPX`.
 
 See `docs/superpowers/specs/uw-websocket-daemon-2026-05-02.md` for the
 phased build plan, `docs/superpowers/specs/lottery-finder-2026-05-02.md`
@@ -119,8 +122,12 @@ Single asyncio process:
    `Settings.channel_shards` splits the expanded channel list into groups
    of at most `WS_MAX_CHANNELS_PER_CONN` (45, under UW's 50-per-connection
    cap). A shard holds one per-ticker family, and the global channels fold
-   into the first shard with room. With the production list that gives 7
-   sockets, then 2 mirror sockets (below), 9 in all:
+   into the first shard with room. The IV channels (`iv_term_structure:` and
+   `interpolated_iv:`, `SNAPSHOT_FAMILIES` in `src/config.py`) are the
+   exception: after the globals, they join as one group the first family shard
+   that has room for all of them and no `periscope:` channel, else they get a
+   shard of their own. With the production list that gives 7 sockets, then 2
+   mirror sockets (below), 9 in all:
 
    | Socket  | Channels                                                | Count |
    | ------- | ------------------------------------------------------- | ----- |
@@ -129,7 +136,7 @@ Single asyncio process:
    | `conn2` | the first 45 `gex_strike_expiry` (SPY, QQQ, SPX, NDX …) | 45    |
    | `conn3` | the other 44 `gex_strike_expiry`                        | 44    |
    | `conn4` | `net_flow:AAOI` … `net_flow:OKLO`                       | 45    |
-   | `conn5` | `net_flow:ORCL` … `net_flow:XOM`, `net_flow:SPX`        | 42    |
+   | `conn5` | `net_flow:ORCL` … `net_flow:XOM`, `net_flow:SPX`, IV    | 42–45 |
    | `conn6` | `periscope:SPX`, alone                                  | 1     |
    | `conn7` | mirror of `conn0`'s `option_trades` channels            | 45    |
    | `conn8` | mirror of `conn1`'s 41 `option_trades` channels         | 41    |
@@ -138,12 +145,19 @@ Single asyncio process:
    `futures_trades` and `futures_blocks`: they fold into the first shard
    with room for all four, which is the 41-channel `conn1`. `periscope:SPX`
    is a per-ticker channel of its own family, `periscope:`, so it gets a
-   shard of its own, and the family is last in `WS_CHANNELS`, so that shard
-   follows the six (`tests/test_channel_shards.py`,
+   shard of its own, and it is the last family in `WS_CHANNELS` to open
+   one, so that shard follows the six (`tests/test_channel_shards.py`,
    `test_periscope_gets_its_own_shard_before_the_mirrors`). Without it in
    `WS_CHANNELS` there is no Periscope socket and each mirror's number is
    one lower. With `WS_REDUNDANT_OPTION_TRADES=false` there is no `conn7` or
    `conn8`: the seven above are the whole layout.
+
+   `conn5`'s IV channels are there only once `WS_CHANNELS` names them: it
+   holds 45 channels with all three, 44 without `iv_term_structure:SPXW`,
+   and 42 with none. With all three it is full, so one more `net_flow`
+   channel would push the IV channels onto a socket of their own, the tenth,
+   which is UW's last: they would be `conn7`, and the mirrors `conn8` and
+   `conn9`.
 
    Each connector reconnects with 1–60 s backoff (±20% jitter), resets
    the backoff only after a 60 s healthy session, re-sends every join

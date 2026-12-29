@@ -29,6 +29,10 @@ PRODUCTION = (
     "net_flow_lottery,net_flow:SPX,gex_strike_expiry_lottery,futures_trades,futures_blocks"
 )
 
+# The three IV channels, and the two left if the SPXW trial is dropped.
+IV3 = "iv_term_structure:SPX,iv_term_structure:SPXW,interpolated_iv:SPX"
+IV2 = "iv_term_structure:SPX,interpolated_iv:SPX"
+
 
 def _settings(channels_env: str, cap: int | None = None, *, mirrors: bool = False) -> Settings:
     """Settings for the shard layout. Mirror shards are off unless asked for, so
@@ -261,3 +265,61 @@ class TestRedundantOptionTradeShards:
         # 13 shards of 7 channels: over the cap whatever the switch says.
         with pytest.raises(ValidationError, match="10"):
             _settings("option_trades_lottery", cap=7)
+
+
+class TestIvChannelFold:
+    """The IV channels (``SNAPSHOT_FAMILIES``) ride a socket that another family
+    already opens: a socket for each of the two families would make 11 against
+    UW's 10."""
+
+    @pytest.mark.parametrize(("iv", "size"), [(IV3, 45), (IV2, 44)])
+    def test_iv_channels_fold_onto_conn5_and_move_nothing_else(self, iv, size):
+        before = _settings(PRODUCTION + ",periscope:SPX", mirrors=True).channel_shards
+        after = _settings(PRODUCTION + ",periscope:SPX," + iv, mirrors=True).channel_shards
+        assert len(after) == 9
+        assert after[:5] == before[:5]
+        assert after[6:] == before[6:]
+        assert sorted(after[5]) == sorted(before[5] + iv.split(","))
+        assert len(after[5]) == size
+
+    def test_iv_channels_never_join_periscope(self):
+        shards = _settings("periscope:SPX," + IV3).channel_shards
+        assert shards == [["periscope:SPX"], IV3.split(",")]
+
+    def test_iv_channels_pass_over_periscope_to_the_next_family_shard(self):
+        shards = _settings("periscope:SPX,net_flow:SPY," + IV3).channel_shards
+        assert shards == [["periscope:SPX"], ["net_flow:SPY", *IV3.split(",")]]
+
+    def test_one_more_net_flow_channel_moves_the_iv_channels_to_a_tenth_socket(self):
+        # conn5 is full with all three, so 43 net_flow channels leave room for two
+        # only. The group is not split, and the mirrors still come last.
+        before = _settings(PRODUCTION + ",periscope:SPX", mirrors=True).channel_shards
+        after = _settings(
+            PRODUCTION + ",periscope:SPX," + IV3 + ",net_flow:DIA", mirrors=True
+        ).channel_shards
+        assert len(after) == 10
+        assert after[5] == [*before[5], "net_flow:DIA"]
+        assert after[7] == IV3.split(",")
+        assert after[8:] == before[7:]
+
+    def test_iv_channels_never_ride_the_globals_own_shard(self):
+        # The net_flow shard is full, so the globals get a shard of their own. It
+        # has room for one more, but only a family shard may take the IV channels.
+        shards = _settings(
+            "net_flow:SPY,net_flow:QQQ,net_flow:IWM,flow-alerts,off_lit_trades,interpolated_iv:SPX",
+            cap=3,
+        ).channel_shards
+        assert shards == [
+            ["net_flow:SPY", "net_flow:QQQ", "net_flow:IWM"],
+            ["flow-alerts", "off_lit_trades"],
+            ["interpolated_iv:SPX"],
+        ]
+
+    def test_iv_channels_that_fit_no_family_shard_are_chunked_at_the_cap(self):
+        # The net_flow shard has room for one, not for all three: none joins it.
+        shards = _settings("net_flow:SPY," + IV3, cap=2).channel_shards
+        assert shards == [
+            ["net_flow:SPY"],
+            ["iv_term_structure:SPX", "iv_term_structure:SPXW"],
+            ["interpolated_iv:SPX"],
+        ]

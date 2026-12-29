@@ -1555,6 +1555,22 @@ def test_a_periscope_channel_sharing_its_shard_is_not_bound_and_is_reported(
     assert kwargs["context"] == {"shard_index": shard_index, "other_channels": others}
 
 
+def test_periscope_reconnect_still_binds_with_iv_channels(monkeypatch):
+    """The IV channels share a socket, never Periscope's: that would switch its self-heal off."""
+    # Periscope is the only other family, so its shard is the one the IV channels could take.
+    monkeypatch.setattr(
+        main.settings,
+        "ws_channels",
+        "periscope:SPX,iv_term_structure:SPX,iv_term_structure:SPXW,interpolated_iv:SPX",
+    )
+    monkeypatch.setattr(main.settings, "ws_redundant_option_trades", False)
+
+    periscope, connectors, events = _bind(main.settings.channel_shards, monkeypatch)
+
+    assert periscope.reconnect == connectors[0].force_reconnect
+    assert events == []
+
+
 @pytest.mark.asyncio
 async def test_run_reports_a_periscope_channel_on_a_shared_shard_at_boot(
     _reset_notify_state, monkeypatch
