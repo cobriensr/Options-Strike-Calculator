@@ -164,7 +164,8 @@ _OPTION_TRADES_PREFIX = "option_trades:"
 
 # Channel families that send a snapshot only when a value changes, on a few quiet
 # channels. They open no socket per family: ``channel_shards`` folds them together
-# onto one that is already open, since two more sockets would pass the cap above.
+# onto a family's socket where one has room, since two more sockets would pass the
+# cap above.
 SNAPSHOT_FAMILIES: frozenset[str] = frozenset({"iv_term_structure", "interpolated_iv"})
 
 

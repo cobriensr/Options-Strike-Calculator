@@ -4,7 +4,7 @@ UW caps channels at 50 PER CONNECTION, so the universe is sharded across N WS
 connections. These pin the invariants the connector + main wiring rely on:
 every shard <= PER_CONN_MAX, no channel lost or duplicated, deterministic, and
 family-contiguous (a shard holds one per-ticker family so a socket drop degrades
-one family slice).
+one family slice, except the ``SNAPSHOT_FAMILIES`` group).
 """
 
 from __future__ import annotations
@@ -77,8 +77,9 @@ class TestChannelShards:
         assert first == second
 
     def test_each_shard_is_family_contiguous(self):
-        # A shard's per-ticker channels all share one family prefix (globals,
-        # which carry no ':', may also ride along on one shard).
+        # A shard's per-ticker channels all share one family prefix, except the
+        # ``SNAPSHOT_FAMILIES`` group (globals, which carry no ':', may also ride
+        # along on one shard).
         for shard in _settings(FULL_LOTTERY).channel_shards:
             families = {c.split(":", 1)[0] for c in shard if ":" in c}
             assert len(families) <= 1, f"shard mixes families: {families}"

@@ -157,7 +157,8 @@ Single asyncio process:
    and 42 with none. With all three it is full, so one more `net_flow`
    channel would push the IV channels onto a socket of their own, the tenth,
    which is UW's last: they would be `conn7`, and the mirrors `conn8` and
-   `conn9`.
+   `conn9`. A single IV channel is different: it fits `conn3` (44 channels) and
+   goes there instead, because the group takes the first family shard with room.
 
    Each connector reconnects with 1–60 s backoff (±20% jitter), resets
    the backoff only after a 60 s healthy session, re-sends every join
