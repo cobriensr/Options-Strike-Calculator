@@ -268,7 +268,7 @@ interface BarRootDayResult {
   /** Nothing to do: no UW call was made. */
   skipped: boolean;
   stored: number;
-  /** Globex-open minutes with no stored bar. */
+  /** Session minutes (`countMissing`) with no stored bar. */
   missing: number;
   /** Bars built for minutes with no stored bar. */
   built: number;

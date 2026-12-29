@@ -169,8 +169,9 @@ export interface RepairPlan {
   /**
    * Stored bars the rebuild cannot judge: a closed minute, a minute outside
    * every piece, or prints with no usable price. The pieces of a root-day
-   * cover every open minute (an undecided trade date fails the root-day
-   * first), so the second case is a guard.
+   * cover every open minute but a CME full-closure day's (`sessionSpans`; an
+   * undecided trade date fails the root-day first), so a stored bar on a
+   * closed day is unjudged.
    */
   unjudged: number;
   /** Minutes with no stored bar whose prints have no usable price. */

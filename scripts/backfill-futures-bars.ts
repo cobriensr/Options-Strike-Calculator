@@ -7,10 +7,10 @@
  * below, is the one mode that does). A root-day with no missing
  * Globex-open minute makes no UW call, so a re-run skips what it already
  * filled; one that still has a missing minute (a sparse overnight tape, a
- * holiday) is paged again. Each bar
- * comes from, and records, the contract its CME trade date was decided on
- * (futures_front_month; a real run decides a date with no row yet), and
- * only that contract is paged. A root-day on a trade date before
+ * holiday) is paged again. A CME full-closure day has no minute to miss.
+ * Each bar comes from, and records, the contract its CME trade date was
+ * decided on (futures_front_month; a real run decides a date with no row
+ * yet), and only that contract is paged. A root-day on a trade date before
  * 2026-07-28, where the table starts, fails by name. Logic and rules:
  * scripts/_lib/futures-bar-backfill.ts (--repair: futures-bar-repair.ts).
  *
