@@ -304,6 +304,10 @@ jobs:
               # tooltip's date out of this src file and holds it to the exit
               # rule's first day.
               - 'src/components/LotteryFinder/types.ts'
+              # nightly/tests/test_calendar_nyse.py reads this file and fails when
+              # its early-close days differ from nightly's copy, so an edit to it
+              # must run this job.
+              - 'src/data/marketHours.ts'
               # nightly/tests/test_interval_ba_drift.py reads the live Interval B/A
               # rule out of these four uw-stream files, so a uw-stream-only change
               # to one must run this job (uw-stream/** alone starts only uw_stream).

@@ -17,7 +17,9 @@ indistinguishable from a real one at the call site and would silently request a
 closed day. Add the next year from the NYSE page each year.
 """
 
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta
+from types import MappingProxyType
 from zoneinfo import ZoneInfo
 
 EASTERN = ZoneInfo("America/New_York")
@@ -39,6 +41,22 @@ MARKET_HOLIDAYS: dict[int, frozenset[date]] = {
 
 TABLE_FIRST_YEAR = min(MARKET_HOLIDAYS)
 TABLE_LAST_YEAR = max(MARKET_HOLIDAYS)
+
+# NYSE early-close days: ISO date -> close hour in ET (24 h). Copied from
+# EARLY_CLOSE_DATES in src/data/marketHours.ts. tests/test_calendar_nyse.py reads
+# that file and fails when the two differ, so edit both together.
+EARLY_CLOSE_DATES: Mapping[str, int] = MappingProxyType(
+    {
+        "2025-07-03": 13,  # Day before July 4th
+        "2025-11-28": 13,  # Black Friday
+        "2025-12-24": 13,  # Christmas Eve
+        "2026-11-27": 13,  # Black Friday
+        "2026-12-24": 13,  # Christmas Eve
+        "2027-11-26": 13,  # Black Friday
+        "2028-07-03": 13,  # Day before Independence Day
+        "2028-11-24": 13,  # Black Friday
+    }
+)
 
 
 class CalendarExhausted(Exception):  # noqa: N818 - name fixed by the task interface

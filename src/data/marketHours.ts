@@ -13,6 +13,11 @@
  * when the two differ, so edit both together. It finds each collection by its
  * `export const NAME ... = new Map([` / `new Set([` line and the `]);` that
  * closes it at the start of a line, so keep that shape.
+ *
+ * EARLY_CLOSE_DATES is also copied into nightly/src/calendar_nyse.py (the
+ * nightly service cannot import this file either).
+ * nightly/tests/test_calendar_nyse.py reads this file the same way and fails
+ * when the two differ.
  */
 
 /**

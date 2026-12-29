@@ -1,12 +1,15 @@
 """Tests for the vendored NYSE calendar, including checks ported from UW's selftest."""
 
+import re
 from datetime import UTC, date, datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
 import calendar_nyse
 from calendar_nyse import (
+    EARLY_CLOSE_DATES,
     TABLE_LAST_YEAR,
     CalendarExhausted,
     is_trading_day,
@@ -19,6 +22,8 @@ from calendar_nyse import (
 
 EASTERN = ZoneInfo("America/New_York")
 LAST_SESSION = date(2026, 11, 6)  # a Friday
+# nightly/tests/test_calendar_nyse.py -> the repo root is two levels up.
+_MARKET_HOURS_TS = Path(__file__).resolve().parents[2] / "src" / "data" / "marketHours.ts"
 
 
 def test_2026_holidays():
@@ -167,3 +172,34 @@ def test_cutoff_is_inclusive_at_exactly_20_et(session, prior):
     just_before = datetime(session.year, session.month, session.day, 19, 59, 59, tzinfo=EASTERN)
     assert last_completed_session(at.astimezone(UTC)) == session
     assert last_completed_session(just_before.astimezone(UTC)) == prior
+
+
+def _block(source: str, name: str, constructor: str) -> str:
+    """The text between ``new Map([`` and its closing ``]);`` for ``export const name``.
+
+    The same extraction as uw-stream's parity test (uw-stream/tests/test_market_calendar.py).
+    The closing bracket is the first one at the start of a line. Comments are removed,
+    because they name dates too. A spread pulls in entries the extraction cannot see.
+    """
+    match = re.search(
+        rf"export const {name}\b[^=]*=\s*new {constructor}\(\[(.*?)^\]\);",
+        source,
+        re.DOTALL | re.MULTILINE,
+    )
+    assert match, f"{name} not found in marketHours.ts: the extraction needs updating"
+    block = re.sub(r"//[^\n]*|/\*.*?\*/", "", match.group(1), flags=re.DOTALL)
+    assert "..." not in block, f"{name} has a spread entry the extraction cannot see"
+    return block
+
+
+def test_early_close_dates_match_market_hours_ts() -> None:
+    # Read directly: a missing file raises here, so drift cannot hide behind a skip.
+    source = _MARKET_HOURS_TS.read_text(encoding="utf-8")
+    block = _block(source, "EARLY_CLOSE_DATES", "Map")
+    date_re = r"(\d{4}-\d{2}-\d{2})"
+    pairs = re.findall(rf"\[\s*['\"]{date_re}['\"]\s*,\s*(\d+)\s*,?\s*\]", block)
+    in_ts = {day: int(hour) for day, hour in pairs}
+    # An entry in a shape the pair regex cannot read must fail, not be dropped.
+    unread = set(re.findall(date_re, block)) - set(in_ts)
+    assert not unread, f"EARLY_CLOSE_DATES: the extraction cannot read {sorted(unread)}"
+    assert in_ts == dict(EARLY_CLOSE_DATES)
