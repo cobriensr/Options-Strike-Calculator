@@ -46,7 +46,7 @@ class SPXInterpolatedIvHandler(IvFeedHandler):
 
     def _build_row(self, payload: dict, now: datetime) -> tuple | None:
         days = _horizon(payload.get("days"))
-        volatility = self._usable(payload, "volatility")
+        volatility = self._volatility(payload)
         if days is None or volatility is None:
             self._drop("rejected")
             return None

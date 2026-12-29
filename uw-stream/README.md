@@ -1584,7 +1584,7 @@ at boot, not at first use.
 | `SENTRY_DSN`                                   | no             | Empty disables Sentry. Events have `server_name=uw-stream` (Sentry host display) and tag `service=uw-stream` (filter key). Read from the process environment only                                                                                                                                                                                    |
 | `PORT`                                         | no             | Default 8080. Railway provides one.                                                                                                                                                                                                                                                                                                                  |
 | `LOG_LEVEL`                                    | ignored        | Parsed by `config.py` but not applied; logs are always INFO                                                                                                                                                                                                                                                                                          |
-| `WS_CHANNELS`                                  | no             | Comma-separated; default `flow-alerts`. Tokens: exact channels (`flow-alerts`, `off_lit_trades`, `futures_trades`, `futures_blocks`), per-ticker channels (`option_trades:<T>`, `net_flow:<T>`, `gex_strike_expiry:<T>`, `periscope:SPX`), or the shorthands `option_trades_lottery`, `net_flow_lottery`, `gex_strike_expiry_lottery`. An unknown token or an empty list fails the boot |
+| `WS_CHANNELS`                                  | no             | Comma-separated; default `flow-alerts`. Tokens: exact channels (`flow-alerts`, `off_lit_trades`, `futures_trades`, `futures_blocks`, `iv_term_structure:SPX`, `iv_term_structure:SPXW`, `interpolated_iv:SPX`), per-ticker channels (`option_trades:<T>`, `net_flow:<T>`, `gex_strike_expiry:<T>`, `periscope:SPX`), or the shorthands `option_trades_lottery`, `net_flow_lottery`, `gex_strike_expiry_lottery`. An unknown token or an empty list fails the boot |
 | `WS_MAX_CHANNELS_PER_CONN`                     | no             | Default 45. Channels per socket (UW caps at 50). The socket count, mirrors included, must be 10 or fewer (UW's per-token cap) or the boot fails                                                                                                                                                                                                      |
 | `WS_REDUNDANT_OPTION_TRADES`                   | no             | Default `true`. Kill switch for the mirror sockets (below). `false` restores the sockets from before them (7 with Periscope) and idles the dedupe, with no code change; a redeploy applies it                                                                                                                                                                         |
 | `WS_RECEIVE_QUEUE_SIZE`                        | no             | Default 10000. Buffer between connectors and router. Read from the process environment only                                                                                                                                                                                                                                                          |
@@ -2417,15 +2417,11 @@ new `WS_CHANNELS` order moves it with them. A socket that holds Periscope next t
 another family is watched. A Periscope-only socket (`conn6`) is not: its handler
 heals it (see Not covered).
 
-| Alarm             | Fires when                                                                                                     | What goes out                                                                   | Once per |
-| ----------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | -------- |
-| `socket_silent`   | the socket is connected and no data frame has arrived for `SHARD_SILENT_S` (360 s)                             | one forced reconnect, then a Sentry warning `uw-stream socket silent: <shards>` | outage   |
-| `socket_down`     | the socket has not been connected for `SHARD_DOWN_S` (120 s)                                                   | a Sentry warning `uw-stream socket down: <shards>`, no reconnect                | outage   |
-| `iv_move_missing` | 100 rows in a row of one IV channel have no usable `implied_move` or `implied_move_perc` (`MOVE_MISSING_ROWS`) | a Sentry error `uw-stream <channel>: no implied move on 100 rows in a row`      | process  |
-
-`iv_move_missing` is not part of the shard rule: the IV handlers
-(`src/handlers/iv_feed.py`) send it, once per channel for each process, so that a
-renamed field does not leave the column NULL with nothing said.
+| Alarm             | Fires when                                                                                                     | What goes out                                                                   | Once per             |
+| ----------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | -------------------- |
+| `socket_silent`   | the socket is connected and no data frame has arrived for `SHARD_SILENT_S` (360 s)                             | one forced reconnect, then a Sentry warning `uw-stream socket silent: <shards>` | outage               |
+| `socket_down`     | the socket has not been connected for `SHARD_DOWN_S` (120 s)                                                   | a Sentry warning `uw-stream socket down: <shards>`, no reconnect                | outage               |
+| `iv_move_missing` | 100 rows in a row of one IV channel have no usable `implied_move` or `implied_move_perc` (`MOVE_MISSING_ROWS`) | a Sentry error `uw-stream <channel>: no implied move on 100 rows in a row`      | channel, per process |
 
 - **A data frame** is one the router passes on: a payload that is not a join ack and
   has no `error` key. It stamps `ChannelMetrics.last_data_at`, a monotonic time per
@@ -2486,6 +2482,10 @@ renamed field does not leave the column NULL with nothing said.
   delivers none). So a silent event the floor held back, on a socket that then
   dropped, goes out first when the floor lifts, and `socket_down` waits for the
   floor in turn.
+
+`iv_move_missing`, in the table above, is not part of the shard rule: the IV
+handlers (`src/handlers/iv_feed.py`) send it, once per channel for each process, so
+that a renamed field does not leave the column NULL with nothing said.
 
 **Not covered:**
 
@@ -2689,15 +2689,14 @@ alone (`err` is `null`).
   must keep that prefix. The kinds: `unusable_price_or_size` (`option_trades` and
   `off_lit_trades`: a price, a size, or for `off_lit_trades` a premium wider
   than its column; the frame is rejected), `unusable_numeric_field`
-  (`net_flow`: a premium or a volume; `gex_strike_expiry`: the strike; the
-  frame is rejected) and `unusable_value_nulled` (`option_trades`,
+  (`net_flow`: a premium or a volume; `gex_strike_expiry`: the strike; the IV
+  handlers: `volatility`, with the `field` and the `raw` value, cut to 200
+  characters; the frame is rejected) and `unusable_value_nulled` (`option_trades`,
   `flow-alerts`, `off_lit_trades` and `gex_strike_expiry`, for its price and
-  24 Greek columns; `net_flow` has no optional columns: an optional column
+  24 Greek columns; the IV handlers, for `implied_move`, `implied_move_perc`
+  and `is_exact`; `net_flow` has no optional columns: an optional column
   written as NULL, with the `column` and the `raw` value, cut to 200
-  characters, in the context). The IV handlers send it too, for `implied_move`,
-  `implied_move_perc` and `is_exact`, and for `volatility`, where the event
-  says NULL but the frame is dropped, because that column is NOT NULL.
-  A NaN is unusable everywhere, quiet or
+  characters, in the context). A NaN is unusable everywhere, quiet or
   signalling, though Postgres would store it (owner decision 2026-12-18, the
   spec's open question 6): in a nullable column it is NULL, in a NOT NULL one
   the frame or alert row is rejected, each with the same event as any other

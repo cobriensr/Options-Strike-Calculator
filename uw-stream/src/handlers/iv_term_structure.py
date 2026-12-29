@@ -44,7 +44,7 @@ class SPXIvTermStructureHandler(IvFeedHandler):
         if expiry is not None and expiry < today:
             self._drop("past_expiry")  # Friday's expiry arriving on Monday morning
             return None
-        volatility = self._usable(payload, "volatility")
+        volatility = self._volatility(payload)
         if expiry is None or volatility is None:
             self._drop("rejected")
             return None

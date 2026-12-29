@@ -8,8 +8,8 @@ connection (D1); the split in ``Handler._safe_flush``, its helper
 handler whose ``_flush`` fails on chosen rows; the per-handler opt-in (D2) closes the
 file: a table that pins every handler's value, a pin of the night hold's two users,
 whose ``_write_rows`` a held write's split calls again (D5), and splits through real
-handlers, among them the two whose safety rests on more than DO NOTHING
-(GexStrikeExpiry, NetFlow).
+handlers, among them those whose safety rests on more than DO NOTHING
+(GexStrikeExpiry, NetFlow, an IV handler).
 
 No real database. Every database error is a real asyncpg exception class, built as asyncpg
 builds it, so ``sqlstate`` is set the way it is in production: as a class attribute
@@ -42,6 +42,7 @@ from handlers.flow_alerts import _COLUMNS as _FLOW_ALERT_COLUMNS
 from handlers.flow_alerts import FlowAlertsHandler
 from handlers.gex_strike_expiry import _COLUMNS as _GEX_COLUMNS
 from handlers.gex_strike_expiry import GexStrikeExpiryHandler
+from handlers.iv_term_structure import SPXIvTermStructureHandler
 from handlers.net_flow import _COLUMNS as _NET_FLOW_COLUMNS
 from handlers.net_flow import NetFlowHandler
 from handlers.night_hold import NightHoldHandler
@@ -1655,10 +1656,11 @@ async def test_flow_alerts_loses_only_the_bad_alert_among_twenty_good_ones(repor
     assert context["split_calls"] <= 2 * math.ceil(math.log2(21))  # 10
 
 
-# Two handlers are safe to split on more than a DO NOTHING insert: GexStrikeExpiry on a
-# last-write-wins upsert after its own dedupe, NetFlow on how ``flushed_through`` moves.
-# Each runs through the real handler with only ``db`` replaced, so a later change to its
-# ``_flush`` trips a test here.
+# Some handlers are safe to split on more than a DO NOTHING insert: GexStrikeExpiry and
+# the IV handlers on a last-write-wins upsert after their own dedupe, NetFlow on how
+# ``flushed_through`` moves. Each runs through the real handler with only ``db`` replaced,
+# so a later change to its ``_flush`` trips a test here (one test for the IV handlers,
+# which share theirs).
 
 _GEX_DAY = date(2026, 12, 16)  # ``handlers.gex_strike_expiry._today_et``, pinned
 _GEX_TS_MS = int(datetime(2026, 12, 11, 14, 31, 30, tzinfo=UTC).timestamp() * 1000)
@@ -1801,3 +1803,61 @@ async def test_net_flow_split_moves_the_mark_to_the_newest_row_written(
     _, context = _split_failure(reports, channel="net_flow")
     assert (context["batch_size"], context["lost_rows"], context["stop_reason"]) == (8, 1, "done")
     assert context["sample"] == str(rows[bad])[:500]
+
+
+async def test_an_iv_handler_split_loses_only_the_bad_row(reports, monkeypatch):
+    """Six rows of one minute over four expiries, one of them refused by the table.
+
+    Two expiries are written twice. 01-15's writes are side by side, so one half holds both:
+    ``_flush`` must dedupe inside the call (the fake upsert is Postgres's and refuses two
+    rows of one key) and keep the later one. 02-19's writes fall in different halves, so the
+    halves must be written in order. Only the bad row is lost.
+    """
+    h = SPXIvTermStructureHandler()
+    received = datetime(2027, 1, 4, 16, 0, 30, tzinfo=UTC)  # 10:00:30 CT, made up
+    # (expiry, volatility), in arrival order.
+    writes = [
+        ("2027-01-15", 0.15),
+        ("2027-01-15", 0.16),
+        ("2027-02-19", 0.17),
+        ("2027-03-19", 0.99),  # the row the table refuses
+        ("2027-04-16", 0.18),
+        ("2027-02-19", 0.19),
+    ]
+    rows = [
+        h._build_row(
+            {"expiry": expiry, "volatility": vol, "implied_move": 40.5, "implied_move_perc": 0.007},
+            received,
+        )
+        for expiry, vol in writes
+    ]
+    assert None not in rows
+    expiry_at = h._COLUMNS.index("expiry")
+    vol_at = h._COLUMNS.index("volatility")
+    stored: dict[date, float] = {}
+
+    async def upsert(*, table, columns, rows, conflict_cols):
+        assert (table, columns, conflict_cols) == (
+            "ws_iv_term_structure",
+            h._COLUMNS,
+            ["ticker", "ts_minute", "expiry"],
+        )
+        if len({row[expiry_at] for row in rows}) != len(rows):
+            raise _exc.CardinalityViolationError(
+                "ON CONFLICT DO UPDATE command cannot affect row a second time"
+            )
+        if any(row[vol_at] == 0.99 for row in rows):
+            raise _exc.DataError("invalid input for the refused row")
+        stored.update({row[expiry_at]: row[vol_at] for row in rows})
+        return len(rows)
+
+    monkeypatch.setattr(db, "bulk_upsert_replace", upsert)
+
+    await h._safe_flush(rows)
+
+    assert stored == {date(2027, 1, 15): 0.16, date(2027, 2, 19): 0.19, date(2027, 4, 16): 0.18}
+    metrics = state.handler(h.name)
+    assert (metrics.write_attempted, metrics.lost_rows) == (6, 1)
+    _, context = _split_failure(reports, channel="iv_term_structure:SPX")
+    assert (context["batch_size"], context["lost_rows"], context["stop_reason"]) == (6, 1, "done")
+    assert context["sample"] == str(rows[3])[:500]

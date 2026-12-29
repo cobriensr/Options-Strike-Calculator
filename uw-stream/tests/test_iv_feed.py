@@ -301,9 +301,30 @@ async def test_a_volatility_that_is_no_number_is_rejected_and_reported(clock, se
 
     assert queued_rows(handler) == []
     assert state.handler(handler.name).filtered == 1
+    ((message, kwargs),) = sentry_alerts.events
+    assert kwargs["tags"] == {"component": _CHANNEL, "kind": "unusable_numeric_field"}
+    assert "frame dropped" in message
+    assert kwargs["context"]["field"] == "volatility"
+    assert kwargs["context"]["raw"] == str(raw)
+
+
+async def test_the_raw_value_of_a_dropped_frame_is_cut_to_200_characters(clock, sentry_alerts):
+    handler = SPXIvTermStructureHandler()
+
+    await handler.enqueue(term_frame(volatility="x" * 500))
+
     ((_message, kwargs),) = sentry_alerts.events
-    assert kwargs["tags"] == {"component": _CHANNEL, "kind": "unusable_value_nulled"}
-    assert kwargs["context"]["column"] == "volatility"
+    assert kwargs["context"]["raw"] == "x" * 200
+
+
+async def test_a_nan_move_just_before_does_not_mute_the_dropped_frame_report(clock, sentry_alerts):
+    handler = SPXIvTermStructureHandler()
+
+    await handler.enqueue(term_frame(implied_move="NaN"))  # written, the move as NULL
+    await handler.enqueue(term_frame(volatility="NaN"))  # dropped
+
+    assert sentry_alerts.kinds == ["unusable_value_nulled", "unusable_numeric_field"]
+    assert len(queued_rows(handler)) == 1
 
 
 @pytest.mark.parametrize("raw", [None, ""], ids=repr)

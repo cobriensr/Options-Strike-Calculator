@@ -478,6 +478,7 @@ def sentry_alerts(monkeypatch: pytest.MonkeyPatch) -> SentryAlerts:
         "handlers.off_lit_trades",
         "handlers.net_flow",
         "handlers.gex_strike_expiry",
+        "handlers.iv_feed",
         "utils.unusable",
     ):
         monkeypatch.setattr(importlib.import_module(name), "rate_limited_log", limiter)

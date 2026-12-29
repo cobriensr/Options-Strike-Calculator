@@ -106,6 +106,11 @@ def as_number(v: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _positive(number: float | None) -> float | None:
+    """``number`` when it is above 0, else None."""
+    return number if number is not None and number > 0 else None
+
+
 class IvFeedHandler(Handler):
     """One IV channel to its table: one row for each key and receive minute.
 
@@ -215,20 +220,36 @@ class IvFeedHandler(Handler):
             context={"error": error},
         )
 
-    def _usable(self, payload: dict, field: str) -> float | None:
-        """``payload[field]`` as a finite number above 0, else None.
+    def _volatility(self, payload: dict) -> float | None:
+        """``payload["volatility"]`` as a finite number above 0, else None: no row.
+
+        A zero would overwrite the minute's good value and read as a crash and a spike. The
+        column is NOT NULL, so a value UW sent that is not a finite number is this reject's
+        own report (``utils.unusable``), under a kind and so a window apart from the
+        nullable fields'. A missing, empty, zero or negative one sends nothing.
+        """
+        raw = payload.get("volatility")
+        number = as_number(raw)
+        if number is None and unusable.was_sent(raw):
+            rate_limited_log.error(
+                scope=self.name,
+                kind="unusable_numeric_field",
+                message=f"{self.name} volatility no column can hold, frame dropped",
+                extra={"field": "volatility", "raw": str(raw)[:200]},
+            )
+        return _positive(number)
+
+    def _nullable_move(self, payload: dict, field: str) -> float | None:
+        """``payload[field]``, a move, as a finite number above 0, else None: a NULL.
 
         A value UW sent that is not a finite number (a NaN, an infinity, other text) is
-        reported through ``utils.unusable``; a zero or a negative one sends nothing. A zero
-        volatility would overwrite the minute's good one and read as a crash and a spike.
+        reported through ``utils.unusable``; a zero or a negative one sends nothing.
         """
         raw = payload.get(field)
         number = as_number(raw)
-        if number is None:
-            if unusable.was_sent(raw):
-                unusable.report_nulled(self.name, field, raw)
-            return None
-        return number if number > 0 else None
+        if number is None and unusable.was_sent(raw):
+            unusable.report_nulled(self.name, field, raw)
+        return _positive(number)
 
     def _implied_moves(self, payload: dict) -> tuple[float | None, float | None]:
         """The row's ``implied_move`` and ``implied_move_perc``, None for each unusable one.
@@ -237,8 +258,8 @@ class IvFeedHandler(Handler):
         of such rows. After ``MOVE_MISSING_ROWS`` in a row it sends one Sentry error for the
         process: a renamed field would otherwise leave the column NULL with nothing said.
         """
-        move = self._usable(payload, "implied_move")
-        move_perc = self._usable(payload, "implied_move_perc")
+        move = self._nullable_move(payload, "implied_move")
+        move_perc = self._nullable_move(payload, "implied_move_perc")
         if move is not None and move_perc is not None:
             self._rows_without_move = 0
             return move, move_perc

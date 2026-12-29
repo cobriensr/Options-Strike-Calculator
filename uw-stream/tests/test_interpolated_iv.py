@@ -113,6 +113,15 @@ async def test_an_is_exact_that_is_no_bool_is_null_and_reported(clock, sentry_al
     assert kwargs["context"]["column"] == "is_exact"
 
 
+async def test_an_unusable_volatility_is_reported_as_a_dropped_frame(clock, sentry_alerts):
+    handler = SPXInterpolatedIvHandler()
+
+    await handler.enqueue(interp_frame(volatility="NaN"))
+
+    assert queued_rows(handler) == []
+    assert sentry_alerts.kinds == ["unusable_numeric_field"]
+
+
 async def test_flush_sorts_by_horizon_and_the_last_value_in_a_minute_wins(clock, monkeypatch):
     upsert = AsyncMock(return_value=3)
     monkeypatch.setattr(db, "bulk_upsert_replace", upsert)
