@@ -4,7 +4,7 @@ Every ``option_trades:<TICKER>`` channel is joined on two sockets, a twin pair
 (``conn0``/``conn7``, ``conn1``/``conn8``), and the dedupe keeps one copy of each
 trade. The twin-silence warning (``socket_stats``) is only checked when a trade
 frame ends a gap, so a socket that stays connected and never receives another
-trade frame raised nothing. The subscription watchdog looks only at the
+trade frame raised nothing. The subscription watchdog looks only at a trade socket's
 ``subscribed`` flags, and ``/healthz`` uses the global ``last_message_ts``, which
 the other sockets keep fresh. The only sign was one shard's ``trade_frames: 0`` in
 the minute line next to a non-zero twin, and the backup stayed lost until someone
@@ -138,14 +138,17 @@ its close (``market_calendar.session_bounds``; this is not the trade window). Ea
 shard has two alarms, armed or fired for the current outage (``_ShardState``):
 
 * **Silent.** Connected, and ``SHARD_SILENT_S`` or more with no *data frame* on any of
-  its channels. A data frame is one ``Router.dispatch`` passes on: not a join ack,
-  not an ``{"error": ...}`` payload (``ChannelMetrics.last_data_at``, monotonic). The
-  shard's clock is the newest of that stamp, the watch start and the session start,
-  so a reconnect restarts it, and a shard dead since before the open is judged at
-  the first check inside the window. A shard judged silent gets its one forced
-  reconnect (``FORCED_REASON_SILENT_SHARD``, under the cooldown ``_force_shard``
-  shares with the other rules: a cooldown or a no-op leaves it for a later check),
-  then one Sentry warning, ``uw-stream socket silent: <shards>``, which says whether
+  its channels that counts (``_newest_data``): on a socket that also holds another
+  family, the IV channels (``SNAPSHOT_FAMILIES``) don't, since their frames would keep
+  its clock fresh after net_flow stopped. A data frame is one ``Router.dispatch``
+  passes on: not a join ack, not an ``{"error": ...}`` payload
+  (``ChannelMetrics.last_data_at``, monotonic). The shard's clock is the newest of
+  that stamp, the watch start and the session start, so a reconnect restarts it, and
+  a shard dead since before the open is judged at the first check inside the window.
+  A shard judged silent gets its one forced reconnect (``FORCED_REASON_SILENT_SHARD``,
+  under the cooldown ``_force_shard`` shares with the other rules: a cooldown or a
+  no-op leaves it for a later check), then one Sentry warning,
+  ``uw-stream socket silent: <shards>``, which says whether
   the reconnect acted. Nothing more of either until data frames resume: the alarm
   re-arms when the newest data stamp is later than the check that judged it. The
   floored clock must not decide that. ``session_start`` moves it at every connect,
@@ -169,7 +172,8 @@ arms both alarms again.
 Not covered: a feed that stops outside the window, a holiday listed in neither
 calendar (the window treats it as a trading day, so the alert fires once per trade
 group, and the trade sockets are reconnected every 5 min all day), and one channel
-of a non-trade socket going quiet while the socket's other channels keep sending.
+of a non-trade socket going quiet while the socket's other channels keep sending
+(the IV channels have their own alarm for that, on their rows: ``iv_watch``).
 
 That holiday also reaches the non-trade sockets. With no frames on them, the shard rule
 judges each of ``conn2`` to ``conn5`` silent at its first check inside its window, 09:45
@@ -199,6 +203,7 @@ from zoneinfo import ZoneInfo
 
 import market_calendar
 import socket_stats
+from config import SNAPSHOT_FAMILIES
 from connector import Connector
 from logger_setup import log, rate_limited_log
 from pipeline_stats import LOOP_LAG_FLAG_S
@@ -822,12 +827,18 @@ def _in_scope(connector: Connector) -> bool:
 def _newest_data(channels: list[str]) -> float | None:
     """The newest ``last_data_at`` over ``channels``, or ``None`` if none has had a data frame.
 
+    On a socket that also holds another family, the ``SNAPSHOT_FAMILIES`` channels don't
+    count: they send only when a value changes, so their frames would keep the socket's
+    clock fresh after net_flow on it stopped (``iv_watch`` watches them by their rows). A
+    socket that holds nothing else is judged by their stamps.
+
     Reads ``state.channels`` without creating entries. The channels of one in-scope
     shard belong to it alone: only ``option_trades:`` channels are on two shards.
     """
+    others = [c for c in channels if c.split(":", 1)[0] not in SNAPSHOT_FAMILIES]
     stamps = [
         stamp
-        for channel in channels
+        for channel in others or channels
         if (metrics := state.channels.get(channel)) is not None
         and (stamp := metrics.last_data_at) is not None
     ]

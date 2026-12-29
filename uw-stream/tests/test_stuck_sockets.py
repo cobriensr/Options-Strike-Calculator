@@ -2846,6 +2846,57 @@ class TestTheAlertFloor:
         assert list(events.call_args.kwargs["context"]["shards"]) == ["conn2"]
 
 
+class TestIvChannelsOnAShard:
+    """``channel_shards`` folds the IV channels onto a net_flow socket. They send on change,
+    so their frames must not keep that socket's clock fresh once net_flow has stopped."""
+
+    def test_dead_net_flow_is_silent_while_iv_on_the_same_socket_sends(
+        self, wall_clock, events, logs
+    ):
+        wall_clock.utc = _IN_WINDOW
+        channels = ["net_flow:XOM", "iv_term_structure:SPX", "interpolated_iv:SPX"]
+        connectors = _connectors("conn5", non_trade=("conn5",), channels={"conn5": channels})
+        state.set_connection("conn5", True)
+        watch = _Watch(started_at=_S0)
+        state.channel("net_flow:XOM").last_data_at = _S0
+        state.channel("iv_term_structure:SPX").last_data_at = _S0 + 355.0
+        state.channel("interpolated_iv:SPX").last_data_at = _S0 + 355.0
+
+        _check(watch, connectors, _S0 + 360.0)
+
+        assert _calls(events) == [_SHARD_SILENT + "conn5"]
+        assert events.call_args.kwargs["context"]["shards"]["conn5"]["since_data_s"] == 360.0
+        connectors["conn5"].force_reconnect.assert_called_once_with(_SHARD_REASON)
+
+        # A later IV frame does not re-arm the alarm either; a net_flow frame does.
+        state.channel("iv_term_structure:SPX").last_data_at = _S0 + 400.0
+        _check(watch, connectors, _S0 + 405.0)
+
+        assert _lines(logs, _SHARD_RESUMED) == []
+
+        state.channel("net_flow:XOM").last_data_at = _S0 + 410.0
+        _check(watch, connectors, _S0 + 415.0)
+
+        assert [extra["shard"] for extra in _lines(logs, _SHARD_RESUMED)] == ["conn5"]
+
+    def test_a_shard_of_only_iv_channels_uses_their_stamps(self, wall_clock, events):
+        wall_clock.utc = _IN_WINDOW
+        channels = ["iv_term_structure:SPX", "interpolated_iv:SPX"]
+        connectors = _connectors("conn7", non_trade=("conn7",), channels={"conn7": channels})
+        state.set_connection("conn7", True)
+        watch = _Watch(started_at=_S0)
+        state.channel("interpolated_iv:SPX").last_data_at = _S0 + 1_000.0
+
+        _check(watch, connectors, _S0 + 1_359.5)
+
+        events.assert_not_called()
+
+        _check(watch, connectors, _S0 + 1_360.0)
+
+        assert _calls(events) == [_SHARD_SILENT + "conn7"]
+        assert events.call_args.kwargs["context"]["shards"]["conn7"]["since_data_s"] == 360.0
+
+
 class TestWhichShardsAndWhen:
     @pytest.mark.parametrize(
         ("channels", "expected"),
