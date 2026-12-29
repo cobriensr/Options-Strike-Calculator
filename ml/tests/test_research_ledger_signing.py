@@ -203,6 +203,12 @@ def test_a_signature_without_its_final_newline_verifies(key, signature):
     assert signing.verify(_message(), trimmed, _signers(key)) is True
 
 
+def _blank_between_body_lines(signed: str) -> str:
+    header, first, rest = signed.split("\n", 2)
+    assert not rest.startswith("-----END")  # so the blank is between two body lines
+    return "\n".join([header, first, "", rest])
+
+
 @pytest.mark.parametrize(
     "reshape",
     [
@@ -213,6 +219,7 @@ def test_a_signature_without_its_final_newline_verifies(key, signature):
         lambda signed: signed + "x\n-----END SSH SIGNATURE-----\n",
         lambda signed: signed.replace("\n", "\n ", 1),
         lambda signed: signed.replace("\n", "\n\n", 1),
+        _blank_between_body_lines,
     ],
     ids=[
         "text-after",
@@ -222,6 +229,7 @@ def test_a_signature_without_its_final_newline_verifies(key, signature):
         "second-end-line",
         "space-inside",
         "blank-inside",
+        "blank-between-body-lines",
     ],
 )
 def test_a_signature_that_is_more_than_sign_wrote_is_refused(

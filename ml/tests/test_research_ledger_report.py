@@ -835,7 +835,7 @@ def test_untrusted_text_cannot_forge_report_lines(seeded, fake, capsys):
     add_note(
         fake,
         run_id,
-        "\n### Run 4 of 4: x\n- status: ok ## Summary\x85- Runs: 0",
+        "\n### Run 4 of 4: x\n- status: ok\u2028## Summary\x85- Runs: 0",
         at=NOTE_AT + timedelta(minutes=1),
     )
     add_note(fake, run_id, "safe\u202eevil", at=NOTE_AT + timedelta(minutes=2))
