@@ -5,6 +5,10 @@ The watchdog detects SILENT per-channel subscription failures (the 2026-06-02
 it accumulates a consecutive-unsubscribed strike count per channel and reports
 channels that NEWLY cross the alert threshold, without re-spamming. These pin
 that behavior so a regression can't silently re-open the detection gap.
+
+The loop also sends the IV feeds' silence alarm (``iv_watch``, its rules in
+test_iv_watch.py); the tests at the end cover what the loop adds: the tags that
+email the owner, the gate, and a failure of that check.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 
 import subscription_watchdog
+from logger_setup import RateLimitedLogger
 from state import ChannelMetrics
 from subscription_watchdog import (
     _CHECK_INTERVAL_S,
@@ -26,6 +31,7 @@ from subscription_watchdog import (
     _evaluate,
     run_subscription_watchdog,
 )
+from tests.iv_support import ct
 
 
 def test_subscribed_channels_never_strike_or_alert():
@@ -112,6 +118,7 @@ def test_independent_channels_strike_independently():
 @dataclass
 class _FakeChannel:
     subscribed: bool
+    last_row_at: float | None = None
 
 
 @dataclass
@@ -461,3 +468,115 @@ async def test_loop_empty_configured_set_and_empty_state_is_quiet(monkeypatch):
 
     assert capture_spy.calls == []
     assert log_spy.warning.calls == []
+
+
+# --- the IV feeds' silence alarm (iv_watch) ------------------------------------
+
+_IV_QUIET = "iv_term_structure:SPX"
+_IV_FRESH = "interpolated_iv:SPX"
+_IV_NOW = ct(10, 0)  # Monday 2027-01-04, inside the session
+_IV_MONO = 50_000.0
+
+
+def _iv_state(monkeypatch, *, connected: bool = True, **channels: _FakeChannel) -> _FakeState:
+    """Both clocks pinned at 10:00 CT: one IV channel 900 s without a row, one with a fresh one."""
+    monkeypatch.setattr(
+        subscription_watchdog, "datetime", SimpleNamespace(now=lambda _tz=None: _IV_NOW)
+    )
+    monkeypatch.setattr(subscription_watchdog, "time", SimpleNamespace(monotonic=lambda: _IV_MONO))
+    return _FakeState(
+        started_at=ct(7, 0),
+        ws_any_connected=connected,
+        channels={
+            _IV_QUIET: _FakeChannel(subscribed=True, last_row_at=_IV_MONO - 900.0),
+            _IV_FRESH: _FakeChannel(subscribed=True, last_row_at=_IV_MONO - 10.0),
+            **channels,
+        },
+    )
+
+
+async def test_silent_iv_channel_sends_the_emailed_tags(monkeypatch):
+    fake_state = _iv_state(monkeypatch)
+    _, capture_spy = _patch_loop(
+        monkeypatch, fake_state, iterations=3, configured=[_IV_QUIET, _IV_FRESH]
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await run_subscription_watchdog()
+
+    # One event over three passes: a channel alerts once a session.
+    assert capture_spy.calls == [
+        (
+            ("uw-stream IV feed silent: iv_term_structure:SPX",),
+            {
+                "level": "error",
+                "tags": {"component": "stuck_sockets", "alert": "iv_feed_silent"},
+                "context": {"channel": _IV_QUIET, "silent_s": 900.0},
+            },
+        )
+    ]
+
+
+async def test_a_failing_iv_check_does_not_end_the_watchdog(monkeypatch):
+    stuck = "net_flow:SPY"
+    fake_state = _iv_state(monkeypatch, **{stuck: _FakeChannel(subscribed=False)})
+    _, capture_spy = _patch_loop(
+        monkeypatch, fake_state, iterations=_STRIKES_TO_ALERT, configured=[_IV_QUIET, stuck]
+    )
+
+    def _broken(*_args, **_kwargs):
+        raise RuntimeError("calendar broke")
+
+    monkeypatch.setattr(subscription_watchdog, "newly_silent", _broken)
+    # A limiter of its own (the module's windows outlive a test), and the Sentry events
+    # its ``error`` sends. A stuck-socket check that failed in the same minute has its
+    # own window: it must not mute this one.
+    limiter = RateLimitedLogger(clock=lambda: 0.0)
+    monkeypatch.setattr(subscription_watchdog, "rate_limited_log", limiter)
+    sent = _Spy()
+    monkeypatch.setattr("sentry_setup.capture_message", sent)
+    limiter.error(scope="stuck_sockets", kind="check", message="stuck-socket check failed")
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_subscription_watchdog()
+
+    # The stuck channel alerts in the same run.
+    assert [args[0] for args, _ in capture_spy.calls] == ["uw-stream channels stuck unsubscribed"]
+    # Both passes failed: one event a window, tagged so that it emails.
+    assert [args[0] for args, _ in sent.calls] == [
+        "stuck-socket check failed",
+        "IV feed check failed",
+    ]
+    kwargs = sent.calls[1][1]
+    assert kwargs["level"] == "error"
+    assert kwargs["tags"] == {"component": "stuck_sockets", "kind": "check"}
+    assert kwargs["context"]["err_type"] == "RuntimeError"
+    assert kwargs["context"]["err"] == "calendar broke"
+
+
+async def test_the_iv_alarm_goes_out_before_a_failing_subscription_check(monkeypatch):
+    _, capture_spy = _patch_loop(
+        monkeypatch, _iv_state(monkeypatch), iterations=2, configured=[_IV_QUIET]
+    )
+
+    def _broken(*_args, **_kwargs):
+        raise RuntimeError("subscription check broke")
+
+    monkeypatch.setattr(subscription_watchdog, "_evaluate", _broken)
+    with pytest.raises((RuntimeError, asyncio.CancelledError)):
+        await run_subscription_watchdog()
+
+    assert [args[0] for args, _ in capture_spy.calls] == [f"uw-stream IV feed silent: {_IV_QUIET}"]
+
+
+async def test_no_iv_alarm_while_every_socket_is_down(monkeypatch):
+    # ``socket_down`` already reports that.
+    _, capture_spy = _patch_loop(
+        monkeypatch,
+        _iv_state(monkeypatch, connected=False),
+        iterations=2,
+        configured=[_IV_QUIET],
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await run_subscription_watchdog()
+
+    assert capture_spy.calls == []

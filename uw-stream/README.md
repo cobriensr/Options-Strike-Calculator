@@ -471,7 +471,10 @@ Single asyncio process:
      stay as a second layer.
 6. **Subscription watchdog** (`src/subscription_watchdog.py`): checks
    every 120 s after a 5-minute grace, and sends a Sentry warning when a
-   configured channel stays unsubscribed for two checks in a row.
+   configured channel stays unsubscribed for two checks in a row. The same
+   check sends a Sentry error, emailed to the owner, when an IV channel has
+   made no row for 15 minutes of the session (`iv_feed_silent`, see Stuck
+   trade sockets).
 7. **Notify** (`src/notify.py`): posts Interval B/A alerts to Vercel's
    `/api/push/notify` for Web Push. It does nothing unless both
    `VERCEL_NOTIFY_URL` and `INTERNAL_NOTIFY_SECRET` are set.
@@ -490,7 +493,8 @@ Single asyncio process:
    60 s inside the trade window. Between 09:45 ET and the close, a non-trade
    socket (`conn2` to `conn5`) that is connected but delivers no data frame for
    360 s gets one forced reconnect and one alert, and one that stays down for
-   120 s one alert, each once per outage. See Stuck trade sockets.
+   120 s one alert, each once per outage. IV frames don't count as data frames
+   on a socket shared with another family. See Stuck trade sockets.
 10. **Periscope R2 archive** (`src/archive.py`): the one part that is not
     asyncio. A single daemon worker thread gzips each finalized Periscope
     snapshot and puts it in R2, so the event loop never waits on R2. Off
@@ -590,8 +594,9 @@ the channel table above):
   with something to say logs one `iv feed minute` line per channel:
   `outside_window`, `past_expiry`, `rejected`, `date_mismatch` and
   `missing_move`. The first error frame of each channel since the process
-  started sends a Sentry error, and the handler's own alarm is
-  `iv_move_missing` (see Stuck trade sockets). Spec:
+  started sends a Sentry error. The handler's own alarm is `iv_move_missing`,
+  and `iv_feed_silent` covers a channel that stops making rows (see Stuck trade
+  sockets for both). Spec:
   `docs/superpowers/specs/2026-12-11-uw-iv-capture-and-gexbot-strike-reader.md`.
 
 `ws_flow_alerts`, `ws_option_trades`, `ws_net_flow_per_ticker`,
@@ -1453,10 +1458,10 @@ the `flow-alerts` channel goes quiet while its socket stays up. `ws_flow_alerts`
 the only source of whale flow (`computeWhaleFlowPositioning` reads it, and so does
 the analyze prompt), and the channel shares `conn1` with option_trades channels, so
 the stuck-socket watchdog stays quiet when only flow-alerts stops, and
-`subscription_watchdog` catches only a missing ack or a NACK. It exists only when a
-`flow-alerts` channel is joined: without one, `build_passes` leaves it out and the
-service logs `rollups: no flow-alerts channel is joined, so the flow-alerts watch is
-off` once.
+`subscription_watchdog` catches only a missing ack or a NACK for it. It exists only
+when a `flow-alerts` channel is joined: without one, `build_passes` leaves it out and
+the service logs `rollups: no flow-alerts channel is joined, so the flow-alerts watch
+is off` once.
 
 - **The clock.** The time the handler's `last_written_at` was set (every handler
   has one, set by the base `Handler`): the wall
@@ -2080,7 +2085,7 @@ Two cases the gap numbers handle in a fixed way:
 - A gap that never ends is never counted: no silence and no warning, since
   both wait for the next trade frame. The sign is `trade_frames: 0` on one
   shard while its twin's is non-zero. `src/subscription_watchdog.py` checks
-  only the `subscribed` flag, and `/healthz` uses the global
+  only a trade channel's `subscribed` flag, and `/healthz` uses the global
   `last_message_ts`, which the twin keeps fresh, so neither sees it. The
   stuck-socket watchdog does, after 60 s (see Stuck trade sockets, below).
 
@@ -2229,8 +2234,9 @@ their own 300 s cooldown.
 **Who gets the email.** Every Sentry event tagged `component=stuck_sockets` (the
 stuck-shard alert and escalation, the silent-feed alert and escalation, the
 non-trade socket alerts `socket_silent` and `socket_down`, the IV handlers'
-`iv_move_missing`, and the watchdog's own `check failed` errors) emails the owner
-through Sentry Alert
+`iv_move_missing`, the subscription watchdog's `iv_feed_silent`, and the
+`check failed` errors of the stuck-socket watchdog and of the IV feed check)
+emails the owner through Sentry Alert
 6345235, at most once per issue per 5 minutes. The project's high-priority rule
 (3176627) cannot do it alone: it emails nobody for a repeat on an issue that is
 already open.
@@ -2292,8 +2298,8 @@ written to the log as `<event> (context=...)`, at the level the event is filed a
 - `"silent trade feed"` catches the one line the others miss, Task 8's `forcing
   reconnect of a silent trade feed`, one per shard per forced reconnect.
 - `"check failed"` catches the guard lines neither of the others does:
-  `stuck-socket check failed` and `trade-window check failed`, and the older
-  `twin-silence check failed`.
+  `stuck-socket check failed` and `trade-window check failed`, the subscription
+  watchdog's `IV feed check failed`, and the older `twin-silence check failed`.
 
 #### Every copy of a trade feed silent
 
@@ -2437,14 +2443,23 @@ heals it (see Not covered).
 | `socket_silent`   | the socket is connected and no data frame has arrived for `SHARD_SILENT_S` (360 s)                             | one forced reconnect, then a Sentry warning `uw-stream socket silent: <shards>` | outage               |
 | `socket_down`     | the socket has not been connected for `SHARD_DOWN_S` (120 s)                                                   | a Sentry warning `uw-stream socket down: <shards>`, no reconnect                | outage               |
 | `iv_move_missing` | 100 rows in a row of one IV channel have no usable `implied_move` or `implied_move_perc` (`MOVE_MISSING_ROWS`) | a Sentry error `uw-stream <channel>: no implied move on 100 rows in a row`      | channel, per process |
+| `iv_feed_silent`  | an IV channel has made no row for `IV_SILENT_S` (900 s), counted and judged inside the session                 | a Sentry error `uw-stream IV feed silent: <channel>`                            | channel, per ET date |
 
 - **A data frame** is one the router passes on: a payload that is not a join ack and
   has no `error` key. It stamps `ChannelMetrics.last_data_at`, a monotonic time per
   channel. A connect brings up to 45 join acks, and an `{"error": ...}` payload
   from UW would not mean the channel is alive, so neither counts.
-- **The clock for silence** is the newest data frame on any of the socket's
-  channels, but never earlier than the start of the process or the start of the
-  socket's current connection. So a reconnect restarts it. A socket that was dead
+- **IV frames don't count as data** for `socket_silent` on a socket shared with
+  another family. The IV channels (`SNAPSHOT_FAMILIES`) send only when a value
+  changes, and their frames would keep the socket's clock fresh after net_flow on
+  it stopped. They don't re-arm the alarm there either. A socket that holds only IV
+  channels is judged by their stamps, under the same 360 s: a quiet spell that long
+  gets it one forced reconnect and one `socket_silent` warning, then nothing until
+  a frame arrives. No socket is IV-only with the production list; it takes an IV
+  group that fits no family socket (Architecture, above).
+- **The clock for silence** is the newest data frame that counts on any of the
+  socket's channels, but never earlier than the start of the process or the start
+  of the socket's current connection. So a reconnect restarts it. A socket that was dead
   before the window opened is judged at the first check of the window.
   360 s is one N for every watched socket, from the rows watches' rule
   (`max(300 s, 3 x the worst gap)`, rounded up to a minute): over the 8 sessions
@@ -2498,15 +2513,35 @@ heals it (see Not covered).
   dropped, goes out first when the floor lifts, and `socket_down` waits for the
   floor in turn.
 
-`iv_move_missing`, in the table above, is not part of the shard rule: the IV
-handlers (`src/handlers/iv_feed.py`) send it, once per channel for each process, so
-that a renamed field does not leave the column NULL with nothing said.
+`iv_move_missing` and `iv_feed_silent`, in the table above, are not part of the
+shard rule. The IV handlers (`src/handlers/iv_feed.py`) send `iv_move_missing`,
+once per channel for each process, so that a renamed field does not leave the
+column NULL with nothing said. The subscription watchdog sends `iv_feed_silent`
+(the rules are in `src/iv_watch.py`):
+
+- **The clock** is rows, not frames (`ChannelMetrics.last_row_at`): frames whose
+  field UW renamed keep arriving, make no row, and do not hold the alarm off.
+  Silence counts from the latest of the session's open, the process start and the
+  channel's last row.
+- **When.** Only from the open to the close of a trading day
+  (`market_calendar.session_bounds`: 09:30 to 16:00 ET, or to 13:00 on an early
+  close), for the configured IV channels, once per channel per ET date. The
+  watchdog looks every 120 s, so with a process up since before the open, a
+  channel with no row since then is reported between 09:45 and 09:47 ET.
+- **The gate.** It runs after the watchdog's 5-minute startup grace and only while
+  some socket is connected: with every socket down, `socket_down` reports it.
+- **The event** carries `channel` and `silent_s` (seconds since the latest of
+  those three times).
+- **A failing check** logs `IV feed check failed` and sends a Sentry error tagged
+  `component=stuck_sockets`, one every 120 s for as long as it fails. The
+  subscription check carries on.
 
 **Not covered:**
 
 - A single channel going quiet while the other channels of its socket keep
   sending data: the socket's clock is its newest data frame. That includes one
-  ticker's channel on a gex or net_flow socket.
+  ticker's channel on a gex or net_flow socket. The IV channels are the
+  exception: `iv_feed_silent` watches each one's rows, from the open to the close.
 - The Periscope socket (`conn6`), which this watchdog does not watch. Its handler
   does: a stale-feed alert, and a forced reconnect when no snapshot has closed for
   5 minutes. Two further watches cover rows, not sockets: the rollups net-flow
@@ -2527,7 +2562,9 @@ that a renamed field does not leave the column NULL with nothing said.
   also judges each of `conn2` to `conn5` silent at its first check inside its
   window (09:45 ET, or 360 s after its last connect if that came after 09:39
   ET): one `socket_silent` event for the sockets due at a check, once per
-  outage, and one forced reconnect for each. The rows watches send
+  outage, and one forced reconnect for each. `iv_feed_silent` goes out for each
+  configured IV channel at about 09:45 ET, or 15 minutes after a later process
+  start. The rows watches send
   `rows_stopped` for `dark_pool_prints` and `ws_gex_strike_expiry`, once each, at
   09:45 ET, or at the first pass over 300 s after the process start if that is
   later (a redeploy at 11:00 fires at about 11:05). The calendar runs through

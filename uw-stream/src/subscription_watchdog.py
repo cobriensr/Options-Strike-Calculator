@@ -18,16 +18,24 @@ phantom: a shared handler's family name such as ``net_flow``) can never ack and
 would alert once per deploy. Conversely a configured channel with NO state entry
 counts as unsubscribed, so a channel that was never even pre-registered or
 joined is still caught.
+
+The same loop watches the IV feeds, which can stay subscribed on a healthy socket
+and make no row (``iv_watch`` has the rules). Each quiet one sends a Sentry error
+tagged ``component=stuck_sockets``, which emails the owner. That check runs first,
+under its own guard: its failure is reported under the same component and leaves
+the subscription check running.
 """
 
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 from config import settings
-from logger_setup import log
+from iv_watch import newly_silent, row_stamps
+from logger_setup import log, rate_limited_log
 from sentry_setup import capture_message
 from state import ChannelMetrics, state
 
@@ -85,21 +93,61 @@ def _evaluate(
     return newly
 
 
+def _check_iv_feeds(
+    configured: tuple[str, ...], iv_alerted: dict[str, date], now: datetime
+) -> None:
+    """Send one Sentry error for each IV channel that has just gone quiet.
+
+    Never raises: the loop has no guard of its own, and a dead background task exits
+    the service. A failure goes through the rate limiter under
+    ``component=stuck_sockets``, in a window of its own. The window (60 s) is shorter
+    than the loop's period, so every failing pass sends one event.
+    """
+    try:
+        for channel, silent_s in newly_silent(
+            configured,
+            row_stamps(configured, state.channels),
+            now_utc=now,
+            now_mono=time.monotonic(),
+            started_at=state.started_at,
+            alerted=iv_alerted,
+        ):
+            capture_message(
+                f"uw-stream IV feed silent: {channel}",
+                level="error",
+                tags={"component": "stuck_sockets", "alert": "iv_feed_silent"},
+                context={"channel": channel, "silent_s": round(silent_s, 3)},
+            )
+    except Exception as exc:
+        rate_limited_log.error(
+            scope="stuck_sockets",
+            kind="check",
+            key="iv_feed",
+            message="IV feed check failed",
+            extra={"err_type": type(exc).__name__, "err": str(exc)},
+        )
+
+
 async def run_subscription_watchdog() -> None:
-    """Periodically alert on channels stuck unsubscribed (silent-failure guard)."""
+    """Periodically alert on channels stuck unsubscribed (silent-failure guard),
+    and on IV feeds gone quiet."""
     strikes: dict[str, int] = {}
     alerted: set[str] = set()
+    # The ET date each IV channel last alerted on.
+    iv_alerted: dict[str, date] = {}
     # Read once: Settings is built at import and never changes in-process, and
     # ``channels`` re-parses WS_CHANNELS on every access. Bounds ``strikes`` /
-    # ``alerted`` to the configured set for the life of the process.
+    # ``alerted`` / ``iv_alerted`` to the configured set for the life of the process.
     configured = tuple(settings.channels)
     while True:
         await asyncio.sleep(_CHECK_INTERVAL_S)
-        uptime = (datetime.now(UTC) - state.started_at).total_seconds()
+        now = datetime.now(UTC)
+        uptime = (now - state.started_at).total_seconds()
         # Skip during startup (joins still settling) and total disconnects
         # (the connector's reconnect path + health already cover those).
         if uptime < _STARTUP_GRACE_S or not state.ws_any_connected:
             continue
+        _check_iv_feeds(configured, iv_alerted, now)
         subscribed = _configured_subscription_state(configured, state.channels)
         newly = _evaluate(subscribed, strikes, alerted)
         if newly:
