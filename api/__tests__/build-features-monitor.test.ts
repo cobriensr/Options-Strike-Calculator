@@ -412,8 +412,8 @@ describe('engineerMonitorFeatures', () => {
       expect(features.iv_crush_rate).toBeCloseTo(-0.07, 4);
     });
 
-    it('sets iv_crush_rate to null when no reading near 2:30 PM', async () => {
-      // A covered day with no reading from 2:24 PM to 2:36 PM.
+    it('leaves iv_crush_rate unset when no reading near 2:30 PM', async () => {
+      // A covered day with no reading from 2:25 PM to 2:35 PM.
       const ivRows = [...minutes(570, 864), ...minutes(876, 959)];
       const mockSql = vi.fn();
       mockSql.mockResolvedValueOnce(ivRows);

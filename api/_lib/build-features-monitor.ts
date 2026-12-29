@@ -276,7 +276,8 @@ export async function engineerMonitorFeatures(
       features.iv_max = Math.max(...vols);
       features.iv_range = Math.max(...vols) - Math.min(...vols);
 
-      // IV crush rate: change in final 90 min (2:30 PM = 870 min to close)
+      // IV crush rate: change from 2:30 PM ET (minute 870 of the ET day) to the
+      // last stored reading
       const crushStart = findNearest(ivRows, 870, dateStr);
       const lastIv = ivRows.at(-1);
       if (crushStart && lastIv) {
