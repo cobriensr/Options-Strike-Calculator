@@ -24,8 +24,15 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _cumvol_report as report  # noqa: E402
-from _cumvol_engine import SCAN_OFFSET_MS, ChainDay, DayFrame, cron_scan_ends, replay_day  # noqa: E402
-from _cumvol_stats import compare, first_fires  # noqa: E402
+from _cumvol_engine import (  # noqa: E402
+    ALL_VERSIONS,
+    SCAN_OFFSET_MS,
+    ChainDay,
+    DayFrame,
+    cron_scan_ends,
+    replay_day,
+)
+from _cumvol_stats import cohorts, compare, first_fires  # noqa: E402
 
 ET = ZoneInfo('America/New_York')
 EPOCH = datetime(1970, 1, 1, tzinfo=ZoneInfo('UTC'))
@@ -375,6 +382,27 @@ def test_report_decision_numbers_match_stats_compare(text):
     assert 'Difference +24.17' in uw
 
 
+def test_the_decision_says_which_days_count_and_how_they_weigh(text):
+    intro = _section(text, 3).split('- **uw-volume**')[0]
+
+    assert 'A day counts only when both versions have a priced first fire on it' in intro
+    assert 'each such day weighs the same' in intro
+
+
+@pytest.mark.parametrize(('days', 'none_shown'), [(1, True), (2, False)])
+def test_the_smallest_detectable_effect_needs_two_paired_days(days, none_shown):
+    fires = report_fires()
+    fires = fires[fires['date'].isin(REPORT_DAYS[:days])]
+    comparison = compare(first_fires(fires, 'day-sum'), first_fires(fires, 'window7'), 'known_at', 2)
+    assert comparison.n_days == days
+
+    line = report._decision_line('day-sum', comparison)
+
+    # One day resamples to itself, so its spread is 0 and says nothing about what could be detected.
+    assert f'n_days {days}.' in line
+    assert ('smallest detectable none.' in line) is none_shown
+
+
 def test_every_line_that_reads_a_test_carries_its_n_days(text):
     readings = [line for line in text.splitlines() if re.search(r'\*\*: (better|no worse|worse|inconclusive)', line)]
     assert len(readings) == 3
@@ -397,7 +425,9 @@ def test_added_fires_are_split_by_lag_and_by_the_re_check():
     _edit(fires, 'day-sum', 'QQQ', REPORT_DAYS[0], lag_s=300.0, recheck=False)
     _edit(fires, 'day-sum', 'QQQ', REPORT_DAYS[1], lag_s=120.0, recheck=pd.NA)
 
-    added = _sub(_section(_build(fires), 4), 'day-sum')
+    cohort = cohorts(first_fires(fires, 'day-sum'), first_fires(fires, 'window7'))[1]
+    # The lines take the comparison only for its own figures, which the edit leaves alone.
+    added = '\n'.join(report._added_lines('day-sum', cohort, _unchanged_figures()[0]['day-sum', 'added']))
 
     assert '- by lag: 1 at 120 s or less, 1 over' in added
     assert '- full-window re-check: 0 pass, 1 fail, 1 unknown; share failing 50.0%' in added
@@ -591,9 +621,9 @@ def test_unpriced_shares_more_than_two_points_apart_are_flagged():
     fires = report_fires()
     _edit(fires, 'uw-volume', 'IWM', REPORT_DAYS[0], known_at_status='no_ask', known_at_ret_pct=math.nan)
 
-    section = _section(_build(fires), 3)
+    unpriced = '\n'.join(report._unpriced_lines(fires))
 
-    unpriced = _sub(section, 'Unpriced first fires (known-at entry)')
+    assert unpriced.startswith('### Unpriced first fires (known-at entry)\n')
     assert _rows(unpriced, 'uw-volume') == [['uw-volume', '5', '20.0%']]
     assert _rows(unpriced, 'window7') == [['window7', '6', '0.0%']]
     assert '- FLAG: window7 (0.0%) and uw-volume (20.0%) differ by more than 2 points.' in unpriced
@@ -615,6 +645,28 @@ def test_the_unpriced_flag_is_strictly_over_two_points(monkeypatch, share, flagg
 
 def test_no_flag_when_every_first_fire_is_priced(text):
     assert 'No two versions differ by more than 2 points.' in _section(text, 3)
+    assert 'Not compared' not in _section(text, 3)
+
+
+@pytest.mark.parametrize(
+    ('kept', 'empty', 'said'),
+    [
+        (ALL_VERSIONS[:3], 'streaming', 'No two of the other versions differ by more than 2 points.'),
+        ((), 'window7, uw-volume, day-sum, streaming', None),
+    ],
+    ids=['one version', 'every version'],
+)
+def test_a_version_with_no_first_fire_is_said_not_to_be_compared(kept, empty, said):
+    fires = report_fires()
+
+    unpriced = '\n'.join(report._unpriced_lines(fires[fires['version'].isin(kept)]))
+
+    assert f'Not compared, having no first fire: {empty}.' in unpriced
+    assert 'No two versions differ' not in unpriced
+    if said is None:
+        assert 'No two' not in unpriced
+    else:
+        assert said in unpriced
 
 
 # ── per version, streaming, the index group ─────────────────────────────────
@@ -649,7 +701,7 @@ def test_the_known_at_delays_are_of_priced_fires_beside_the_late_count():
         known_at_status='no_timely_entry', known_at_ret_pct=math.nan, known_at_delay_ms=pd.NA,
     )  # fmt: skip
 
-    delays = _sub(_section(_build(fires), 6), 'Known-at entry delay, seconds')
+    delays = '\n'.join(report._delay_lines(fires))
 
     assert _rows(delays, 'version') == [['version', 'priced fires', 'median', 'p90', 'max', 'no_timely_entry']]
     # Streaming waits from the trigger: three 5 s delays and four 55 s ones are left.
@@ -706,7 +758,7 @@ def test_report_survives_a_day_with_no_fire_at_all():
 
 
 def test_summary_rows_per_group_version_and_entry():
-    summary = report.summary_frame(report_fires())
+    summary = _unchanged_figures()[1]
 
     assert list(summary.columns) == list(report.SUMMARY_COLUMNS)
     assert list(summary.columns) == [
@@ -746,8 +798,8 @@ def test_the_return_figures_leave_the_unpriced_fires_out():
     )  # fmt: skip
     _edit(fires, 'streaming', 'SPY261201C', REPORT_DAYS[0], cron_status='no_timely_entry', cron_ret_pct=math.nan)
 
-    window7 = report.summary_frame(fires).iloc[0]
-    text = _build(fires)
+    summary = report.summary_frame(fires)
+    window7 = summary.iloc[0]
 
     assert (window7['first_fires'], window7['priced']) == (6, 5)
     assert window7['unpriced_share'] == pytest.approx(1 / 6)
@@ -755,8 +807,9 @@ def test_the_return_figures_leave_the_unpriced_fires_out():
     assert window7['stopped_share'] == 0.0
     assert window7['peak_mean'] == pytest.approx(43.0)
     # day-sum keeps six contract-days, one of them unpriced under window7.
-    assert '- return difference on the kept fires priced under both (5):' in _sub(_section(text, 5), 'day-sum')
-    streaming = _section(text, 7)
+    kept = '\n'.join(report._kept_section(report._splits(fires)))
+    assert '- return difference on the kept fires priced under both (5):' in _sub(kept, 'day-sum')
+    streaming = '\n'.join(report._streaming_section(_inputs(fires), summary))
     assert re.search(r'- known_at minus cron: .*\(n 7\)', streaming)
     assert re.search(r'- known_at minus detector: .*\(n 8\)', streaming)
 
@@ -771,8 +824,7 @@ def test_summary_figures_of_a_version_with_no_fire_are_blank_not_zero():
 
 
 def test_the_metrics_are_the_fidelity_and_each_tests_figures():
-    fires = report_fires()
-    tests = report.run_tests(fires)
+    tests = _unchanged_figures()[0]
 
     metrics = report.report_metrics(fidelity_result(), tests)
 

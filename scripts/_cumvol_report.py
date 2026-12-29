@@ -379,9 +379,11 @@ def _data_section(inputs: ReportInputs) -> list[str]:
 
 
 def _decision_line(version: str, c: Comparison) -> str:
+    # One paired day resamples to itself: a spread of 0, which says nothing about what could be detected.
+    detectable = _number(c.mde) if c.n_days >= 2 else 'none'
     return (
         f'- **{version}**: {c.reading}, n_days {c.n_days}. Difference {_points(c.diff)} ({_points(c.lo)} to '
-        f'{_points(c.hi)}), smallest detectable {_number(c.mde)}. Pooled per trade {_points(c.pooled_diff)} '
+        f'{_points(c.hi)}), smallest detectable {detectable}. Pooled per trade {_points(c.pooled_diff)} '
         f'({_points(c.pooled_lo)} to {_points(c.pooled_hi)}).'
     )
 
@@ -390,19 +392,26 @@ def _unpriced_lines(fires: pd.DataFrame) -> list[str]:
     firsts = {version: first_fires(fires, version) for version in ALL_VERSIONS}
     shares = {version: unpriced_share(first, DECISION_RULE) for version, first in firsts.items()}
     rows = [[version, str(len(firsts[version])), _share(shares[version])] for version in ALL_VERSIONS]
+    # A version with no first fire has no share, so no pair with it can be said to agree.
+    compared = [version for version in ALL_VERSIONS if len(firsts[version])]
+    empty = [version for version in ALL_VERSIONS if version not in compared]
     # Rounded before the comparison, so that a gap of exactly the limit is not flagged by float noise.
-    flags = [
+    notes = [
         f'- FLAG: {a} ({_share(shares[a])}) and {b} ({_share(shares[b])}) differ by more than '
         f'{UNPRICED_FLAG_PP:g} points.'
-        for a, b in itertools.combinations(ALL_VERSIONS, 2)
+        for a, b in itertools.combinations(compared, 2)
         if round(abs(shares[a] - shares[b]) * 100, 9) > UNPRICED_FLAG_PP
     ]
+    if not notes and len(compared) > 1:
+        others = 'of the other ' if empty else ''
+        notes = [f'No two {others}versions differ by more than {UNPRICED_FLAG_PP:g} points.']
     return [
         '### Unpriced first fires (known-at entry)',
         '',
         *_table(('version', 'first fires', 'unpriced'), rows),
-        *(flags or [f'No two versions differ by more than {UNPRICED_FLAG_PP:g} points.']),
+        *notes,
         '',
+        *([f'Not compared, having no first fire: {_listed(empty)}.', ''] if empty else []),
     ]
 
 
@@ -410,8 +419,12 @@ def _decision_section(inputs: ReportInputs, tests: Tests) -> list[str]:
     return [
         '## 3. The decision',
         '',
-        f'Each version minus `{BASELINE}`: the mean known-at return of the first fires, in percentage points, '
-        f'paired by day. Intervals are {_INTERVAL} (Bonferroni over three versions), from {N_BOOT:,} resamples of '
+        f'Each version minus `{BASELINE}`, in percentage points of known-at return on first fires. A day counts only '
+        'when both versions have a priced first fire on it, and each such day weighs the same: the difference is the '
+        "mean of the daily differences, and n_days is the number of those days. The pooled figure is over the same "
+        "days' fires with each fire weighing the same, so a busy day counts for more.",
+        '',
+        f'Intervals are {_INTERVAL} (Bonferroni over three versions), from {N_BOOT:,} resamples of '
         f'the days, seed {BOOTSTRAP_SEED}. With a margin of {MARGIN_PP:g} point: **better** if the interval is above '
         f'0; **no worse** if its lower bound is above -{MARGIN_PP:g}; **worse** if its upper bound is below '
         f'-{MARGIN_PP:g}; else **inconclusive**. The smallest detectable difference is the one found at '
@@ -659,6 +672,12 @@ def _peak_section(summary: pd.DataFrame) -> list[str]:
 # ── The report ──────────────────────────────────────────────────────────────
 
 
+def _splits(fires: pd.DataFrame) -> Splits:
+    """Each compared version's first fires split against window7's, once for the two sections that read it."""
+    baseline = first_fires(fires, BASELINE)
+    return {version: cohorts(first_fires(fires, version), baseline) for version in COMPARED}
+
+
 def build_report(inputs: ReportInputs, tests: Tests, summary: pd.DataFrame) -> str:
     """The text of report.md: the nine sections in the spec's order. When the fidelity figure is under its bar,
     every section after the first runs under a "Low fidelity" heading, one level down."""
@@ -667,8 +686,7 @@ def build_report(inputs: ReportInputs, tests: Tests, summary: pd.DataFrame) -> s
         '',
         *_fidelity_section(inputs),
     ]
-    baseline = first_fires(inputs.fires, BASELINE)
-    splits = {version: cohorts(first_fires(inputs.fires, version), baseline) for version in COMPARED}
+    splits = _splits(inputs.fires)
     body = [
         *_data_section(inputs),
         *_decision_section(inputs, tests),

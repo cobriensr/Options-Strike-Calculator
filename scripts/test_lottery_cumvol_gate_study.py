@@ -2607,19 +2607,20 @@ SIX_TESTS = [
 ]
 
 
-def _refused(reporting, capsys, *said: str) -> None:
+def _refused(reporting, capsys, *said: str) -> str:
     """`report` refuses (exit 2, a run recorded as an error), says why, and writes, declares and attaches
-    nothing."""
+    nothing. Returns everything it printed."""
     assert reporting.run() == 2
 
-    err = capsys.readouterr().err
+    printed = capsys.readouterr()
     for text in said:
-        assert text in err
+        assert text in printed.err
     assert not (reporting.out_dir / 'report.md').exists()
     assert not (reporting.out_dir / 'summary.csv').exists()
     finish = _last_run(reporting.ledger_store)[1]
     assert finish['variants'] == []
     assert finish['attachments'] == []
+    return printed.out + printed.err
 
 
 def test_report_records_fifteen_variants_metric_keys_and_two_attachments(reporting):
@@ -2714,7 +2715,28 @@ def test_report_refuses_with_mixed_stamps(reporting, capsys):
 def test_report_refuses_when_fidelity_stamp_differs(reporting, capsys, stamp):
     reporting.change('fidelity.json', stamp=stamp)
 
-    _refused(reporting, capsys, 'stamp', 'run fidelity again')
+    # Either side can be the stale one, so both ways out are named.
+    said = 'rerun replay for 2026-12-01 to 2026-12-04, then fidelity'
+    _refused(reporting, capsys, 'stamp', said, 'fidelity alone if its days were replayed since it ran')
+
+
+@pytest.mark.parametrize(('setting', 'value'), [('ms_mode', 'round'), ('ids_match', False)])
+def test_report_refuses_when_ws_check_settings_are_not_the_days(reporting, capsys, setting, value):
+    # ws-check was run again after the replay and chose otherwise: the report would print two answers.
+    reporting.change('ws_check.json', **{setting: value})
+
+    _refused(reporting, capsys, 'ms_mode', 'ids_match', 'rerun replay, then fidelity')
+
+
+@pytest.mark.parametrize(
+    ('name', 'said'), [('ws_check.json', 'run ws-check first'), ('fidelity.json', 'run fidelity first')]
+)
+def test_report_refuses_a_damaged_verdict_file(reporting, capsys, name, said):
+    (reporting.out_dir / name).write_text('{"ms_mode": "' + SECRET_TEXT, encoding='utf-8')
+
+    printed = _refused(reporting, capsys, name, said)
+
+    assert SECRET_TEXT not in printed  # nothing of the file, and no parser's message about it
 
 
 def test_report_refuses_a_misdated_meta(reporting, capsys):

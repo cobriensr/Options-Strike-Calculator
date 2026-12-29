@@ -1070,9 +1070,9 @@ def _write_report(out_dir: Path, text: str, summary: pd.DataFrame, run: Run) -> 
 def run_report(args: argparse.Namespace, run: Run) -> int:
     """Write `report.md` and `summary.csv` for `--from` to `--to`, from the day files and the checks' results:
     nothing is fetched. Exit 2 when it is refused (no usable ws_check.json or fidelity.json, a fidelity window
-    other than FIDELITY_WINDOW, a meta that names another day, mixed stamps, a fidelity stamp other than the
-    day files', no replayed day); 1 when a day file cannot be read, the report cannot be built or a file cannot
-    be written."""
+    other than FIDELITY_WINDOW, a meta that names another day, mixed stamps, a fidelity stamp or ws-check
+    settings other than the day files', no replayed day); 1 when a day file cannot be read, the report cannot be
+    built or a file cannot be written."""
     verdicts = _read_verdicts(args.out_dir)
     if isinstance(verdicts, str):
         print(verdicts, file=sys.stderr)
@@ -1094,9 +1094,19 @@ def run_report(args: argparse.Namespace, run: Run) -> int:
     run.observe_dates(days)
     stamp = fidelity.get('stamp')
     if stamp is None or stamp != metas[0].get('stamp'):
+        # Either side can be the stale one: the days (older code) or the verdict (days replayed after it).
         print(
-            "fidelity.json's stamp is not the day files': they were replayed by other code or settings; "
-            'run fidelity again',
+            f"fidelity.json's stamp is not the day files': rerun replay for {window[0]} to {window[1]}, then "
+            'fidelity (fidelity alone if its days were replayed since it ran)',
+            file=sys.stderr,
+        )
+        return 2
+    # The stamp covers these two settings, so one meta speaks for every day. `replay_stamp(ws_check)` is not
+    # compared: it also hashes the replay code, and an edit there would refuse days and a verdict that agree.
+    if (ws_check['ms_mode'], ws_check['ids_match']) != (metas[0].get('ms_mode'), metas[0].get('ids_match')):
+        print(
+            "ws_check.json's ms_mode and ids_match are not the ones the days were replayed under: rerun replay, "
+            'then fidelity',
             file=sys.stderr,
         )
         return 2
@@ -1248,7 +1258,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 
 def _declared_window(args: argparse.Namespace) -> tuple[str | None, str | None]:
     """The dates the command's own arguments confine it to; (None, None) for `ws-check`, which has none.
-    `fidelity` is confined to its `--from` and `--to`, as `replay` is to its range."""
+    `fidelity` and `report` are confined to their `--from` and `--to`, as `replay` is to its range."""
     if args.command == 'port-parity':
         return PORT_PARITY_DAYS[0], PORT_PARITY_DAYS[-1]
     if args.command == 'ws-check':
