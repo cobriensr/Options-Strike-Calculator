@@ -6437,4 +6437,45 @@ export const MIGRATIONS: Migration[] = [
       `,
     ],
   },
+  {
+    id: 219,
+    description:
+      'Add ws_iv_term_structure and ws_interpolated_iv: UW live implied volatility from the iv_term_structure and interpolated_iv websocket channels, one row per ticker, receive minute and expiry or horizon in trading days (spec docs/superpowers/specs/2026-12-11-uw-iv-capture-and-gexbot-strike-reader.md).',
+    statements: (sql) => [
+      // The frames carry no timestamp, so the keys come from the receive
+      // minute, fixed when a frame arrives, never now() at write time: a
+      // held or repeated write lands on the same row. Readers filter on
+      // ticker and a ts_minute range, so each primary key serves every
+      // planned read and there is no other index. volatility alone among
+      // the values is NOT NULL: a frame without one must not blank a good
+      // value from the same minute.
+      sql`
+        CREATE TABLE IF NOT EXISTS ws_iv_term_structure (
+          ticker             TEXT              NOT NULL,
+          trade_date         DATE              NOT NULL,
+          expiry             DATE              NOT NULL,
+          ts_minute          TIMESTAMPTZ       NOT NULL,
+          volatility         DOUBLE PRECISION  NOT NULL,
+          implied_move       DOUBLE PRECISION,
+          implied_move_perc  DOUBLE PRECISION,
+          received_at        TIMESTAMPTZ       NOT NULL,
+          PRIMARY KEY (ticker, ts_minute, expiry)
+        )
+      `,
+      sql`
+        CREATE TABLE IF NOT EXISTS ws_interpolated_iv (
+          ticker             TEXT              NOT NULL,
+          trade_date         DATE              NOT NULL,
+          days               SMALLINT          NOT NULL,
+          is_exact           BOOLEAN,
+          ts_minute          TIMESTAMPTZ       NOT NULL,
+          volatility         DOUBLE PRECISION  NOT NULL,
+          implied_move       DOUBLE PRECISION,
+          implied_move_perc  DOUBLE PRECISION,
+          received_at        TIMESTAMPTZ       NOT NULL,
+          PRIMARY KEY (ticker, ts_minute, days)
+        )
+      `,
+    ],
+  },
 ];

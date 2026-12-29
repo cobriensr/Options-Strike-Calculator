@@ -25,6 +25,8 @@ const DIAGNOSTIC_TABLE_ALLOWLIST = new Set<string>([
   'etf_candles_1m',
   'flow_alerts',
   'ws_flow_alerts',
+  'ws_interpolated_iv',
+  'ws_iv_term_structure',
   'futures_bars',
   'gex_strike_0dte',
   'gex_target_features',

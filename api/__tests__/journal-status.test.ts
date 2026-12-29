@@ -162,6 +162,29 @@ describe('GET /api/journal/status', () => {
     });
   });
 
+  it('allowlists the two live IV websocket tables', async () => {
+    process.env.DATABASE_URL = 'postgres://test';
+    const now = new Date().toISOString();
+    const mockSql = vi
+      .fn()
+      .mockResolvedValueOnce([{ now }])
+      .mockResolvedValueOnce([
+        { name: 'ws_interpolated_iv', count: 3500 },
+        { name: 'ws_iv_term_structure', count: 35000 },
+      ])
+      .mockResolvedValueOnce([{ latest: 219 }]);
+    vi.mocked(getDb).mockReturnValue(mockSql as never);
+
+    const res = mockResponse();
+    await handler(mockRequest({ method: 'GET' }), res);
+
+    expect(res._status).toBe(200);
+    expect((res._json as { tables: unknown }).tables).toEqual({
+      ws_interpolated_iv: 3500,
+      ws_iv_term_structure: 35000,
+    });
+  });
+
   it('no longer allowlists the dropped TRACE tables', async () => {
     // trace_predictions was dropped in migration #69 and trace_live_analyses
     // in #128. Were either recreated by hand, it must not reach a guest.
