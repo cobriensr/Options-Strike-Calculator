@@ -109,8 +109,8 @@ const emit = (msg) => console.log(`${ct()} ${msg}`);
 // --- the transcript -------------------------------------------------------------------------------------
 
 const started = Date.now();
-// tool_use id -> { at, messageId, name, snippet, alerted }, in the order recorded. `at` is the earliest the
-// call could have started.
+// tool_use id -> { at, messageId, name, snippet, alerted }, in the order recorded. `at` is where the PENDING
+// clock starts: the call's own time, or the later result of an earlier call of its message.
 const pending = new Map();
 let offset = 0; // bytes consumed: only whole lines, so a partial last line is read again once complete
 let lastEntryAt = 0; // the newest entry timestamp seen, ms; 0 before the first
