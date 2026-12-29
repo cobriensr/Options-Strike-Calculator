@@ -1,8 +1,8 @@
 """The NYSE trading days, from the nightly job's own calendar.
 
-`nightly/src/calendar_nyse.py` holds the one holiday table in the repo, so it is
-loaded by path rather than copied. The table covers 2025 to 2028: no holdout
-outside those years can be locked until it grows.
+The holiday table comes from the nightly job's calendar, loaded by path so that the
+nightly step and the ledger share one rule. The table covers 2025 to 2028: no
+holdout outside those years can be locked until it grows.
 
 The package's image files never import this module (`nightly/Dockerfile`): the
 image holds the calendar at another path.

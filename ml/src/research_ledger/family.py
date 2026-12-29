@@ -83,12 +83,13 @@ def _is_clean(git: Any) -> bool:
     """False when git could not say ("unknown"), or the record does not."""
     if not isinstance(git, dict):
         return False
-    changed = (git.get("modified"), git.get("untracked"))
-    return all(isinstance(paths, list) for paths in changed) and all(
+    modified, untracked = git.get("modified"), git.get("untracked")
+    if not (isinstance(modified, list) and isinstance(untracked, list)):
+        return False
+    return all(
         isinstance(path, str)
         and any(_holds(entry, path) for entry in constants.OUTPUT_PATHS)
-        for paths in changed
-        for path in paths
+        for path in [*modified, *untracked]
     )
 
 
@@ -280,10 +281,11 @@ def holdout_status(
     """Whether the plan's holdout was seen before it is judged, with every reason.
 
     A look is a run of the family that read a holdout date and started before the
-    cut: the start of the plan's first accountable run that ended `ok` (with none
-    yet, every run is before it). The plan's own accountable runs are no look when
-    their finish says the locked code ran, or when they left no finish: running
-    that code again gives the same answer.
+    cut. The cut is the start of the plan's first accountable run that ended `ok`
+    with a finish saying the locked code ran (`code_check` passed); with none yet,
+    every run is before it. The plan's own accountable runs are no look when their
+    finish says that, or when they left no finish: running the locked code again
+    gives the same answer.
     """
     holdout = plan.holdout
     if holdout is None:
@@ -298,7 +300,11 @@ def holdout_status(
             f"holdout starts {holdout.start}, before the ledger epoch {epoch}"
         )
     cut = min(
-        (run.started for run in runs if run.status == "ok" and ran_as_locked(run)),
+        (
+            run.started
+            for run in runs
+            if run.status == "ok" and run.code_check == "passed" and ran_as_locked(run)
+        ),
         default=None,
     )
     for run in runs:

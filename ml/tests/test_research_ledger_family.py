@@ -13,7 +13,7 @@ import sys
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -116,8 +116,8 @@ def looks(status: HoldoutStatus) -> list[str]:
 
 def a_view(
     *,
-    start: dict[str, Any] | str = START,
-    finish: dict[str, Any] | str = FINISH,
+    start: dict[str, Any] | Literal["missing", "unreadable", "unread"] = START,
+    finish: dict[str, Any] | Literal["missing", "unreadable"] = FINISH,
     started: datetime = STARTED,
 ) -> records.RunView:
     """A run as `read_run` returns it. `start` and `finish` are a record, or the
@@ -442,6 +442,20 @@ def test_an_unaccountable_confirmatory_run_counts_as_a_look(changes):
 
 
 @pytest.mark.parametrize(
+    "code_check",
+    [
+        pytest.param("unreadable", id="no-code-check"),
+        pytest.param("failed: load.py", id="failed"),
+    ],
+)
+def test_an_ok_run_whose_code_check_did_not_pass_sets_no_cut(code_check):
+    unchecked = own_run(code_check=code_check)  # accountable, and status ok
+    later = a_run("later", started=STARTED + timedelta(hours=1))
+
+    assert looks(status_of([unchecked, later])) == ["own-1", "later"]
+
+
+@pytest.mark.parametrize(
     ("changes", "lock"),
     [
         pytest.param({"mode": "exploratory"}, {}, id="mode"),
@@ -553,6 +567,13 @@ def test_an_unreadable_start_is_a_look_not_an_error(state):
             id="could-not-check",
         ),
         pytest.param("unreadable", 2, "unreadable", "seen", id="unreadable-finish"),
+        pytest.param(
+            {key: value for key, value in FINISH.items() if key != "code_check"},
+            2,
+            "ok",
+            "seen",
+            id="ok-with-no-code-check",
+        ),
         pytest.param(
             {"status": "error", "observed_window": FINISH["observed_window"]},
             2,
@@ -666,12 +687,11 @@ def test_a_run_of_a_study_without_a_plan_reads_only_its_finish(ledger_store):
             key = records.run_key(study, run_id, name)
             fake.seed(key, json.dumps(record).encode("utf-8"))
 
-    found = {
-        keys.study: family.read_facts(
-            ledger_store, keys, planned_studies={STUDY}, now=NOW
-        )
-        for keys in records.list_runs(ledger_store).runs
-    }
+    found: dict[str, RunFacts] = {}
+    for keys in records.list_runs(ledger_store).runs:
+        facts = family.read_facts(ledger_store, keys, planned_studies={STUDY}, now=NOW)
+        assert facts is not None
+        found[keys.study] = facts
 
     reads = [key for operation, key, _ in fake.calls if operation == "get_object"]
     assert {
