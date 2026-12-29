@@ -278,22 +278,36 @@ jobs:
               - 'ml/tests/test_takeit_drift_monitor.py'
               - 'ml/tests/test_score_components.py'
               - 'ml/tests/test_lottery_ticker_quality.py'
-              # The research ledger's seven test files, which the "ml module tests"
-              # step runs, and every other repo file that run imports or starts under
-              # the job's Python 3.12: the in-memory fake, the path helper, the two
-              # empty package markers, and cli.py, records.py, report.py and
-              # __main__.py, which the image leaves out (one test imports cli, which
-              # imports records.py and report.py, and another starts the package with
-              # `python -m research_ledger --help`). An edit to one must run this job,
-              # because the ml job's Python 3.13 would pass what 3.12 refuses.
+              # The six research ledger test files that the "ml module tests" step
+              # runs (the report tests run in the ml job only, because their
+              # historical verdicts need scipy), and every other repo file that run
+              # imports or starts under the job's Python 3.12: the in-memory fake, the
+              # path helper, the two empty package markers, and cli.py, family.py,
+              # plan.py, records.py, report.py, sessions.py, signing.py, verdict.py
+              # and __main__.py, which the image leaves out (one test imports cli,
+              # which imports family.py, plan.py, records.py, report.py, sessions.py
+              # and signing.py; plan.py and report.py import verdict.py; and another
+              # test starts the package with `python -m research_ledger --help`). An
+              # edit to one must run this job, because the ml job's Python 3.13 would
+              # pass what 3.12 refuses.
               - 'ml/tests/ledger_fakes.py'
               - 'ml/tests/study_paths.py'
-              - 'ml/tests/test_research_ledger_*.py'
+              - 'ml/tests/test_research_ledger_cli.py'
+              - 'ml/tests/test_research_ledger_fixture.py'
+              - 'ml/tests/test_research_ledger_redact.py'
+              - 'ml/tests/test_research_ledger_registry.py'
+              - 'ml/tests/test_research_ledger_run.py'
+              - 'ml/tests/test_research_ledger_store.py'
               - 'ml/tests/__init__.py'
               - 'ml/src/__init__.py'
               - 'ml/src/research_ledger/cli.py'
+              - 'ml/src/research_ledger/family.py'
+              - 'ml/src/research_ledger/plan.py'
               - 'ml/src/research_ledger/records.py'
               - 'ml/src/research_ledger/report.py'
+              - 'ml/src/research_ledger/sessions.py'
+              - 'ml/src/research_ledger/signing.py'
+              - 'ml/src/research_ledger/verdict.py'
               - 'ml/src/research_ledger/__main__.py'
               - 'ml/conftest.py'
               - 'ml/pyproject.toml'
@@ -936,9 +950,11 @@ jobs:
       # conftest ([tool.pytest.ini_options] in ml/pyproject.toml). Two tests run in
       # the ml job only, because this environment has no scipy and no scikit-learn:
       # ml/tests/test_lottery_refit_gates_scipy.py and
-      # ml/tests/test_takeit_drift_auc_sklearn.py. The seven research ledger test files run
-      # here too, on Python 3.12 and nightly's pins like the image: they import the whole
-      # package, cli.py, records.py and report.py included, which the image leaves out.
+      # ml/tests/test_takeit_drift_auc_sklearn.py. The research ledger's report tests,
+      # ml/tests/test_research_ledger_report.py, run there only too: their historical
+      # verdicts need scipy. Six other research ledger test files run here, on Python
+      # 3.12 and nightly's pins like the image: they import the whole package, cli.py
+      # and the other modules the image leaves out included.
       - name: ml module tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         working-directory: .
@@ -955,7 +971,6 @@ jobs:
           ml/tests/test_research_ledger_fixture.py
           ml/tests/test_research_ledger_redact.py
           ml/tests/test_research_ledger_registry.py
-          ml/tests/test_research_ledger_report.py
           ml/tests/test_research_ledger_run.py
           ml/tests/test_research_ledger_store.py
 
