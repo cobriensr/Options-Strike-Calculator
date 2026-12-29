@@ -50,10 +50,11 @@ _FLOAT_TIE = 1e-9
 # The same idea for a resample mean against the observed mean. It is far below
 # anything a return can differ by, and above the rounding of a mean of resampled
 # floats for day returns up to about +-500%. That rounding grows with the size of the
-# return, and the scale widens it by up to sqrt(2). Past about +-1000%, a series of
-# identical returns that sits exactly on the null can exceed the tolerance, and p then
-# comes out below 1.0, as low as 1/10001. That needs a series with no spread at all
-# and a threshold equal to it, which no real series is.
+# return, and the scale widens it by up to sqrt(2). Past about +-500% a tie can flip,
+# because the tolerance clears rounding only up to there: a series of identical
+# returns that sits exactly on the null can exceed it, and p then comes out below
+# 1.0, as low as 1/10001. That needs a series with no spread at all and a threshold
+# equal to it, which no real series is.
 _MEAN_TIE = 1e-12
 # Resamples scored at a time, so a long series does not need all 10,000 at once.
 # Each resample's mean is its own, so the chunking changes no result.
