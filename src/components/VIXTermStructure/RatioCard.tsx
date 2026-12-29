@@ -107,6 +107,7 @@ export default function RatioCard({
           />
         </div>
         <div className="text-muted mt-0.5 flex justify-between font-mono text-[8px]">
+          <span>0.0x</span>
           <span>0.5x</span>
           <span>1.0x</span>
           <span>1.5x</span>

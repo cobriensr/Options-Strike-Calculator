@@ -60,7 +60,7 @@ export default function RvIvCard({
         {ratio.toFixed(2)}x
       </div>
 
-      {/* Ratio bar: 0.5x to 2.0x range, 1.0x is center */}
+      {/* Ratio bar: 0 to 2.0x range, 1.0x is center */}
       <div className="mb-2">
         <div className="bg-surface-alt relative h-1.5 overflow-hidden rounded-[3px]">
           <div
@@ -93,6 +93,7 @@ export default function RvIvCard({
           />
         </div>
         <div className="text-muted mt-0.5 flex justify-between font-mono text-[8px]">
+          <span>0.0x</span>
           <span>0.5x</span>
           <span>1.0x</span>
           <span>1.5x</span>

@@ -53,6 +53,36 @@ describe('RvIvCard', () => {
     expect(screen.getByText('RV / IV Ratio')).toBeInTheDocument();
   });
 
+  describe('ratio bar', () => {
+    const renderAtOne = () => {
+      render(
+        <RvIvCard ratio={1.0} label="Fair Value" rvAnnualized={0.2} iv={0.2} />,
+      );
+      return screen.getByText('1.0x').parentElement as HTMLElement;
+    };
+
+    // The labels are equal width and spread edge to edge, so each one's place
+    // in the row is its place on the bar: five of them mark the quarters.
+    it('labels the bar on its own scale, from 0 to 2.0x', () => {
+      const labels = renderAtOne();
+
+      expect(Array.from(labels.children, (el) => el.textContent)).toEqual([
+        '0.0x',
+        '0.5x',
+        '1.0x',
+        '1.5x',
+        '2.0x',
+      ]);
+    });
+
+    it('fills half the bar at 1.00x, under the middle label', () => {
+      const track = renderAtOne().previousElementSibling as HTMLElement;
+      const fill = track.firstElementChild as HTMLElement;
+
+      expect(fill.style.width).toBe('50%');
+    });
+  });
+
   describe('five-day realized vol', () => {
     const card = (rvFiveDay?: number | null) => (
       <RvIvCard
