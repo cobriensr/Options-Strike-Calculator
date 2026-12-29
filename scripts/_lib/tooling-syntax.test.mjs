@@ -66,6 +66,10 @@ function makeRepo(files) {
   return dir;
 }
 
+/** checkTooling over every file listToolingFiles finds, as the command runs it. */
+const checkAll = (root) =>
+  checkTooling({ root, shell: SHELL, files: listToolingFiles(root) });
+
 /** The repo's root as git prints it: the form the command puts in its messages. */
 function topLevel(dir) {
   return git(dir, 'rev-parse', '--show-toplevel');
@@ -195,7 +199,7 @@ describe('checkTooling', () => {
       '.claude/hooks/good.py': GOOD_PY,
       '.claude/hooks/good.json': GOOD_JSON,
     });
-    expect(checkTooling({ root, shell: SHELL })).toEqual({
+    expect(checkAll(root)).toEqual({
       checked: 4,
       failures: [],
     });
@@ -212,7 +216,7 @@ describe('checkTooling', () => {
       [file]: body,
       '.claude/hooks/good.sh': GOOD_SH,
     });
-    const { checked, failures } = checkTooling({ root, shell: SHELL });
+    const { checked, failures } = checkAll(root);
     expect(checked).toBe(2);
     expect(failures).toHaveLength(1);
     expect(failures[0].file).toBe(file);
@@ -221,7 +225,7 @@ describe('checkTooling', () => {
 
   it('an early error Prettier accepts fails node --check', () => {
     const root = makeRepo({ '.claude/hooks/early.mjs': 'let a; let a;\n' });
-    const { failures } = checkTooling({ root, shell: SHELL });
+    const { failures } = checkAll(root);
     expect(failures).toHaveLength(1);
     expect(failures[0].file).toBe('.claude/hooks/early.mjs');
     expect(failures[0].message).toMatch(/SyntaxError/);
@@ -234,7 +238,7 @@ describe('checkTooling', () => {
       '.claude/hooks/tests/broken.sh': 'fi\n',
       '.claude/hooks/tests/fixtures/broken.json': '{,}\n',
     });
-    expect(checkTooling({ root, shell: SHELL })).toEqual({
+    expect(checkAll(root)).toEqual({
       checked: 1,
       failures: [],
     });
@@ -245,7 +249,7 @@ describe('checkTooling', () => {
       '.claude/hooks/accents.py': '# é —\nx = 1\n',
       '.claude/hooks/accents.json': '{"a": "é"}\n',
     });
-    expect(checkTooling({ root, shell: SHELL })).toEqual({
+    expect(checkAll(root)).toEqual({
       checked: 2,
       failures: [],
     });
@@ -258,7 +262,7 @@ describe('checkTooling', () => {
         Buffer.from('x = 1\n'),
       ]),
     });
-    expect(checkTooling({ root, shell: SHELL })).toEqual({
+    expect(checkAll(root)).toEqual({
       checked: 1,
       failures: [],
     });
@@ -270,7 +274,7 @@ describe('checkTooling', () => {
       '.claude/hooks/my hook é.py': GOOD_PY,
       '.claude/hooks/my broken hook é.sh': 'fi\n',
     });
-    const { checked, failures } = checkTooling({ root, shell: SHELL });
+    const { checked, failures } = checkAll(root);
     expect(checked).toBe(3);
     expect(failures.map(({ file }) => file)).toEqual([
       '.claude/hooks/my broken hook é.sh',
@@ -286,7 +290,7 @@ describe('checkTooling', () => {
       '.claude/hooks/new.sh': 'fi\n',
       '.claude/hooks/skip.sh': 'fi\n',
     });
-    const { checked, failures } = checkTooling({ root, shell: SHELL });
+    const { checked, failures } = checkAll(root);
     expect(checked).toBe(2);
     expect(failures.map(({ file }) => file)).toEqual(['.claude/hooks/new.sh']);
   });
@@ -298,7 +302,7 @@ describe('checkTooling', () => {
     });
     rmSync(path.join(root, '.claude/hooks/gone.sh'));
     expect(listToolingFiles(root)).toEqual(['.claude/hooks/kept.mjs']);
-    expect(checkTooling({ root, shell: SHELL })).toEqual({
+    expect(checkAll(root)).toEqual({
       checked: 1,
       failures: [],
     });
@@ -324,7 +328,7 @@ describe('checkTooling', () => {
       '.claude/hooks/multi.json': '{\n"a": tru\n}\n',
       '.claude/hooks/bytes.py': Buffer.from([0xff, 0xfe]),
     });
-    const { failures } = checkTooling({ root, shell: SHELL });
+    const { failures } = checkAll(root);
     expect(failures).toHaveLength(2);
     for (const { message } of failures) {
       expect(message).not.toMatch(/[\r\n]/);
@@ -360,6 +364,42 @@ describe('checkFile', () => {
       file: '.claude/hooks/README.md',
       message: null,
     });
+  });
+
+  // Bash starts its line with the path it was given, and formatReport puts the
+  // path in front of every message, so it would be printed twice.
+  it("a broken .sh message starts at bash's line number, not the path", () => {
+    const file = '.claude/hooks/broken.sh';
+    const root = makeRepo({ [file]: '#!/bin/bash\nif true; then\n' });
+    expect(checkFile(root, file, SHELL).message).toMatch(
+      /^line \d+: syntax error/,
+    );
+  });
+
+  // Only an exact leading `<path>: ` goes. Any other line stays as bash wrote
+  // it, such as the one for a script that is gone, which starts with bash.
+  it.each([
+    ['.claude/hooks/x.sh: line 4: broken', 'line 4: broken'],
+    [
+      './.claude/hooks/x.sh: line 4: broken',
+      './.claude/hooks/x.sh: line 4: broken',
+    ],
+    [
+      '/usr/bin/bash: .claude/hooks/x.sh: No such file or directory',
+      '/usr/bin/bash: .claude/hooks/x.sh: No such file or directory',
+    ],
+  ])('a .sh complaint "%s" gives "%s"', async (stderr, message) => {
+    const file = '.claude/hooks/x.sh';
+    const spawnSync = vi.fn(() => ({ status: 2, stdout: '', stderr }));
+    vi.resetModules();
+    vi.doMock('node:child_process', () => ({ spawnSync }));
+    try {
+      const fresh = await import('./tooling-syntax.mjs');
+      expect(fresh.checkFile('/repo', file, SHELL)).toEqual({ file, message });
+    } finally {
+      vi.doUnmock('node:child_process');
+      vi.resetModules();
+    }
   });
 
   it.each([

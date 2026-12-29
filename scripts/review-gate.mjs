@@ -8,14 +8,14 @@
  *          take a lock, waiting its turn behind any other gate on it; plan
  *          again now that the lock is held; run the plan's chain; and give
  *          both back. Exits with the chain's code. The lock is the small lane
- *          for a small plan (isSmallPlan: a few test files and nothing else),
- *          so it runs beside a gate that holds the machine-wide gate lock, the
- *          lock every other plan takes. A lane chain runs Vitest on one worker
- *          under a 5 min hold cap. A lane gate whose plan is no longer small
- *          once it holds the lane gives the lane back, and only then queues
- *          for the gate lock (spec: 2026-12-23-gate-small-lane-design.md,
- *          Design 3 and 7). The plan line prints once, under the lock the
- *          chain runs under.
+ *          for a small plan (isSmallPlan: a few non-spawn test files, or a
+ *          tooling plan's Prettier and syntax check), so it runs beside a gate
+ *          that holds the machine-wide gate lock, the lock every other plan
+ *          takes. A lane chain runs Vitest on one worker under a 5 min hold
+ *          cap. A lane gate whose plan is no longer small once it holds the
+ *          lane gives the lane back, and only then queues for the gate lock
+ *          (spec: 2026-12-23-gate-small-lane-design.md, Design 3 and 7). The
+ *          plan line prints once, under the lock the chain runs under.
  *          A full plan's chain is the `review:steps` script, which is the
  *          chain below. A plan with nothing to check needs no lock: it seals
  *          at once, under the worktree pipe.

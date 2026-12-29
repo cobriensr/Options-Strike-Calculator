@@ -483,7 +483,7 @@ describe('the tooling syntax stage (check-tooling-syntax.mjs, whose first line o
   const CHECKING = 'tooling syntax: checking 61 files';
   const TOTAL_PASSED = 'tooling syntax: 61 files, 0 failed';
   const PROBLEM =
-    '.claude/hooks/made-up-guard.sh: .claude/hooks/made-up-guard.sh: line 4: ' +
+    '.claude/hooks/made-up-guard.sh: line 4: ' +
     "syntax error: unexpected end of file from `if' command on line 2";
   /** A log up to Prettier's last line, where the check starts. */
   const beforeCheck = pass.slice(0, pass.indexOf(CHECKING));

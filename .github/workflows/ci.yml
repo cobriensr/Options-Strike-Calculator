@@ -72,6 +72,11 @@ jobs:
               - '.prettierrc'
               - '.prettierignore'
               - '.gitignore'
+              # The Claude Code tooling: Prettier reads its JavaScript, and
+              # App Checks syntax-checks it too (check-tooling-syntax.mjs).
+              - '.claude/hooks/**'
+              - '.claude/scripts/**'
+              - '.claude/settings.json'
               # api/__tests__/ml-findings-merge-pglite.test.ts reads the merge
               # SQL out of this Python file and runs it, so an edit to the
               # file must run the app jobs (ml/** alone starts only the ml

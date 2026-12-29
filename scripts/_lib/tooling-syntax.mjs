@@ -189,7 +189,10 @@ function spawnFailure(result, notFound) {
   return firstLine(error.message) || String(error.code);
 }
 
-/** `bash -n <file>`: the first line of bash's own complaint. */
+/**
+ * `bash -n <file>`: the first line of bash's own complaint, without the
+ * `<file>: ` it starts with, which formatReport prints already.
+ */
 function checkBash(root, filePath, shell) {
   const result = run(root, shell, ['-n', filePath]);
   const failure = spawnFailure(result, `bash not found at ${shell}`);
@@ -197,7 +200,10 @@ function checkBash(root, filePath, shell) {
   if (result.status === 0) return null;
   // Exit 127 is bash's own "No such file or directory" for the script (a hook
   // removed between the listing and the check): its stderr line says so.
-  return firstLine(result.stderr) || `exit code ${result.status}`;
+  const line = firstLine(result.stderr);
+  const prefix = `${filePath}: `;
+  if (line.startsWith(prefix)) return line.slice(prefix.length);
+  return line || `exit code ${result.status}`;
 }
 
 /**
@@ -290,11 +296,11 @@ export function checkFile(root, filePath, shell) {
 /**
  * Check the tooling files, all of them and not only the changed ones.
  *
- * @param {{ root: string, shell: string, files?: string[] }} options `files`
- *   defaults to every file listToolingFiles finds under `root`.
+ * @param {{ root: string, shell: string, files: string[] }} options `files`
+ *   is what listToolingFiles finds under `root`.
  * @returns {{ checked: number, failures: { file: string, message: string }[] }}
  */
-export function checkTooling({ root, shell, files = listToolingFiles(root) }) {
+export function checkTooling({ root, shell, files }) {
   const failures = [];
   for (const file of files) {
     const { message } = checkFile(root, file, shell);

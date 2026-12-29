@@ -6,7 +6,7 @@ import * as prettier from 'prettier';
 import { beforeAll, describe, expect, it } from 'vitest';
 import base from '../../vite.config.ts';
 import shard from '../../vitest.shard.config.ts';
-import { AREA_PATTERNS, classifyPath } from './gate-plan.mjs';
+import { AREA_PATTERNS, TOOLING_PATTERNS, classifyPath } from './gate-plan.mjs';
 
 /**
  * Guards for the CI test split: what the split's workflow and config rely on
@@ -967,6 +967,11 @@ describe('.github/workflows/ci.yml app path filter', () => {
     const at = lines.indexOf("- 'vitest.shard.config.ts'");
     expect(at).toBeGreaterThan(-1);
     expect(lines[at + 1]).toBe("- 'vitest.scripts.config.ts'");
+  });
+  // App Checks runs the tooling syntax check and Prettier over the tooling, so
+  // a pull request that touches nothing else must still start it.
+  it('lists every tooling pattern', () => {
+    expect(appFilter()).toEqual(expect.arrayContaining([...TOOLING_PATTERNS]));
   });
 });
 

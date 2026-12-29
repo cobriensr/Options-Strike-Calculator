@@ -27,7 +27,7 @@ src/utils/format.ts 14ms
 [90msrc/hooks/useDarkPoolLevels.ts[39m 5ms (unchanged)
 [90msrc/types/settlement.ts[39m 1ms (unchanged)
 tooling syntax: checking 61 files
-npm : tooling syntax: .claude/hooks/made-up-guard.sh: .claude/hooks/made-up-guard.sh: line 4: syntax error: unexpected end of file from `if' command on line 2
+npm : tooling syntax: .claude/hooks/made-up-guard.sh: line 4: syntax error: unexpected end of file from `if' command on line 2
 At line:1 char:1
 + npm run review 2>&1 | Tee-Object -FilePath review.log
 + ~~~~~~~~~~~~~~~~~~~
