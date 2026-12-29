@@ -212,6 +212,7 @@ def test_a_signature_without_its_final_newline_verifies(key, signature):
         lambda signed: signed + "\n",
         lambda signed: signed + "x\n-----END SSH SIGNATURE-----\n",
         lambda signed: signed.replace("\n", "\n ", 1),
+        lambda signed: signed.replace("\n", "\n\n", 1),
     ],
     ids=[
         "text-after",
@@ -220,6 +221,7 @@ def test_a_signature_without_its_final_newline_verifies(key, signature):
         "blank-line-after",
         "second-end-line",
         "space-inside",
+        "blank-inside",
     ],
 )
 def test_a_signature_that_is_more_than_sign_wrote_is_refused(

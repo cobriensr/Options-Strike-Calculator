@@ -172,11 +172,11 @@ def verify(message: bytes, signature: str, allowed_signers: bytes) -> bool:
     """Whether `signature` is the stored signer's signature of `message`.
 
     True only when `signature` is one armored block as `sign` writes it (the final
-    newline is optional, and CRLF line endings pass), `allowed_signers` is the one
-    signer line, and ssh-keygen exits 0 and names the signer. The exit code of a
-    failed check differs by build (255, or 4294967295), so no failure code is
-    compared. A missing or hung ssh-keygen raises `SigningError`: that is no answer,
-    and False would read as a bad signature.
+    newline is optional, CRLF line endings pass, and line width is not checked),
+    `allowed_signers` is the one signer line, and ssh-keygen exits 0 and names the
+    signer. The exit code of a failed check differs by build (255, or 4294967295),
+    so no failure code is compared. A missing or hung ssh-keygen raises
+    `SigningError`: that is no answer, and False would read as a bad signature.
     """
     ssh_keygen = find_ssh_keygen()
     if (
