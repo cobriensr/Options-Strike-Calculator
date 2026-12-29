@@ -250,6 +250,7 @@ describe('classifyPath', () => {
     ['scripts/review-summary.mjs', 'global'],
     ['scripts/check-coverage-floor.mjs', 'global'],
     ['scripts/check-build-output.mjs', 'global'],
+    ['scripts/check-tooling-syntax.mjs', 'global'],
     ['scripts/check-deps-sync.mjs', 'global'],
     ['scripts/sync-deps.mjs', 'global'],
     ['scripts/gate-select.mjs', 'global'],
@@ -261,6 +262,8 @@ describe('classifyPath', () => {
     ['scripts/_lib/gate-select.mjs', 'global'],
     ['scripts/_lib/coverage-floor.test.mjs', 'global'],
     ['scripts/_lib/build-output.mjs', 'global'],
+    ['scripts/_lib/tooling-syntax.mjs', 'global'],
+    ['scripts/_lib/chain-shell.mjs', 'global'],
     ['scripts/_lib/deps-sync-global-setup.mjs', 'global'],
     ['scripts/_lib/review-summary-fixtures/pass.txt', 'global'],
     ['scripts/_lib/gate-changes.git.test.mjs', 'global'],
@@ -394,6 +397,7 @@ describe('the _lib modules the global gate scripts import', () => {
     expect(reached).toEqual(
       expect.arrayContaining([
         'scripts/_lib/build-output.mjs',
+        'scripts/_lib/chain-shell.mjs',
         'scripts/_lib/coverage-floor.mjs',
         'scripts/_lib/deps-sync.mjs',
         'scripts/_lib/gate-lock.mjs',
@@ -403,6 +407,7 @@ describe('the _lib modules the global gate scripts import', () => {
         'scripts/_lib/review-gate.mjs',
         'scripts/_lib/review-summary.mjs',
         'scripts/_lib/sync-spawn.mjs',
+        'scripts/_lib/tooling-syntax.mjs',
       ]),
     );
     expect(missing).toEqual([]);

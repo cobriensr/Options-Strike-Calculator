@@ -30,6 +30,7 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { chainShell } from './chain-shell.mjs';
 import { HOLD_CAP_MS, SMALL_HOLD_CAP_MS } from './gate-lock.mjs';
 import {
   KILL_WAIT_MS,
@@ -125,18 +126,6 @@ function isAlive(pid) {
   } catch (error) {
     return error.code === 'EPERM';
   }
-}
-
-/** The shell the real chains run under: Git Bash on Windows, as npm uses. */
-function chainShell() {
-  const fromNpm = process.env.npm_config_script_shell;
-  if (fromNpm) return fromNpm;
-  if (process.platform === 'win32') {
-    const gitBash = 'C:\\Program Files\\Git\\bin\\bash.exe';
-    if (!existsSync(gitBash)) throw new Error(`no Git Bash at ${gitBash}`);
-    return gitBash;
-  }
-  return '/bin/bash';
 }
 
 /** A path as a bash command line can take it. */

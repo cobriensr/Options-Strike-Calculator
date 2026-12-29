@@ -118,9 +118,11 @@ const TESTED_AREAS = Object.freeze(['scripts', 'guarded', 'app']);
  * The prefixes of the `scripts/_lib/` modules that make up the gate: the
  * spec's list, plus the modules the global gate scripts import that it left
  * out (`gate-lock`, `git-run`, `npm-sweep`, `sync-spawn`), the stage list
- * both gate-plan and review-summary import (`gate-stages`) and the test of
- * scripts/sync-deps.mjs (`sync-deps`). gate-plan.test.mjs reads those
- * scripts' imports and fails when one isn't global, so the list can't drift.
+ * both gate-plan and review-summary import (`gate-stages`), the test of
+ * scripts/sync-deps.mjs (`sync-deps`) and the two modules of
+ * scripts/check-tooling-syntax.mjs (`chain-shell`, `tooling-syntax`).
+ * gate-plan.test.mjs reads those scripts' imports and fails when one isn't
+ * global, so the list can't drift.
  */
 const GATE_LIB_PREFIXES = [
   'review-gate',
@@ -138,7 +140,26 @@ const GATE_LIB_PREFIXES = [
   'sync-spawn',
   'git-run',
   'npm-sweep',
+  'chain-shell',
+  'tooling-syntax',
 ];
+
+/**
+ * The Claude Code tooling: the hooks, the scripts beside them and the settings
+ * file. scripts/check-tooling-syntax.mjs checks the files these match (it also
+ * skips `tests/` folders and kinds with no checker, toolingFiles in
+ * tooling-syntax.mjs). A later phase turns them into the `tooling` area
+ * (docs/superpowers/specs/2026-12-28-hooks-gate-area-design.md, Design 1); no
+ * area uses them yet. Three patterns and not `.claude/**`, so any other path
+ * under `.claude/` stays `unknown`.
+ *
+ * @type {readonly string[]}
+ */
+export const TOOLING_PATTERNS = Object.freeze([
+  '.claude/hooks/**',
+  '.claude/scripts/**',
+  '.claude/settings.json',
+]);
 
 /**
  * Each area's path patterns, in the forms `matchesPath` understands. A change
@@ -165,6 +186,7 @@ export const AREA_PATTERNS = Object.freeze({
     'scripts/review-summary.mjs',
     'scripts/check-coverage-floor.mjs',
     'scripts/check-build-output.mjs',
+    'scripts/check-tooling-syntax.mjs',
     'scripts/check-deps-sync.mjs',
     'scripts/sync-deps.mjs',
     'scripts/gate-select.mjs',
@@ -640,6 +662,8 @@ export const READS_ONLY_COVERED = Object.freeze([
   'scripts/_lib/spec-review-check.cli.test.mjs',
   // Runs scripts/sync-deps.mjs and copies the modules it imports (global).
   'scripts/_lib/sync-deps.test.mjs',
+  // Runs scripts/check-tooling-syntax.mjs (global) in a temp dir.
+  'scripts/_lib/tooling-syntax.test.mjs',
   // The .ts, .mts and .mjs files under scripts/ and its waivers file in
   // scripts/_lib (scripts), and tsconfig.scripts.json (global).
   'scripts/_lib/unchecked-writers.test.mjs',

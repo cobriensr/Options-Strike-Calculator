@@ -9,10 +9,11 @@
  * vitest only collects *.test.mjs.
  */
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { afterEach, expect } from 'vitest';
+import { chainShell } from './chain-shell.mjs';
 import { holderArgv } from './gate-lock.fixtures.mjs';
 import { WAIT_CAP_MS, gatePipeName } from './gate-lock.mjs';
 import { buildPlan } from './gate-plan.mjs';
@@ -195,15 +196,10 @@ export function soon(promise, what, ms = CHILD_TIMEOUT) {
   return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
 }
 
-/** The shell npm runs `review:steps` under: Git Bash on Windows, as npm uses. */
-export function chainShell() {
-  const fromNpm = process.env.npm_config_script_shell;
-  if (fromNpm) return fromNpm;
-  const gitBash = 'C:\\Program Files\\Git\\bin\\bash.exe';
-  if (process.platform !== 'win32') return '/bin/bash';
-  if (!existsSync(gitBash)) throw new Error(`no Git Bash at ${gitBash}`);
-  return gitBash;
-}
+// The shell npm runs `review:steps` under lives in chain-shell.mjs, which the
+// syntax check of the Claude Code tooling shares; the tests that import it from
+// here keep doing so.
+export { chainShell };
 
 /** A path as a bash command line can take it. */
 export const forBash = (file) => file.replaceAll('\\', '/');
