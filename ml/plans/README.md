@@ -30,30 +30,30 @@ The file is read strictly, so that it says what it looks like it says.
 
 Every field is required unless it says otherwise, and no other field is accepted.
 
-| Field                  | What to write                                                                                                                                               |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `study`                | The study's slug, as registered in `research_ledger/registry.py`.                                                                                           |
-| `plan_id`              | This plan's id: lower-case letters, digits and hyphens, at most 64. It is also the file's name.                                                             |
-| `supersedes`           | The `plan_id` this plan replaces, or `null`.                                                                                                                |
-| `why_superseded`       | Why it is replaced. Give it when, and only when, `supersedes` is set.                                                                                       |
-| `related_studies`      | Slugs of studies that search the same ground. `[]` if none.                                                                                                 |
-| `question`             | The question in plain words.                                                                                                                                |
-| `hypothesis`           | `statement` in plain words, and `direction: above`. Every verdict rule tests "above", so restate a downward claim, for example as a win rate.               |
-| `population`           | `description`: the data source and filter. `code_ref`: where the code picks them.                                                                           |
-| `windows.tune`         | `start` and `end` of the in-sample dates, both included.                                                                                                    |
-| `windows.holdout`      | `start` and `end`, after `tune.end`, or `null`.                                                                                                             |
-| `windows.forward`      | `n_sessions`: sessions with trades, at least 40. `min_trades`: at least 30. `fill_check`: a name from the list below.                                       |
-| `outcome`              | `definition` (see below), `exit_policy` (the policy's name), and `threshold_pct` only for `realized-above`.                                                 |
-| `variants`             | `space`: the search space. `max_variants`: every variant a run records, rivals included.                                                                    |
-| `forward_candidates`   | Optional, 1 if left out. How many candidates go to the forward test, at most `max_variants` minus the number of rivals. With no holdout, all of them.       |
-| `rivals`               | The baselines, each as `variant` and `tuning_budget` (how many settings were tried on it). `[]` if none.                                                    |
-| `budget_asymmetry`     | Required when a `tuning_budget` differs from the number of candidates: say how the tuning was uneven.                                                       |
-| `seeds`                | Whole numbers from 0. A rule that bootstraps needs one; the verdict uses the first.                                                                         |
-| `verdict`              | `rule` and exactly that rule's `thresholds` (see below).                                                                                                    |
-| `multiple_comparisons` | `{method: bh}` with an optional `q` between 0 and 1, or `{method: bonferroni}`. Required with more than one candidate; left out means none.                 |
-| `params`               | The run parameters the plan pins, `{}` if none. A confirmatory run must pass each with an equal value.                                                      |
-| `unpinned_params`      | Optional. Names of params a confirmatory run may pass with any value, such as a data folder. None may also be in `params`. They show in the lock summary.   |
-| `code`                 | The repo paths that define the study; a folder ends in `/`. Not the shared plumbing in `INFRA_MODULES` (`constants.py`), nor a folder that holds any of it. |
+| Field                  | What to write                                                                                                                                                                                                                                                |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `study`                | The study's slug, as registered in `research_ledger/registry.py`.                                                                                                                                                                                            |
+| `plan_id`              | This plan's id: lower-case letters, digits and hyphens, at most 64. It is also the file's name.                                                                                                                                                              |
+| `supersedes`           | The `plan_id` this plan replaces, or `null`.                                                                                                                                                                                                                 |
+| `why_superseded`       | Why it is replaced. Give it when, and only when, `supersedes` is set.                                                                                                                                                                                        |
+| `related_studies`      | Slugs of studies that search the same ground. `[]` if none.                                                                                                                                                                                                  |
+| `question`             | The question in plain words.                                                                                                                                                                                                                                 |
+| `hypothesis`           | `statement` in plain words, and `direction: above`. Every verdict rule tests "above", so restate a downward claim, for example as a win rate.                                                                                                                |
+| `population`           | `description`: the data source and filter. `code_ref`: where the code picks them.                                                                                                                                                                            |
+| `windows.tune`         | `start` and `end` of the in-sample dates, both included.                                                                                                                                                                                                     |
+| `windows.holdout`      | `start` and `end`, after `tune.end`, or `null`.                                                                                                                                                                                                              |
+| `windows.forward`      | `n_sessions`: sessions with trades, at least 40. `min_trades`: at least 30. `fill_check`: a name from the list below.                                                                                                                                        |
+| `outcome`              | `definition` (see below), `exit_policy` (the policy's name), and `threshold_pct` only for `realized-above`.                                                                                                                                                  |
+| `variants`             | `space`: the search space. `max_variants`: every variant a run records, rivals included.                                                                                                                                                                     |
+| `forward_candidates`   | Optional, 1 if left out. How many candidates go to the forward test, at most `max_variants` minus the number of rivals. With no holdout, all of them.                                                                                                        |
+| `rivals`               | The baselines, each as `variant` and `tuning_budget` (how many settings were tried on it). `[]` if none.                                                                                                                                                     |
+| `budget_asymmetry`     | Required when a `tuning_budget` differs from the number of candidates: say how the tuning was uneven.                                                                                                                                                        |
+| `seeds`                | Whole numbers from 0. A rule that bootstraps needs one; the verdict uses the first.                                                                                                                                                                          |
+| `verdict`              | `rule` and exactly that rule's `thresholds` (see below).                                                                                                                                                                                                     |
+| `multiple_comparisons` | `{method: bh}` with an optional `q` between 0 and 1, or `{method: bonferroni}`. Required with more than one candidate; left out means none.                                                                                                                  |
+| `params`               | The run parameters the plan pins, `{}` if none. A confirmatory run must pass each with an equal value.                                                                                                                                                       |
+| `unpinned_params`      | Optional. Names of params a confirmatory run may pass with any value, such as a data folder. None may also be in `params`. They show in the lock summary.                                                                                                    |
+| `code`                 | The repo paths that define the study; a folder ends in `/`. A path may not hold `\ : * ? [`: for a file whose name does, such as `[id].ts`, list its folder. Not the shared plumbing in `INFRA_MODULES` (`constants.py`), nor a folder that holds any of it. |
 
 `tune` and `holdout` must both end before the day of the lock (New York date).
 
@@ -76,10 +76,16 @@ A day is a hit when its mean return per trade reaches the outcome's threshold.
 | `mean_return_above` | the mean day return beats `min_mean`                                           | `min_mean`, `min_n`, `block_days`                         |
 | `beats_rival`       | the mean, day by day, of the variant's return minus the rival's beats `margin` | `rival` (a listed rival), `margin`, `min_n`, `block_days` |
 
-`min_n` is the fewest days a variant needs. `block_days` is the length of the blocks
-the bootstrap resamples, and `min_n` must be at least twice it. Set it at least as
-long as the runs of days you expect to move together: the resampling breaks up a
-longer run, and a rule with no edge can then pass more often than the test says.
+`min_n` is the fewest days a rule needs before a variant can pass. For `rate_above`
+and `mean_return_above` it counts the days the variant traded. For `beats_rival` it
+counts the days either side traded, and a side that did not trade scores 0% that day.
+So a variant that traded on only 5 days meets `min_n: 40` against a rival that traded
+on 40.
+
+`block_days` is the length of the blocks the bootstrap resamples, and `min_n` must be
+at least twice it. Set it at least as long as the runs of days you expect to move
+together: the resampling breaks up a longer run, and a rule with no edge can then
+pass more often than the test says.
 
 ## Fill checks
 

@@ -13,6 +13,11 @@ Two layers, kept apart:
   outcomes a verdict accepts, the verdict rules and their thresholds,
   `INFRA_MODULES`, and how fields relate.
 
+Three rules of that second kind are `parse_plan`'s all the same:
+`hypothesis.direction` is `above`, `multiple_comparisons.method` is `bh` or
+`bonferroni`, and `bonferroni` takes no `q`. As with everything `parse_plan`
+refuses, a later change may allow more there and must not refuse more.
+
 `load_plan_file` (what `lock` uses) applies both. `parse_plan_object`, which reads
 a stored plan, applies only `parse_plan`: a plan held to today's policy would
 become unreadable when a rule changes, drop out of its family and lower the
@@ -334,8 +339,9 @@ def _repo_path(value: Any, path: str) -> str:
     parts = text.removesuffix("/").split("/")
     if any(part in ("", ".", "..") for part in parts) or set(text) & set("\\:*?["):
         raise PlanInvalid(
-            f"{path}: must be a repo-relative path with / separators "
-            "(a folder ends in /)"
+            f"{path}: must be a repo-relative path with / separators, no . or .. "
+            "part and none of \\ : * ? [ (a folder ends in /); for a file whose "
+            "name holds one, list its folder"
         )
     return text
 
@@ -366,7 +372,9 @@ def _correction(value: Any) -> verdict.Correction:
 def parse_plan(text: str) -> Plan:
     """The plan in `text`: the YAML rules, then each field's shape and type.
 
-    No registry, floor or list is consulted here (see the module docstring).
+    No registry or floor is consulted here. Three fixed rules are applied: the
+    direction, the correction's methods, and no q for bonferroni (see the module
+    docstring).
     """
     raw = _load_yaml(text)
     top = _mapping(
@@ -836,12 +844,16 @@ def parse_plan_object(
     digest = plan_sha256(plan)
     if record["plan_sha256"] != digest:
         raise PlanInvalid("plan_sha256: does not match the plan's text")
+    stored = record.get("plan")
+    mismatch = "plan: does not match the plan's text"
+    if not isinstance(stored, dict):
+        raise PlanInvalid(mismatch)
     try:
-        stored = _sha256(record.get("plan"))
+        agrees = _sha256(stored) == digest
     except (TypeError, ValueError, RecursionError):
-        stored = None
-    if stored != digest:
-        raise PlanInvalid("plan: does not match the plan's text")
+        agrees = False
+    if not agrees:
+        raise PlanInvalid(mismatch)
     return LockedPlan(
         plan,
         record["raw_text"],

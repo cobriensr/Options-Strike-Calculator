@@ -239,7 +239,8 @@ REFUSALS: list[tuple[dict[str, Any], str]] = [
     ({"extra": 1}, "extra"),
     ({"windows.forward.extra": 1}, "windows.forward.extra"),
     ({"verdict.extra": 1}, "verdict.extra"),
-    # A value of the wrong type: not text, not a mapping, or not a number.
+    # A value of the wrong type: not text, a mapping, a number or a whole number.
+    ({"verdict.thresholds.min_n": 40.0}, "verdict.thresholds.min_n"),
     ({"question": 5}, "question"),
     ({"hypothesis": "it beats the rule"}, "hypothesis"),
     ({"windows.tune": None}, "windows.tune"),
@@ -280,7 +281,10 @@ def test_each_rule_refuses_with_the_field_named(changes, field):
         {"code": ["ml/src/research"]},
     ],
 )
-def test_the_other_shapes_a_plan_may_take(changes):
+def test_the_other_shapes_a_plan_may_take(changes, tmp_path, monkeypatch):
+    # An empty checkout: no made-up code path is taken for a folder that is there.
+    monkeypatch.setattr(constants, "REPO_ROOT", tmp_path)
+
     load(changed(changes))
 
 
@@ -578,6 +582,17 @@ def test_a_code_folder_must_end_in_a_slash(tmp_path, monkeypatch):
 
     assert "ends in /" in message
     load(template_text())
+
+
+def test_a_refused_path_character_is_named_and_the_folder_offered():
+    # A real file here: a Next-style route name holds brackets.
+    one_file = changed({"code": ["api/tracker/contracts/[id].ts"]})
+
+    message = refused(one_file, "code[0]")
+
+    assert r"\ : * ? [" in message
+    assert "list its folder" in message
+    load(changed({"code": ["api/tracker/contracts/"]}))
 
 
 # ── the hash ────────────────────────────────────────────────────────────────
