@@ -1,5 +1,5 @@
-"""The research ledger's command line: `init`, `verify-lock`, `note`, `list` and
-`report`.
+"""The research ledger's command line: `init`, `verify-lock`, `note`, `list`,
+`report`, `init-signer`, `lock` and `checkout`.
 
 Run it from `ml/src`: `../.venv/Scripts/python -m research_ledger <command>`
 (`../.venv/bin/python` off Windows).
@@ -49,8 +49,17 @@ fails. The study must be in the registry.
 `list` and `report` read the ledger through `records`: listing passes that read no
 body, then each run's records as that run is shown.
 
+`init-signer` and `lock` are the owner's: with `CLAUDECODE=1` they exit 2 before
+they read anything. `init-signer` stores the public half of the owner's lock key,
+once. `lock` checks a plan, shows the family it would join, asks the owner to
+confirm, and writes the signed plan object; the first check that fails ends it
+with nothing written. `checkout` writes nothing to the ledger and signs nothing,
+so a Claude session may run it: it checks out a locked plan's commit in a locked
+worktree under the main folder's `.worktrees/`. git runs through `_git_run`, and
+every `ssh-keygen` call through `signing`.
+
 Every argument is checked before the store is opened, so a usage error (exit 2)
-reads and writes nothing. `list` and `report` read the clock only through `_now`,
+reads and writes nothing. The commands read the clock only through `_now`,
 so a test can set it. Times shown are America/Chicago; records store UTC. The one
 record text `list` prints that is not ASCII already is a command name, which it
 escapes: a narrow stdout (a cp1252 pipe) would otherwise fail in the middle of a
@@ -61,25 +70,52 @@ only a character UTF-8 cannot encode (a lone surrogate).
 from __future__ import annotations
 
 import argparse
+import json
 import ntpath
 import os
 import re
 import socket
+import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import constants, ledger, records, redact, registry, report, store
+from . import (
+    constants,
+    envfiles,
+    family,
+    ledger,
+    records,
+    redact,
+    registry,
+    report,
+    sessions,
+    signing,
+    store,
+)
+from . import plan as plan_module
 
 _AUTHOR_KINDS = ("owner", "claude", "other")
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_DEFAULT_LOCK_KEY = "~/.ssh/research_lock"
+# A commit without it cannot run its own forward test, so no plan is locked at one.
+_FORWARD_MODULE = "ml/src/research_ledger/forward.py"
+_GIT_SECONDS = 60
+_FETCH_SECONDS = 120
+_WORKTREE_SECONDS = 600  # `worktree add` writes the whole tree to disk
 
 
 def _now() -> datetime:
-    """The current time, tz-aware UTC. `list` and `report` read the clock only here."""
+    """The current time, tz-aware UTC. Every command reads the clock only here."""
     return datetime.now(UTC)
+
+
+def _central_time(moment: datetime) -> str:
+    return f"{moment.astimezone(ZoneInfo('America/Chicago')):%Y-%m-%d %H:%M} CT"
 
 
 # ── arguments: each is checked before the store is opened ───────────────────
@@ -110,6 +146,15 @@ def _run_id(value: str) -> str:
         raise argparse.ArgumentTypeError(
             f"{value[:60]!r} is not a run id "
             f"(it must match {constants.RUN_ID_RE.pattern})"
+        )
+    return value
+
+
+def _plan_id(value: str) -> str:
+    if constants.PLAN_ID_RE.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError(
+            f"{value[:60]!r} is not a plan id "
+            f"(it must match {constants.PLAN_ID_RE.pattern})"
         )
     return value
 
@@ -317,7 +362,7 @@ def _list(args: argparse.Namespace) -> int:
                     mode or records.UNREADABLE,
                     status,
                     f"lock={lock or records.UNREADABLE}",
-                    f"{started.astimezone(central):%Y-%m-%d %H:%M} CT",
+                    _central_time(started),
                     f"notes={view.note_count}",
                     argv0 or records.UNREADABLE,
                 )
@@ -376,6 +421,476 @@ def _study_report(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     return 1 if result.problems else 0
+
+
+# ── git, and who may run the owner's commands ───────────────────────────────
+
+
+class _GitFailed(store.LedgerError):
+    """A git command of `lock` or `checkout` failed; `returncode` is None when git
+    gave no answer."""
+
+    def __init__(self, message: str, returncode: int | None = None) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+
+
+def _git_run(*args: str, timeout: float) -> bytes:
+    """The output of `git -C <REPO_ROOT> <args>`, or `_GitFailed` with git's message.
+
+    `ledger._git` swallows every failure and allows 10 s, so it does not serve
+    here. git writes into files, not pipes: on Windows a timeout would otherwise
+    wait until every process git started had closed its pipe, such as the one
+    that talks to the remote in a fetch.
+    """
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(constants.REPO_ROOT), *args],
+                check=False,
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            )
+        except subprocess.TimeoutExpired:
+            raise _GitFailed(
+                f"git {args[0]} did not answer within {timeout:g} s"
+            ) from None
+        except OSError as error:
+            raise _GitFailed(
+                f"git could not be started ({type(error).__name__})"
+            ) from None
+        out.seek(0)
+        err.seek(0)
+        output, said = out.read(), err.read()
+    if done.returncode != 0:
+        # A remote's URL can hold a credential, and git's message can quote it.
+        message = redact.redact(
+            said.decode("utf-8", errors="replace").strip(), redact.secret_values()
+        )
+        raise _GitFailed(
+            f"git {args[0]} failed (exit {done.returncode}): {message or 'no message'}",
+            done.returncode,
+        )
+    return output
+
+
+def _claude_refused(command: str) -> bool:
+    """True, with the reason on stderr, in a Claude Code session: `init-signer` and
+    `lock` are the owner's. A tripwire only: the passphrase of the lock key is what
+    makes a lock the owner's."""
+    if os.environ.get("CLAUDECODE") != "1":
+        return False
+    print(
+        f"research-ledger: {command} is the owner's to run, and this is a Claude "
+        "Code session (CLAUDECODE=1)",
+        file=sys.stderr,
+    )
+    return True
+
+
+# ── init-signer ─────────────────────────────────────────────────────────────
+
+
+def _init_signer(args: argparse.Namespace) -> int:
+    """Store the owner's public lock key at `SIGNER_KEY`, once.
+
+    The write cannot be undone and that key then signs every plan, so the private
+    half is tried first: it signs a probe, which asks for its passphrase, and the
+    probe must verify against the line to be stored.
+    """
+    if _claude_refused("init-signer"):
+        return 2
+    key = Path(args.key).expanduser()
+    public = Path(f"{key}.pub")
+    try:
+        text = public.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise store.LedgerError(
+            f"cannot read the public key {public} ({type(error).__name__})"
+        ) from None
+    line = signing.allowed_signers_line(text)
+    probe = signing.lock_message("signer-probe", "probe", "0" * 64, "0" * 40)
+    if not signing.verify(probe, signing.sign(probe, key), line):
+        raise store.LedgerError(
+            f"the probe signed with {key} does not verify against {public}: they "
+            "are not one key pair. Nothing was written"
+        )
+    ledger_store = store.open_store()
+    if ledger_store.head(constants.SIGNER_KEY) is None:
+        shown = signing.fingerprint(line)
+        result = ledger_store.put_new(
+            constants.SIGNER_KEY, line, content_type="text/plain; charset=utf-8"
+        )
+    else:
+        stored = ledger_store.get(constants.SIGNER_KEY)
+        if stored != line:
+            try:
+                held = signing.fingerprint(stored)
+            except signing.SigningError as error:
+                held = str(error)
+            raise store.LedgerError(
+                f"a different signer key is already stored ({held}). It signs "
+                "every plan and cannot be replaced: tell the owner"
+            )
+        shown, result = signing.fingerprint(line), "already"
+    print(f"{result} {shown}")
+    return 0
+
+
+# ── lock ────────────────────────────────────────────────────────────────────
+
+
+def _refusal(why: str) -> store.LedgerError:
+    return store.LedgerError(f"lock refused: {why}")
+
+
+def _plan_path(plan: plan_module.Plan) -> str:
+    return f"ml/plans/{plan.study}/{plan.plan_id}.yaml"
+
+
+def _committed_plan(path: Path, sha: str) -> tuple[plan_module.Plan, str]:
+    """The plan as `sha` holds it, and that text: what is hashed, stored and signed.
+    The file on disk must pass today's policy and hash the same."""
+    on_disk, _ = plan_module.load_plan_file(path)
+    where = _plan_path(on_disk)
+    try:
+        body = _git_run("show", f"{sha}:{where}", timeout=_GIT_SECONDS)
+        text = body.decode("utf-8")
+    except (_GitFailed, UnicodeDecodeError) as error:
+        raise _refusal(
+            f"{where} is not committed at {sha[:12]} as a plan: {error}"
+        ) from None
+    plan = plan_module.parse_plan(text)
+    if plan_module.plan_sha256(plan) != plan_module.plan_sha256(on_disk):
+        raise _refusal(
+            f"{where} differs from its committed text at {sha[:12]}: commit the "
+            "change, or undo it"
+        )
+    return plan, text
+
+
+def _refuse_secrets(plan: plan_module.Plan, text: str, known: dict[str, str]) -> None:
+    """Neither the text nor the parsed plan holds a secret value. `put_record` would
+    redact it inside the stored object, whose text would then no longer hash to
+    `plan_sha256`: the plan would fail its integrity check for good, with its
+    `plan_id` used up."""
+    for body in (text, plan_module.canonical_plan(plan.raw).decode("utf-8")):
+        name = redact.find_secret(body, known)
+        if name is not None:
+            raise _refusal(
+                f"the plan holds the value of {name}: a locked plan is permanent, "
+                "so take the value out"
+            )
+
+
+def _check_commit(sha: str, plan: plan_module.Plan) -> None:
+    """The pinned commit is on origin/main, holds the plan and its code exactly as
+    they are on disk, and can run its own forward test."""
+    _git_run("fetch", "origin", timeout=_FETCH_SECONDS)
+    try:
+        _git_run(
+            "merge-base", "--is-ancestor", sha, "origin/main", timeout=_GIT_SECONDS
+        )
+    except _GitFailed as error:
+        if error.returncode != 1:  # 1 is git's "no"; anything else is a failure
+            raise
+        raise _refusal(
+            f"commit {sha[:12]} is not on origin/main: push it first, so a later "
+            "rebase cannot strand the locked commit"
+        ) from None
+    paths = [_plan_path(plan), *plan.code]
+    listed = _git_run(
+        "ls-tree", "-r", "-z", "--name-only", sha, "--", *paths, timeout=_GIT_SECONDS
+    )
+    tracked = listed.decode("utf-8", errors="replace").split("\0")
+    for path in paths:
+        folder = path.endswith("/")
+        if not any(
+            name == path or (folder and name.startswith(path)) for name in tracked
+        ):
+            raise _refusal(f"{path} is not tracked at {sha[:12]}")
+    dirty = _git_run(
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--",
+        *paths,
+        timeout=_GIT_SECONDS,
+    )
+    if dirty:
+        shown = dirty.decode("utf-8", errors="replace").rstrip()
+        raise _refusal(f"the plan file and its code paths must be clean:\n{shown}")
+    try:
+        _git_run("cat-file", "-e", f"{sha}:{_FORWARD_MODULE}", timeout=_GIT_SECONDS)
+    except _GitFailed as error:
+        raise _refusal(
+            f"commit {sha[:12]} has no {_FORWARD_MODULE}, so it could not run its "
+            "own forward test: no plan can be locked until Phase 5a lands "
+            f"({error})"
+        ) from None
+
+
+def _check_history(plan: plan_module.Plan, now: datetime) -> None:
+    """Both history windows end before the lock day in New York, and the holdout
+    holds enough sessions to judge: each gives at most one observation."""
+    lock_day = now.astimezone(ZoneInfo("America/New_York")).date()
+    plan_module.check_lock_windows(plan, lock_day)
+    holdout = plan.holdout
+    if holdout is None:
+        return
+    try:
+        count = len(sessions.trading_days(holdout.start, holdout.end))
+    except sessions.CalendarOutOfRange as error:
+        raise _refusal(
+            f"windows.holdout: the session calendar cannot cover it ({error})"
+        ) from None
+    needed = plan.thresholds["min_n"]
+    if count < needed:
+        raise _refusal(
+            f"windows.holdout: {count} NYSE sessions, fewer than "
+            f"verdict.thresholds.min_n ({needed}), so it could never have enough "
+            "observations"
+        )
+
+
+def _refuse_unreadable(scan: records.PlanScan) -> None:
+    """Every plan with a verified signature can be read: the forward candidates of
+    one that can't are unknown, so no family's m is known. A plan object that is
+    not verified blocks nothing: it cannot be removed, so it would block for good."""
+    found = [
+        f"{records.plan_key(view.study, view.plan_id)} ({view.unreadable_reason})"
+        for view in scan.plans
+        if view.signature == "verified" and view.locked is None
+    ]
+    if found:
+        raise _refusal(
+            f"{len(found)} plan(s) with a verified signature cannot be read, so no "
+            f"family's m can be known: {'; '.join(found)}"
+        )
+
+
+def _show_family(
+    ledger_store: store.LedgerStore,
+    plan: plan_module.Plan,
+    scan: records.PlanScan,
+    now: datetime,
+) -> None:
+    """Print what the owner is about to join: the family with this plan in it, its
+    m and threshold, the holdout's state and every plan object ignored."""
+    runs = report.facts_of(ledger_store, scan, now, joining={plan.study})
+    plans = [(locked.plan, view.last_modified) for view, locked in scan.counted()]
+    [mine] = [
+        one
+        for one in family.families([*plans, (plan, now)], runs)
+        if any(member is plan for member, _ in one.plans)
+    ]
+    m, bar = family.threshold(mine)
+    holdout = family.holdout_status(
+        plan, None, None, mine, runs, epoch=constants.LEDGER_EPOCH
+    )
+    lines = ["The family this plan would join, in lock order:"]
+    for member, locked_at in mine.plans:
+        when = (
+            "this plan, not yet locked"
+            if member is plan
+            else f"locked {_central_time(locked_at)}"
+        )
+        lines.append(
+            f"  {member.study}/{member.plan_id}: {member.forward_candidates} "
+            f"forward candidate(s), {when}"
+        )
+    lines.append(f"m = {m}, forward p <= {bar:.6g}")
+    lines.append(f"Holdout: {holdout.state}")
+    lines += [f"  - {reason}" for reason in holdout.reasons]
+    lines += report.understated_lines(scan)
+    lines.append(f"Unpinned params: {', '.join(plan.unpinned_params) or 'none'}")
+    ignored = scan.uncounted()
+    if ignored:
+        lines.append("Plan objects that do not count (ignored: they block nothing):")
+        lines += [
+            f"  {records.plan_key(view.study, view.plan_id)}: {view.signature} "
+            f"({view.signature_reason})"
+            for view in ignored
+        ]
+    # ASCII: a redirected Windows console cannot encode every character.
+    print("\n".join(lines).encode("ascii", "backslashreplace").decode("ascii"))
+
+
+def _ask(prompt: str) -> str:
+    """The owner's answer; "" when there is no input left to read."""
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+
+
+def _refuse_redaction(record: dict[str, Any], key: str, known: dict[str, str]) -> None:
+    """Redaction leaves the whole object as it is, the signature, hashes and time
+    included: a changed object could never verify, and would use up the plan_id."""
+    body = ledger._clean_body(record, key, known)
+    if body == ledger._canonical_json(record):
+        return
+    redacted = json.loads(body)
+    changed = ", ".join(
+        sorted(name for name, value in record.items() if redacted.get(name) != value)
+    )
+    raise _refusal(
+        f"redaction would change the object's {changed} field(s), which hold a "
+        "secret value: nothing was written, and the plan id is still free"
+    )
+
+
+def _lock(args: argparse.Namespace) -> int:
+    """Sign a plan and write it to the ledger once every check has passed.
+
+    The checks run in this order, and the first that fails ends the command with
+    nothing written: the plan file and the commit, the ledger's plans and signer,
+    the owner's two answers, then the signature and the object itself.
+    """
+    if _claude_refused("lock"):
+        return 2
+    # Read once and named from then on: other sessions share the main folder, so
+    # HEAD can move while the owner reads and types.
+    sha = _git_run("rev-parse", "HEAD", timeout=_GIT_SECONDS).decode("ascii").strip()
+    plan, text = _committed_plan(Path(args.plan), sha)
+    known = redact.secret_values()
+    _refuse_secrets(plan, text, known)
+    _check_commit(sha, plan)
+
+    ledger_store = store.open_store()
+    key = records.plan_key(plan.study, plan.plan_id)
+    if ledger_store.head(key) is not None:
+        raise _refusal(
+            f"{key} is already locked, and a plan object is written once: a changed "
+            "plan takes a new plan_id and names this one in supersedes"
+        )
+    if plan.supersedes is not None:
+        older = records.plan_key(plan.study, plan.supersedes)
+        if ledger_store.head(older) is None:
+            raise _refusal(
+                f"supersedes: {plan.supersedes} names no plan object of this study "
+                f"({older})"
+            )
+    now = _now()
+    _check_history(plan, now)
+    if ledger_store.head(constants.SIGNER_KEY) is None:
+        raise _refusal("no signer key is stored: run init-signer once first")
+    signer = ledger_store.get(constants.SIGNER_KEY)
+    scan = records.scan_plans(ledger_store)
+    _refuse_unreadable(scan)
+    _show_family(ledger_store, plan, scan, now)
+
+    if _ask("Type the plan id to lock it: ") != plan.plan_id:
+        raise _refusal("that is not the plan id: nothing was signed or written")
+    if _ask("Sign and lock? Type yes: ") != "yes":
+        raise _refusal("not confirmed with yes: nothing was signed or written")
+    message = signing.lock_message(
+        plan.study, plan.plan_id, plan_module.plan_sha256(plan), sha
+    )
+    signature = signing.sign(message, Path(args.key).expanduser())
+    if not signing.verify(message, signature, signer):
+        raise _refusal(
+            "the stored signer rejects this signature (is --key the key that "
+            "init-signer stored?): nothing was written, and the plan id is still free"
+        )
+    record = plan_module.plan_object(
+        plan,
+        text,
+        sha,
+        signature,
+        claudecode=os.environ.get("CLAUDECODE"),
+        client_time_utc=ledger.utc_text(_now()),
+    )
+    _refuse_redaction(record, key, known)
+    ledger.put_record(ledger_store, key, record, known)
+    written = ledger_store.head(key)
+    assert written is not None  # put_record has just written it
+    when = _central_time(written.last_modified)
+    print(f"locked {plan.study}/{plan.plan_id} at {when}")
+    return 0
+
+
+# ── checkout ────────────────────────────────────────────────────────────────
+
+
+def _stored_plan(
+    ledger_store: store.LedgerStore, study: str, plan_id: str
+) -> plan_module.LockedPlan:
+    """The locked plan at plans/{study}/{plan_id}.json, verified and read as
+    `report` does it."""
+    key = records.plan_key(study, plan_id)
+    for view in records.scan_plans(ledger_store).plans:
+        if (view.study, view.plan_id) != (study, plan_id):
+            continue
+        if view.locked is not None:
+            return view.locked
+        why = (
+            view.unreadable_reason
+            if view.signature == "verified"
+            else view.signature_reason
+        )
+        raise store.LedgerError(
+            f"checkout refused: {key} does not count (signature {view.signature}): "
+            f"{why}"
+        )
+    raise store.LedgerError(f"checkout refused: no plan object at {key}")
+
+
+def _worktree_at(target: Path) -> dict[str, str] | None:
+    """git's entry for the worktree at `target`, by field name, or None."""
+    listed = _git_run("worktree", "list", "--porcelain", timeout=_GIT_SECONDS)
+    for block in listed.decode("utf-8", errors="replace").split("\n\n"):
+        parts = (line.partition(" ") for line in block.splitlines())
+        entry = {name: value for name, _, value in parts}
+        path = entry.get("worktree")
+        if path is not None and envfiles._same_folder(Path(path), target):
+            return entry
+    return None
+
+
+def _checkout(args: argparse.Namespace) -> int:
+    """Check out a locked plan's commit, detached and locked, under the main
+    checkout's `.worktrees/`. It writes nothing to the ledger and signs nothing,
+    so a Claude session may run it."""
+    study, plan_id = args.study, args.plan_id
+    sha = _stored_plan(store.open_store(), study, plan_id).locked_sha
+    main_folder = envfiles._main_checkout(constants.REPO_ROOT) or constants.REPO_ROOT
+    # Dots part the name: neither a study slug nor a plan id can hold one.
+    target = main_folder / ".worktrees" / f"research.{study}.{plan_id}"
+    found = _worktree_at(target) if target.is_dir() else None
+    if found is None:
+        _git_run(
+            "worktree",
+            "add",
+            "--detach",
+            str(target),
+            sha,
+            timeout=_WORKTREE_SECONDS,
+        )
+    elif found.get("HEAD") != sha:
+        raise store.LedgerError(
+            f"checkout refused: {target} is a worktree at "
+            f"{found.get('HEAD', '')[:12]}, not at the locked {sha[:12]}"
+        )
+    if found is None or "locked" not in found:
+        # Unlocked, a detached worktree at a commit of main is pruned a day later.
+        _git_run(
+            "worktree",
+            "lock",
+            "--reason",
+            f"research plan {study}/{plan_id}: keep while the plan is open",
+            str(target),
+            timeout=_GIT_SECONDS,
+        )
+    print(target)
+    print(
+        f"is at the locked commit {sha}. It links no data and no venv: ml/data/ "
+        f"and the venvs live in the main folder, {main_folder}"
+    )
+    return 0
 
 
 # ── the parser and main ─────────────────────────────────────────────────────
@@ -463,6 +978,50 @@ def _parser() -> argparse.ArgumentParser:
         help="report every study in the study's families of locked plans",
     )
     study_report.set_defaults(run=_study_report)
+
+    signer = commands.add_parser(
+        "init-signer",
+        help="store the public lock key, once (the owner's to run)",
+        description=(
+            "Store the public half of the owner's lock key. It signs every plan and "
+            "cannot be replaced. ssh-keygen asks for the key's passphrase, to show "
+            "the private half is the owner's. Refused in a Claude Code session."
+        ),
+    )
+    signer.add_argument(
+        "--key", required=True, help="the private key; its .pub lies beside it"
+    )
+    signer.set_defaults(run=_init_signer)
+
+    lock = commands.add_parser(
+        "lock",
+        help="sign a plan and lock it into the ledger (the owner's to run)",
+        description=(
+            "Check a committed and pushed plan, show the family it would join, ask "
+            "for the plan id and a yes, then sign it and write it once. Refused in "
+            "a Claude Code session."
+        ),
+    )
+    lock.add_argument("plan", help="the plan file, ml/plans/{study}/{plan_id}.yaml")
+    lock.add_argument(
+        "--key",
+        default=_DEFAULT_LOCK_KEY,
+        help=f"the private lock key (default {_DEFAULT_LOCK_KEY})",
+    )
+    lock.set_defaults(run=_lock)
+
+    checkout = commands.add_parser(
+        "checkout",
+        help="check out a locked plan's commit in a worktree of the main folder",
+        description=(
+            "Check out the commit a plan was locked at, detached, in a locked "
+            "worktree .worktrees/research.{study}.{plan_id} of the main folder. It "
+            "links no data and no venv."
+        ),
+    )
+    checkout.add_argument("study", type=_study_slug, help="the plan's study slug")
+    checkout.add_argument("plan_id", type=_plan_id, help="the plan's id")
+    checkout.set_defaults(run=_checkout)
     return parser
 
 

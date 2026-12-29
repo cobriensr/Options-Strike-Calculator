@@ -537,14 +537,14 @@ def _plan_text(view: records.PlanView) -> list[str]:
     return ["- plan text:", "", *_fenced(text), ""]
 
 
-def _understated_lines(book: _Book) -> list[str]:
-    """The warning, under a Summary and under each m, while some plan object does
-    not count (`PlanScan.uncounted`); nothing otherwise.
+def understated_lines(scan: records.PlanScan) -> list[str]:
+    """The warning, under a Summary, under each m and in what `lock` shows, while
+    some plan object does not count (`PlanScan.uncounted`); nothing otherwise.
 
     It names the holdout and the verdict too (ruling R21). A plan that does not
     count links no family, so a related study's runs drop out of the holdout
     register, and a verdict that would be capped prints as a plain pass."""
-    count = len(book.scan.uncounted())
+    count = len(scan.uncounted())
     if not count:
         return []
     return [
@@ -573,7 +573,7 @@ def _family_lines(one: family.Family, book: _Book) -> list[str]:
         *rows,
         "",
         f"- m = {m}, forward p ≤ {bar:.6g}",
-        *_understated_lines(book),
+        *understated_lines(book.scan),
     ]
 
 
@@ -860,17 +860,20 @@ def _plan_lines(
     return lines, problems + len(orphans)
 
 
-def _facts_of(
+def facts_of(
     ledger_store: store.LedgerStore,
     scan: records.PlanScan,
     now: datetime,
     *,
-    skip: AbstractSet[str],
+    skip: AbstractSet[str] = frozenset(),
+    joining: AbstractSet[str] = frozenset(),
 ) -> list[family.RunFacts]:
     """The facts of every run in the ledger but those of the `skip` studies, which
     are already read, one run read and dropped at a time. A set, never one slug as
-    a string: `in` would then skip every study whose name sits inside it."""
-    planned = {view.study for view, _ in scan.counted()}
+    a string: `in` would then skip every study whose name sits inside it. A study
+    in `joining` has a plan about to be locked, so it counts as planned: `lock`
+    reads the runs a later report will."""
+    planned = {view.study for view, _ in scan.counted()} | joining
     facts = []
     for keys in records.list_runs(ledger_store).runs:
         if keys.started is None or keys.study in skip:
@@ -956,7 +959,7 @@ def _study_body(
     lines = [
         "## Summary",
         *summary,
-        *_understated_lines(book),
+        *understated_lines(book.scan),
         *plans,
         "",
         "## Candidates tried",
@@ -985,7 +988,7 @@ def study_report(
     facts, families = runs.facts, []
     if any(view.study == study for view, _ in scan.counted()):
         # A family, and a look at a holdout, can come from any study's run.
-        facts = [*facts, *_facts_of(ledger_store, scan, now, skip={study})]
+        facts = [*facts, *facts_of(ledger_store, scan, now, skip={study})]
         families = _families(scan, facts)
     head = _head()
     book = _Book(scan, facts, families, head)
@@ -1036,7 +1039,7 @@ def family_report(
         if slug not in read:
             read[slug] = read_study(slug)
     facts = [one for runs in read.values() for one in runs.facts]
-    facts += _facts_of(ledger_store, scan, now, skip=read.keys())
+    facts += facts_of(ledger_store, scan, now, skip=read.keys())
     facts.sort(key=lambda run: (run.started, run.run_id))  # as a listing orders them
     head = _head()
     book = _Book(scan, facts, families, head)

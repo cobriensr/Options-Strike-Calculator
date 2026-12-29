@@ -323,7 +323,10 @@ class PlanScan:
     def uncounted(self) -> list[PlanView]:
         """Every plan object that does not count: its signature is not verified, or
         this code cannot read it. Which family it would have joined cannot be known,
-        so every report lists them all and says m may be understated (Ruling R20)."""
+        so every report lists them all and warns that m may be understated, that a
+        holdout shown `unseen` may have been seen and that a historical `pass` may
+        really be a `capped-pass` (Rulings R20 and R21). `lock` lists them too,
+        with the same warning."""
         return [view for view in self.plans if view.locked is None]
 
 

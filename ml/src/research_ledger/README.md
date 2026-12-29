@@ -114,6 +114,9 @@ python -m research_ledger note <study> <run_id> --text "..." --author-kind {owne
 python -m research_ledger list [--study SLUG] [--since YYYY-MM-DD]
 python -m research_ledger report <study>
 python -m research_ledger report --family <study>
+python -m research_ledger init-signer --key <private key>
+python -m research_ledger lock <plan file> [--key <private key>]
+python -m research_ledger checkout <study> <plan_id>
 ```
 
 Exit codes: `0` ok, `1` a check failed, `2` the ledger was unavailable or the usage was wrong. A usage error reads and writes nothing: every argument is checked before the store is opened. R2 credentials come from the environment, then from the repo's `.env` and `.env.local` files (a worktree reads the main checkout's files first).
@@ -157,7 +160,27 @@ Exit codes: `0` ok, `1` a check failed, `2` the ledger was unavailable or the us
   - **Text from a record is untrusted, because whoever held the R2 key wrote it.** Notes, error messages, argv, variant names, metric keys and values and attachment names are all printed so they cannot forge a report line: every control character (an ESC or a carriage return included), format character (a bidi override) and line or paragraph separator is written as `\xNN` (`\uNNNN` past 0xFF, `\UNNNNNNNN` past 0xFFFF); a field on one line escapes the newline too; a note or an error message is printed with every line after a `>` and a space, so it can never start a heading or a field; and a code fence (used for plan text by a later task) is one backtick longer than the longest run of backticks in its body. The argv is also escaped to ASCII, as `list` escapes a command name.
   - **`unreadable` and the exit code.** A record that fails its integrity check, is not JSON, or holds a field the helper never writes shows `unreadable` in each field it feeds; the run still gets its section, and one bad record hides no other run. The exit is 1 when any run has an unreadable record or field, when the listing holds an object that belongs to no run (the same strays `list` counts, within this study's prefix), or for any of the plan problems in [Plans in the report](#plans-in-the-report). The report is printed first. A status or a mode the helper never writes (`done`, `weird`) is `unreadable` too. If R2 cannot be read part-way (exit 2), nothing is printed, because the summary needs every run.
   - **It reads one run at a time.** Each run's `start.json`, `finish.json` and notes are read, rendered and dropped, so memory holds one run's bodies plus the Summary's counts and the few facts of each run that families and verdicts need. When the study has a plan that counts, the other studies' runs are read the same way, for their families and holdout looks, and a daily file is read only for the run a verdict comes from.
-- **`report --family <study>`** prints a report on every study in the study's families, `<study>` first, each under `# Study <slug>` with the same sections as above. A family's studies are those with a plan in it and those its plans name in `related_studies`. A study in no family is reported alone. The study must be in the registry.
+- **`report --family <study>`** prints a report on every study in the study's families, `<study>` first, each under `# Study <slug>` with the same sections as above, with one exception: a plan object that does not count, and whose study gets no section of its own, is listed once before the first study, under `## Plan objects that do not count`. A family's studies are those with a plan in it and those its plans name in `related_studies`. A study in no family is reported alone. The study must be in the registry.
+
+### Signing and locking a plan
+
+`init-signer` and `lock` are the owner's. With `CLAUDECODE=1` in the environment they exit 2 before they read anything. That is a tripwire: what makes a lock the owner's is the passphrase of the lock key. `ssh-keygen` asks for it in your terminal, and waits with no time limit. The prompt was tested in PowerShell, Git Bash and VS Code's integrated terminal (2026-12-28).
+
+- **`init-signer --key <private key>`** stores the public half of the lock key, `<private key>.pub`, at `_signer/allowed_signers`, once. First it signs a probe with the private half and checks it against the line it is about to store, so a pair that does not match writes nothing. It prints `written <fingerprint>`, or `already <fingerprint>` when that key is stored. A different key exits 1: every plan is signed by the stored one, and it cannot be replaced.
+- **`lock <plan file> [--key <private key>]`** signs a plan and writes it, once. The default key is `~/.ssh/research_lock`. From `ml/src` the plan file is `../plans/<study>/<plan_id>.yaml`, and it must be committed and pushed. The checks run in this order, and the first that fails exits 1, naming it, with nothing written:
+  1. `HEAD` is read once. Everything after names that commit, so a session that moves `HEAD` meanwhile changes nothing.
+  2. The plan file passes the policy, and matches its committed text.
+  3. The plan holds no secret value.
+  4. After `git fetch origin`, the commit is on `origin/main`.
+  5. The plan file and every `code` path are tracked at the commit and clean.
+  6. The commit has `ml/src/research_ledger/forward.py`, so it can run its own forward test. **Until Plan 3's Phase 5a lands, every lock is refused here.**
+  7. The plan id is unused, and `supersedes` names a plan of the same study.
+  8. Both history windows end before today in New York, and the holdout holds at least `min_n` NYSE sessions.
+  9. A signer is stored, and every plan with a verified signature can be read.
+
+  Then it prints the family the plan would join, with this plan in it: its plans, `m` and the threshold, the holdout's state and the unpinned params. Every plan object that does not count, of any study, is listed as ignored under the report's warning; it blocks nothing. Then it asks for the plan id and then `yes`, signs, checks the signature against the stored signer, checks that redaction would leave the object as it is, and writes it. A plan id is used up only by a write.
+
+- **`checkout <study> <plan_id>`** reads the plan object, verifies its signature, and checks out the locked commit, detached, at `.worktrees/research.<study>.<plan_id>` under the main checkout. It locks the worktree (`git worktree lock`), so the prune hook keeps it. A repeat prints the path; a worktree there at another commit exits 1. It writes nothing to the ledger and signs nothing, so a Claude session may run it. It links no data and no venv: `ml/data/` and the venvs live in the main folder.
 
 ### Plans in the report
 
