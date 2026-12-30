@@ -22,7 +22,7 @@
 **Status:** APPROVED by the owner on 2026-12-29, in the evening ("Approve, start Task 1"), after one adversarial review (verdict revise; all author findings settled; owner kept decision 5).
 
 **Amended 2026-12-30, after gate-reach Part 1** (`docs/superpowers/specs/2026-12-30-gate-reach-and-branch-gates-design.md`, on main at 739de0501). Part 1 changed the selection and planning that Tasks 4–6 build on. The amendment changes no owner decision and no outcome the spec approved:
-- Task 4's leave check becomes a pure function, and it also sees a spawn test that only the new spawned-script walk selects.
+- Task 4's leave check becomes a pure function. It also sees a spawn test that only the new spawned-script walk selects, and it throws on an unknown stage.
 - Task 5 also pins a lane run that gate-select asked to leave.
 - Task 6's `laneKind` keeps an `app` plus `scripts` plan out by naming the area, since the folder filter it relied on is gone.
 
@@ -83,7 +83,10 @@ Task 3 is unchanged: Part 1 touched none of its files.
 - **A failure that is a time limit** goes in `timeLimits` only, never also in `failures`, so no count doubles. Task 2c pins it.
 - **A run where most tests fail** writes at most 200 notes per Vitest process and keeps 20 per hold, so neither the run's writes nor the ledger line grow without bound. Task 2c pins the 200.
 - **A thrower whose wording changes** would stop its failures being counted, with no test failing. Task 2c's contract test ties each pattern to its thrower's source, the installed Vitest's included, and builds each sample from that source.
-- **A spawn test that only the spawned-script walk selects** (gate-reach Part 1, `spawnTestsReaching`) is named by no RULES row, so `laneKind` lets the gate into the lane. The gate then has to leave in the scripts stage, after its tools and app Vitest ran, rather than run that spawn test on one worker beside a full gate. Task 4 pins the leave through Part 1's own fixture; Task 8 counts such leaves.
+- **A spawn test that the selection finds but no RULES row names** lets the gate into the lane, since `laneKind` sees only the RULES tests. The gate must then leave at selection time, after its tools (and, in the scripts stage, its app Vitest) ran, rather than run that spawn test on one worker beside a full gate. Two routes:
+  - **Common, already in the spec's estimate:** the import graph. Many app files reach a spawn test that imports them; for example, `index-candle-history-cli.test.ts` imports 28 app files, `api/_lib/db.ts` among them.
+  - **New in Part 1, and rare:** the spawned-script walk (`spawnTestsReaching`). On main at 739de0501 the walk adds only one app file beyond what its spawn tests import themselves: `api/_lib/bulk-upsert.ts` → `greek-nope-backfill.cli.test.mjs`. A RULES row names that pair, so `laneKind` keeps such a gate out.
+  - Task 4 pins the leave by both routes. Task 8 counts spawn-test leaves by the test named, and can't tell the two routes apart.
 - **A lane run that gate-select asked to leave** prints `gate-select: leaving the small lane: <reason>`, which review-summary's `GATE_SELECT_FAILURE` reads as a failure that ends the run. The move line after it must reset the scan, so the summary reports the main run and passes. Task 5 pins it.
 - **A wait that fails a stall through an assertion,** such as `gate-lock.test.mjs`'s `handover`, is never a `TimeLimit`. Task 2b's fix round 2 rewords it to the `gave up after <N> s waiting for …` shape, Task 2c's contract pins that, and Task 2c ranks stall-like assertion notes ahead of the rest of the 20 kept.
 
@@ -503,9 +506,14 @@ Ten files at most, one feature: the reporter's notes and the hold's read ship to
 
 That is seven files where the spec counted six. The difference is `gate-plan.mjs`, which gains the two exports.
 
+**Amended after the amendment's review (2026-12-30):** also these test files.
+- **`scripts/_lib/gate-select-fixtures/drive.mjs`:** today it is one line, `process.exitCode = await runGateSelect(options);`. Node 24 throws `ERR_INVALID_ARG_TYPE` when `process.exitCode` is set to an object, so it can't report `{ leave }` as it stands. Its contract (below) changes.
+- **The fixture project:** a new app file the spawned script imports (below).
+
 **What gate-reach Part 1 changed here** (on main at 739de0501; read in `scripts/_lib/gate-select.mjs`, `selectAndRun`):
 - **The spawned-script walk.** The scripts stage also selects each `scripts-spawn` test whose spawned scripts are, or import, a changed path (`spawnTestsReaching`, `scripts/_lib/spawn-reach.mjs`). It does this in `app` plans too.
-  - No RULES row names such a test, so `laneKind` (Task 6) can't see it before the gate takes the lane. Only this check can.
+  - No RULES row has to name such a test, so `laneKind` (Task 6) may not see it before the gate takes the lane. Only this check can.
+  - Today the walk adds one app file beyond what its spawn tests import themselves, `api/_lib/bulk-upsert.ts`, and a RULES row names its test (the review's node probe over the 41 `SCRIPTS_SPAWN_TEST_FILES`). Most spawn-test leaves will come from the import graph, as before Part 1.
 - **Running every test.** `decideSelection` takes `coverage` and gives `'run-all'` in the app stage only.
   - The scripts stage runs every test when `scriptsRunAllReason` gives a reason. `selected` is then every test file, and `decideSelection` says `'run'`.
 - **The count line.** In the scripts stage it now has three parts: `(N by import graph, N by spawned script, N by rule); no coverage`.
@@ -534,8 +542,11 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
       3. **Too many files:** `selected.length > APP_LANE_MAX_FILES[stage]`. The reason is `` `${selected.length} test files selected, more than ${max}` ``.
     - The reasons are fixed text because Task 6 puts them in the ledger's `moved.reason`, and Task 8 counts moves by reason.
     - **The `runAllReason` row can't come from `runPlan`.** Every path `scriptsRunAllReason` reads is in the `scripts` area, `vitest.scripts.config.ts` included (`classifyPath` gives `scripts`), and `laneKind` keeps that area out of the lane.
-      - It is checked anyway: gate-select takes the record as it finds it.
+      - It is checked anyway, as a safety net: gate-select takes the record as it finds it. The code comment on the row says no `runPlan` route reaches it, and why.
       - Without it, only the file count would catch it. That works for the real 175 scripts test files, but not in a fixture with a handful.
+    - **An unknown `stage` throws** (`gate-select: unknown stage <stage> for the small lane`). Any `stage` other than a key of `APP_LANE_MAX_FILES` counts as unknown.
+      - Without the throw, `APP_LANE_MAX_FILES[undefined]` would make the count check `n > undefined`, which is always false. The count trigger would be silently off.
+      - The CLI's `catch` turns the throw into a `gate-select:` line and exit 1.
   - **The wiring:** `runGateSelect` takes `lane` and `stage` from its caller. With `lane === 'app'`, `selectAndRun` calls `appLaneLeaveReason` once `decision` is known.
     - That is after the count line, so the log shows what was selected, and before the `unreached` branch.
     - On a reason it resolves `{ leave: { stage, reason } }` instead of an exit code, and runs no Vitest.
@@ -556,18 +567,24 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
     - a `spawn` file and a `scripts-spawn` file;
     - `BUILD_FILE_SET_TEST` alone in `scripts-spawn` gives null;
     - exactly `APP_LANE_MAX_FILES[stage]` files gives null, and one more gives the count reason, for each stage;
-    - with no trigger, null.
-  - **`runGateSelect` with `lane: 'app'`,** in `gate-select.cli.test.mjs` through `drive.mjs`, on the scripts stage:
-    - a change to `scripts/deep-s.mjs` selects `scripts/s.fixture-test.mjs` by spawned script only;
-    - the run resolves `{ leave }` naming that test, and runs no test.
-
-    This is Part 1's own fixture (`s.fixture-test.mjs` names `run-s.mjs`, which imports `deep-s.mjs`): the case no RULES row names.
+    - with no trigger, null;
+    - an unknown or missing `stage` throws.
+  - **`runGateSelect` with `lane: 'app'`,** in `gate-select.cli.test.mjs` through `drive.mjs`, on the scripts stage. The change is an app file, since a lane plan holds no `scripts` path:
+    - **The fixture file:** add a new app file to the fixture project, such as `api/spawned.mjs`, and import it from `scripts/deep-s.mjs`.
+      - Put it under `api/`, not `src/`. The fixture's app coverage include is `src/**/*.mjs`, so an untested new `src/` file would read 0% in the cases that run every test, and could fail their thresholds.
+    - **The case:** a change to that file selects `scripts/s.fixture-test.mjs` by spawned script only, and the run resolves `{ leave }` naming that test and runs no test.
+      - This builds on Part 1's own fixture: `s.fixture-test.mjs` names `run-s.mjs`, which imports `deep-s.mjs`.
+    - **The existing cases:** re-check every count the scripts-stage and app-stage cases pin after adding the file and the import, and say in the report which, if any, moved.
+    - **`drive.mjs`'s contract:** a number result sets `process.exitCode` as today. An object result (`{ leave }`) prints `JSON.stringify(result)` as one stdout line and sets `process.exitCode = 1`. The case asserts on that line.
   - **The CLI with `lane: 'app'`,** in `gate-select.cli.test.mjs` through the CLI:
     - a trigger writes the request file and exits 1;
     - a small selection holding only the build-file-set test runs;
     - with no `lane`, the run is unchanged.
   - **The CLI fixture:**
-    - **The projects:** the fixture's app config (`vitest.config.mjs`) has no projects, so the temp copy's gains a `spawn` project. The scripts config already has `scripts-spawn` (`scripts/s.fixture-test.mjs`), added by Part 1.
+    - **The projects:** the fixture's app config (`vitest.config.mjs`) has no projects. In the lane cases' temp copy only, it gains two, `spawn` and a main one, each with its own `include`, and **no root `include`**. The checked-in config stays as it is, so the other cases don't change.
+      - Why no root include: a project with `extends: true` joins its own `include` onto the root one. With the root include kept, every app test would land in `spawn`, and every lane app selection would leave, so the trigger test would pass for the wrong reason.
+      - The fixture's `vitest.scripts.config.ts` already has this shape; its comment says why.
+      - The scripts config already has `scripts-spawn` (`scripts/s.fixture-test.mjs`), added by Part 1.
     - **The build-file-set file:** write `scripts/_lib/vercel-build-file-set.test.mjs` into the test's temp copy at run time, and add it to the copy's `scripts-spawn` include.
       - It can't sit in `gate-select-fixtures/`, because the real scripts config collects `scripts/_lib/**/*.test.mjs`.
 - [ ] **Step 2: Run** the three test files. Expected: FAIL.
@@ -640,8 +657,10 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
     - No RULES test is a folder any more: checked with a node probe over the exported `RULES` at 739de0501.
     - So the spec's old condition, that every `extraTests` entry be a file, is gone, not kept as a branch nothing reaches.
   - **A gate-reach Part 2 branch plan** (`branch: true`, not built yet) is not full, so `laneKind` must send it to main by that field (gate-reach spec, "Related work in flight").
-    - Whichever lands second adds that check. If Part 2 is on main when this task starts, its brief adds `plan.branch === true` → `'main'` and a table row.
-    - Otherwise, when Task 6 is pushed, the controller tells the gate-reach session, so Part 2's plan adds them.
+    - Whichever lands second adds that check. The gate-reach session holds Part 2's plan until this task is pushed.
+    - The controller checks at Task 6's rebase before its push, not at its start. If Part 2 is on main by then, Task 6 adds `plan.branch === true` → `'main'` and a table row before it pushes.
+    - Otherwise, once Task 6 is pushed, the controller tells the gate-reach session, so Part 2's plan adds them.
+    - Not taken: the review's suggested extra guard, sending any plan whose areas include `global` to main. A branch plan with only `app` paths has no `global` area, so the guard wouldn't remove the need for the branch check. And today `full` already covers `global`.
 - `appRoute(result): 'hold' | 'lane' | 'queue'`, pure, in `gate-plan.mjs`. It maps what `tryGateLock` gave an app gate with warm caches:
   - `{ lock }` → `'hold'`;
   - a holder with `full === true`, a holder whose line has no `full`, or `'unknown'` → `'lane'` (owner decision 5);
@@ -755,7 +774,7 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
 
 **The analysis:** on the eighth day, or later if fewer than 10 full gates have overlapped an app lane gate (spec Phase 8, up to a second week), a read-only analyst reads `gate-runs.jsonl` and its rotated copy. It reports:
 - lane app holds, from the `Hold` entries with `pipe: 'lane'` and `kind: 'app'`;
-- moves, by reason. Among the leaves, how many came from a selection holding a spawn-project file, such as `api/__tests__/no-database-guard.test.ts` (the `spawn` project), which imports `api/_lib/db.js`. The spec's fit estimate counted only whole-stage leaves, so it may be optimistic (spec, "The one-worker estimate");
+- moves, by reason. Among the leaves, how many came from a selection holding a spawn-project file, such as `api/__tests__/no-database-guard.test.ts` (the `spawn` project), which imports `api/_lib/db.js`, with the spawn test each named. The reason doesn't say whether the import graph or the spawned-script walk selected the test, so the report doesn't split them. The spec's fit estimate counted only whole-stage leaves, so it may be optimistic (spec, "The one-worker estimate");
 - caps, confirmed and not, from each hold's `cap`, or the `GateRun`'s on lines from before Task 2b;
 - app gates that waited in main's line, by `mainHolder`, with their waits;
 - full gates' hold times with and without an overlapping app lane hold;

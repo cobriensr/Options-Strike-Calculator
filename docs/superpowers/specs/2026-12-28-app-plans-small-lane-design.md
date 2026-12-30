@@ -108,7 +108,7 @@ From a read-only scan of 113 gate logs: 47 app gates, plus waiting-line fragment
 - **`isSmallPlan`** in `scripts/_lib/gate-plan.mjs` requires:
   - only Vitest stages and the seal;
   - at most `SMALL_MAX_TEST_FILES` (3) test files;
-  - no folder filter;
+  - no folder filter (removed by gate-reach Part 1; `isSmallPlan` has no folder check at 739de0501);
   - nothing in `SPAWN_RULE_TESTS`.
 
   `stagesFor` gives an `app` plan all nine stages, so an `app` plan is never small.
