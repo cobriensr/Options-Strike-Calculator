@@ -502,7 +502,7 @@ function diffText(root, base, head, changed) {
       { title: 'Diff of the tests', files: diffs(of('test')) },
       { title: 'Diff of the docs', files: diffs(of('doc')) },
       {
-        title: 'Files the changed files import',
+        title: 'Files the changed source files import',
         files: imported.map((path) => importedFile(root, head, tree, path)),
       },
     ],
@@ -817,13 +817,15 @@ function readEvents(log) {
   let tokens = null;
   let finished = false;
   let failed = false;
+  let unread = false;
   let message = '';
   for (const line of log.split('\n')) {
     let event;
     try {
       event = JSON.parse(line);
     } catch {
-      continue; // not an event
+      unread ||= line.trim() !== '';
+      continue;
     }
     const type = String(event?.type);
     if (type.startsWith('item.')) judgeItem(event.item, tools, notes);
@@ -847,6 +849,7 @@ function readEvents(log) {
     tokens,
     finished,
     failed,
+    unread,
     message,
   };
 }
@@ -880,9 +883,14 @@ function codexFailure(result, events, answer) {
     const reset = /try again ((?:at|in) .+?)\.?\s*$/i.exec(said);
     return new DidNotRun('usage-limit', reset ? `try again ${reset[1]}` : said);
   }
-  // The log is the only evidence that no tool was used, so it has to reach the end of the turn.
+  // The log is the only evidence that no tool was used, so it has to reach the end of the turn, and be read whole.
   if (!events.finished)
     return new DidNotRun('codex-error', 'the event log has no finished turn');
+  if (events.unread)
+    return new DidNotRun(
+      'codex-error',
+      'the event log has a line that cannot be read',
+    );
   if (!answered(answer))
     return new DidNotRun(
       'bad-output',
@@ -994,13 +1002,15 @@ async function checkVersion([command, first], cwd) {
     );
 }
 
-/** Whether a folder, once links and short names are resolved, is the home folder or inside it. */
+/** Whether a folder is the home folder or inside it: by the path Codex is given, or by where that path leads. */
 function underHome(folder) {
-  const from = relative(
-    realpathSync.native(homedir()),
-    realpathSync.native(folder),
+  const forms = (path) => [path, realpathSync.native(path)];
+  return forms(homedir()).some((home) =>
+    forms(folder).some((dir) => {
+      const from = relative(home, dir);
+      return !isAbsolute(from) && from.split(sep)[0] !== '..';
+    }),
   );
-  return !isAbsolute(from) && from.split(sep)[0] !== '..';
 }
 
 /** The private-content scan of the finished text: the pre-commit check never reads a commit message. */
@@ -1043,9 +1053,11 @@ async function ask(text, work, [command, first], run, store) {
       { cwd: astraFolder, input: text, limitMs: CODEX_LIMIT_MS },
     ).done;
     const events = readEvents(result.stdout);
-    const answer = existsSync(answerFile)
-      ? readFileSync(answerFile, 'utf8')
-      : '';
+    // A tool voids the run whatever was answered, and nothing that can fail may stand between it and the hold.
+    const answer =
+      events.tools.length === 0 && existsSync(answerFile)
+        ? readFileSync(answerFile, 'utf8')
+        : '';
     const failure = codexFailure(result, events, answer);
     const { tools, notes, tokens } = events;
     run.astra = {
@@ -1061,8 +1073,13 @@ async function ask(text, work, [command, first], run, store) {
     run.claude = comparison;
     if (failure) {
       if (['tool-use', 'codex-error', 'bad-output'].includes(failure.reason)) {
-        mkdirSync(store, { recursive: true });
-        writeFileSync(join(store, `${run.id}.codex.jsonl`), result.stdout);
+        try {
+          mkdirSync(store, { recursive: true });
+          writeFileSync(join(store, `${run.id}.codex.jsonl`), result.stdout);
+        } catch (error) {
+          // The verdict must still be logged: a tool-use run that leaves no line holds nothing.
+          failure.message = `the raw log was not saved (${error.code}). ${failure.message}`;
+        }
       }
       throw failure;
     }

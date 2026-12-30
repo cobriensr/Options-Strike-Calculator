@@ -181,18 +181,18 @@ The text goes in on stdin. Asked what it had left, Astra listed 14 tools and sai
 
 The script ends in one of two states. `ran` exits 0. `did-not-run` exits 3, with one of these reasons:
 
-| Reason            | When                                                                                                                           |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `usage-limit`     | Codex reports the usage limit. The line includes the reset time Codex gave                                                     |
-| `not-installed`   | No `codex` on `PATH`                                                                                                           |
-| `wrong-version`   | Not the pinned version                                                                                                         |
-| `timeout`         | Over 3 minutes                                                                                                                 |
-| `codex-error`     | Any other failed turn or non-zero exit, such as a lapsed login, or a log with no finished turn. The line includes Codex's text |
-| `tool-use`        | The log shows a tool that isn't on the harmless list                                                                           |
-| `held`            | An earlier `tool-use` hasn't been cleared                                                                                      |
-| `too-large`       | The parts that must be sent don't fit                                                                                          |
-| `private-content` | A home path or real session id, a NUL, or a run folder under the home folder. Nothing was sent                                 |
-| `bad-output`      | The answer is empty, or has neither a `### Finding` heading nor `NO FINDINGS`                                                  |
+| Reason            | When                                                                                                                                                 |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `usage-limit`     | Codex reports the usage limit. The line includes the reset time Codex gave                                                                           |
+| `not-installed`   | No `codex` on `PATH`                                                                                                                                 |
+| `wrong-version`   | Not the pinned version                                                                                                                               |
+| `timeout`         | Over 3 minutes                                                                                                                                       |
+| `codex-error`     | Any other failed turn or non-zero exit, such as a lapsed login, or a log with no finished turn or an unreadable line. The line includes Codex's text |
+| `tool-use`        | The log shows a tool that isn't on the harmless list                                                                                                 |
+| `held`            | An earlier `tool-use` hasn't been cleared                                                                                                            |
+| `too-large`       | The parts that must be sent don't fit                                                                                                                |
+| `private-content` | A home path or real session id, a NUL, or a run folder under the home folder. Nothing was sent                                                       |
+| `bad-output`      | The answer is empty, or has neither a `### Finding` heading nor `NO FINDINGS`                                                                        |
 
 A usage error exits 2 and sends nothing. For `diff` that includes uncommitted changes to tracked files in the worktree. For `doc` it is only a doc that isn't committed or has uncommitted edits, because the main checkout is shared and another session's open edits there don't matter.
 

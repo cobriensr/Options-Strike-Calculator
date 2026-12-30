@@ -155,8 +155,11 @@ function standIn(role, bin) {
     fs.renameSync(`${seen}.part`, seen);
     const answer = () => {
       if (role === 'codex') {
+        // A string goes out as it is, so that a plan can hold a line that isn't an event.
         for (const event of plan.events)
-          process.stdout.write(`${JSON.stringify(event)}\n`);
+          process.stdout.write(
+            `${typeof event === 'string' ? event : JSON.stringify(event)}\n`,
+          );
         const out = args[args.indexOf('--output-last-message') + 1];
         // A folder where the answer should be: something the script doesn't expect.
         if (plan.answerIsFolder) fs.mkdirSync(out);
@@ -331,7 +334,7 @@ const HEADINGS = [
   'Changed source files, after the change',
   'Diff of the tests',
   'Diff of the docs',
-  'Files the changed files import',
+  'Files the changed source files import',
   "The project's rules: CLAUDE.md",
   'Files the document names',
   'Not included',
@@ -577,6 +580,55 @@ describe('astra-review', { concurrency: 4 }, () => {
     expectDidNotRun(await run(dir, ['diff']), 'held');
   });
 
+  // Loaded into the script's process: every write of a raw event log fails, as on a full disk.
+  const noRawLog = join(fresh('fault'), 'no-raw-log.cjs');
+  writeFileSync(
+    noRawLog,
+    `const fs = require('node:fs');
+const write = fs.writeFileSync;
+fs.writeFileSync = (file, ...rest) => {
+  if (String(file).endsWith('.codex.jsonl'))
+    throw Object.assign(new Error('made up: disk full'), { code: 'ENOSPC' });
+  return write(file, ...rest);
+};
+require('node:module').syncBuiltinESMExports();
+`,
+  );
+
+  test('a raw log that can’t be saved does not lose the tool-use hold', async () => {
+    const dir = changedRepo();
+    const events = [item('command_execution'), ...GOOD_EVENTS];
+    const bin = standins({ codex: { events } });
+    const env = {
+      NODE_OPTIONS: `--require "${noRawLog.replaceAll('\\', '/')}"`,
+    };
+    const r = await run(dir, ['diff'], { bin, env });
+    expectDidNotRun(r, 'tool-use');
+    assert.match(r.line, /the raw log was not saved \(ENOSPC\)/);
+    assert.equal(logOf(dir)[0].reason, 'tool-use');
+    expectDidNotRun(await run(dir, ['diff']), 'held');
+  });
+
+  test('a tool-use run is held even when the answer can’t be read', async () => {
+    const dir = changedRepo();
+    const events = [item('command_execution'), ...GOOD_EVENTS];
+    const bin = standins({ codex: { events, answerIsFolder: true } });
+    const r = await run(dir, ['diff'], { bin });
+    expectDidNotRun(r, 'tool-use');
+    expectDidNotRun(await run(dir, ['diff']), 'held');
+  });
+
+  test('did-not-run: a log line that cannot be read is codex-error, though the turn finished', async () => {
+    const dir = changedRepo();
+    const torn = '{"type":"item.completed","item":{"type":"command_ex';
+    const events = [...GOOD_EVENTS.slice(0, 2), torn, ...GOOD_EVENTS.slice(2)];
+    const bin = standins({ codex: { events, answer: 'NO FINDINGS' } });
+    const r = await run(dir, ['diff'], { bin });
+    expectDidNotRun(r, 'codex-error');
+    assert.match(r.line, /the event log has a line that cannot be read/);
+    assert.ok(existsSync(join(astraDir(dir), `${r.id}.codex.jsonl`)));
+  });
+
   test('did-not-run: an answer that is empty, or neither a finding nor NO FINDINGS, is bad-output', async () => {
     for (const answer of [null, '  \n', 'I had a look and it seems fine.']) {
       const dir = changedRepo();
@@ -753,6 +805,34 @@ describe('astra-review', { concurrency: 4 }, () => {
     assert.match(r.line, /the working folder is under the home folder/);
     nothingSent(bin);
     assert.deepEqual(readdirSync(under), []);
+  });
+
+  test('a link into or out of the home folder does not hide where the run’s folder is', async () => {
+    // A junction needs no admin rights on Windows; elsewhere the type is ignored and this is a symlink.
+    const linked = (target, at) => {
+      mkdirSync(target, { recursive: true });
+      symlinkSync(target, at, 'junction');
+      return [at, target];
+    };
+    for (const [under, target] of [
+      // Codex is given a path under home, though it leads outside.
+      linked(fresh('outside'), join(home, 'way-out')),
+      // The path looks outside, and leads under home.
+      linked(join(home, 'inner'), join(fresh('links'), 'way-in')),
+    ]) {
+      const bin = standins();
+      const env = {
+        ProgramData: under,
+        TMPDIR: under,
+        TEMP: under,
+        TMP: under,
+      };
+      const r = await run(changedRepo(), ['diff'], { bin, env });
+      expectDidNotRun(r, 'private-content');
+      assert.match(r.line, /the working folder is under the home folder/);
+      nothingSent(bin);
+      assert.deepEqual(readdirSync(target), []);
+    }
   });
 
   // --- only committed content ----------------------------------------------------------------------------------------
@@ -950,15 +1030,18 @@ describe('astra-review', { concurrency: 4 }, () => {
     const r = await run(dir, ['diff']);
     expectRan(r);
     assert.match(part(r.sent, 'Not included'), /api\/logo\.png \(binary\)/);
-    assert.deepEqual(filesIn(part(r.sent, 'Files the changed files import')), [
-      'api/types.ts',
-      'lib/one.ts',
-      'api/reexport.ts',
-      'api/two.ts',
-      'api/view.tsx',
-      'api/folder/index.ts',
-      'lib/script.mjs',
-    ]);
+    assert.deepEqual(
+      filesIn(part(r.sent, 'Files the changed source files import')),
+      [
+        'api/types.ts',
+        'lib/one.ts',
+        'api/reexport.ts',
+        'api/two.ts',
+        'api/view.tsx',
+        'api/folder/index.ts',
+        'lib/script.mjs',
+      ],
+    );
   });
 
   test('diff: a long object of commented fields is read without hanging, and its import is found', async () => {
@@ -978,9 +1061,10 @@ describe('astra-review', { concurrency: 4 }, () => {
     });
     const r = await run(dir, ['diff']);
     expectRan(r);
-    assert.deepEqual(filesIn(part(r.sent, 'Files the changed files import')), [
-      'src/used.ts',
-    ]);
+    assert.deepEqual(
+      filesIn(part(r.sent, 'Files the changed source files import')),
+      ['src/used.ts'],
+    );
   });
 
   test('diff: a file that only a changed test imports is not sent', async () => {
@@ -994,9 +1078,10 @@ describe('astra-review', { concurrency: 4 }, () => {
     });
     const r = await run(dir, ['diff']);
     expectRan(r);
-    assert.deepEqual(filesIn(part(r.sent, 'Files the changed files import')), [
-      'src/used.ts',
-    ]);
+    assert.deepEqual(
+      filesIn(part(r.sent, 'Files the changed source files import')),
+      ['src/used.ts'],
+    );
     assert.doesNotMatch(r.sent, /for-the-test-only/);
   });
 
@@ -1049,18 +1134,21 @@ describe('astra-review', { concurrency: 4 }, () => {
     });
     const r = await run(dir, ['diff']);
     expectRan(r);
-    assert.deepEqual(filesIn(part(r.sent, 'Files the changed files import')), [
-      'svc/src/alpha/beta.py',
-      'svc/src/gamma.py',
-      'svc/src/handlers/sibling.py',
-      'svc/src/handlers/__init__.py',
-      'svc/src/handlers/near.py',
-      'svc/src/handlers/far.py',
-      'svc/src/pkg/__init__.py',
-      'svc/src/pkg/mod.py',
-      'svc/src/upper.py',
-      'svc/tools.py',
-    ]);
+    assert.deepEqual(
+      filesIn(part(r.sent, 'Files the changed source files import')),
+      [
+        'svc/src/alpha/beta.py',
+        'svc/src/gamma.py',
+        'svc/src/handlers/sibling.py',
+        'svc/src/handlers/__init__.py',
+        'svc/src/handlers/near.py',
+        'svc/src/handlers/far.py',
+        'svc/src/pkg/__init__.py',
+        'svc/src/pkg/mod.py',
+        'svc/src/upper.py',
+        'svc/tools.py',
+      ],
+    );
   });
 
   test('diff: a changed file over 100,000 characters goes in as 150 lines each side of each change', async () => {
@@ -1107,11 +1195,10 @@ describe('astra-review', { concurrency: 4 }, () => {
     expectRan(r);
     assert.ok(r.sent.length <= 450_000, `${r.sent.length} characters`);
     assert.match(part(r.sent, 'Diff of the tests'), /\+\/\/ tested 2000 /);
-    assert.deepEqual(filesIn(part(r.sent, 'Files the changed files import')), [
-      'src/big1.ts',
-      'src/big2.ts',
-      'src/small.ts',
-    ]);
+    assert.deepEqual(
+      filesIn(part(r.sent, 'Files the changed source files import')),
+      ['src/big1.ts', 'src/big2.ts', 'src/small.ts'],
+    );
     const lost = part(r.sent, 'Not included');
     for (const name of ['big3', 'big4', 'big5'])
       assert.match(lost, new RegExp(`src/${name}\\.ts`));
