@@ -4,15 +4,17 @@
  * Commit-gate tests, third part: `npm run review`'s plan, run through the
  * CLI. What a plan with nothing to check seals without the lock, which chain
  * a plan builds, the `coverage/` delete, planning again once the lock is
- * held, the lock given back on every way out, and the small lane: which lock a
+ * held, the lock given back on every way out, the small lane (which lock a
  * plan runs under, the move to the gate lock of a lane gate whose plan grew,
- * and the worker cap. review-gate.cli.test.mjs has the hook and the rest of
- * `run`; the two are split so vitest runs them on separate workers. Shared
- * helpers are in review-gate.fixtures.mjs.
+ * and the worker cap), and the gate-runs ledger and warm stamp `run` writes.
+ * review-gate.cli.test.mjs has the hook and the rest of `run`; the two are
+ * split so vitest runs them on separate workers. Shared helpers are in
+ * review-gate.fixtures.mjs.
  * Specs: docs/superpowers/specs/commit-gate-2026-10-28.md,
- * docs/superpowers/specs/2026-12-04-gate-tiers-design.md and
+ * docs/superpowers/specs/2026-12-04-gate-tiers-design.md,
  * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md (Design 3 and
- * 7).
+ * 7) and docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md
+ * (Design 2's stamp and 6).
  */
 
 import { spawnSync } from 'node:child_process';
@@ -55,7 +57,12 @@ import {
   writeChain,
   writePackage,
 } from './review-gate.fixtures.mjs';
-import { PLAN_FILE } from './review-gate.mjs';
+import {
+  CACHE_DIR,
+  GATE_RUNS_FILE,
+  PLAN_FILE,
+  WARM_STAMP,
+} from './review-gate.mjs';
 import { makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
 
 setupScratchGit();
@@ -104,6 +111,22 @@ function gatePreload() {
  */
 const lingering = () => lingerPreload(cleanups).preload;
 
+/** A time as the ledger writes it. */
+const ISO = expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+
+/** A hold as the ledger records one that was given back. */
+const held = (pipe, kind) => ({ pipe, kind, lockedAt: ISO, releasedAt: ISO });
+
+/** The gate-runs ledger of `repo`, one run a line; none before the first. */
+function ledger(repo) {
+  const file = path.join(repo, '.git', GATE_RUNS_FILE);
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8')
+    .trimEnd()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+}
+
 /**
  * Set `repo` up to run a partial chain for real. Its `scripts/review-gate.mjs`
  * hands on to this repo's own CLI (the chain's `clear`, marker and `seal`
@@ -116,10 +139,11 @@ const lingering = () => lingerPreload(cleanups).preload;
  *
  * Returns the merge-base (`repo` is level with origin/main, so a test adds the
  * files whose plan it is after), the env a run needs (as `npm run review`, on
- * its shell, with the stand-in on the PATH), the hold file, `letGo` and
- * `calls()`, the stand-in's runs so far.
+ * its shell, with the stand-in on the PATH), the stand-ins' folder, the hold
+ * file, `letGo` and `calls()`, the stand-in's runs so far. `steps` is the
+ * `review:steps` the other plans' chains copy from.
  */
-function partialChain(repo) {
+function partialChain(repo, steps = RAN_MARKER_CHAIN) {
   const bin = makeTempDir('review-gate-bin-');
   const trace = path.join(bin, 'vitest-calls.txt');
   const hold = path.join(bin, 'go');
@@ -157,7 +181,7 @@ function partialChain(repo) {
     'scripts/review-gate.mjs',
     `await import(${JSON.stringify(pathToFileURL(CLI).href)});\n`,
   );
-  writePackage(repo, RAN_MARKER_CHAIN);
+  writePackage(repo, steps);
   const mergeBase = levelWithOrigin(repo);
   const pathName =
     Object.keys(process.env).find((name) => name.toUpperCase() === 'PATH') ??
@@ -169,11 +193,47 @@ function partialChain(repo) {
       npm_lifecycle_event: 'review',
       [pathName]: `${bin}${path.delimiter}${process.env[pathName]}`,
     },
+    bin,
     hold,
     letGo,
     calls: () =>
       existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n') : [],
   };
+}
+
+/** A `review:steps` with every step an `app` or a `scripts` chain copies. */
+const TOOL_STEPS = [
+  'npm run type-check',
+  'eslint',
+  'prettier',
+  'node scripts/check-tooling-syntax.mjs',
+  'vite build',
+  'node scripts/check-build-output.mjs',
+  'vitest run --config vitest.scripts.config.ts',
+].join(' && ');
+
+/**
+ * partialChain, plus what an `app` and a `scripts` chain run besides Vitest:
+ * stand-ins for npm, eslint, prettier and vite on the PATH, and checkers that
+ * do nothing under scripts/. The stand-ins fail when the env has CHAIN_FAILS.
+ */
+function toolChain(repo) {
+  for (const name of [
+    'check-tooling-syntax',
+    'check-build-output',
+    'gate-select',
+  ]) {
+    write(repo, `scripts/${name}.mjs`, 'export {};\n');
+  }
+  const chain = partialChain(repo, TOOL_STEPS);
+  for (const tool of ['npm', 'eslint', 'prettier', 'vite']) {
+    writeFileSync(
+      path.join(chain.bin, tool),
+      '#!/usr/bin/env bash\n[ -z "$CHAIN_FAILS" ]\n',
+      { mode: 0o755 },
+    );
+  }
+  return chain;
 }
 
 /** A change whose plan is small: `guarded [vitest]`, one app test. */
@@ -227,6 +287,8 @@ describe('review-gate run', () => {
       expect(
         git(repo, 'ls-tree', '-r', '--name-only', sealed().tree),
       ).toContain('docs/x.md');
+      // It never queued, so the ledger has no line for it.
+      expect(ledger(repo)).toEqual([]);
     });
 
     it('takes no lock for it: a gate that holds it does not hold this one up', async () => {
@@ -416,6 +478,15 @@ describe('review-gate run', () => {
       writePackage(repo, 'node chain.cjs');
       await expectLockFree();
       expect(waiter.child.exitCode).toBeNull();
+      // The waiter queued, so it has a line, with its one hold and the plan it
+      // queued with, as it ran no chain. The full gate's line is the second.
+      expect(ledger(repo)).toHaveLength(2);
+      expect(ledger(repo)[0]).toMatchObject({
+        holds: [held('main', 'main')],
+        full: false,
+        areas: ['scripts', 'docs'],
+        code: 0,
+      });
     });
 
     it.each([
@@ -485,8 +556,170 @@ describe('review-gate run', () => {
       expect(failing.out.stderr).toContain(
         'review-gate run failed: review:steps has no eslint step',
       );
+      // A gate that throws partway has its line all the same, and the lock it
+      // held is on it as given back.
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [held('main', 'main')],
+          full: false,
+          areas: ['scripts'],
+          code: 1,
+        }),
+      ]);
       await expectLockFree();
       expect(failing.child.exitCode).toBeNull();
+    });
+  });
+
+  describe('the gate-runs ledger and the warm stamp', () => {
+    /** The stamp `run` left in `repo`, or null when there is none. */
+    const stamp = () => {
+      const file = path.join(repo, CACHE_DIR, WARM_STAMP);
+      return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
+    };
+
+    /** A level repo where a global file changed, so the plan is full. */
+    function fullPlanRepo(steps = 'node chain.cjs') {
+      writePackage(repo, steps);
+      levelWithOrigin(repo);
+      write(repo, 'vite.config.ts', 'export {};\n');
+    }
+
+    it('writes one line for a gate that passes, with its hold and its times in order', () => {
+      // The chain notes when it ran, between the lock and its release.
+      write(
+        repo,
+        'chain.cjs',
+        "require('node:fs').writeFileSync('ran.txt', String(Date.now()));\n",
+      );
+      fullPlanRepo();
+
+      const result = runCli(repo);
+
+      expect(result.status).toBe(0);
+      expect(ledger(repo)).toEqual([
+        {
+          v: 1,
+          worktree: git(repo, 'rev-parse', '--show-toplevel'),
+          queuedAt: ISO,
+          holds: [held('main', 'main')],
+          end: ISO,
+          full: true,
+          areas: ['global'],
+          code: 0,
+        },
+      ]);
+      const [{ queuedAt, holds, end }] = ledger(repo);
+      const ran = Number(readFileSync(path.join(repo, 'ran.txt'), 'utf8'));
+      const times = [
+        Date.parse(queuedAt),
+        Date.parse(holds[0].lockedAt),
+        ran,
+        Date.parse(holds[0].releasedAt),
+        Date.parse(end),
+      ];
+      expect(times).toEqual(times.toSorted((a, b) => a - b));
+    });
+
+    it('records the plan of the chain it ran, and when it queued and got the lock', async () => {
+      writePackage(repo, 'node chain.cjs');
+      levelWithOrigin(repo);
+      write(repo, 'scripts/x.mjs', 'export {};\n');
+      const holder = await startHolder(repo, 'holder-wt');
+      const waiter = spawnCollected([CLI, 'run'], repo, {
+        npm_config_script_shell: chainShell(),
+      });
+      await soon(
+        waiter.reaches('stderr', /review-gate: waiting for the gate in/),
+        'the waiting line',
+      );
+      // A global file lands while it waits: the chain it runs is the full one.
+      write(repo, 'vite.config.ts', 'export {};\n');
+      const freedAt = Date.now();
+      holder.child.kill();
+      const { code } = await soon(waiter.exited, 'the waiter to run and exit');
+
+      expect(code).toBe(0);
+      const [run] = ledger(repo);
+      expect(run).toMatchObject({ full: true, areas: ['global', 'scripts'] });
+      expect(Date.parse(run.queuedAt)).toBeLessThan(freedAt);
+      expect(Date.parse(run.holds[0].lockedAt)).toBeGreaterThanOrEqual(freedAt);
+    });
+
+    it('records the code of a failing chain', () => {
+      writePackage(repo, 'node chain.cjs');
+
+      const result = runCli(repo, { CHAIN_EXIT: '3' });
+
+      expect(result.status).toBe(3);
+      expect(ledger(repo)).toEqual([expect.objectContaining({ code: 3 })]);
+    });
+
+    it.each([0, 3])(
+      "keeps the chain's exit code %i and says so when the ledger cannot be written",
+      (code) => {
+        writePackage(repo, 'node chain.cjs');
+        mkdirSync(path.join(repo, '.git', GATE_RUNS_FILE));
+
+        const result = runCli(repo, { CHAIN_EXIT: String(code) });
+
+        expect(result.status).toBe(code);
+        expect(result.stdout).toContain('chain ran in');
+        expect(result.stderr).toMatch(
+          /^review-gate: could not write the gate-runs ledger: \S.*$/m,
+        );
+        expect(result.stderr).not.toContain('review-gate run failed');
+      },
+    );
+
+    it('stamps the caches warm after a passing full chain, for the folder it ran in', () => {
+      fullPlanRepo('node -e "console.log(\'ran\')"');
+      const sub = path.join(repo, 'sub');
+      mkdirSync(sub);
+      const before = Date.now();
+
+      const result = runCli(sub, {
+        npm_package_json: path.join(repo, 'package.json'),
+      });
+
+      expect(result.status).toBe(0);
+      // At the top of the work tree, naming the folder the chain ran under.
+      expect(stamp()).toEqual({ cwd: sub, writtenAt: expect.any(Number) });
+      expect(stamp().writtenAt).toBeGreaterThanOrEqual(before);
+    });
+
+    it.each([
+      ['an app chain that passes', 'src/x.ts', {}, 0, true],
+      ['an app chain that fails', 'src/x.ts', { CHAIN_FAILS: '1' }, 1, false],
+      ['a scripts chain that passes', 'scripts/x.mjs', {}, 0, false],
+    ])('after %s, stamps the caches warm only if it should', (...row) => {
+      const [, file, extra, code, stamped] = row;
+      const { env } = toolChain(repo);
+      write(repo, file, 'export {};\n');
+
+      const result = runCli(repo, { ...env, ...extra });
+
+      expect(result.status).toBe(code);
+      expect(ledger(repo)).toEqual([expect.objectContaining({ code })]);
+      expect(stamp() !== null).toBe(stamped);
+    });
+
+    it('keeps a passing chain passing, and says so, when the stamp cannot be written', () => {
+      // The chain leaves a folder where the stamp goes.
+      write(
+        repo,
+        'chain.cjs',
+        `require('node:fs').mkdirSync('${CACHE_DIR}/${WARM_STAMP}', { recursive: true });\n`,
+      );
+      fullPlanRepo();
+
+      const result = runCli(repo);
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toMatch(
+        /^review-gate: could not write the warm stamp: \S.*$/m,
+      );
+      expect(ledger(repo)).toEqual([expect.objectContaining({ code: 0 })]);
     });
   });
 
@@ -656,6 +889,31 @@ describe('review-gate run', () => {
       return { ...chain, gateRun, mainHolder };
     }
 
+    it("records a moved gate's two holds, the lane's and then the gate lock's", async () => {
+      const { gateRun, mainHolder } = await startMove();
+      mainHolder.child.kill();
+      const { code } = await soon(gateRun.exited, 'the run to end');
+
+      expect(code).toBe(0);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [held('lane', 'small'), held('main', 'main')],
+          full: false,
+          areas: ['guarded'],
+          code: 0,
+        }),
+      ]);
+      const [{ queuedAt, holds, end }] = ledger(repo);
+      // Queued once, at first: the lane's hold ends before the gate lock's
+      // starts.
+      const times = [
+        queuedAt,
+        ...holds.flatMap(({ lockedAt, releasedAt }) => [lockedAt, releasedAt]),
+        end,
+      ];
+      expect(times).toEqual(times.toSorted());
+    });
+
     it('moves a lane gate whose plan grew while it waited to the gate lock, prints one plan line, and leaves the lane free while it waits there', async () => {
       const { mergeBase, calls, gateRun, mainHolder } = await startMove();
       // It gave the lane back before it queued for the gate lock, so another
@@ -720,7 +978,7 @@ describe('review-gate run', () => {
       expect(mainHolder.child.exitCode).toBeNull();
     });
 
-    it('gives up on the lane at the wait cap, exits 1, runs no chain, and frees its worktree', async () => {
+    it('gives up on the lane at the wait cap, exits 1, runs no chain, records no hold, and frees its worktree', async () => {
       const { env, calls } = partialChain(repo);
       write(repo, ...SMALL_CHANGE);
       const laneHolder = await startHolder(repo, 'holder-lane', lanePipe());
@@ -753,6 +1011,14 @@ describe('review-gate run', () => {
       expect(waiter.out.stdout).not.toContain('review-gate: plan ');
       expect(calls()).toEqual([]);
       expect(existsSync(path.join(repo, 'ran.txt'))).toBe(false);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [],
+          full: false,
+          areas: ['guarded'],
+          code: 1,
+        }),
+      ]);
       // A second gate in this worktree is not refused, though the first is
       // still up: it runs the same plan in the lane once the lane is free.
       laneHolder.child.kill();

@@ -17,6 +17,12 @@
  * (`decideCommit`), and the marker's plan must cover the areas the staged
  * paths are in (`decidePlanCoverage`).
  *
+ * `run` also keeps two records that no commit check reads: the gate-runs
+ * ledger (one line a gate, in the git common dir) and the warm stamp (in
+ * CACHE_DIR, so clearing the caches removes it). Spec:
+ * docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md, Design 2
+ * and 6.
+ *
  * Every git call passes process.env on purpose (seal's add/write-tree swap
  * in only their temp GIT_INDEX_FILE). Inside the pre-commit hook, git
  * exports GIT_INDEX_FILE (a temp index for `git commit -a` or
@@ -28,7 +34,16 @@
  * docs/superpowers/specs/commit-gate-2026-10-28.md and
  * docs/superpowers/specs/2026-12-04-gate-tiers-design.md.
  */
-import { copyFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  copyFileSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { changedPaths } from './gate-changes.mjs';
 import { AREAS, SEALED_AREAS, classifyPath } from './gate-plan.mjs';
@@ -97,6 +112,148 @@ export function clearCaches(worktreeRoot) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(`could not clear ${CACHE_DIR}: ${detail}`, { cause: err });
   }
+}
+
+/**
+ * @typedef {object} Hold One lock a gate held.
+ * @property {'main' | 'lane'} pipe Which pipe.
+ * @property {'main' | 'small'} kind What the gate ran as while it held it.
+ * @property {string} lockedAt When the lock became the gate's (ISO).
+ * @property {string} [releasedAt] When its release resolved (ISO); absent
+ *   only when the release failed, which the gate reports.
+ */
+/**
+ * @typedef {object} GateRun One line of the gate-runs ledger: a gate that
+ *   queued for a lock.
+ * @property {1} v
+ * @property {string} worktree
+ * @property {string} queuedAt When the gate first queued (ISO).
+ * @property {Hold[]} holds One for each lock it held, in order: none for a
+ *   gate that gave up waiting, two for one that moved from the lane.
+ * @property {string} end When the line was made (ISO).
+ * @property {boolean} full Of the plan of the last chain it ran, or of the
+ *   early plan when it ran none.
+ * @property {string[]} areas The same plan's.
+ * @property {number} code The gate's exit code.
+ */
+
+/** The gate-runs ledger's name in the git common dir: one JSON line a gate. */
+export const GATE_RUNS_FILE = 'gate-runs.jsonl';
+
+/** The one older ledger kept: what the file becomes when it is full. */
+const OLD_GATE_RUNS_FILE = 'gate-runs.1.jsonl';
+
+/** A ledger this long, or longer, is rotated before the next line. */
+export const GATE_RUNS_MAX_BYTES = 1_000_000;
+
+/**
+ * Append one run to the ledger, as one `appendFileSync`, so two gates that
+ * append at the same moment leave whole lines. A full file is renamed over
+ * the older one first. Throws on any failure but one: a rename that finds
+ * nothing means another gate rotated the file just now, and the line is
+ * appended all the same. The caller reports what is thrown.
+ *
+ * @param {string} commonDir `git rev-parse --git-common-dir`'s folder.
+ * @param {GateRun} entry
+ */
+export function appendGateRun(commonDir, entry) {
+  const file = path.join(commonDir, GATE_RUNS_FILE);
+  const size = statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+  if (size >= GATE_RUNS_MAX_BYTES) {
+    try {
+      renameSync(file, path.join(commonDir, OLD_GATE_RUNS_FILE));
+    } catch (err) {
+      if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'ENOENT') {
+        throw err;
+      }
+    }
+  }
+  appendFileSync(file, `${JSON.stringify(entry)}\n`);
+}
+
+/**
+ * The runs one ledger file holds, oldest first; none when there is no file. A
+ * line that does not parse (a torn write) is skipped.
+ *
+ * @param {string} file
+ * @returns {GateRun[]}
+ */
+function runsIn(file) {
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (err) {
+    if (/** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') return [];
+    throw err;
+  }
+  return text.split('\n').flatMap((line) => {
+    try {
+      return [JSON.parse(line)];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/**
+ * Every run the ledger and its older file hold, oldest first.
+ *
+ * @param {string} commonDir `git rev-parse --git-common-dir`'s folder.
+ * @returns {GateRun[]}
+ */
+export function readGateRuns(commonDir) {
+  return [OLD_GATE_RUNS_FILE, GATE_RUNS_FILE].flatMap((name) =>
+    runsIn(path.join(commonDir, name)),
+  );
+}
+
+/** The warm stamp's name in CACHE_DIR. */
+export const WARM_STAMP = 'gate-warm.json';
+
+/** @param {string} worktree */
+function warmStampPath(worktree) {
+  return path.join(worktree, CACHE_DIR, WARM_STAMP);
+}
+
+/**
+ * Note that a passing chain has just filled the caches of `worktree`, running
+ * in the folder `cwd`: ESLint's cache is for one folder, so the stamp names it.
+ *
+ * @param {{ worktree: string, cwd: string }} chain
+ */
+export function writeWarmStamp({ worktree, cwd }) {
+  const file = warmStampPath(worktree);
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify({ cwd, writtenAt: Date.now() })}\n`);
+}
+
+/**
+ * Whether the caches of `worktree` are warm for a chain run in `cwd`: the
+ * stamp parses, names exactly that folder, and is newer than the install's
+ * `node_modules/.package-lock.json` (read through a link, as a worktree's
+ * junction is). Anything that can't be read counts as cold, which only sends
+ * the gate the slower way.
+ *
+ * @param {{ worktree: string, cwd: string }} chain
+ * @returns {boolean}
+ */
+export function cachesWarm({ worktree, cwd }) {
+  let stamp;
+  let installedMs;
+  try {
+    stamp = JSON.parse(readFileSync(warmStampPath(worktree), 'utf8'));
+    installedMs = statSync(
+      path.join(worktree, 'node_modules', '.package-lock.json'),
+    ).mtimeMs;
+  } catch {
+    return false;
+  }
+  return (
+    isRecord(stamp) &&
+    stamp.cwd === cwd &&
+    typeof stamp.writtenAt === 'number' &&
+    stamp.writtenAt > installedMs
+  );
 }
 
 /** A full SHA-1 or SHA-256 object id. */

@@ -41,6 +41,7 @@ import {
 } from './gate-lock.mjs';
 import { NOTHING_TO_CHECK, buildPlan } from './gate-plan.mjs';
 import { STAGES } from './gate-stages.mjs';
+import { WARM_STAMP } from './review-gate.mjs';
 import {
   CLI,
   DRIFTED,
@@ -1045,6 +1046,8 @@ describe('review-gate run', () => {
 
   describe('--full and the cache clear', () => {
     const cacheEntry = () => path.join(repo, '.cache', 'eslint', 'entry');
+    /** What `.cache/` holds: after a passing full chain, only its stamp. */
+    const cacheNames = () => readdirSync(path.join(repo, '.cache'));
 
     beforeEach(() => {
       writeCacheProbe(repo);
@@ -1071,7 +1074,7 @@ describe('review-gate run', () => {
         'review-gate: plan full, git could not list the changes; --full runs everything',
       );
       expect(result.stdout).toContain('cache:no');
-      expect(existsSync(path.join(repo, '.cache'))).toBe(false);
+      expect(cacheNames()).toEqual([WARM_STAMP]);
     });
 
     it('run --full deletes .cache, entries and all, before the chain runs, and nothing else', () => {
@@ -1082,7 +1085,7 @@ describe('review-gate run', () => {
         'review-gate: plan full, --full; --full runs everything',
       );
       expect(result.stdout).toContain('cache:no');
-      expect(existsSync(path.join(repo, '.cache'))).toBe(false);
+      expect(cacheNames()).toEqual([WARM_STAMP]);
       // The sibling files are still there: only .cache went.
       expect(existsSync(path.join(repo, 'a.txt'))).toBe(true);
       expect(existsSync(path.join(repo, 'package.json'))).toBe(true);
@@ -1195,7 +1198,7 @@ describe('review-gate run', () => {
 
       expect(code).toBe(0);
       expect(waiter.out.stdout).toContain('cache:no');
-      expect(existsSync(path.join(repo, '.cache'))).toBe(false);
+      expect(cacheNames()).toEqual([WARM_STAMP]);
     });
 
     it('fails closed: a clear that fails exits 1, names the error and never runs the chain', () => {

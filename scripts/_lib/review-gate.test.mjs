@@ -3,31 +3,36 @@
 /**
  * Tests for the commit gate: scripts/_lib/review-gate.mjs, its CLI
  * scripts/review-gate.mjs, and .githooks/pre-commit. decideCommit,
- * needsMarker, decidePlanCoverage and planFlags get table tests, clearCaches
- * gets unit tests (rmSync wrapped, see the vi.mock below), and package.json's
- * cache paths are checked against CACHE_DIR. The plan record, `seal` and
- * `readMarker` run in-process against throwaway repos (the test moves into
- * each). Everything else runs real git against throwaway repos under the OS
- * temp dir, with the repo's real hook wired in through an absolute
- * core.hooksPath, so a commit here goes through the same sh -> node -> git
- * path a Claude commit does. Spec:
- * docs/superpowers/specs/commit-gate-2026-10-28.md and
- * docs/superpowers/specs/2026-12-04-gate-tiers-design.md.
+ * needsMarker, decidePlanCoverage and planFlags get table tests, clearCaches,
+ * the gate-runs ledger and the warm stamp get unit tests (rmSync and
+ * renameSync wrapped, see the vi.mock below), and package.json's cache paths
+ * are checked against CACHE_DIR. The plan record, `seal` and `readMarker` run
+ * in-process against throwaway repos (the test moves into each). Everything
+ * else runs real git against throwaway repos under the OS temp dir, with the
+ * repo's real hook wired in through an absolute core.hooksPath, so a commit
+ * here goes through the same sh -> node -> git path a Claude commit does.
+ * Spec: docs/superpowers/specs/commit-gate-2026-10-28.md,
+ * docs/superpowers/specs/2026-12-04-gate-tiers-design.md and
+ * docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md (the
+ * ledger and the stamp).
  *
  * The suite is split in two so vitest runs the halves on separate workers.
  * This file has decideCommit, needsMarker, decidePlanCoverage, planFlags,
- * clearCaches, the cache paths, the plan record and the seal, the hook's main
- * cases and the hook's file mode; review-gate.cli.test.mjs has the hook's
- * partial-commit, rename and plan-coverage cases (and the commits that need no
- * marker), linked worktrees and the CLI. Shared helpers are in
- * review-gate.fixtures.mjs.
+ * clearCaches, the cache paths, the ledger, the warm stamp, the plan record
+ * and the seal, the hook's main cases and the hook's file mode;
+ * review-gate.cli.test.mjs has the hook's partial-commit, rename and
+ * plan-coverage cases (and the commits that need no marker), linked worktrees
+ * and the CLI. Shared helpers are in review-gate.fixtures.mjs.
  */
 
 import {
+  appendFileSync,
   existsSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -59,16 +64,23 @@ import {
 } from './review-gate.fixtures.mjs';
 import {
   CACHE_DIR,
+  GATE_RUNS_FILE,
+  GATE_RUNS_MAX_BYTES,
   PLAN_FILE,
+  WARM_STAMP,
+  appendGateRun,
+  cachesWarm,
   clearCaches,
   decideCommit,
   decidePlanCoverage,
   needsMarker,
   planFlags,
+  readGateRuns,
   readMarker,
   readPlanRecord,
   seal,
   writePlanRecord,
+  writeWarmStamp,
 } from './review-gate.mjs';
 import {
   adminDir,
@@ -76,13 +88,18 @@ import {
   setupScratchGit,
 } from './scratch-git.fixtures.mjs';
 
-// Wraps the real rmSync, so every other test here deletes for real. The
-// clearCaches tests queue one call (mockImplementationOnce) to see what it
-// asks of the file system, and to fail the way a file another process holds
-// open does, which a real disk won't do on demand.
+// Wraps the real rmSync and renameSync, so every other test here deletes and
+// renames for real. The clearCaches tests and the ledger's rotation tests
+// queue one call (mockImplementationOnce) to see what it asks of the file
+// system, and to fail the way a file another process holds open, or has just
+// moved, does, which a real disk won't do on demand.
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal();
-  return { ...actual, rmSync: vi.fn(actual.rmSync) };
+  return {
+    ...actual,
+    renameSync: vi.fn(actual.renameSync),
+    rmSync: vi.fn(actual.rmSync),
+  };
 });
 
 setupScratchGit();
@@ -520,6 +537,208 @@ describe("package.json's cache paths", () => {
       ).toEqual([]);
     },
   );
+});
+
+describe('the gate-runs ledger', () => {
+  let commonDir = '';
+
+  beforeEach(() => {
+    commonDir = makeTempDir('review-gate-ledger-');
+  });
+
+  afterEach(() => {
+    // Back to the wrapped real function, whatever a test left queued.
+    vi.mocked(renameSync).mockReset();
+  });
+
+  const current = () => path.join(commonDir, GATE_RUNS_FILE);
+  const rotated = () => path.join(commonDir, 'gate-runs.1.jsonl');
+  const lineOf = (entry) => `${JSON.stringify(entry)}\n`;
+
+  /** A made-up run, told apart from another by its exit code. */
+  const runOf = (code) => ({
+    v: 1,
+    worktree: `worktree-${code}`,
+    queuedAt: '2026-01-02T03:04:05.000Z',
+    holds: [
+      {
+        pipe: 'main',
+        kind: 'main',
+        lockedAt: '2026-01-02T03:04:06.000Z',
+        releasedAt: '2026-01-02T03:05:06.000Z',
+      },
+    ],
+    end: '2026-01-02T03:05:07.000Z',
+    full: true,
+    areas: ['global'],
+    code,
+  });
+
+  /** A ledger of two good lines that is `bytes` long (all ASCII). */
+  function ledgerOf(bytes) {
+    const first = lineOf(runOf(1));
+    const bare = lineOf({ ...runOf(2), worktree: '' });
+    const worktree = 'w'.repeat(bytes - first.length - bare.length);
+    return { worktree, text: first + lineOf({ ...runOf(2), worktree }) };
+  }
+
+  it('appends one line per run and reads them back in order', () => {
+    appendGateRun(commonDir, runOf(0));
+    appendGateRun(commonDir, runOf(3));
+
+    expect(readFileSync(current(), 'utf8')).toBe(
+      lineOf(runOf(0)) + lineOf(runOf(3)),
+    );
+    expect(readGateRuns(commonDir)).toEqual([runOf(0), runOf(3)]);
+  });
+
+  it('reads no runs where there is no ledger yet', () => {
+    expect(readGateRuns(commonDir)).toEqual([]);
+  });
+
+  it('skips a torn line', () => {
+    appendGateRun(commonDir, runOf(0));
+    appendFileSync(current(), '{"v":1,');
+
+    expect(readGateRuns(commonDir)).toEqual([runOf(0)]);
+  });
+
+  it('moves a ledger at GATE_RUNS_MAX_BYTES to gate-runs.1.jsonl, over the older one, and starts a new one', () => {
+    writeFileSync(rotated(), 'an older ledger\n');
+    const { worktree, text } = ledgerOf(GATE_RUNS_MAX_BYTES);
+    writeFileSync(current(), text);
+
+    appendGateRun(commonDir, runOf(3));
+
+    expect(readFileSync(rotated(), 'utf8')).toBe(text);
+    expect(readFileSync(current(), 'utf8')).toBe(lineOf(runOf(3)));
+    // Both files, the older one first.
+    expect(readGateRuns(commonDir)).toEqual([
+      runOf(1),
+      { ...runOf(2), worktree },
+      runOf(3),
+    ]);
+  });
+
+  it('leaves a ledger one byte short of GATE_RUNS_MAX_BYTES where it is', () => {
+    const { text } = ledgerOf(GATE_RUNS_MAX_BYTES - 1);
+    writeFileSync(current(), text);
+
+    appendGateRun(commonDir, runOf(3));
+
+    expect(existsSync(rotated())).toBe(false);
+    expect(readFileSync(current(), 'utf8')).toBe(text + lineOf(runOf(3)));
+  });
+
+  it('appends all the same when another gate rotated the ledger first', () => {
+    writeFileSync(current(), ledgerOf(GATE_RUNS_MAX_BYTES).text);
+    vi.mocked(renameSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error('ENOENT: no such file or directory'), {
+        code: 'ENOENT',
+      });
+    });
+
+    appendGateRun(commonDir, runOf(3));
+
+    expect(renameSync).toHaveBeenCalledWith(current(), rotated());
+    expect(readGateRuns(commonDir).at(-1)).toEqual(runOf(3));
+  });
+
+  it('throws when the ledger cannot be rotated, for the caller to report', () => {
+    const { text } = ledgerOf(GATE_RUNS_MAX_BYTES);
+    writeFileSync(current(), text);
+    vi.mocked(renameSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error('EPERM: operation not permitted'), {
+        code: 'EPERM',
+      });
+    });
+
+    expect(() => appendGateRun(commonDir, runOf(3))).toThrow(
+      'EPERM: operation not permitted',
+    );
+    expect(readFileSync(current(), 'utf8')).toBe(text);
+  });
+});
+
+describe('the warm stamp', () => {
+  let worktree = '';
+
+  const lockFile = () =>
+    path.join(worktree, 'node_modules', '.package-lock.json');
+  const stampFile = () => path.join(worktree, CACHE_DIR, WARM_STAMP);
+  const isWarm = (cwd = 'F:\\x') => cachesWarm({ worktree, cwd });
+  const stamp = (cwd = 'F:\\x') => writeWarmStamp({ worktree, cwd });
+  /** Set when the install's lock file was last written. */
+  const installedAt = (ms) => utimesSync(lockFile(), ms / 1000, ms / 1000);
+
+  beforeEach(() => {
+    worktree = makeTempDir('review-gate-warm-');
+    write(worktree, 'node_modules/.package-lock.json', '{}\n');
+    // An install from before anything a test writes.
+    installedAt(Date.now() - 60_000);
+  });
+
+  it('writes the folder the chain ran under and the time, making .cache', () => {
+    const before = Date.now();
+    stamp();
+
+    const written = JSON.parse(readFileSync(stampFile(), 'utf8'));
+    expect(written).toEqual({ cwd: 'F:\\x', writtenAt: expect.any(Number) });
+    expect(written.writtenAt).toBeGreaterThanOrEqual(before);
+    expect(written.writtenAt).toBeLessThanOrEqual(Date.now());
+  });
+
+  it('is warm for the folder that wrote it, after the install', () => {
+    stamp();
+
+    expect(isWarm()).toBe(true);
+  });
+
+  it('is cold with no stamp', () => {
+    expect(isWarm()).toBe(false);
+  });
+
+  it('is cold under another spelling of the folder', () => {
+    stamp('F:\\x');
+
+    expect(isWarm('f:\\x')).toBe(false);
+  });
+
+  it('is cold when the install is newer than the stamp', () => {
+    stamp();
+    installedAt(Date.now() + 60_000);
+
+    expect(isWarm()).toBe(false);
+  });
+
+  it('is cold when the install and the stamp are of the same time', () => {
+    const at = 1_700_000_000_000;
+    write(
+      worktree,
+      `${CACHE_DIR}/${WARM_STAMP}`,
+      JSON.stringify({ cwd: 'F:\\x', writtenAt: at }),
+    );
+    installedAt(at);
+
+    expect(isWarm()).toBe(false);
+  });
+
+  it('is cold with no .package-lock.json', () => {
+    stamp();
+    rmSync(lockFile());
+
+    expect(isWarm()).toBe(false);
+  });
+
+  it.each([
+    ['is torn', '{"cwd":"F:\\\\x",'],
+    ['is not an object', 'null'],
+    ['has a time that is not a number', '{"cwd":"F:\\\\x","writtenAt":"9e15"}'],
+  ])('is cold with a stamp that %s', (_what, body) => {
+    write(worktree, `${CACHE_DIR}/${WARM_STAMP}`, body);
+
+    expect(isWarm()).toBe(false);
+  });
 });
 
 describe('the plan record, seal and readMarker', () => {

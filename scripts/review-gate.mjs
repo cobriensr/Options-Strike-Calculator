@@ -18,7 +18,9 @@
  *          plan line prints once, under the lock the chain runs under.
  *          A full plan's chain is the `review:steps` script, which is the
  *          chain below. A plan with nothing to check needs no lock: it seals
- *          at once, under the worktree pipe.
+ *          at once, under the worktree pipe. A gate that queued adds a line to
+ *          the gate-runs ledger in the git common dir as it ends, and a
+ *          passing full or `app` chain leaves the warm stamp in `.cache/`.
  *          `--full` (`npm run review -- --full`), `npm run review --full`
  *          (npm hands that on as `npm_config_full=true`, not as an
  *          argument), or `CI=true` in the environment makes the plan full.
@@ -81,6 +83,7 @@ import { releaseLock, runGate } from './_lib/gate-runner.mjs';
 import { STAGES } from './_lib/gate-stages.mjs';
 import { git } from './_lib/git-run.mjs';
 import {
+  appendGateRun,
   clear,
   clearCaches,
   decideCommit,
@@ -93,7 +96,12 @@ import {
   seal,
   stagedPaths,
   writePlanRecord,
+  writeWarmStamp,
 } from './_lib/review-gate.mjs';
+
+/** @typedef {import('./_lib/review-gate.mjs').GateRun} GateRun */
+/** @typedef {import('./_lib/review-gate.mjs').Hold} Hold */
+/** @typedef {import('./_lib/gate-plan.mjs').Plan} Plan */
 
 const USAGE =
   'usage: node scripts/review-gate.mjs <clear|seal|check|run [--full]|stage <id>>';
@@ -219,6 +227,134 @@ function queueFor(pipeName, worktree) {
 }
 
 /**
+ * Queue for the lock named `pipeName` and add the hold to `holds`: when the
+ * lock became this gate's, and, once its release resolves, when it went back.
+ *
+ * @param {string} pipeName
+ * @param {string} worktree
+ * @param {Hold[]} holds
+ * @returns {Promise<{ release: () => Promise<void> }>}
+ */
+async function queueAndRecordHold(pipeName, worktree, holds) {
+  const lock = await queueFor(pipeName, worktree);
+  const kind = laneOf(pipeName).lane;
+  const hold = {
+    pipe: kind === 'small' ? 'lane' : 'main',
+    kind,
+    lockedAt: new Date().toISOString(),
+  };
+  holds.push(hold);
+  return {
+    async release() {
+      await lock.release();
+      hold.releasedAt = new Date().toISOString();
+    },
+  };
+}
+
+/**
+ * Note that the chain that just passed left the caches warm, for the folder it
+ * ran in. A stamp that cannot be written only leaves the next gate cold, so it
+ * is a warning line and the exit code stays the chain's.
+ *
+ * @param {string} worktree
+ */
+function stampWarm(worktree) {
+  try {
+    writeWarmStamp({ worktree, cwd: process.cwd() });
+  } catch (err) {
+    console.error(
+      `review-gate: could not write the warm stamp: ${err.message}`,
+    );
+  }
+}
+
+/**
+ * Add the line of a gate that queued to the gate-runs ledger. A ledger that
+ * cannot be written is a warning line and no more: the gate's exit code is the
+ * chain's.
+ *
+ * @param {string} commonDir
+ * @param {GateRun} run
+ */
+function recordGateRun(commonDir, run) {
+  try {
+    appendGateRun(commonDir, run);
+  } catch (err) {
+    console.error(
+      `review-gate: could not write the gate-runs ledger: ${err.message}`,
+    );
+  }
+}
+
+/**
+ * Steps 2 to 4 of `runPlan`, from the first queue on: take the lock, plan
+ * again, move when the plan grew, and run the chain. Adds to `record` each
+ * lock held, and the plan of the chain it ran.
+ *
+ * @param {{
+ *   flags: string[],
+ *   scripts: Record<string, string>,
+ *   worktree: string,
+ *   mainPipe: string,
+ *   lanePipe: string,
+ *   record: { holds: Hold[], plan: Plan },
+ * }} run `record.plan` comes in as the early plan.
+ * @returns {Promise<number>}
+ */
+async function runQueued({
+  flags,
+  scripts,
+  worktree,
+  mainPipe,
+  lanePipe,
+  record,
+}) {
+  let pipe = isSmallPlan(record.plan) ? lanePipe : mainPipe;
+  /** The lock held; null between the lane's release and the gate lock. */
+  let lock = await queueAndRecordHold(pipe, worktree, record.holds);
+  let handedOver = false;
+  try {
+    let planned = currentPlan(flags);
+    if (isNothingToCheck(planned.plan)) return sealWithoutChain(planned);
+    if (laneOf(pipe).lane === 'small' && !isSmallPlan(planned.plan)) {
+      // The lane goes back before the gate queues for the gate lock.
+      await releaseLock(lock);
+      lock = null;
+      pipe = mainPipe;
+      lock = await queueAndRecordHold(pipe, worktree, record.holds);
+      planned = currentPlan(flags);
+      if (isNothingToCheck(planned.plan)) return sealWithoutChain(planned);
+    }
+    const lane = laneOf(pipe);
+    const { plan, line } = planned;
+    console.log(line);
+    if (lane.line !== '') console.log(lane.line);
+    const stepsCmd = chainFor(plan, scripts);
+    if (shouldClearCaches(plan)) clearCaches(worktree);
+    rmSync(path.join(worktree, 'coverage'), { recursive: true, force: true });
+    writePlanRecord({ plan });
+    handedOver = true;
+    const code = await runGate({
+      stepsCmd,
+      shell: process.env.npm_config_script_shell || true,
+      lock,
+      holdCapMs: lane.holdCapMs,
+      env: lane.env,
+      capHint: lane.capHint,
+    });
+    record.plan = plan;
+    // Only a full or an `app` chain type-checks src and api.
+    if (code === 0 && (plan.full || plan.areas.includes('app'))) {
+      stampWarm(worktree);
+    }
+    return code;
+  } finally {
+    if (!handedOver && lock !== null) await releaseLock(lock);
+  }
+}
+
+/**
  * Take the worktree pipe, plan the checks, take a lock for the ones that need
  * a chain (the small lane for a small plan, the gate lock for any other), run
  * the chain under it, and return its exit code. Any failure before the chain
@@ -259,11 +395,17 @@ function queueFor(pipeName, worktree) {
  *    the last run's), and the plan is recorded for `seal`. The chain runs
  *    under that lane's hold cap, environment (the lane's one Vitest worker)
  *    and cap-line hint.
+ * 5. Two records (spec: 2026-12-28-app-plans-small-lane-design.md, Design 2
+ *    and 6). A chain that passes under a full or `app` plan leaves the warm
+ *    stamp. A gate that queued for a lock adds one line to the gate-runs
+ *    ledger as it ends, however it ends, with each lock it held; a gate
+ *    refused its worktree, or sealed with nothing to check before it queued,
+ *    adds none. Neither record can change the exit code.
  *
  * The lock rules (R6): each lock is the OS's, tied to this process, so it is
  * freed however the process ends. Even so, a lock is given back as soon as the
  * run can no longer use it: by `runGate` once the chain has been handed over,
- * and by this function on every other way out after a lock was taken (a throw
+ * and by `runQueued` on every other way out after a lock was taken (a throw
  * from any of the steps above and the seal of a plan with nothing to check
  * alike), the lane on a move included. Without that, a failed run would hold
  * the lock until its process had flushed its output and exited. The worktree
@@ -293,41 +435,31 @@ async function runPlan(flags) {
     // with nothing but the worktree pipe held.
     const mainPipe = gatePipeName(commonDir, process.cwd());
     const lanePipe = lanePipeName(commonDir, process.cwd());
-    let pipe = isSmallPlan(early.plan) ? lanePipe : mainPipe;
-    /** The lock held; null between the lane's release and the gate lock. */
-    let lock = await queueFor(pipe, worktree);
-    let handedOver = false;
+    const queuedAt = new Date().toISOString();
+    const record = { holds: [], plan: early.plan };
+    // What the ledger says of a run that throws: the CLI exits 1.
+    let code = 1;
     try {
-      let planned = currentPlan(flags);
-      if (isNothingToCheck(planned.plan)) return sealWithoutChain(planned);
-      if (laneOf(pipe).lane === 'small' && !isSmallPlan(planned.plan)) {
-        // The lane goes back before the gate queues for the gate lock.
-        await releaseLock(lock);
-        lock = null;
-        pipe = mainPipe;
-        lock = await queueFor(pipe, worktree);
-        planned = currentPlan(flags);
-        if (isNothingToCheck(planned.plan)) return sealWithoutChain(planned);
-      }
-      const lane = laneOf(pipe);
-      const { plan, line } = planned;
-      console.log(line);
-      if (lane.line !== '') console.log(lane.line);
-      const stepsCmd = chainFor(plan, scripts);
-      if (shouldClearCaches(plan)) clearCaches(worktree);
-      rmSync(path.join(worktree, 'coverage'), { recursive: true, force: true });
-      writePlanRecord({ plan });
-      handedOver = true;
-      return await runGate({
-        stepsCmd,
-        shell: process.env.npm_config_script_shell || true,
-        lock,
-        holdCapMs: lane.holdCapMs,
-        env: lane.env,
-        capHint: lane.capHint,
+      code = await runQueued({
+        flags,
+        scripts,
+        worktree,
+        mainPipe,
+        lanePipe,
+        record,
       });
+      return code;
     } finally {
-      if (!handedOver && lock !== null) await releaseLock(lock);
+      recordGateRun(commonDir, {
+        v: 1,
+        worktree,
+        queuedAt,
+        holds: record.holds,
+        end: new Date().toISOString(),
+        full: record.plan.full,
+        areas: record.plan.areas,
+        code,
+      });
     }
   } finally {
     // Here, not at process exit: a process that lingers after its run must
