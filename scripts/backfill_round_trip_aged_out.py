@@ -88,9 +88,10 @@ WINDOW_MS = 60 * 60_000
 # V1, the export route: deducts equal, and nets within 0.01, each on >= 99%.
 V1_MIN_PCT = 99
 NET_TOLERANCE = Decimal('0.01')
-# V2, the tape route, is judged on the 08:00 CT hour, where every target sits:
-# (a) deducts equal on >= 95% of its valued fires, and (b) >= 90% of the fires
-# the cron docked there get the same deduct.
+# V2, the tape route, is judged on the 08:00 CT hour alone: (a) deducts equal on
+# >= 95% of its valued fires, and (b) >= 90% of the fires the cron docked there
+# get the same deduct. `run` refuses a fulltape --apply with a target in any other
+# hour: that guard is what makes every target sit in the judged hour.
 V2_HOUR_CT = 8
 V2_MIN_DEDUCT_PCT = 95
 V2_MIN_DOCKED_PCT = 90
@@ -525,7 +526,13 @@ def report_check(kind: str, fires: list[Fire], outcomes: dict[int, Outcome]) -> 
             "  tape total size against the cron's: not available, the cron stored "
             'no sizes (the export comparison reports it against the export)'
         )
-        result = agreement([r for r in rows if _hour_ct(r[0]) == V2_HOUR_CT])
+        judged = [r for r in rows if _hour_ct(r[0]) == V2_HOUR_CT]
+        in_hour = sum(not f.is_target and _hour_ct(f) == V2_HOUR_CT for f in fires)
+        print(
+            f'  {V2_HOUR_CT:02d}:00 CT hour: valued fires {in_hour}, '
+            f'covered {len(judged)}, skipped {in_hour - len(judged)}'
+        )
+        result = agreement(judged)
         passed = _at_least(
             result.deducts, result.fires, V2_MIN_DEDUCT_PCT
         ) and _at_least(result.docked_same, result.docked, V2_MIN_DOCKED_PCT)
@@ -758,7 +765,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         '--export-path',
         type=Path,
         help='the saved export. Required with --source export; with --source '
-        'fulltape --validate it adds the V3 comparison',
+        'fulltape --validate it makes it the V3 run instead of V2',
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -778,8 +785,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         '--env-file',
-        help="the env file to read DATABASE_URL from (default: this checkout's "
-        ".env.local, else the main checkout's)",
+        help='the env file to read DATABASE_URL from, and with --source fulltape '
+        f"{', '.join(R2_NAMES)} (default: this checkout's .env.local, else the "
+        "main checkout's)",
     )
     args = parser.parse_args(argv)
     if args.source == 'export' and args.export_path is None:
@@ -837,6 +845,13 @@ def run(args: argparse.Namespace) -> None:
     if not passed:
         raise Refusal('the check against the cron misses its bar; nothing written')
     targets = [f for f in fires if f.is_target]
+    if args.source == 'fulltape':
+        outside = sum(_hour_ct(f) != V2_HOUR_CT for f in targets)
+        if outside:
+            raise Refusal(
+                f'{outside} target fires are outside the {V2_HOUR_CT:02d}:00 CT hour, '
+                'the only one the tape bar judges; nothing written'
+            )
     uncovered = sum(outcomes[f.id].skip is not None for f in targets)
     if uncovered:
         raise Refusal(f'{uncovered} target fires are not covered; nothing written')

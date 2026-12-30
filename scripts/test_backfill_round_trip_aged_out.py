@@ -969,6 +969,7 @@ DOCKED_SAME = ('-1', -3, '{bid_side}')
 CLEAN_SAME = ('1', 0, '{ask_side}')
 DOCKED_MISSED = ('-1', -3, '{ask_side}')  # the tape reads 0 where the cron docked
 CLEAN_DOCKED = ('1', 0, '{bid_side}')  # the tape docks where the cron did not
+DOCKED_OTHER = ('-0.4', -2, '{bid_side}')  # both dock, the tape by -3, not -2
 
 
 @pytest.mark.parametrize(
@@ -982,8 +983,10 @@ CLEAN_DOCKED = ('1', 0, '{bid_side}')  # the tape docks where the cron did not
         ([DOCKED_MISSED] * 2 + [DOCKED_SAME] * 8 + [CLEAN_SAME] * 90, False),
         # Nothing docked: (b) cannot be shown.
         ([CLEAN_SAME] * 20, False),
+        # Reproduced means the same deduct: (a) is 98% here, (b) only 80%.
+        ([DOCKED_OTHER] * 2 + [DOCKED_SAME] * 8 + [CLEAN_SAME] * 90, False),
     ],
-    ids=['a=95%', 'a=94%', 'b=90%', 'b=80%', 'none docked'],
+    ids=['a=95%', 'a=94%', 'b=90%', 'b=80%', 'none docked', 'another deduct'],
 )
 def test_apply_holds_the_tape_route_to_v2(harness, stored, passes):
     fires, prints = tape_day(stored)
@@ -1009,6 +1012,55 @@ def test_v2_is_judged_on_the_0800_ct_hour_alone(harness, capsys):
     assert 'deducts 10/10 (100.00%), docked reproduced 10/10 (100.00%)' in out
     assert '09:00 CT' in out
     assert 'tape total size against the cron' in out  # says why it cannot
+
+
+def test_the_tape_route_will_not_write_a_target_outside_the_judged_hour(
+    harness, capsys
+):
+    """10-28's targets run into 09:00 CT, which the 08:00 bar says nothing about."""
+    fires, prints = tape_day([DOCKED_SAME] * 10)
+    db = harness.db([*fires, fire(id=1), fire(id=2, trigger=ct(9, 0))])
+    for at in (T0, ct(9, 0)):
+        prints += [tape_print(at), tape_print(at + MS, 5, '{bid_side}')]
+    harness.tape(prints)
+    assert harness.run('--source', 'fulltape', '--apply') == 1
+    captured = capsys.readouterr()
+    assert 'PASS' in captured.out
+    assert '1 target fires are outside the 08:00 CT hour' in captured.err
+    assert_wrote_nothing(harness, db)
+
+
+def test_the_export_route_writes_a_target_of_any_hour(harness):
+    """Its bar is the whole day."""
+    fires, prints = valued_day([AGREES])
+    db = harness.db([*fires, fire(id=1, trigger=ct(9, 0))])
+    prints += [(CHAIN, ct(9, 0), 100, 'ask'), (CHAIN, ct(9, 0) + MS, 5, 'bid')]
+    assert harness.export_run(harness.export(prints), '--apply') == 0
+    assert db.rows[1]['round_trip_score_deduct'] == -3
+
+
+def test_the_v2_bar_says_how_much_of_its_hour_it_covers(harness, capsys):
+    """The bar's denominators leave skipped fires out."""
+    fires, prints = tape_day([DOCKED_SAME] * 3)
+    absent = fire(id=7, chain=OTHER_CHAIN, net='0')  # valued, 08:40 CT, not on tape
+    later, later_prints = tape_day([DOCKED_SAME] * 2, at=ct(9, 0), first_id=500)
+    harness.db([*fires, absent, *later, fire(id=1)])
+    harness.tape([*prints, *later_prints])
+    assert harness.run('--source', 'fulltape', '--validate') == 0
+    out = capsys.readouterr().out
+    assert '08:00 CT hour: valued fires 4, covered 3, skipped 1' in out
+
+
+def test_v1_prints_its_agreement_per_ct_hour(harness, capsys):
+    fires, prints = valued_day([AGREES] * 2)
+    chain = 'ZZV310312C00000900'
+    fires.append(fire(id=901, chain=chain, trigger=ct(9, 0), net='-1', deduct=-3))
+    prints += [(chain, ct(9, 0), 1, 'ask'), (chain, ct(9, 0) + MS, 10, 'bid')]
+    harness.db(fires)
+    assert harness.export_run(harness.export(prints), '--validate') == 0
+    out = capsys.readouterr().out
+    assert '08:00 CT  fires 2 | deduct equal 2/2' in out
+    assert '09:00 CT  fires 1 | deduct equal 1/1' in out
 
 
 # ── V3: the tape route against the export ───────────────────────────────────
@@ -1093,6 +1145,14 @@ def test_an_unreadable_export_is_refused(harness, capsys, content):
     path.write_bytes(content)
     assert harness.export_run(path, '--apply') == 1
     assert 'cannot read' in capsys.readouterr().err
+    assert_wrote_nothing(harness, db)
+
+
+def test_a_tape_with_no_prints_is_refused(harness, capsys):
+    db = harness.db([fire()])
+    harness.tape([], bookends=False)
+    assert harness.run('--source', 'fulltape', '--apply') == 1
+    assert 'holds no prints' in capsys.readouterr().err
     assert_wrote_nothing(harness, db)
 
 
