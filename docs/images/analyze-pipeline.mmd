@@ -1,0 +1,31 @@
+---
+config:
+  fontFamily: Arial, Helvetica, sans-serif
+  htmlLabels: false
+  flowchart:
+    htmlLabels: false
+    useMaxWidth: false
+    wrappingWidth: 600
+---
+%% Source of the analyze pipeline diagram in docs/AI_SYSTEMS.md, which shows it
+%% as two SVG images: a light one, and a dark one for GitHub's dark themes.
+%% After editing this file, re-render both from the repo root:
+%%   npx -p @mermaid-js/mermaid-cli@12.2.0 mmdc -i docs/images/analyze-pipeline.mmd -o docs/images/analyze-pipeline-light.svg -t default -b white
+%%   npx -p @mermaid-js/mermaid-cli@12.2.0 mmdc -i docs/images/analyze-pipeline.mmd -o docs/images/analyze-pipeline-dark.svg -t dark -b "#0d1117"
+%% The render settings are the same as in architecture.mmd, which explains them.
+flowchart TD
+    U["Browser<br/>up to 2 chart images, calculator context, mode"] --> G["POST /api/analyze<br/>owner check, rate limit, Zod body schema"]
+    G --> C["Context assembly<br/>market data, most of it cut off at the entry time"]
+    D["Sidecar archive, frozen at 2026-04-17<br/>analog days, range forecast"] --> C
+    G --> M["Memory blocks<br/>active lessons, 3 similar past analyses,<br/>win-rate hint from self-grades"]
+    C --> P["Pre-check: Sonnet 4.6<br/>4 read-only data tools, up to 3 turns"]
+    P --> A["Main call: Opus 4.7, adaptive thinking<br/>cached system prompt, Sonnet 4.6 fallback"]
+    C --> A
+    M --> A
+    A --> V["Parse JSON, check with Zod"]
+    V --> S[("analyses table<br/>full response, prompt_hash, embedding")]
+    S -->|"after the close"| R["Review mode, same endpoint<br/>Claude grades its own day and writes lessons"]
+    R --> L["curate-lessons cron, weekly<br/>Opus: add, supersede or skip<br/>against the 5 nearest lessons"]
+    L --> LT[("lessons table<br/>pgvector HNSW")]
+    LT --> M
+    S --> M

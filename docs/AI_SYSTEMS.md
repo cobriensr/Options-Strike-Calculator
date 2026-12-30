@@ -31,24 +31,11 @@ This page maps each part to the code and ends with the known gaps, most serious 
 
 `POST /api/analyze` turns up to two chart screenshots and the calculator's state into a trading plan. The screenshots are usually Periscope charts, Unusual Whales' view of options dealers' positions by strike. It runs in three modes: `entry` (morning), `midday`, and `review` (after the close).
 
-```mermaid
-flowchart TD
-    U["Browser<br/>up to 2 chart images, calculator context, mode"] --> G["POST /api/analyze<br/>owner check, rate limit, Zod body schema"]
-    G --> C["Context assembly<br/>market data, most of it cut off at the entry time"]
-    D["Sidecar archive, frozen at 2026-04-17<br/>analog days, range forecast"] --> C
-    G --> M["Memory blocks<br/>active lessons, 3 similar past analyses,<br/>win-rate hint from self-grades"]
-    C --> P["Pre-check: Sonnet 4.6<br/>4 read-only data tools, up to 3 turns"]
-    P --> A["Main call: Opus 4.7, adaptive thinking<br/>cached system prompt, Sonnet 4.6 fallback"]
-    C --> A
-    M --> A
-    A --> V["Parse JSON, check with Zod"]
-    V --> S[("analyses table<br/>full response, prompt_hash, embedding")]
-    S -->|"after the close"| R["Review mode, same endpoint<br/>Claude grades its own day and writes lessons"]
-    R --> L["curate-lessons cron, weekly<br/>Opus: add, supersede or skip<br/>against the 5 nearest lessons"]
-    L --> LT[("lessons table<br/>pgvector HNSW")]
-    LT --> M
-    S --> M
-```
+<!-- Diagram source: docs/images/analyze-pipeline.mmd, which gives the commands that re-render both images. -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/analyze-pipeline-dark.svg">
+  <img alt="Analyze pipeline diagram. The browser sends up to 2 chart images, calculator context and a mode to POST /api/analyze, which checks the owner, rate-limits and checks the body with Zod. Context assembly gathers market data, most of it cut off at the entry time, plus analog days and a range forecast from the sidecar archive, frozen at 2026-04-17. A Sonnet 4.6 pre-check with 4 read-only data tools runs before the main call on Opus 4.7, which also gets the context and the memory blocks: active lessons, 3 similar past analyses and a win-rate hint from self-grades. The answer is parsed, checked with Zod and saved to the analyses table with its prompt hash and embedding. After the close, review mode grades the day and writes lessons, and a weekly curate-lessons cron adds, supersedes or skips each one against the 5 nearest in the pgvector lessons table. The lessons table and the analyses table feed the memory blocks." src="images/analyze-pipeline-light.svg">
+</picture>
 
 1. **Input.** The endpoint is owner-only and allows 3 calls a minute. A Zod schema caps the body: two images of at most 5 MB of base64 each, at most 200 context keys and 8,000 characters per top-level string value.
 2. **Context.** The server assembles more than thirty blocks from Postgres and market-data APIs: options flow, dealer exposure, futures, the expected-move cone, dark pool, IV term structure and more. The same endpoint also replays past dates (backtest mode), so `parseEntryTimeAsUtc` turns the entry time ("9:35 AM CT") into a cutoff: a replay of 9:35 AM should see only what was known at 9:35. The flow, dealer-exposure, cone, futures and Periscope reads take it as `asOf` and return no later rows. Some blocks don't take it yet (see Known gaps). When a market-data fetch fails, a "Data Sources Unavailable" list names it, and the prompt lowers the model's confidence cap as primary sources go missing.
