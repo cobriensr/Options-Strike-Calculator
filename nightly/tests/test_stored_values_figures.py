@@ -377,6 +377,24 @@ def test_id_and_ignored_columns_are_left_out() -> None:
     assert dict(got.columns) == {("ES", "symbol"): ColumnFigures(rows=4, empty=1)}
 
 
+def test_the_boolean_columns_the_read_covered_are_named() -> None:
+    """The judge treats a boolean apart, and the figures alone don't say which columns are."""
+    table = Table("made_up_flags", "daily", day="date", ignore={"retired": "made up"})
+    columns = (
+        Column("flag", "boolean"),
+        Column("left_out", "boolean"),
+        Column("retired", "boolean"),
+        Column("value", "number"),
+    )
+    conn = fake_conn(lambda *_: [])
+
+    got = read_session(
+        conn, table, columns, SESSION, stop_at=inf, only={"flag", "retired", "value"}
+    )
+
+    assert got.booleans == frozenset({"flag"})
+
+
 def test_the_figures_of_a_column_are_read_and_the_sums_rounded() -> None:
     row = group_row(
         "",

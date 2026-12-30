@@ -83,6 +83,7 @@ class SessionFigures:
     groups: Mapping[str, GroupRows]  # label -> rows; "" when the table has no group
     columns: Mapping[tuple[str, str], ColumnFigures]  # (label, column)
     empty_windows: int = 0  # sampled tables only
+    booleans: frozenset[str] = frozenset()  # the columns read that are true or false
 
 
 @dataclass(frozen=True)
@@ -499,7 +500,8 @@ def read_session(
 
     group_rows = {label: _group_rows(table, session, found) for label, found in groups.items()}
     figures = {key: _column_figures(found) for key, found in parts.items()}
-    return SessionFigures(session, group_rows, figures, empty_windows)
+    booleans = frozenset(column.name for column in wanted if column.kind == "boolean")
+    return SessionFigures(session, group_rows, figures, empty_windows, booleans)
 
 
 def read_etf_ratio(conn: connection, session: date) -> dict[str, tuple[int, int]]:
