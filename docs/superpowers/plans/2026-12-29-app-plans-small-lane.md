@@ -97,7 +97,7 @@
     It returns false when the stamp or the lock file is missing.
 - `GateRun` (version 1). Task 2 adds `cap`; Task 6 adds the `'app'` kind, `moved` and `mainHolder`:
   `{ v: 1, worktree, queuedAt, holds: Hold[], end, full: boolean, areas: string[], code: number }`.
-  - `Hold` is `{ pipe: 'main'|'lane', kind: 'main'|'small', lockedAt, releasedAt }`, one entry per lock the gate held, in order. A gate that moves holds two, so both holds and their overlap with other gates can be measured. A gate that gave up waiting holds none.
+  - `Hold` is `{ pipe: 'main'|'lane', kind: 'main'|'small', lockedAt, releasedAt }`, one entry per lock the gate held, in order. A gate that moves holds two, so both holds and their overlap with other gates can be measured. A gate that gave up waiting for its first lock holds none. One that moved and then gave up on the gate lock holds the lane's only, so `holds: []` is not the only sign of a give-up: read `code` too.
   - The times are ISO strings.
   - `queuedAt` is the gate's first queue time.
   - `full` and `areas` come from the plan of the last chain it ran, or the early plan when it ran none. The spec's "plan label" is recorded as these two fields, which the label derives from.
