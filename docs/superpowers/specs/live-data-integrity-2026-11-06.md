@@ -311,6 +311,7 @@ Tier 0 must be live before **Mon 2026-11-09 09:25 ET**. Each phase is ≤5 files
   - a script, `scripts/check-data-integrity.ts --from --to`. Every backfill runs it before and after its full write.
 
   Tune the thresholds on the 06-01 → 11-05 history so today's clean tables raise nothing and every finding above raises.
+  - **Status 2026-12-29:** not built. `2026-12-29-stored-values-check-design.md` proposes a step in the nightly job in its place, and waits for the owner's read.
 - **P1.2 `training_features` builder (F16).**
   - Pick the snapshot by parsed time, not text, and drop `is_backtest` rows.
   - Fall back to `outcomes` and VIX data for the static features.
