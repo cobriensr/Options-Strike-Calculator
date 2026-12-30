@@ -77,6 +77,7 @@ From a read-only scan of 113 gate logs: 47 app gates, plus waiting-line fragment
   - The 5 whole-stage runs above would leave the lane on their selection (Design 5).
   - That leaves 36 within the file caps: a median of 128 s, a 90th percentile of 280 s, and a largest of 516 s for a warm gate (12-26 00:19) and 525 s for a cold one.
   - Against the 8 min cap, 34 of the 35 warm gates fit. The cold one would go to main (Design 2).
+  - **The count may be optimistic:** it subtracts only whole-stage leaves. A selection holding another spawn-project file also leaves (Design 5). For example, `api/__tests__/no-database-guard.test.ts` (the `spawn` project) imports `api/_lib/db.js`, which reaches `constants.js`, `sentry.js`, `db-migrations.js` and the `db-*` modules. An app change there leaves after tools and build, then reruns in main. `derived.json` holds no file lists, so Phase 8 counts these leaves by reason.
 
 ### Every app change brings a spawn test
 
@@ -206,7 +207,7 @@ That rule says to show the time saved, from existing numbers, before building.
    - stays and runs as app when the kind is now `'app'` with warm caches. This holds even for a gate that queued as `'small'`, which therefore never tried main. It happens only when the worktree changed during a lane wait of seconds, so the exception to owner decision 3 is accepted;
    - otherwise moves to main (Design 7).
 
-   A gate holding main stays there, as today. The lane's holder line has already told waiters one cap. `describeHoldCap`'s wording names both lane caps, so a gate whose kind changed under the lock doesn't make the line wrong.
+   A gate holding main stays there, as today. The lane's holder line has already told waiters one cap, and it stays. A gate that queued as small and runs as app announced 5 min, but holds up to 8. `describeHoldCap` names both lane caps only for a holder whose line can't be read. So a waiter that gives up after 120 min may name the 5 min cap. Only that message's wording is affected, and the spec accepts it.
 4. **The lane kind goes in the plan record, not the environment.**
    - `writePlanRecord({ plan, lane })` gains an optional `lane` field: `'app'` for an app chain in the lane, absent otherwise. `readPlanRecord` returns it.
    - No env var is added (R7).
@@ -227,9 +228,16 @@ That rule says to show the time saved, from existing numbers, before building.
      - the worktree and the plan label;
      - the exit code and the cap result;
      - any move and its reason.
-   - **Time-limit failures (owner, 2026-12-29 ~20:10 CT, "lets do this"):** each lock hold that ran a chain also lists that chain's time-limit failures: a test or hook that timed out, or a Vitest worker call that timed out.
-     - **Why:** the Phase 8 revert rule turns on spawn tests failing on a time limit. Without this field, only a saved log could show that, and most gates have none.
-     - **How:** a Vitest reporter set in both Vitest configs records each one to a file in the git dir. `runPlan` clears that file before each chain and copies its entries onto the hold afterwards.
+   - **Time-limit failures (owner, 2026-12-29 ~20:10 CT, "lets do this"):** each lock hold that ran a chain also lists that chain's time-limit failures, each with the time it was seen. What counts:
+     - Vitest's own limits: a test or hook that timed out, or a worker call that timed out;
+     - the repo's own limits, which its spawn tests use on purpose so that a stall fails below the test timeout: a child process, a git call or a wait that timed out (`spawnChild`, `gitTimeoutError`, the scratch-git runner, `soon`).
+     - An assertion failure that only quotes a timeout doesn't count.
+     - **Why:** the Phase 8 revert rule turns on spawn tests failing on a time limit while an app gate ran beside them. Without this field, only a saved log could show that, and most gates have none.
+     - **How:** the gate hands its chain a Vitest reporter list in one environment variable, as it already hands it `VITEST_MAX_WORKERS`. Both Vitest configs read it, and without it they set no reporters, so Vitest's own pick and every run outside a gate stay as they are.
+       - The list names Vitest's own pick again, `agent` in a Claude Code shell, then the recording reporter.
+       - The reporter writes each failure to a file in the git dir. `runPlan` clears that file before each chain and copies its entries onto the hold afterwards.
+       - The variable is the gate's channel to its own chain, not a setting; Design 4's rule for the lane kind stands.
+     - **Each hold also carries its chain's cap result,** since a gate that moves runs two chains.
    - **Size:** past about 1 MB the writer renames the file to `gate-runs.1.jsonl` and starts a new one, keeping one old file.
    - **Why:** the first week's numbers need every gate's times and outcome, and saved logs cover only some gates (47 app gates logged against 81 commits). Shipped first (Phase 1), it also gives a before-the-switch baseline.
 7. **Moving to main.** A lane gate moves to main when gate-select asks (Design 5), when its kind changes under the lock (Design 3), or when an app gate is capped with a confirmed kill (Design 8).
@@ -342,7 +350,7 @@ That rule says to show the time saved, from existing numbers, before building.
      - small-lane caps.
    - **Enough data:** the week counts once at least 10 full gates have overlapped an app lane gate. The week includes New Year's Day, so it may fall short. If it does, it runs on for up to a second week, then reports what it has.
    - **What happens next:** the result goes to the owner with the numbers and a recommendation: keep, keep with the lane lowered (Design 10), or revert Phase 6.
-     - The author proposes reverting at once if a full gate's spawn test fails on a time limit twice while an app lane gate overlapped it.
+     - The author proposes reverting at once if a full gate's spawn test fails on a time limit twice while an app lane gate overlapped it. "While" means the failure's own time falls inside the app gate's hold.
      - Below that, it is the owner's call.
 
 ## Tests (TDD)
@@ -383,7 +391,7 @@ That rule says to show the time saved, from existing numbers, before building.
 - **`sync`:** still logs "failed: the install step exited with code N" from the new result.
 - **`runPlan`:**
   - an app gate takes main when main is free; the lane when a full gate holds main, or a holder with no `full`; and main's line when any other gate holds it;
-  - a listen error other than "held" queues for main;
+  - a listen error other than "held" queues for main. The mapping is a pure table row; the catch that feeds it has no CLI test, since no portable way makes a named-pipe listen fail otherwise, and the reviewer checks it by eye;
   - cold caches send an app gate to main;
   - a marker, and a confirmed app cap, each move the gate to main once, with its first `queuedAt`;
   - an unconfirmed app cap exits 1 without moving, even with a marker present;
@@ -394,9 +402,12 @@ That rule says to show the time saved, from existing numbers, before building.
 
 ## Data dependencies
 
-No tables, migrations, env vars or APIs. Two new local files:
+No tables, migrations or APIs. Three new local files:
 - `.cache/gate-warm.json`, per worktree;
-- `gate-runs.jsonl` and its one rotated copy, in the git common dir.
+- `gate-runs.jsonl` and its one rotated copy, in the git common dir;
+- `review-gate-time-limits.jsonl`, per worktree in its git dir. `runPlan` clears it before each chain.
+
+One environment variable, `REVIEW_GATE_VITEST_REPORTERS` (Design 6). The gate sets it for its own chain only, as it already sets `VITEST_MAX_WORKERS`. Nothing in `api/` reads it, no person sets it, and it is never present on Vercel or Railway, so it goes in `scripts/README.md`, not `docs/ENVIRONMENT.md`.
 
 The lane kind travels in the plan record, and the leave request is a file in the git dir.
 
