@@ -1,4 +1,4 @@
-# 0DTE Options Strike Calculator
+# 0DTE SPX Options Trading System
 
 A single-owner tool for trading same-day-expiry (0DTE) S&P 500 index options, live at [theta-options.com](https://theta-options.com). It streams per-trade options data for 86 tickers over a websocket, scores intraday alerts with gradient-boosted models, and asks Claude for a trading plan built from chart screenshots and market data. It is built with Claude Code: about 90% of its 8,100 commits (December 2026) carry a Claude co-author line, and hooks and gates check the agents' work.
 
