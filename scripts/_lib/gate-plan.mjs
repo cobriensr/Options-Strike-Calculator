@@ -123,10 +123,13 @@ const TESTED_AREAS = Object.freeze(['scripts', 'guarded', 'app']);
  * The prefixes of the `scripts/_lib/` modules that make up the gate: the
  * spec's list, plus the modules the global gate scripts import that it left
  * out (`gate-lock`, `git-run`, `npm-sweep`, `sync-spawn`), the stage list
- * both gate-plan and review-summary import (`gate-stages`), the test of
- * scripts/sync-deps.mjs (`sync-deps`) and the two modules of
- * scripts/check-tooling-syntax.mjs (`chain-shell`, `tooling-syntax`).
- * gate-plan.test.mjs reads those scripts' imports and fails when one isn't
+ * both gate-plan and review-summary import (`gate-stages`), the reporter a
+ * chain's Vitest runs load (`gate-time-limits`: were it `scripts`, an edit to
+ * it alone would never run the app's Vitest, and one that throws there would
+ * pass its own gate), the test of scripts/sync-deps.mjs (`sync-deps`) and the
+ * two modules of scripts/check-tooling-syntax.mjs (`chain-shell`,
+ * `tooling-syntax`). gate-plan.test.mjs reads those scripts' imports and
+ * fails when one isn't
  * global, so the list can't drift.
  */
 const GATE_LIB_PREFIXES = [
@@ -138,6 +141,7 @@ const GATE_LIB_PREFIXES = [
   'gate-changes',
   'gate-lock',
   'gate-stages',
+  'gate-time-limits',
   'coverage-floor',
   'build-output',
   'deps-sync',
@@ -657,6 +661,9 @@ export const READS_ONLY_COVERED = Object.freeze([
   // Copies its scripts/_lib/gate-select-fixtures folder (global) into temp
   // dirs, and runs scripts/gate-select.mjs and review-gate.mjs (global) there.
   'scripts/_lib/gate-select.cli.test.mjs',
+  // A nested Vitest run in a temp dir that loads
+  // scripts/_lib/gate-time-limits-reporter.mjs (global).
+  'scripts/_lib/gate-time-limits-reporter.spawn.test.mjs',
   // Runs scripts/prune-merged-worktrees.mjs (scripts) over scratch repos.
   'scripts/_lib/prune-worktrees.test.mjs',
   // Runs scripts/review-gate.mjs, scripts/check-tooling-syntax.mjs and the

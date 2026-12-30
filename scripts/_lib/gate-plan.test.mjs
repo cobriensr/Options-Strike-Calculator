@@ -263,6 +263,7 @@ describe('classifyPath', () => {
     ['scripts/gate-select.mjs', 'global'],
     ['.githooks/pre-commit', 'global'],
     ['scripts/_lib/gate-runner.mjs', 'global'],
+    ['scripts/_lib/gate-time-limits-reporter.mjs', 'global'],
     ['scripts/_lib/review-gate.test.mjs', 'global'],
     ['scripts/_lib/review-summary.mjs', 'global'],
     ['scripts/_lib/gate-plan.mjs', 'global'],
