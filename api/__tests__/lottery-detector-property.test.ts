@@ -52,6 +52,20 @@ function makeRandomTickStream(seed: number): {
   const oi = oneIn(20) ? 0 : int(1, 3000);
   const dte = int(0, 8);
   const count = int(5, 80);
+  // One stream in four trades small lots, so that a vol/OI gate can be what
+  // stops a trigger. One in eight tops out near the IV gate and one in eight
+  // near the delta gate, for the same reason; the rest clear both almost
+  // every time.
+  const maxSize = oneIn(4) ? 20 : 400;
+  const maxIv = oneIn(8) ? 500 : 1200;
+  const maxDelta = oneIn(8) ? 210 : 450;
+  /** Null on one print in 8, 0 on one in 25, else a spot. */
+  const drawSpot = (): number | null => {
+    const roll = int(1, 200);
+    if (roll <= 25) return null;
+    if (roll <= 33) return 0;
+    return int(9500, 10_500) / 100;
+  };
   const ticks: OptionTradeTick[] = [];
   let atMs = START_MS;
   for (let i = 0; i < count; i++) {
@@ -63,11 +77,11 @@ function makeRandomTickStream(seed: number): {
       strike: 100,
       expiry: new Date(Date.UTC(2026, 10, 4)),
       price: oneIn(25) ? 0 : int(5, 500) / 100,
-      size: int(1, 400),
-      underlyingPrice: oneIn(8) ? null : int(9500, 10_500) / 100,
+      size: oneIn(25) ? 0 : int(1, maxSize),
+      underlyingPrice: drawSpot(),
       side: int(1, 100) <= 60 ? 'ask' : OTHER_SIDES[int(0, 2)]!,
-      impliedVolatility: oneIn(10) ? null : int(200, 1200) / 1000,
-      delta: oneIn(10) ? null : (deltaSign * int(50, 450)) / 1000,
+      impliedVolatility: oneIn(10) ? null : int(200, maxIv) / 1000,
+      delta: oneIn(10) ? null : (deltaSign * int(50, maxDelta)) / 1000,
       gamma: oneIn(10) ? null : int(1, 100) / 1000,
       openInterest: oi,
     });
@@ -89,6 +103,25 @@ function lastTickFired(ticks: OptionTradeTick[], fires: OracleFire[]): boolean {
   );
 }
 
+/**
+ * Whether relieving a gate changed the fires. `rewritten` names the fields the
+ * relief changes on every fire by itself; comparing them would count each seed
+ * that fires at all, whether or not the gate ever stopped a trigger.
+ */
+function gateDecided(
+  fires: OracleFire[],
+  relieved: OracleFire[],
+  rewritten: (keyof OracleFire)[],
+): boolean {
+  const strip = (list: OracleFire[]) =>
+    list.map((fire) => {
+      const kept: Partial<OracleFire> = { ...fire };
+      for (const field of rewritten) delete kept[field];
+      return kept;
+    });
+  return !isDeepStrictEqual(strip(fires), strip(relieved));
+}
+
 describe('detectChainFires against the frozen oracle', () => {
   it('property: detectChainFires equals the frozen oracle on 2,000 seeded streams', () => {
     for (const seed of SEEDS) {
@@ -107,6 +140,11 @@ describe('detectChainFires against the frozen oracle', () => {
     let seedBlocked = 0;
     let lastTickTrigger = 0;
     let priceZeroMattered = 0;
+    let oiDecided = 0;
+    let ivDecided = 0;
+    let deltaDecided = 0;
+    let withSizeZero = 0;
+    let withSpotZero = 0;
 
     for (const seed of SEEDS) {
       const { ticks, oi, dte, priorLastFireMs } = makeRandomTickStream(seed);
@@ -125,6 +163,44 @@ describe('detectChainFires against the frozen oracle', () => {
         priorLastFireMs,
       );
       if (!isDeepStrictEqual(fires, repriced)) priceZeroMattered++;
+
+      // Each relief moves one input so far that its gate can't stop a tick:
+      // OI / 100 for both vol/OI gates, then IV and |delta| at the top of the
+      // generator's range.
+      const smallOi = detectChainFiresOracle(
+        ticks,
+        oi / 100,
+        dte,
+        priorLastFireMs,
+      );
+      const rewrittenByOi: (keyof OracleFire)[] = [
+        'openInterest',
+        'triggerVolToOiWindow',
+        'triggerVolToOiCum',
+      ];
+      if (gateDecided(fires, smallOi, rewrittenByOi)) oiDecided++;
+
+      const highIv = detectChainFiresOracle(
+        ticks.map((t) => ({ ...t, impliedVolatility: 1.2 })),
+        oi,
+        dte,
+        priorLastFireMs,
+      );
+      if (gateDecided(fires, highIv, ['triggerIv'])) ivDecided++;
+
+      const highDelta = detectChainFiresOracle(
+        ticks.map((t) => ({
+          ...t,
+          delta: t.optionType === 'C' ? 0.45 : -0.45,
+        })),
+        oi,
+        dte,
+        priorLastFireMs,
+      );
+      if (gateDecided(fires, highDelta, ['triggerDelta'])) deltaDecided++;
+
+      if (ticks.some((t) => t.size === 0)) withSizeZero++;
+      if (ticks.some((t) => t.underlyingPrice === 0)) withSpotZero++;
     }
 
     expect(withFire, 'seeds with a fire').toBeGreaterThanOrEqual(400);
@@ -140,5 +216,18 @@ describe('detectChainFires against the frozen oracle', () => {
       priceZeroMattered,
       'seeds a price-0 print changed',
     ).toBeGreaterThanOrEqual(20);
+    expect(oiDecided, 'seeds a vol/OI gate decided').toBeGreaterThanOrEqual(
+      100,
+    );
+    expect(ivDecided, 'seeds the IV gate decided').toBeGreaterThanOrEqual(20);
+    expect(deltaDecided, 'seeds the delta gate decided').toBeGreaterThanOrEqual(
+      20,
+    );
+    expect(withSizeZero, 'seeds with a size-0 print').toBeGreaterThanOrEqual(
+      50,
+    );
+    expect(withSpotZero, 'seeds with a spot-0 print').toBeGreaterThanOrEqual(
+      50,
+    );
   });
 });
