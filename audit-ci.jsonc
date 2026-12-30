@@ -228,7 +228,7 @@
     // is 2 or more, and the default is 1. None of the lint packages sets
     // it (grepped in node_modules). The one level-2 caller in the tree is
     // glob, whose default entry bundles its own patched minimatch 11.x
-    // (the nested 11.0.10 serves only `glob/raw`). 3.1.5 and 5.1.9 predate
+    // (the nested 11.x copy serves only `glob/raw`). 3.1.5 and 5.1.9 predate
     // the code: they have no firstPhasePreProcess, secondPhasePreProcess or
     // optimizationLevel. The patterns are this repo's own lint globs, rule
     // options and dependency names, never request input, and nothing here
@@ -241,7 +241,7 @@
     // Affects `>=7.4.0 <=11.0.7`, fixed in 11.0.8 with no 7.x to 10.x
     // backport, so the root 10.2.6 copy (the lint chain above) cannot be
     // patched in place. Every other copy is clear: the three glob users
-    // run 11.0.10 and 3.1.5 and 5.1.9 are below the range.
+    // run 11.0.26 and 3.1.5 and 5.1.9 are below the range.
     // Reachability: only `escape()` is affected, and nothing in the lint
     // chain calls it. eslint, @eslint/config-array,
     // @typescript-eslint/typescript-estree, eslint-plugin-import-x and
@@ -255,5 +255,13 @@
     // together) retires both. Remove this entry once `npm ls minimatch`
     // shows no copy in `[7.4.0, 11.0.8)`.
     "GHSA-c859-jr93-m5j4", // minimatch.escape() mismatch
+
+    // GHSA-p9q2-3w37-w9wr (medium, published 2026-12-30 UTC: slow compile in
+    // mergeRows()) is NOT allowlisted: package-lock.json moves the copy
+    // nested under glob from 11.0.10 to 11.0.26, inside glob 14.0.7's
+    // `^11.0.5`. It affects `>=11.0.0 <11.0.25`, so the lint chain's 10.2.6
+    // was never in range. audit-ci still printed eslint's paths, because npm
+    // groups findings by package name: read the advisory's range and
+    // `npm ls minimatch` to see which copy a new minimatch advisory means.
   ],
 }
