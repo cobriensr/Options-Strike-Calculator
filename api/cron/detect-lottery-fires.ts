@@ -27,23 +27,19 @@
  */
 
 import { getDb, isRetryableDbError, withDbRetry } from '../_lib/db.js';
-import { DeadlineError, withDeadline } from '../_lib/deadline.js';
-import {
-  detectChainFires,
-  enrichFires,
-  type LotteryFireRecord,
-} from '../_lib/lottery-finder.js';
+import { withDeadline } from '../_lib/deadline.js';
+import type { LotteryFireRecord } from '../_lib/lottery-finder.js';
 import {
   PER_CHAIN_MIN_PRINTS,
   PRIOR_FIRE_LOOKBACK_MIN,
   scanLotteryTicks,
 } from '../_lib/lottery-tick-scan.js';
 import {
-  isAlignedFire,
-  scoreLotteryV2,
-  weekdayOf,
-  type LotteryScoreInput,
-} from '../_lib/lottery-score-weights-v2.js';
+  createLotteryRunCounters,
+  lotteryTakeitLookbacks,
+  prepareFires,
+  type LotteryScoringContext,
+} from '../_lib/lottery-fire-pipeline.js';
 import { tierFromQas } from '../_lib/lottery-tier.js';
 import { loadLotteryWeights } from '../_lib/lottery-weights-loader.js';
 import { INVERSION_BONUS_CASE_SQL } from '../_lib/lottery-inversion-bonus.js';
@@ -70,7 +66,6 @@ import {
 } from '../_lib/cron-instrumentation.js';
 import { isPastCashOpen } from '../_lib/cron-helpers.js';
 import { CASH_INDEX_ROOTS } from '../_lib/constants.js';
-import { getETDateStr } from '../../src/utils/timezone.js';
 import {
   awaitWinRateWarmup,
   loadTakeitDetectContext,
@@ -78,13 +73,9 @@ import {
   scoreLottery,
   type PriorWinRateRow,
   type TakeitPrefetchFailure,
-  type RecentCofireRow,
-  type RecentFireRow,
 } from '../_lib/takeit-detect.js';
 import type { LotteryAlertRow } from '../_lib/takeit-features.js';
 import {
-  fetchTickerFlowSeries,
-  flowAtFireTime,
   nextFlowSeriesDeadlineMs,
   type TickerFlowSeries,
 } from '../_lib/ticker-flow-snapshot.js';
@@ -325,8 +316,9 @@ export default withCronInstrumentation(
     );
 
     // 3. The Take-It bundle + sequential context: two recent-fire queries
-    //    plus the win-rate day cache (started at the top of the run), once
-    //    per cron tick.
+    //    (lotteryTakeitLookbacks, in lottery-fire-pipeline.ts) plus the
+    //    win-rate day cache (started at the top of the run), once per cron
+    //    tick.
     //
     //    When it starts depends on that cache, because the prefetch's 5 s
     //    deadline covers waiting for a cold load (4.9 s idle, over 10 s under
@@ -341,16 +333,6 @@ export default withCronInstrumentation(
     //      - cold cache and an empty scan: it never starts. That is the
     //        08:25 CT run of each instance's first ET day, which only warms
     //        the cache (see the empty-scan branch).
-    //
-    //    The two recent-fire lookbacks (35 and 10 min) carry a `date` bound
-    //    too: it is the leading column of the (date, trigger_time_ct) and
-    //    (date, bucket_ct) indexes, so the scan is a two-day range instead of
-    //    the whole index (planner cost ~41,500 → ~190, 2026-10-28). That
-    //    makes them sub-second, so each gets one retry for a Neon blip (after
-    //    a 1 s backoff). No per-attempt cap: the 5 s prefetch deadline bounds
-    //    the total, and a cap would turn a slow success into a failure plus a
-    //    second, uncancelled copy of the query on Neon. Yesterday is included
-    //    so a lookback that crosses ET midnight still sees its fires.
     const winRatesSettled = winRateWarmup.then(
       () => true,
       () => true,
@@ -366,33 +348,12 @@ export default withCronInstrumentation(
               loadTakeitDetectContext(
                 'lottery',
                 {
-                  fetchRecentSameType: async (lookbackMin) =>
-                    (await withDbRetry(
-                      () => db`
-                        SELECT trigger_time_ct AS fire_time, underlying_symbol, option_type
-                        FROM lottery_finder_fires
-                        WHERE date >= ${ctx.today}::date - 1
-                          AND trigger_time_ct >= ${scanEndIso}::timestamptz - (${lookbackMin}::int * INTERVAL '1 minute')
-                      `,
-                      1,
-                    )) as RecentFireRow[],
-                  // Pulls underlying_symbol + option_type too so the same row
-                  // set powers both the chain-keyed cofire map AND the
-                  // sibling-chain (ticker+dir) cofire map. One round-trip.
-                  fetchRecentOtherTypeByChain: async (lookbackMin) =>
-                    (await withDbRetry(
-                      () => db`
-                        SELECT
-                          option_chain_id,
-                          underlying_symbol,
-                          option_type,
-                          bucket_ct AS fire_time
-                        FROM silent_boom_alerts
-                        WHERE date >= ${ctx.today}::date - 1
-                          AND bucket_ct >= ${scanEndIso}::timestamptz - (${lookbackMin}::int * INTERVAL '1 minute')
-                      `,
-                      1,
-                    )) as RecentCofireRow[],
+                  ...lotteryTakeitLookbacks(
+                    db,
+                    ctx.today,
+                    scanEndIso,
+                    'lottery_finder_fires',
+                  ),
                   // Joins the load started at the top of the run, or retries
                   // it if that one already failed (see loadPriorWinRates).
                   fetchPriorSessionWinRateByTicker: () =>
@@ -512,8 +473,9 @@ export default withCronInstrumentation(
       );
     }
 
-    let totalFires = 0;
-    let inserted = 0;
+    // Every count the run reports (LotteryRunCounters says what each one
+    // means). The fire pipeline and Pass 2 below both count into it.
+    //
     // Phase 6 observability: per-tier counts on each cron run. Lets us
     // detect "zero tier1+ for N consecutive runs" without re-querying
     // the DB. The per-tier counts are computed AFTER the insert loop by
@@ -523,26 +485,7 @@ export default withCronInstrumentation(
     // inversion bonus) which isn't available at insert time. See spec
     // docs/superpowers/specs/lottery-rescore-2026-05-22.md Phase 6 and
     // lottery-feed-tier-recalibration-2026-06-03.md.
-    let skippedNoOi = 0;
-    let skippedShort = 0;
-    // GexBot lookup counters (migration #181). Same observability shape
-    // as detect-silent-boom — a successful-but-null return is the silent
-    // failure mode, so without these counts we have no signal when
-    // GexBot polling regresses or the freshness window starts missing.
-    let gexHits = 0;
-    let gexMisses = 0;
-    let gexOutOfUniverse = 0;
-    // GexBot lookups that threw. They still count in gexMisses (no
-    // snapshot bound), so hits + misses + out-of-universe stays one per
-    // fire; this is the subset that failed rather than found nothing.
-    let gexLookupFailures = 0;
-    // Fires whose macro snapshot lookup threw and fell back to EMPTY_MACRO:
-    // no tide, SPX gamma or strike GEX, and direction_gated false.
-    let macroSnapshotFailures = 0;
-    // Fires whose Take-It scoring threw although the run had a Take-It
-    // context (scoreLottery caught it and sent the Sentry event): written
-    // with takeit_* NULL.
-    let takeitScoreFailures = 0;
+    const counters = createLotteryRunCounters();
 
     // Seed the detector's cooldown from the seed query's answer, for the
     // chains it will actually run (those with the print floor and open
@@ -577,86 +520,12 @@ export default withCronInstrumentation(
     // (cleared when handler returns). Spec:
     // docs/superpowers/specs/lottery-silentboom-feed-perf-2026-05-17.md.
     const tickerFlowCache = new Map<string, TickerFlowSeries>();
-    // Ticker-days whose flow series failed or was skipped this run. Their
-    // fires are still written, with cum_ncp/cum_npp NULL and so no V2
-    // score (a fire with no flow isn't aligned). The empty series is
-    // cached, so the ticker's other fires don't retry. Reported once per
-    // run, after the insert loop:
-    //   - a deadline or transient (Neon) failure: warning, 'partial'. The
-    //     second one opens the breaker, and so does a phase budget that
-    //     slow answers have spent, or a run that is 30 s old: the remaining
-    //     ticker-days are skipped (nextFlowSeriesDeadlineMs,
-    //     ticker-flow-snapshot.ts, has the numbers and why). A skip is
-    //     reported like a failure, under the same fingerprint, and its
-    //     message says "skipped" when nothing failed;
-    //   - any other error (a broken query): error, the run reports 'error'.
-    // The fetch is one attempt under a 15 s deadline, so the run's flow
-    // phase is at most 25 s, and none of it is spent after the run's 30 s
-    // mark (Pass 1 comes before every INSERT, and a missed fire is not found
-    // again), of the function's 60 s.
-    let flowSeriesFailures = 0;
-    let flowSeriesSkippedBreaker = 0;
-    let flowSeriesGenuineFailures = 0;
-    // Time spent waiting on flow series, against the phase budget.
-    let flowSeriesSpentMs = 0;
-    let firstFlowSeriesError: {
-      ticker: string;
-      date: string;
-      error: string;
-    } | null = null;
-    let firstFlowSeriesGenuineError: {
-      ticker: string;
-      date: string;
-      err: unknown;
-    } | null = null;
 
     // Per-(ticker, date) candle cache — promoted to handler scope so
     // both passes (and fires across chains of the same ticker) share one
     // UW lookup. A failed or skipped lookup caches [] so it isn't retried
     // per fire. Cleared when the handler returns.
     const candleCache = new Map<string, UWStockCandle[]>();
-    // Candle lookups this run, one per ticker-day: UW failures (deadline
-    // included), days UW returned no candles for, cash-index days skipped
-    // by design, days skipped once the breaker opened, and days skipped
-    // because the run was past CANDLE_RUN_CUTOFF_MS. All go in the Axiom
-    // payload (→ `meta`). Failures and empty days each raise one Sentry
-    // warning per run, after the insert loop, and all but the index skips
-    // make a run that wrote fires 'partial' (see Status below). A cutoff
-    // skip alone raises no warning: the counter and the status show it.
-    let candleFetchFailures = 0;
-    let candleFetchEmpty = 0;
-    let candleFetchSkippedIndex = 0;
-    let candleFetchSkippedBreaker = 0;
-    let candleFetchSkippedCutoff = 0;
-    let candleBreakerOpen = false;
-    let firstCandleFetchError: {
-      ticker: string;
-      date: string;
-      error: string;
-    } | null = null;
-    let firstCandleFetchEmpty: { ticker: string; date: string } | null = null;
-
-    // V2.2 Phase C.4 cluster bonus is computed in a SYMMETRIC PRE-PASS
-    // (Fix 3, 2026-06-09): the prior form computed the bonus inline while
-    // iterating groups, so the first-iterated chain saw an empty
-    // committedFires list (clusterSize 1, bonus 0) while a later chain saw
-    // the full set — two simultaneous fires got DIFFERENT bonuses purely
-    // by Map iteration order. We now score EVERY in-universe fire first
-    // (Pass 1), build the full co-fire membership over all this-tick fires
-    // (pre-pass), then do the heavy per-fire work + INSERT (Pass 2) so
-    // every member sees the same symmetric ±5-min window. Silent Boom
-    // already uses this pre-pass shape (cofireKeyset).
-    interface PreparedFire {
-      rec: LotteryFireRecord;
-      /** The feed's score: the `active` weights version's. */
-      score: number | null;
-      /** Take-It's input score: the `takeit` pointer's version's. */
-      takeitScore: number | null;
-      isAligned: boolean;
-      cumNcpAtFire: number | null;
-      cumNppAtFire: number | null;
-    }
-    const preparedFires: PreparedFire[] = [];
 
     // The two weights versions this run scores with, read once (the loader
     // never throws: on a store failure both come back as the frozen seed, with
@@ -670,170 +539,53 @@ export default withCronInstrumentation(
       fallback: weightsFallback,
     } = await loadLotteryWeights();
 
+    // What the fire pipeline (lottery-fire-pipeline.ts) reads and counts into,
+    // one for the whole run.
+    const scoringCtx: LotteryScoringContext = {
+      db,
+      apiKey: ctx.apiKey,
+      logger: ctx.logger,
+      source: 'detect-lottery-fires',
+      deadlines: {
+        // A series fetch is one attempt under a 15 s deadline, so the run's
+        // flow phase is at most 25 s, and none of it is spent after the run's
+        // 30 s mark (Pass 1 comes before every INSERT, and a missed fire is
+        // not found again), of the function's 60 s. The run's age is the
+        // wrapper's clock (set before its in-progress check-in), the one
+        // silent boom and the win-rate warm-up use, so the two detectors cut
+        // off at the same moment of a run.
+        flowSeriesMs: () =>
+          nextFlowSeriesDeadlineMs(
+            counters.flowSeriesFailures,
+            counters.flowSeriesSpentMs,
+            Date.now() - ctx.startTimeMs,
+          ),
+        candlesAllowed: () =>
+          Date.now() - ctx.startTimeMs < CANDLE_RUN_CUTOFF_MS,
+      },
+      weights: { active, takeit },
+      takeitCtx,
+      tickerFlowCache,
+      candleCache,
+      counters,
+      // The run's own timings object: it becomes metadata.timingsMs.
+      stageMs,
+    };
+
+    // V2.2 Phase C.4 cluster bonus is computed in a SYMMETRIC PRE-PASS
+    // (Fix 3, 2026-06-09): the prior form computed the bonus inline while
+    // iterating groups, so the first-iterated chain saw an empty
+    // committedFires list (clusterSize 1, bonus 0) while a later chain saw
+    // the full set — two simultaneous fires got DIFFERENT bonuses purely
+    // by Map iteration order. We now score EVERY in-universe fire first
+    // (Pass 1), build the full co-fire membership over all this-tick fires
+    // (pre-pass), then do the heavy per-fire work + INSERT (Pass 2) so
+    // every member sees the same symmetric ±5-min window. Silent Boom
+    // already uses this pre-pass shape (cofireKeyset).
+
     // ── Pass 1: detect + score every in-universe fire ──────────────────
     const pass1StartedAt = performance.now();
-    for (const g of groups.values()) {
-      if (g.ticks.length < PER_CHAIN_MIN_PRINTS) {
-        skippedShort += 1;
-        continue;
-      }
-      if (g.oi <= 0) {
-        skippedNoOi += 1;
-        continue;
-      }
-
-      // Session day + DTE are derived from the fire's OWN timestamp in ET,
-      // NOT ctx.today (the cron-RUN wall-clock ET date). On a late or
-      // retried run — or any tick firing after the ET date rolls relative
-      // to the trade window — ctx.today would file the fire under the wrong
-      // day and skew dte by one. The read endpoints filter `date = ...::date`
-      // off the same per-fire timestamp, so deriving the stamp from the
-      // tick keeps insert and read aligned. The group-level value seeds
-      // detection (detectChainFires + classifyMode gate on dte); it's taken
-      // from the chain's first tick. Each fire's own date/dte is re-derived
-      // per-fire below (rare cross-midnight chains). g.expiry is the raw
-      // YYYY-MM-DD string from `expiry::text` so no driver-side TZ round-trip
-      // can shift the date.
-      //
-      // NOTE: ctx.today stays the run-scoped key for cooldown/dedup seeding
-      // and the PIT win-rate + feed-tier monitor queries — only the PER-FIRE
-      // stamped date/dte move to the fire timestamp.
-      const firstTick = g.ticks[0]!;
-      const tradeDateStr = getETDateStr(firstTick.executedAt);
-      const expiryStr = g.expiry;
-      const dte = daysBetween(tradeDateStr, expiryStr);
-
-      const priorMs = priorByChain.get(g.optionChain) ?? null;
-      const fires = detectChainFires(g.ticks, g.oi, dte, priorMs);
-      if (fires.length === 0) continue;
-      totalFires += fires.length;
-
-      const records = enrichFires(fires, {
-        date: tradeDateStr,
-        optionChainId: g.optionChain,
-        underlyingSymbol: g.ticker,
-        optionType: g.optionType,
-        strike: g.strike,
-        expiry: expiryStr,
-        dte,
-      });
-      // Suppress fires the universe doesn't claim — keeps the table
-      // focused on Mode A + Mode B and prevents far-OTM stock chains
-      // from polluting the UI.
-      const inUniverse = records.filter((r) => r.mode !== 'OUT_OF_UNIVERSE');
-      if (inUniverse.length === 0) continue;
-
-      for (const rec of inUniverse) {
-        // Re-derive THIS fire's session day + dte from its OWN trigger
-        // timestamp in ET (not the chain-level firstTick day, and never
-        // ctx.today). For the overwhelmingly common case where all of a
-        // chain's fires share one ET day this is a no-op vs the group
-        // value; it only diverges for a chain that straddles the ET
-        // midnight boundary. Mutating rec here keeps every downstream
-        // consumer (INSERT date/dte binds, takeit row, cache keys) on the
-        // per-fire stamp.
-        rec.date = getETDateStr(rec.triggerTimeCt);
-        rec.dte = daysBetween(rec.date, expiryStr);
-
-        // Snapshot the ticker cumulative net call/put premium at fire
-        // time. Cached per (ticker, date) so multiple fires reuse one SQL
-        // fetch + binary-search. Needed here in Pass 1 because the V2
-        // score depends on isAligned; Pass 2 reuses the same cache.
-        const flowCacheKey = `${rec.underlyingSymbol}_${rec.date}`;
-        let flowSeries = tickerFlowCache.get(flowCacheKey);
-        if (flowSeries == null) {
-          flowSeries = { ts: [], cumNcp: [], cumNpp: [] };
-          // The run's age is the wrapper's clock (set before its in-progress
-          // check-in), the one silent boom and the win-rate warm-up use, so
-          // the two detectors cut off at the same moment of a run.
-          const flowDeadlineMs = nextFlowSeriesDeadlineMs(
-            flowSeriesFailures,
-            flowSeriesSpentMs,
-            Date.now() - ctx.startTimeMs,
-          );
-          if (flowDeadlineMs == null) {
-            flowSeriesSkippedBreaker += 1;
-          } else {
-            const flowStartedAt = performance.now();
-            try {
-              flowSeries = await withDeadline(
-                fetchTickerFlowSeries(db, rec.underlyingSymbol, rec.date),
-                flowDeadlineMs,
-                'ticker flow series',
-              );
-            } catch (err) {
-              if (err instanceof DeadlineError || isRetryableDbError(err)) {
-                // Neon slow or blipping: counts toward the breaker.
-                flowSeriesFailures += 1;
-                firstFlowSeriesError ??= {
-                  ticker: rec.underlyingSymbol,
-                  date: rec.date,
-                  error: err instanceof Error ? err.message : String(err),
-                };
-              } else {
-                // A broken query fails fast; keep asking so the count
-                // shows its reach.
-                flowSeriesGenuineFailures += 1;
-                firstFlowSeriesGenuineError ??= {
-                  ticker: rec.underlyingSymbol,
-                  date: rec.date,
-                  err,
-                };
-              }
-            } finally {
-              flowSeriesSpentMs += msSince(flowStartedAt);
-            }
-          }
-          tickerFlowCache.set(flowCacheKey, flowSeries);
-        }
-        const { cumNcp: cumNcpAtFire, cumNpp: cumNppAtFire } = flowAtFireTime(
-          flowSeries,
-          rec.triggerTimeCt,
-        );
-
-        // V2 score — null for misaligned fires or DTE > 3.
-        // applyEmpiricalBonuses is NOT called: V2's quintile weights for
-        // vol/OI already encode the same population signal; calling
-        // applyEmpiricalBonuses on top would double-count the vol/OI
-        // bonus and inflate scores systematically.
-        const isAligned = isAlignedFire(
-          rec.optionType,
-          cumNcpAtFire,
-          cumNppAtFire,
-        );
-        const scoreInput: LotteryScoreInput = {
-          ticker: rec.underlyingSymbol,
-          tod: rec.tod,
-          dte: rec.dte,
-          volOiWindow: rec.triggerVolToOiWindow,
-          gammaAtTrigger: rec.triggerGamma ?? null,
-          triggerAskPct: rec.triggerAskPct,
-          optionType: rec.optionType,
-          isAligned,
-          dayOfWeek: weekdayOf(rec.date),
-          // NOTE: Phase D context features (spxSpotCharmOi, spxSpotVannaOi,
-          // mktTideNcp, mktTideNpp, mktTideDiff, mktTideOtmDiff,
-          // spxSpotGammaOi) removed 2026-05-23 — walk-forward found them
-          // systematically overfit (+0.099 OOS Sharpe gain from removal).
-        };
-        const score = scoreLotteryV2(active.weights, scoreInput);
-        // Take-It's input stays on its own pinned version: the same score
-        // when the pointers agree, else one more scoring of the same fire.
-        const takeitScore =
-          takeit.version === active.version
-            ? score
-            : scoreLotteryV2(takeit.weights, scoreInput);
-
-        preparedFires.push({
-          rec,
-          score,
-          takeitScore,
-          isAligned,
-          cumNcpAtFire,
-          cumNppAtFire,
-        });
-      }
-    }
+    const preparedFires = await prepareFires(scoringCtx, groups, priorByChain);
     stageMs.pass1Flow = msSince(pass1StartedAt);
 
     // ── Pre-pass: symmetric co-fire membership over ALL this-tick fires ─
@@ -918,15 +670,13 @@ export default withCronInstrumentation(
     // fire, including fires that then hit ON CONFLICT, not inserted rows.
     // anchorsNoCode is the anchors found whose print carried no trade code
     // (legKind null): they keep their anchor id but anchor_leg_kind is NULL.
-    let anchorsFound = 0;
-    let anchorsNoCode = 0;
     for (const anchor of anchorsByKey.values()) {
       if (anchor == null) continue;
-      anchorsFound += 1;
-      if (anchor.legKind == null) anchorsNoCode += 1;
+      counters.anchorsFound += 1;
+      if (anchor.legKind == null) counters.anchorsNoCode += 1;
     }
     // Empty map after a failed lookup, so a failure never counts as missing.
-    const anchorsMissing = anchorsByKey.size - anchorsFound;
+    counters.anchorsMissing = anchorsByKey.size - counters.anchorsFound;
 
     // ── Pass 2: macro / gexbot / takeit + INSERT ───────────────────────
     const pass2StartedAt = performance.now();
@@ -949,7 +699,7 @@ export default withCronInstrumentation(
           // Silent Boom already does this per-fire (tideDiffAt(bucketTs)).
           macro = await fetchMacroSnapshot(db, rec, rec.triggerTimeCt);
         } catch (macroErr) {
-          macroSnapshotFailures += 1;
+          counters.macroSnapshotFailures += 1;
           ctx.logger.warn(
             { err: macroErr, optionChain: rec.optionChainId },
             'detect-lottery-fires macro snapshot failed; using EMPTY_MACRO',
@@ -988,13 +738,13 @@ export default withCronInstrumentation(
             // approval."), for index roots (spec
             // uw-api-ws-alignment-2026-10-23.md, D8), so don't ask:
             // range_pos stays null for these fires by design.
-            candleFetchSkippedIndex += 1;
-          } else if (candleBreakerOpen) {
-            candleFetchSkippedBreaker += 1;
+            counters.candleFetchSkippedIndex += 1;
+          } else if (counters.candleBreakerOpen) {
+            counters.candleFetchSkippedBreaker += 1;
           } else if (Date.now() - ctx.startTimeMs >= CANDLE_RUN_CUTOFF_MS) {
             // The empty array cached below makes the rest of this
             // ticker-day's fires skip it too, uncounted.
-            candleFetchSkippedCutoff += 1;
+            counters.candleFetchSkippedCutoff += 1;
           } else {
             const candleStartedAt = performance.now();
             try {
@@ -1014,16 +764,16 @@ export default withCronInstrumentation(
                 'stock candle fetch',
               );
               if (candles.length === 0) {
-                candleFetchEmpty += 1;
-                firstCandleFetchEmpty ??= {
+                counters.candleFetchEmpty += 1;
+                counters.firstCandleFetchEmpty ??= {
                   ticker: rec.underlyingSymbol,
                   date: rec.date,
                 };
               }
             } catch (err) {
-              candleFetchFailures += 1;
+              counters.candleFetchFailures += 1;
               const error = err instanceof Error ? err.message : String(err);
-              firstCandleFetchError ??= {
+              counters.firstCandleFetchError ??= {
                 ticker: rec.underlyingSymbol,
                 date: rec.date,
                 error,
@@ -1035,7 +785,7 @@ export default withCronInstrumentation(
               // can't eat the minute.
               const status = parseUwHttpStatus(error);
               if (status == null || status >= 500 || status === 429) {
-                candleBreakerOpen = true;
+                counters.candleBreakerOpen = true;
               }
             }
             // Only lookups that went out count; skips cost nothing.
@@ -1158,7 +908,7 @@ export default withCronInstrumentation(
         // A loaded context always scores with the bundle's version, so a
         // null one means this row's scoring threw.
         if (takeitCtx != null && takeitVersion == null)
-          takeitScoreFailures += 1;
+          counters.takeitScoreFailures += 1;
         // Stash the feature dict alongside prob so the SHAP fill cron has
         // the exact bundle-shaped input the explainer needs (one-hots,
         // derived flags, sequential context) without re-deriving from raw
@@ -1175,7 +925,7 @@ export default withCronInstrumentation(
         const gexbotTicker = mapToGexbotTicker(rec.underlyingSymbol);
         let gexSnapshot: FireTimeGexbotSnapshot | null = null;
         if (gexbotTicker == null) {
-          gexOutOfUniverse += 1;
+          counters.gexOutOfUniverse += 1;
         } else {
           try {
             gexSnapshot = await getLatestGexbotSnapshotAt(
@@ -1183,7 +933,7 @@ export default withCronInstrumentation(
               rec.triggerTimeCt,
             );
           } catch (err) {
-            gexLookupFailures += 1;
+            counters.gexLookupFailures += 1;
             Sentry.captureException(err, {
               tags: {
                 cron: 'detect-lottery-fires',
@@ -1192,8 +942,8 @@ export default withCronInstrumentation(
               },
             });
           }
-          if (gexSnapshot == null) gexMisses += 1;
-          else gexHits += 1;
+          if (gexSnapshot == null) counters.gexMisses += 1;
+          else counters.gexHits += 1;
         }
 
         const insertStartedAt = performance.now();
@@ -1264,11 +1014,41 @@ export default withCronInstrumentation(
         )) as { id: number }[];
         stageMs.insert += msSince(insertStartedAt);
         if (result.length > 0) {
-          inserted += 1;
+          counters.inserted += 1;
         }
       }
     }
     stageMs.pass2 = msSince(pass2StartedAt);
+
+    // Every count is final here: the reporting below reads them by name.
+    const {
+      totalFires,
+      inserted,
+      skippedShort,
+      skippedNoOi,
+      gexHits,
+      gexMisses,
+      gexOutOfUniverse,
+      gexLookupFailures,
+      macroSnapshotFailures,
+      takeitScoreFailures,
+      flowSeriesFailures,
+      flowSeriesSkippedBreaker,
+      flowSeriesGenuineFailures,
+      flowSeriesSpentMs,
+      firstFlowSeriesError,
+      firstFlowSeriesGenuineError,
+      candleFetchFailures,
+      candleFetchEmpty,
+      candleFetchSkippedIndex,
+      candleFetchSkippedBreaker,
+      candleFetchSkippedCutoff,
+      firstCandleFetchError,
+      firstCandleFetchEmpty,
+      anchorsFound,
+      anchorsMissing,
+      anchorsNoCode,
+    } = counters;
 
     // Feed-tier monitor (Phase 6 + lottery-feed-tier-recalibration-2026-06-03).
     // Count today's fires through the EXACT feed tier logic so the
@@ -1670,10 +1450,4 @@ function applyClusterBonus(clusterSize: number): number {
   if (clusterSize >= 3) return CLUSTER_BONUS_SMALL;
   if (clusterSize === 2) return CLUSTER_BONUS_PAIR;
   return CLUSTER_BONUS_ISOLATED;
-}
-
-function daysBetween(fromYmd: string, toYmd: string): number {
-  const a = Date.parse(`${fromYmd}T00:00:00Z`);
-  const b = Date.parse(`${toYmd}T00:00:00Z`);
-  return Math.round((b - a) / 86_400_000);
 }

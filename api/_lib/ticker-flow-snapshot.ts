@@ -26,7 +26,7 @@
  * Original feed-perf spec: docs/superpowers/specs/lottery-silentboom-feed-perf-2026-05-17.md
  */
 
-import type { getDb } from './db.js';
+import type { DbClient } from './lottery-macro-snapshot.js';
 import { ctSessionBounds } from '../../src/components/LotteryFinder/ct-window.js';
 
 export interface TickerFlowSnapshot {
@@ -49,7 +49,6 @@ export interface TickerFlowSeries {
   cumNpp: number[];
 }
 
-type DbSql = ReturnType<typeof getDb>;
 type DbNumeric = string | number | null;
 type DbTimestamp = string | Date;
 
@@ -139,7 +138,7 @@ export function nextFlowSeriesDeadlineMs(
  * `isRetryableDbError` still classifies as transient.
  */
 export async function fetchTickerFlowSeries(
-  db: DbSql,
+  db: DbClient,
   ticker: string,
   date: string,
 ): Promise<TickerFlowSeries> {
