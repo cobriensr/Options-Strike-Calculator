@@ -894,9 +894,14 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     const step = winLine(4243, 4242, startedAt(11), 'node.exe a.js');
     const atKill = [shell, step].join('\n');
     const unrelated = winLine(9999, 1, startedAt(1), 'unrelated');
+    // The gate itself: a real listing always holds the process that took it.
+    const runner = winLine(process.pid, 1, startedAt(5), 'node.exe gate.mjs');
+    const runnerPs = ` ${process.pid}     1 node gate.mjs`;
 
-    it('is confirmed when the exit was seen and the second listing is empty', async () => {
-      const { result, tools } = await hitWindowsCap({ list: [atKill, ''] });
+    it('is confirmed when the exit was seen and the second listing holds only the gate itself', async () => {
+      const { result, tools } = await hitWindowsCap({
+        list: [atKill, runner],
+      });
 
       expect(result).toEqual({ code: 1, cap: 'confirmed' });
       expect(tools.listings).toHaveLength(2);
@@ -904,6 +909,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
 
     it("is confirmed when the second listing holds nothing of the chain, a chain pid's new owner among it", async () => {
       const after = [
+        runner,
         unrelated,
         winLine(4243, 9999, startedAt(40), 'node.exe a-new-owner-of-the-pid'),
       ].join('\n');
@@ -925,13 +931,14 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
       ],
     ])('is unconfirmed when %s', async (_what, left) => {
       const { result } = await hitWindowsCap({
-        list: [atKill, [unrelated, left].join('\n')],
+        list: [atKill, [runner, unrelated, left].join('\n')],
       });
 
       expect(result).toEqual({ code: 1, cap: 'unconfirmed' });
     });
 
-    // The second listing is empty in each, so only the first one is why.
+    // The second listing holds only the gate in each, so only the first one
+    // is why.
     it.each([
       ['the first listing cannot be read', new Error('timed out')],
       ['only the shell is stopped, as it is not listed', step],
@@ -946,10 +953,25 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
         ),
       ],
     ])('is unconfirmed when %s', async (_what, first) => {
-      const { result } = await hitWindowsCap({ list: [first, ''] });
+      const { result } = await hitWindowsCap({ list: [first, runner] });
 
       expect(result).toEqual({ code: 1, cap: 'unconfirmed' });
     });
+
+    it.each([
+      ['empty', ''],
+      ['without the gate itself, though it lists others', unrelated],
+    ])(
+      'is unconfirmed when the second listing is %s: a listing without the process that took it has failed',
+      async (_what, after) => {
+        const { result, tools } = await hitWindowsCap({
+          list: [atKill, after],
+        });
+
+        expect(result).toEqual({ code: 1, cap: 'unconfirmed' });
+        expect(tools.listings).toHaveLength(2);
+      },
+    );
 
     it('is unconfirmed when the second listing rejects: an unreadable listing is not an empty one', async () => {
       const { result, tools } = await hitWindowsCap({
@@ -990,7 +1012,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
       await realSleep(50);
       expect(settled).toBe(false);
       expect(lock.release).not.toHaveBeenCalled();
-      late.resolve('');
+      late.resolve(runner);
 
       expect(await soon(run, 'the second listing to be read')).toEqual({
         code: 1,
@@ -1014,7 +1036,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
       fakeTools({
         list: [
           ' 4242     1 bash -c x\n 4243  4242 node a.js',
-          `${left}\n 9999     1 unrelated`,
+          `${left}\n${runnerPs}\n 9999     1 unrelated`,
         ],
       });
       const { child } = fakeChain(4242);
@@ -1037,7 +1059,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
       vi.useFakeTimers(FAKE_TIMERS);
       vi.spyOn(console, 'error').mockImplementation(() => {});
       const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
-      fakeTools({ list: [' 4243  4242 node a.js', ''] });
+      fakeTools({ list: [' 4243  4242 node a.js', runnerPs] });
       const { child } = fakeChain(4242);
 
       const run = runGate({

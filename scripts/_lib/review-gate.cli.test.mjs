@@ -763,7 +763,12 @@ describe('review-gate run', () => {
   it('runs under the default shell when npm names none', () => {
     writePackage(repo, 'node chain.cjs');
 
-    const result = runCli(repo, { npm_config_script_shell: undefined });
+    // Both spellings: a vitest worker on Windows sees npm's own one
+    // upper-cased, and that copy would still name a shell.
+    const result = runCli(repo, {
+      npm_config_script_shell: undefined,
+      NPM_CONFIG_SCRIPT_SHELL: undefined,
+    });
 
     expect(result.status).toBe(0);
     expect(result.stdout).toContain(`chain ran in ${repo}`);

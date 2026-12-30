@@ -19,8 +19,9 @@
  *          A full plan's chain is the `review:steps` script, which is the
  *          chain below. A plan with nothing to check needs no lock: it seals
  *          at once, under the worktree pipe. A gate that queued adds a line to
- *          the gate-runs ledger in the git common dir as it ends, and a
- *          passing full or `app` chain leaves the warm stamp in `.cache/`.
+ *          the gate-runs ledger in the git common dir as its run returns or
+ *          throws (a killed gate adds none), and a passing full or `app`
+ *          chain leaves the warm stamp in `.cache/`.
  *          `--full` (`npm run review -- --full`), `npm run review --full`
  *          (npm hands that on as `npm_config_full=true`, not as an
  *          argument), or `CI=true` in the environment makes the plan full.

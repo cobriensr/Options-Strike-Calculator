@@ -34,7 +34,7 @@ export const KILL_WAIT_MS = 10_000;
  * on Windows, decides which processes the kill stops: past this limit the
  * runner stops only the chain's shell and says its children may survive. After
  * the kill a second list says whether any of the chain is left: one past the
- * limit leaves the kill unconfirmed.
+ * limit, or one without the runner itself in it, leaves the kill unconfirmed.
  */
 const LIST_TIMEOUT_MS = 10_000;
 
@@ -142,8 +142,11 @@ export function chainProcesses(rootPid, processes, { checkCreation }) {
  * A pid in `second` survives when it is a `first` process that is still alive
  * (the same pid and, with `checkCreation`, the same start time) or descends
  * from one by parent pids, each child started no earlier than its parent, as
- * `chainProcesses` checks. A parent counts whether it is alive or gone, so an
- * orphan, and what the shell started after the first list, are found.
+ * `chainProcesses` checks. A parent counts whether it is alive or gone, so what
+ * the shell started after the first list is found. An orphan is found by
+ * descent on Windows only, where it keeps its dead parent's pid. Elsewhere it
+ * is reparented, so it is found by its own pid if the first list had it, and
+ * the group kill covers the rest of the group.
  *
  * Unlike that walk, a missing start time rules nothing out here: a process that
  * cannot be shown to be somebody else's counts as the chain's. So does what a
@@ -315,14 +318,17 @@ const hasCheckedSet = (stage) =>
   stage.listed && stage.walk.rootProblem === null;
 
 /**
- * Whether a capped chain is certainly gone, asked once its exit has been seen.
- * `stage` is what `readChain` gave at the cap. It is 'unconfirmed', with no
- * second list, when that one left something unchecked: it could not be read, it
- * had no shell in it (or none with a start time, so only the shell was
- * stopped), or a process under the shell was left running for want of a start
- * time. Otherwise a second list is taken, and the answer is 'confirmed' only
- * when it holds nothing of the chain (survivorsOf). A list that cannot be read
- * is not an empty one: 'unconfirmed'.
+ * Whether nothing that parent pids can reach is left of a capped chain, asked
+ * once its exit has been seen. `stage` is what `readChain` gave at the cap. It
+ * is 'unconfirmed', with no second list, when that one left something
+ * unchecked: it could not be read, it had no shell in it (or none with a start
+ * time, so only the shell was stopped), or a process under the shell was left
+ * running for want of a start time. Otherwise a second list is taken, and the
+ * answer is 'confirmed' only when it holds this gate's own process and nothing
+ * of the chain (survivorsOf). A list that cannot be read is not an empty one,
+ * and neither is one without this process: a real listing always holds the
+ * process that took it, so one without it (an empty one included) means the
+ * tool failed without saying so. Both are 'unconfirmed'.
  *
  * @returns {Promise<'confirmed' | 'unconfirmed'>}
  */
@@ -340,6 +346,7 @@ async function confirmKill(stage, platform) {
   } catch {
     return 'unconfirmed';
   }
+  if (!second.some(({ pid }) => pid === process.pid)) return 'unconfirmed';
   const left = survivorsOf([stage.root, ...stage.walk.descendants], second, {
     checkCreation: platform === 'win32',
   });
@@ -576,8 +583,9 @@ function runChain({
  * Run the review chain `stepsCmd` under `shell` while holding a gate lock, and
  * resolve with `{ code, cap }`. `code` is the chain's exit code (1 when it died
  * of a signal, or was killed at the hold cap). `cap` is 'none' when the chain
- * ended by itself, 'confirmed' when it was killed at the hold cap and is
- * certainly gone (its exit seen after the kill, and confirmKill), and
+ * ended by itself, 'confirmed' when it was killed at the hold cap and nothing
+ * that parent pids can reach is left (its exit seen after the kill, and
+ * confirmKill), and
  * 'unconfirmed' for every other capped end, one whose exit was not seen within
  * KILL_WAIT_MS of the kill included. The chain inherits stdio and the runner's
  * environment, so `npm_lifecycle_event` stays `review` and `seal` keeps
