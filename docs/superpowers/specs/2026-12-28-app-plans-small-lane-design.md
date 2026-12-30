@@ -7,6 +7,7 @@
 - **Review 1:** verdict revise, 15 findings. Four were the owner's, answered on 2026-12-28 at about 13:20 CT ("Owner decisions" below).
 - **Review 2:** verdict revise, no blockers. One finding was the owner's, answered the same afternoon (owner decision 5); this revision settles the rest. Both allowed reviews are done.
 - **Next:** the build plan, in `docs/superpowers/plans/`.
+- **Amendment (owner, 2026-12-29 ~20:10 CT):** the ledger also records time-limit failures (Design 6), so the Phase 8 revert rule can be checked without saved logs.
 
 ## Owner decisions (2026-12-28)
 
@@ -226,6 +227,9 @@ That rule says to show the time saved, from existing numbers, before building.
      - the worktree and the plan label;
      - the exit code and the cap result;
      - any move and its reason.
+   - **Time-limit failures (owner, 2026-12-29 ~20:10 CT, "lets do this"):** each lock hold that ran a chain also lists that chain's time-limit failures: a test or hook that timed out, or a Vitest worker call that timed out.
+     - **Why:** the Phase 8 revert rule turns on spawn tests failing on a time limit. Without this field, only a saved log could show that, and most gates have none.
+     - **How:** a Vitest reporter set in both Vitest configs records each one to a file in the git dir. `runPlan` clears that file before each chain and copies its entries onto the hold afterwards.
    - **Size:** past about 1 MB the writer renames the file to `gate-runs.1.jsonl` and starts a new one, keeping one old file.
    - **Why:** the first week's numbers need every gate's times and outcome, and saved logs cover only some gates (47 app gates logged against 81 commits). Shipped first (Phase 1), it also gives a before-the-switch baseline.
 7. **Moving to main.** A lane gate moves to main when gate-select asks (Design 5), when its kind changes under the lock (Design 3), or when an app gate is capped with a confirmed kill (Design 8).
@@ -329,7 +333,7 @@ That rule says to show the time saved, from existing numbers, before building.
    - a decision-4 status line in `2026-12-23-gate-small-lane-design.md`, citing owner decision 2;
    - this spec's As built notes.
 8. **The first week, starting from Phase 6's push** (owner decision 2).
-   - **The data:** the ledger (Design 6), against its own baseline from Phase 1 on. Saved logs fill in only where a failure's reason is needed.
+   - **The data:** the ledger (Design 6), against its own baseline from Phase 1 on. Time-limit failures come from the ledger's own field (Design 6); saved logs fill in only other failure reasons.
    - **What it measures:**
      - lane app holds, and moves to main by reason;
      - caps, confirmed or not;

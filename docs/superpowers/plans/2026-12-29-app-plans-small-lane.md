@@ -8,6 +8,7 @@
 - Tasks 1–5 add inert parts:
   - a gate-runs ledger and a warm-cache stamp;
   - a cap result from `runGate`;
+  - time-limit failures on the ledger (Task 2b, added by the owner on 2026-12-29);
   - a try-once lock that tells a full holder apart;
   - a way for gate-select to ask to leave the lane;
   - review-summary reading a moved gate.
@@ -46,7 +47,7 @@
      - **Kept as is on 2026-12-29** ("Keep it, measure it"). The plan review found an app gate can still wait 18–25 min in main's line, behind a `scripts` gate or behind a short gate with a full gate waiting next.
      - The ledger's `mainHolder` (Task 6) and Task 8 measure those waits. If they show up, widening the rule is a follow-up.
 - **Shipping (spec Phases 1–6):**
-  - Each of Tasks 1–6 is pushed to `main` once its review is clean, before the next task starts.
+  - Each of Tasks 1–6 (2b included) is pushed to `main` once its review is clean, before the next task starts.
   - None of their files is a Railway or `nightly` watch path, and Vercel skips a `scripts/`-only push.
   - Task 1's push starts the ledger's baseline. The spec sets no minimum length, so the baseline is whatever accrues before Task 6's push.
 - **The gate:**
@@ -180,6 +181,79 @@
 - [ ] **Step 5: Run** the three test files. Expected: PASS.
 - [ ] **Step 6: Gate** (full). Expected: exit 0.
 - [ ] **Step 7: Commit** `feat(gate): Say whether a capped chain was confirmed dead`, then push.
+
+### Task 2b: The ledger records time-limit failures
+
+Added at the owner's request on 2026-12-29, about 20:10 CT: "lets do this", to a note that the Phase 8 revert rule couldn't be checked from the ledger. Spec Design 6, "Time-limit failures".
+
+**Files:**
+- Create: `scripts/_lib/gate-time-limits-reporter.mjs`, a Vitest reporter (default export, a class).
+- Modify:
+  - `vitest.config.ts` and `vitest.scripts.config.ts`: `reporters: ['default', './scripts/_lib/gate-time-limits-reporter.mjs']`;
+  - `scripts/_lib/review-gate.mjs`: the file helpers below;
+  - `scripts/review-gate.mjs` (`runPlan`).
+- Test:
+  - `scripts/_lib/gate-time-limits-reporter.test.mjs`, the unit test;
+  - `scripts/_lib/gate-time-limits-reporter.spawn.test.mjs`, one real Vitest run. It goes in `SCRIPTS_SPAWN_TEST_FILES` in `vitest.scripts.config.ts`;
+  - `scripts/_lib/review-gate.test.mjs` and `scripts/_lib/review-gate.plan.cli.test.mjs`.
+
+**What is checked already** (installed Vitest 4.1.12):
+- `@vitest/runner` throws `` `${isHook ? "Hook" : "Test"} timed out in ${timeout}ms.` `` for a test or hook timeout.
+- `birpc` throws `[birpc] timeout on calling "<method>"` when a worker call times out, which is how heavy load usually shows.
+- The reporter hooks `onTestCaseResult(testCase)`, `onTestModuleEnd(testModule)` and `onTestRunEnd(testModules, unhandledErrors, reason)` exist in `node_modules/vitest/dist/chunks/reporters.d.*.d.ts`.
+- Check the names of the suite and module error accessors there too, before using them.
+
+**Interfaces:**
+- `TimeLimit`: `{ kind: 'test' | 'hook' | 'rpc', project: string, file: string | null, test: string | null, ms: number | null }`.
+  - `file` is repo-relative with forward slashes.
+  - `test` is the test's full name; null for a hook on a module, and for an RPC timeout.
+  - `ms` is the timeout from the message; null for an RPC timeout.
+- In `scripts/_lib/review-gate.mjs`, beside the plan record (`gitPath`):
+  - `TIME_LIMITS_FILE = 'review-gate-time-limits.jsonl'`;
+  - `appendTimeLimits(items: TimeLimit[]): void`, with one `appendFileSync` for the batch;
+  - `readTimeLimits(): TimeLimit[]`, which skips lines that don't parse;
+  - `clearTimeLimits(): void`.
+- The reporter:
+  - It collects a `TimeLimit` for each error that matches one of the two messages above:
+    - on a test case's result;
+    - on a suite's or module's errors (a `beforeAll` or `afterAll` hook);
+    - in the run's unhandled errors.
+  - Other failures and passing tests are ignored.
+  - At `onTestRunEnd` it calls `appendTimeLimits` once, when it has any.
+  - A write that throws prints `gate-time-limits: could not record time limits: <message>` to stderr and never fails the run.
+  - **Every Vitest run carries it,** CI's and a developer's included, since the configs set it. Outside a gate the file just collects timeouts until the next gate clears it.
+  - **gate-select:** if its `createVitest` options set `reporters`, add the reporter there too, so the app stage of an `app` plan carries it.
+- `runPlan`:
+  - It calls `clearTimeLimits()` before each chain.
+  - After the chain, it puts `readTimeLimits()` on that chain's `Hold` as `timeLimits`, with at most 50 entries, plus `timeLimitCount`, the full count.
+  - A hold under which no chain ran has `timeLimits: null` and `timeLimitCount: null`.
+  - A read that throws records `null` for both and prints one warning, never changing the exit code.
+
+- [ ] **Step 1: Write the failing tests.**
+  - **The reporter unit test** (`vi.mock` of `review-gate.mjs`'s `appendTimeLimits`, R3), with fake `TestCase`, `TestSuite` and `TestModule` objects shaped like the `.d.ts`:
+    - a test timeout gives `kind: 'test'` with its `ms`, project, file and full name;
+    - a module `beforeAll` timeout gives `kind: 'hook'`;
+    - an unhandled `[birpc] timeout on calling "onTaskUpdate"` gives `kind: 'rpc'`;
+    - an ordinary assertion failure and a passing test give nothing;
+    - no entries means no append;
+    - an append that throws prints the warning and the hook resolves.
+  - **The spawn test:**
+    - write a temp project with one test that sleeps 200 ms under a 50 ms timeout, and one file whose `beforeAll` sleeps past its 50 ms hook timeout;
+    - run Vitest on it with the reporter;
+    - assert the file holds one `'test'` and one `'hook'` entry.
+
+    This checks the real error objects, not the fakes.
+  - **The helpers:** the read, append and clear round trip; a torn line is skipped.
+  - **`runPlan` CLI**, with a fake chain step that appends a made-up `TimeLimit` line to the file:
+    - the ledger's hold has it, with `timeLimitCount: 1`;
+    - a stale file left before the chain is cleared;
+    - a passing chain with none gives `timeLimits: []`;
+    - a small gate that moves gives the lane hold `timeLimits: null`.
+- [ ] **Step 2: Run** `npx vitest run --config vitest.scripts.config.ts scripts/_lib/gate-time-limits-reporter.test.mjs scripts/_lib/review-gate.test.mjs scripts/_lib/review-gate.plan.cli.test.mjs`, then the spawn test alone. Expected: FAIL.
+- [ ] **Step 3: Implement** the reporter, the helpers, the two config entries and the `runPlan` change.
+- [ ] **Step 4: Run** the same tests. Expected: PASS. Check that a normal run's output is unchanged: the default reporter is still listed first.
+- [ ] **Step 5: Gate** (full). Expected: exit 0.
+- [ ] **Step 6: Commit** `feat(gate): Record each chain's time-limit failures in the gate-runs ledger`, then push.
 
 ### Task 3: Try the main lock once, announce `full`, keep an arrival time
 
@@ -420,9 +494,9 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
 
 **What the ledger can't show, and how the report handles it:**
 - **The metric:** the spec asks for full gates' Vitest times. The ledger records holds, not stage times, so hold time is the measure. Vitest stage times come from saved gate logs where they exist, and the report says which numbers are which.
-- **Why a gate failed:** the ledger has only `code` and `cap`. For each overlapped failure, the analyst looks for that gate's saved log to see whether a time limit caused it.
-  - One with no saved log is reported as "reason unknown".
-  - Two or more unknown overlapped failures count as grounds to look closer before recommending keep.
+- **Time-limit failures:** each hold's `timeLimits` (Task 2b) lists them by project. The revert rule counts full gates whose main hold overlapped an app lane hold and has a `timeLimits` entry from the `spawn` or `scripts-spawn` project.
+  - Other failure reasons come from saved logs where they exist, and are reported as "reason unknown" otherwise.
+  - Gates from worktrees that predate Task 2b have no `timeLimits` field; the report counts them apart.
 - **Worktrees the ledger can't see:** each worktree runs its own `review-gate.mjs`, so one branched before Task 1 writes no line. The analyst lists worktrees from `git worktree list` with no ledger line in the window, and reports every count as a floor.
 
 **The result** goes to the owner with a recommendation: keep, keep with a lowered lane priority, or revert Task 6. The author proposes reverting at once if a full gate's spawn test fails on a time limit twice while an app lane gate overlapped it.
