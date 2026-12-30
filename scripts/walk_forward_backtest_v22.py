@@ -414,13 +414,14 @@ def compute_cluster_bonuses(df: pd.DataFrame, tier1_threshold: float) -> pd.Seri
     Compute cluster bonus for each fire using trigger_time_ct proximity.
 
     A fire's cluster_size = count of DISTINCT other tickers that scored tier1
-    within ±5 minutes.
+    in the same date's 5-min bucket as the fire, or in the one before or after.
 
     Fully vectorized approach: for each (date, 5-min-bucket) group of tier1
-    fires, also include the preceding and following bucket (covering the full
-    ±5-min window regardless of where within a bucket a fire falls). Then
-    cross-join the per-fire bucket against the relevant tier1-bucket set to
-    count distinct other tickers. No Python row loop.
+    fires, also include the preceding and following bucket. That takes in
+    every fire within 5 minutes, plus some up to just under 10 minutes away,
+    because no time filter follows. Then cross-join the per-fire bucket
+    against the relevant tier1-bucket set to count distinct other tickers.
+    No Python row loop.
 
     Approximates computeClusterSize in api/_lib/lottery-fire-pipeline.ts
     (±1 five-minute bucket, so up to ~10 min).
@@ -449,9 +450,9 @@ def compute_cluster_bonuses(df: pd.DataFrame, tier1_threshold: float) -> pd.Seri
 
     # --- Build tier1 lookup: for each (date, bucket_idx) give the set of
     # tickers that fired tier1 in that bucket. We expand to ±1 bucket so
-    # that when we join a fire against "same bucket" we capture the full
-    # ±5-min window (a fire near the end of bucket B and a tier1 fire near
-    # the start of bucket B+1 are within 5 min of each other).
+    # that joining a fire on "same bucket" misses nothing within 5 min (a
+    # fire near the end of bucket B and a tier1 fire near the start of B+1
+    # are that close). It also takes in fires up to just under 10 min away.
     tier1 = work[work["is_tier1"]][["date", "ticker", "bucket_idx"]].copy()
     tier1 = tier1.drop_duplicates(subset=["date", "ticker", "bucket_idx"])
 
