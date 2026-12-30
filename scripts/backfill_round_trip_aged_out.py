@@ -14,8 +14,9 @@ Sources:
 Modes:
   neither flag  dry run: what would be written to the day's unevaluated fires
   --validate    recompute the fires the cron did evaluate and compare (V1 for
-                export, V2 for fulltape). With fulltape and --export-path it
-                also compares the two sources fire by fire (V3)
+                export, V2 for fulltape). With fulltape and --export-path it is
+                the V3 run instead: the tape against the cron, then against the
+                export fire by fire, neither gated
   --apply       the same check, then write. It refuses when the check misses its
                 bar, a target fire is not covered, or a backup file exists
 
@@ -42,7 +43,7 @@ import zlib
 from array import array
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -69,6 +70,7 @@ def _load_derive_side():
     hyphens rule out a plain import, so it is loaded by path."""
     path = SCRIPTS_DIR / 'reload-ws-option-trades-from-fulltape.py'
     spec = importlib.util.spec_from_file_location('reload_ws_from_fulltape', path)
+    assert spec is not None and spec.loader is not None  # a .py path has a loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module._derive_side
@@ -293,6 +295,7 @@ def load_export(path: Path, chains: set[str]) -> Source:
         raise Refusal(f'cannot read {path.name}, line {number}: {kind}') from None
     if first is None:
         raise Refusal(f'{path.name} holds no prints')
+    assert last is not None  # set together with first
     return Source(first, last, collector.chains())
 
 
@@ -338,26 +341,42 @@ def load_tape(day: date, fires: list[Fire]) -> Source:
     return Source(first, last, collector.chains())
 
 
+def session_window(day: date) -> tuple[datetime, datetime]:
+    """The Full Tape's daily boundary, [day - 1 20:00 ET, day 20:00 ET): the start
+    is inclusive, the end exclusive. A copy of `session_window` in
+    nightly/src/tape_convert.py: nightly is a separate service, not imported."""
+    boundary = time(20)
+    start = datetime.combine(day - timedelta(days=1), boundary, tzinfo=ET)
+    return start, datetime.combine(day, boundary, tzinfo=ET)
+
+
 def load_source(
     kind: str, export_path: Path | None, day: date, fires: list[Fire]
 ) -> Source:
-    """The source, refused unless its own first and last print are both on `day` in
-    New York: a neighboring day's file would make every window look empty."""
+    """The source, refused unless its own first and last print are both inside
+    `day`'s session: a neighboring day's file would make every window look empty."""
     if kind == 'export':
+        assert export_path is not None  # parse_args requires it for this source
         source = load_export(export_path, {f.chain for f in fires})
     else:
         source = load_tape(day, fires)
+    start, end = session_window(day)
     for edge, ms in (('first', source.first_ms), ('last', source.last_ms)):
-        on = (EPOCH + timedelta(milliseconds=ms)).astimezone(ET).date()
-        if on != day:
+        if not epoch_ms(start) <= ms < epoch_ms(end):
+            at = (EPOCH + timedelta(milliseconds=ms)).astimezone(ET)
             raise Refusal(
-                f"the source's {edge} print is on {on}, not {day}: wrong file"
+                f"the source's {edge} print, {at:%Y-%m-%d %H:%M:%S} ET, is outside "
+                f'the session of {day} ({start:%m-%d %H:%M} to {end:%m-%d %H:%M} ET): '
+                'wrong file'
             )
     first, last = (
         (EPOCH + timedelta(milliseconds=ms)).astimezone(CT)
         for ms in (source.first_ms, source.last_ms)
     )
-    print(f'{kind} source: {first:%H:%M:%S} to {last:%H:%M:%S} CT', flush=True)
+    # With dates: a tape starts the evening before.
+    print(
+        f'{kind} source: {first:%m-%d %H:%M:%S} to {last:%m-%d %H:%M:%S} CT', flush=True
+    )
     return source
 
 
@@ -467,20 +486,31 @@ def _print_skips(fires: list[Fire], outcomes: dict[int, Outcome]) -> None:
         print(f'    {reason}: {count}')
 
 
-def report_check(kind: str, fires: list[Fire], outcomes: dict[int, Outcome]) -> bool:
-    """V1 (export) or V2 (fulltape) on the day's valued fires. True when it passes."""
+def print_against_cron(
+    title: str, fires: list[Fire], outcomes: dict[int, Outcome]
+) -> list[tuple]:
+    """Compare the day's valued fires with what the cron stored, under `title`.
+    Returns the compared rows."""
     valued = [f for f in fires if not f.is_target]
     rows = [
         (f, f.stored_net, f.stored_deduct, outcomes[f.id])
         for f in valued
         if outcomes[f.id].skip is None
     ]
-    name = 'V1' if kind == 'export' else 'V2'
-    print(f"{name}: the {kind} route against the cron's stored values")
+    print(title)
     skipped = len(valued) - len(rows)
     print(f'  valued fires {len(valued)}, covered {len(rows)}, skipped {skipped}')
     _print_skips(valued, outcomes)
     print_comparison(rows, 'cron')
+    return rows
+
+
+def report_check(kind: str, fires: list[Fire], outcomes: dict[int, Outcome]) -> bool:
+    """V1 (export) or V2 (fulltape): the comparison with the cron, and its bar.
+    True when it passes."""
+    name = 'V1' if kind == 'export' else 'V2'
+    title = f"{name}: the {kind} route against the cron's stored values"
+    rows = print_against_cron(title, fires, outcomes)
     if kind == 'export':
         result = agreement(rows)
         passed = _at_least(result.deducts, result.fires, V1_MIN_PCT) and _at_least(
@@ -512,9 +542,12 @@ def report_check(kind: str, fires: list[Fire], outcomes: dict[int, Outcome]) -> 
 def report_v3(
     export_path: Path, day: date, fires: list[Fire], tape: dict[int, Outcome]
 ) -> None:
-    """The tape route against the export route on every fire both cover, targets
-    included. Reported, not gated."""
+    """The V3 run: the tape route against the cron's stored values, then against
+    the export route on every fire both cover, targets included. Both are reported;
+    neither is gated."""
     source = load_source('export', export_path, day, fires)
+    title = "V3: the tape route against the cron's stored values (reported, not gated)"
+    print_against_cron(title, fires, tape)
     export = {f.id: evaluate(f, source) for f in fires}
     covered = Counter(
         (export[f.id].skip is None, tape[f.id].skip is None) for f in fires
@@ -712,7 +745,8 @@ def default_out() -> Path:
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    summary = (__doc__ or '').split('\n')[0]  # None under python -OO
+    parser = argparse.ArgumentParser(description=summary)
     parser.add_argument(
         '--date',
         required=True,
@@ -769,6 +803,7 @@ def run(args: argparse.Namespace) -> None:
                 os.environ.setdefault(name, env[name])
 
     day = args.date
+    backups: tuple[Path, Path] | None = None
     if args.apply:
         out = args.out or default_out()
         backups = (out / f'{day}-before.csv', out / f'{day}-after.csv')
@@ -785,9 +820,10 @@ def run(args: argparse.Namespace) -> None:
     outcomes = {f.id: evaluate(f, source) for f in fires}
 
     if args.validate:
-        report_check(args.source, fires, outcomes)
         if args.source == 'fulltape' and args.export_path:
             report_v3(args.export_path, day, fires, outcomes)
+        else:
+            report_check(args.source, fires, outcomes)
         print('nothing written')
         return
 
@@ -808,6 +844,7 @@ def run(args: argparse.Namespace) -> None:
         print('no target rows: nothing to write')
         return
 
+    assert backups is not None  # set above: only --apply gets here
     written = write_targets(db_url, day, targets, outcomes, *backups)
     old_score = {f.id: f.combined_score for f in targets}
     changed = sum(score != old_score[row_id] for row_id, _, _, score in written)

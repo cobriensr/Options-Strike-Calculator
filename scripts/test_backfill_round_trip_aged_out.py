@@ -25,6 +25,7 @@ import importlib.util
 import json
 import os
 import sys
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -138,6 +139,7 @@ def tape_schema() -> dict:
     borrowed = [n for n in ('constants', 'calendar_nyse') if n not in sys.modules]
     name = 'tape_convert_for_round_trip_test'
     spec = importlib.util.spec_from_file_location(name, nightly_src / 'tape_convert.py')
+    assert spec is not None and spec.loader is not None  # a .py path has a loader
     module = importlib.util.module_from_spec(spec)
     sys.path.insert(0, str(nightly_src))
     sys.modules[name] = module
@@ -273,8 +275,8 @@ class FakeDb:
         self.rollbacks = 0
         self.fail_update: int | None = None
         self.fail_commit = False
-        self.before_update = None
-        self.before_commit = None
+        self.before_update: Callable[[FakeDb], object] | None = None
+        self.before_commit: Callable[[FakeDb], object] | None = None
 
     def connect(self, dsn: str, **kwargs) -> FakeConn:
         assert dsn == DB_URL
@@ -464,32 +466,64 @@ def test_a_later_entry_with_no_trades_in_the_window_is_skipped(tmp_path):
     assert (covered.skip, covered.total, covered.net) == (None, 3, 0.0)
 
 
-# ── the source's own date ───────────────────────────────────────────────────
+# ── the source's own session ────────────────────────────────────────────────
+# A Full Tape day is [day - 1 20:00 ET, day 20:00 ET): the overnight index option
+# prints sit before midnight.
 
 
+def et(day_of_march: int, hour: int, minute: int = 0) -> datetime:
+    return datetime(
+        2031, 3, day_of_march, hour, minute, tzinfo=ZoneInfo('America/New_York')
+    )
+
+
+@pytest.mark.parametrize('kind', ['export', 'fulltape'])
 @pytest.mark.parametrize(
-    'stray',
+    ('stray', 'accepted'),
     [
-        datetime(2031, 3, 11, 23, 59, tzinfo=ZoneInfo('America/New_York')),
-        datetime(2031, 3, 13, 0, 0, tzinfo=ZoneInfo('America/New_York')),
+        (et(11, 20) - MS, False),
+        (et(11, 20), True),
+        (et(11, 20, 30), True),
+        (et(12, 20) - MS, True),
+        (et(12, 20), False),
     ],
-    ids=['first print on the day before', 'last print on the day after'],
+    ids=[
+        'a ms before the start',
+        'at the start',
+        'the evening before',
+        'a ms before the end',
+        'at the end',
+    ],
 )
-def test_an_export_from_another_date_is_refused(harness, capsys, stray):
+def test_a_source_must_lie_inside_the_days_session(
+    harness, capsys, kind, stray, accepted
+):
+    """The stray print is the source's first or last, past the two bookends."""
+    db = harness.db([fire()])
+    if kind == 'export':
+        path = harness.export([TRIGGER_PRINT, (BOOKEND_CHAIN, stray, 1, 'mid')])
+        code = harness.export_run(path)
+    else:
+        harness.tape([tape_print(T0), tape_print(stray, chain=BOOKEND_CHAIN)])
+        code = harness.run('--source', 'fulltape')
+    assert code == (0 if accepted else 1)
+    assert ('wrong file' in capsys.readouterr().err) is (not accepted)
+    assert db.updates() == []
+
+
+@pytest.mark.parametrize('neighbor', [11, 13], ids=['the day before', 'the day after'])
+def test_a_neighboring_days_export_is_refused(harness, capsys, neighbor):
+    """The saved exports run 09:15 to 16:06 ET on their own day."""
     db = harness.db([fire(net='1', deduct=0), fire(id=2)])
-    path = harness.export([TRIGGER_PRINT, (BOOKEND_CHAIN, stray, 1, 'mid')])
+    prints = [
+        (BOOKEND_CHAIN, et(neighbor, 9, 15), 1, 'mid'),
+        (BOOKEND_CHAIN, et(neighbor, 16, 6), 1, 'mid'),
+    ]
+    path = harness.export(prints, bookends=False)
     assert harness.export_run(path, '--apply') == 1
     assert 'wrong file' in capsys.readouterr().err
     assert db.updates() == []
     assert not harness.out.exists()
-
-
-def test_the_date_is_new_yorks_not_utcs(harness):
-    # 23:30 ET on the day is already the next day in UTC.
-    late = datetime(2031, 3, 12, 23, 30, tzinfo=ZoneInfo('America/New_York'))
-    harness.db([fire()])
-    path = harness.export([TRIGGER_PRINT, (BOOKEND_CHAIN, late, 1, 'mid')])
-    assert harness.export_run(path) == 0
 
 
 @pytest.mark.parametrize('kind', ['export', 'fulltape'])
@@ -916,7 +950,9 @@ def test_apply_refuses_when_no_valued_fire_is_covered(harness):
 # ── V2: the tape route's bar, the 08:00 CT hour ─────────────────────────────
 
 
-def tape_day(stored: list[tuple[str, int]], at: datetime = T0, first_id: int = 100):
+def tape_day(
+    stored: list[tuple[str, int, str]], at: datetime = T0, first_id: int = 100
+):
     """Like valued_day, on the tape: the recomputation is net -1, deduct -3 where
     `stored` says so, and net 1, deduct 0 for a stored deduct of 0 or a 'flip'."""
     fires, prints = [], []
@@ -996,7 +1032,16 @@ def test_v3_compares_the_two_routes_on_valued_and_target_fires(harness, capsys):
     )
     args = ('--source', 'fulltape', '--validate', '--export-path', str(export))
     assert harness.run(*args) == 0
-    v3 = capsys.readouterr().out.split('V3')[1]
+    out = capsys.readouterr().out
+    # This run gates nothing: no V2 label, no bar, no verdict.
+    for word in ('V2', 'PASS', 'FAIL', 'bar,', 'not available'):
+        assert word not in out
+    against_cron, v3 = out.split('V3:')[1:]
+    assert "the tape route against the cron's stored values" in against_cron
+    assert 'not gated' in against_cron
+    assert 'valued fires 1, covered 1, skipped 0' in against_cron
+    assert 'cron -3 -> -3: 1' in against_cron
+    assert 'the tape route against the export route' in v3
     assert 'compared 2, covered by the export only 0, by the tape only 0' in v3
     assert 'covered by neither 1' in v3
     assert 'export -3 -> 0: 1' in v3
