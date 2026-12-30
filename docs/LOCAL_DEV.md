@@ -94,6 +94,8 @@ New tables, columns and indexes go in `MIGRATIONS` in that file, never in `initD
 - Raise the `mockSql.transaction` total by 1 (each `statements:` migration runs in one `sql.transaction()`).
 - Extend the breakdown comments above both totals. The one above the `mockSql.transaction` total names the top migration id.
 
+A new table also needs a line in `nightly/src/stored_values_tables.py`; `stored-values-tables.test.ts` fails without it. That file is a nightly watch path, so push after 15:00 CT.
+
 ## Tests
 
 - `npm run test:run` — vitest unit tests of `src/` and `api/`. **Runs without env vars** (Neon and Schwab are mocked).

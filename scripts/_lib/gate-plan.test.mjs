@@ -66,6 +66,8 @@ const TAKEIT_SYNC_TEST = 'api/__tests__/takeit-model-sync.test.ts';
 const TAKEIT_PARITY_TEST = 'api/__tests__/takeit-score.parity.test.ts';
 const PLOT_PROMPTS_TEST = 'api/__tests__/plot-analysis-prompts.test.ts';
 const PIN_ANALYSIS_PY = 'ml/src/pin_analysis.py';
+const STORED_VALUES_TEST = 'api/__tests__/stored-values-tables.test.ts';
+const STORED_VALUES_PY = 'nightly/src/stored_values_tables.py';
 const TAKEIT_FIXTURES = 'sidecar/tests/fixtures/takeit';
 const XGB_CLASSIFIER = `${TAKEIT_FIXTURES}/xgb-*_classifier.json`;
 
@@ -310,6 +312,7 @@ describe('classifyPath', () => {
     ['nightly/src/constants.py', 'guarded'],
     ['nightly/src/main.py', 'guarded'],
     ['nightly/Dockerfile', 'guarded'],
+    [STORED_VALUES_PY, 'guarded'],
     ['ml/src/options_features/calendar.py', 'guarded'],
     ['ml/src/setups_backtest/econ_calendar.csv', 'guarded'],
     ['ml/src/utils/__init__.py', 'guarded'],
@@ -617,6 +620,7 @@ describe('rulesFor', () => {
     [['nightly/Dockerfile'], [NIGHTLY_TEST]],
     [['nightly/src/main.py'], [NIGHTLY_TEST]],
     [['nightly/src/constants.py'], [NIGHTLY_TEST]],
+    [[STORED_VALUES_PY], [STORED_VALUES_TEST]],
     [['.githooks/pre-push'], [NIGHTLY_TEST, PRE_PUSH_TEST, SPAWN_CLOSURE_TEST]],
     [
       ['docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md'],
@@ -709,7 +713,12 @@ describe('rulesFor: the app rules', () => {
   it.each([
     ['src/App.tsx', APP_TSX_TESTS],
     ['src/main.tsx', MAIN_TSX_TESTS],
-    ['api/_lib/db-migrations.ts', [FLOW_BACKFILL_TEST, NO_SESSION_SET_TEST]],
+    [
+      'api/_lib/db-migrations.ts',
+      [FLOW_BACKFILL_TEST, NO_SESSION_SET_TEST, STORED_VALUES_TEST],
+    ],
+    // the base tables, which the stored-values list must name too
+    ['api/_lib/db.ts', [STORED_VALUES_TEST]],
     // the three backfill scripts that greek-nope-backfill.cli runs import it
     ['api/_lib/bulk-upsert.ts', [GREEK_NOPE_TEST]],
     ['api/x.ts', [NO_SESSION_SET_TEST, BOTID_SYNC_TEST]],

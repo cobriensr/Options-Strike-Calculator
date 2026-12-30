@@ -123,6 +123,9 @@ jobs:
               - 'nightly/Dockerfile'
               - 'nightly/src/main.py'
               - 'nightly/src/constants.py'
+              # api/__tests__/stored-values-tables.test.ts holds this table
+              # list to the tables db-migrations.ts and db.ts create.
+              - 'nightly/src/stored_values_tables.py'
               - '.githooks/**'
               # api/__tests__/cron-schedules.test.ts checks that this spec exists.
               - 'docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md'

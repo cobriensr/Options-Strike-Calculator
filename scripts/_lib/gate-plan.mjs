@@ -233,6 +233,7 @@ export const AREA_PATTERNS = Object.freeze({
     'nightly/Dockerfile',
     'nightly/src/main.py',
     'nightly/src/constants.py',
+    'nightly/src/stored_values_tables.py',
     'docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md',
     '.github/workflows/ci.yml',
     // private-content.hook.test.mjs reads its "Push scan setup" lines. Markdown
@@ -290,6 +291,7 @@ const UNCHECKED_WRITERS_TEST = 'scripts/_lib/unchecked-writers.test.mjs';
 const NO_SESSION_SET_TEST = 'api/__tests__/no-session-set.test.ts';
 const BOTID_SYNC_TEST = 'api/__tests__/botid-protect-sync.test.ts';
 const API_SRC_SCOPE_TEST = 'scripts/_lib/eslint-api-src-scope.test.mjs';
+const STORED_VALUES_TEST = 'api/__tests__/stored-values-tables.test.ts';
 
 /**
  * The tests that read a file the JS tree doesn't import, so no graph finds
@@ -415,6 +417,11 @@ export const RULES = Object.freeze(
       pattern: 'nightly/src/constants.py',
       tests: ['scripts/_lib/nightly-push-window.test.mjs'],
       why: 'nightly-push-window.test.mjs reads the run length from its constants',
+    },
+    {
+      pattern: 'nightly/src/stored_values_tables.py',
+      tests: [STORED_VALUES_TEST],
+      why: 'stored-values-tables.test.ts reads the table list from it',
     },
     {
       pattern: '.githooks/pre-push',
@@ -565,8 +572,17 @@ export const RULES = Object.freeze(
     },
     {
       pattern: 'api/_lib/db-migrations.ts',
-      tests: ['scripts/_lib/flow-data-backfill.test.mjs', NO_SESSION_SET_TEST],
-      why: "flow-data-backfill.test.mjs reads migration #4's CREATE TABLE for flow_data; no-session-set.test.ts checks its SET LOCAL lines (flow-data-backfill-pglite imports the migrations, so a graph finds it)",
+      tests: [
+        'scripts/_lib/flow-data-backfill.test.mjs',
+        NO_SESSION_SET_TEST,
+        STORED_VALUES_TEST,
+      ],
+      why: "flow-data-backfill.test.mjs reads migration #4's CREATE TABLE for flow_data; no-session-set.test.ts checks its SET LOCAL lines (flow-data-backfill-pglite imports the migrations, so a graph finds it); stored-values-tables.test.ts reads which tables it creates",
+    },
+    {
+      pattern: 'api/_lib/db.ts',
+      tests: [STORED_VALUES_TEST],
+      why: 'stored-values-tables.test.ts reads the base tables it creates',
     },
     {
       pattern: 'api/__tests__/no-database-guard.test.ts',
