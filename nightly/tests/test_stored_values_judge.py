@@ -23,7 +23,7 @@ from stored_values_judge import (
     TableHistory,
     judge_session,
 )
-from stored_values_tables import Table
+from stored_values_tables import TABLES, Table
 
 SESSIONS = trading_days(date(2026, 3, 2), date(2026, 6, 30))  # no early close in these months
 ADDED = date(2026, 7, 1)
@@ -306,6 +306,31 @@ def test_a_must_group_is_not_named_when_the_whole_table_has_no_rows() -> None:
     got = judge_session(table, night(0, groups={}, columns={}), TableHistory(), Exemptions())
 
     assert names(got) == [("*", "", "no rows")]
+
+
+@pytest.mark.parametrize(
+    ("exemptions", "raised"),
+    [
+        pytest.param(Exemptions(), ["*"], id="reported, one finding"),
+        pytest.param(
+            Exemptions(
+                accepts=(Accept("ws_option_trades", None, "*", "no rows", "made up", ADDED),)
+            ),
+            ["SPXW"],
+            id="accepted, the must group is named",
+        ),
+    ],
+)
+def test_an_accepted_no_rows_of_the_table_does_not_hide_a_must_group(
+    exemptions: Exemptions, raised: list[str]
+) -> None:
+    table = TABLES["ws_option_trades"]
+    groups = {"SPY": rows(0), "QQQ": rows(0)}
+    figures = night(0, groups=groups, columns={}, empty_windows=1)
+
+    got = judge_session(table, figures, TableHistory(), exemptions)
+
+    assert names(got) == [(group, "", "no rows") for group in raised]
 
 
 def test_a_must_group_never_seen_is_named_and_gets_no_entry() -> None:
@@ -677,6 +702,87 @@ def test_a_missing_must_group_leaves_its_columns_older_entries_alone() -> None:
     assert flags(history.columns["AAA", "price"]) == [False]
 
 
+def series_of(sessions: list[int]) -> Series:
+    series = Series()
+    for i in sessions:
+        series.push(Entry(day(i), col(i)))
+    return series
+
+
+def marked(history: TableHistory) -> dict[tuple[str, str], list[int]]:
+    """Per series, the sessions of its flagged entries, as indexes into `SESSIONS`."""
+    every = {(group, ""): series for group, series in history.groups.items()} | history.columns
+    return {
+        key: [SESSIONS.index(entry.session) for entry in series.recent if entry.flagged]
+        for key, series in every.items()
+    }
+
+
+@pytest.mark.parametrize(
+    ("label", "covered"),
+    [
+        pytest.param("AAA", [("AAA", ""), ("AAA", "price")], id="a group"),
+        pytest.param(
+            WHOLE,
+            [("AAA", ""), ("BBB", ""), ("*", ""), ("AAA", "price"), ("BBB", "price")],
+            id="the whole table",
+        ),
+    ],
+)
+def test_a_finding_over_several_sessions_flags_them_by_date(label: str, covered: list) -> None:
+    """The columns were silent in sessions 2 and 4: counting three entries back would reach 0."""
+    history = TableHistory(
+        groups={group: series_of([0, 1, 2, 3, 4]) for group in ("AAA", "BBB", WHOLE)},
+        columns={(group, "price"): series_of([0, 1, 3]) for group in ("AAA", "BBB")},
+    )
+
+    judge._flag_covered(history, label, {day(2), day(3), day(4)})
+
+    assert marked(history) == {
+        key: ([2, 3, 4] if key[1] == "" else [3]) if key in covered else []
+        for key in marked(history)
+    }
+
+
+@pytest.mark.parametrize(
+    ("label", "flagged_sessions"),
+    [
+        pytest.param(
+            "AAA",
+            {("AAA", ""): [1, 2, 3], ("AAA", "price"): [1], ("BBB", ""): [], ("*", ""): []},
+            id="a group",
+        ),
+        pytest.param(
+            WHOLE,
+            {
+                ("AAA", ""): [1, 2, 3],
+                ("AAA", "price"): [1],
+                ("BBB", ""): [2, 3],
+                ("*", ""): [1, 2, 3],
+            },
+            id="the whole table",
+        ),
+    ],
+)
+def test_a_group_hit_counts_back_over_its_own_series(
+    monkeypatch: pytest.MonkeyPatch, label: str, flagged_sessions: dict
+) -> None:
+    """No rule on a group counts more than tonight yet, so a made-up one counts three."""
+
+    def over_three(must: tuple, figures: SessionFigures):
+        if figures.session == day(3):
+            yield label, judge._Hit("silent", "made up", 3)
+
+    monkeypatch.setattr(judge, "_group_hits", over_three)
+    without = {"BBB": rows(0)}  # AAA has no rows on the last two nights
+    quiet = [night(i, groups=without, columns={}) for i in (2, 3)]
+    history = TableHistory()
+
+    judge_all(FEED, [night(0), night(1), *quiet], history)
+
+    assert marked(history) == flagged_sessions
+
+
 @pytest.mark.parametrize(
     ("bad", "sessions", "counted"),
     [
@@ -738,3 +844,79 @@ def test_the_tape_run_leaves_the_groups_alone() -> None:
     assert set(history.groups) == {"AAA", "*"}
     assert [len(series.recent) for series in history.groups.values()] == [1, 1]
     assert (history.judged, history.tape_judged) == (day(0), day(1))
+
+
+def test_a_run_without_tape_takes_no_flag_from_an_earlier_run_of_the_session() -> None:
+    """A refilled session is judged again: rows that are clean now make a healthy entry."""
+    history = TableHistory()
+
+    judge_all(FEED, [night(0, groups={"AAA": rows(0, wrong_day=1)}), night(0)], history)
+
+    assert flags(history.columns["AAA", "price"]) == [True, False]
+
+
+INVERSION = ("other", "realized_flow_inversion_pct")  # a tape column of the lottery fires
+
+
+def lottery(i: int, groups: Mapping[str, GroupRows] | None = None) -> SessionFigures:
+    """Session `i` of the lottery fires: a column the writer fills and one the tape fills."""
+    columns = {("other", "trigger_delta"): col(i), INVERSION: col(i)}
+    return night(i, groups={"other": rows(i)} if groups is None else groups, columns=columns)
+
+
+def test_a_tape_column_is_flagged_when_its_group_was_that_session() -> None:
+    table = TABLES["lottery_finder_fires"]
+    bad = lottery(0, {"other": rows(0, wrong_day=5)})
+    history = TableHistory()
+    plain = judge_session(table, bad, history, Exemptions())
+
+    judge_session(table, bad, history, Exemptions(), tape=True)
+
+    assert names(plain) == [("other", "", "wrong day")]
+    assert flagged(history) == {("other", ""), ("other", "trigger_delta"), INVERSION}
+
+
+@pytest.mark.parametrize(
+    "plain",
+    [
+        pytest.param(
+            night(0, groups={"AAA": rows(0)}, columns={}, empty_windows=1),
+            id="an empty sample window",
+        ),
+        pytest.param(night(0, groups={}, columns={}), id="no rows, then late ones"),
+    ],
+)
+def test_a_tape_column_is_flagged_when_the_whole_table_was_that_session(
+    plain: SessionFigures,
+) -> None:
+    table = Table("made_up_late", "feed", ts="ts", group=("ticker",), tape_columns=("outcome",))
+    history = TableHistory()
+    judge_session(table, plain, history, Exemptions())
+    late = night(0, columns={("AAA", "outcome"): col(0)})
+
+    judge_session(table, late, history, Exemptions(), tape=True)
+
+    assert flags(history.columns["AAA", "outcome"]) == [True]
+
+
+@pytest.mark.parametrize(
+    ("first", "taped", "marked_tonight"),
+    [
+        pytest.param({"other": rows(0, wrong_day=5)}, 0, True, id="the flagged session"),
+        pytest.param({"other": rows(0, wrong_day=5)}, 1, False, id="another session"),
+        pytest.param(
+            {"other": rows(0), "SPXW": rows(0, wrong_day=5)}, 0, False, id="another group"
+        ),
+    ],
+)
+def test_a_tape_column_takes_only_its_own_sessions_and_groups_flag(
+    first: dict, taped: int, marked_tonight: bool
+) -> None:
+    """A later, healthy session is judged before the tape run, as the tape lands late."""
+    table = TABLES["lottery_finder_fires"]
+    history = TableHistory()
+    judge_all(table, [lottery(0, first), lottery(1)], history)
+
+    judge_session(table, lottery(taped), history, Exemptions(), tape=True)
+
+    assert flags(history.columns[INVERSION]) == [marked_tonight]

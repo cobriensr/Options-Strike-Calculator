@@ -14,7 +14,7 @@ Spec: docs/superpowers/specs/2026-12-29-stored-values-check-design.md
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Container, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from statistics import median
@@ -111,16 +111,22 @@ class _Hit(NamedTuple):
     sessions: int = 1
 
 
-def _group_hits(table: Table, figures: SessionFigures) -> Iterator[tuple[str, _Hit]]:
-    """What is wrong with tonight's rows, as (group label, hit)."""
+def _table_hit(table: Table, figures: SessionFigures) -> _Hit | None:
+    """`no rows` for the whole table: a feed or daily table with none, or an empty sample
+    window."""
     total = sum(found.rows for found in figures.groups.values())
     if (table.kind != "events" and not total) or figures.empty_windows:
         note = f"no rows in sample windows: {figures.empty_windows}" if total else "no rows"
-        yield WHOLE, _Hit("no rows", note)
-    else:
-        for label in table.must:
-            if label not in figures.groups:
-                yield label, _Hit("no rows", "no rows")
+        return _Hit("no rows", note)
+    return None
+
+
+def _group_hits(must: Iterable[str], figures: SessionFigures) -> Iterator[tuple[str, _Hit]]:
+    """What is wrong with tonight's groups, as (group label, hit): one of `must` with no rows,
+    and rows on the wrong day or outside the window."""
+    for label in must:
+        if label not in figures.groups:
+            yield label, _Hit("no rows", "no rows")
     for label, found in figures.groups.items():
         if found.wrong_day:
             note = f"{found.wrong_day} of {found.rows} rows filed under the wrong day"
@@ -168,6 +174,30 @@ def _ladder(recent: Sequence[Entry[ColumnFigures]], boolean: bool) -> Iterator[_
             yield _Hit("dead column", note, RECENT_SESSIONS)
 
 
+def _flag_covered(history: TableHistory, label: str, dates: Container[date]) -> None:
+    """Flag the entries of `dates` in every series a finding on `label` covers: the group and
+    its columns, or every series for `WHOLE`. By date, not by count: a column has no entry for
+    a session its group had no rows in."""
+    covered = [
+        *(series for group, series in history.groups.items() if label in (group, WHOLE)),
+        *(series for (group, _), series in history.columns.items() if label in (group, WHOLE)),
+    ]
+    for series in covered:
+        for entry in series.recent:
+            if entry.session in dates:
+                entry.flagged = True
+
+
+def _session_flagged(history: TableHistory, label: str, session: date) -> bool:
+    """Whether the group, or the whole table, holds a flagged entry for the session."""
+    return any(
+        entry.flagged and entry.session == session
+        for series in (history.groups.get(label), history.groups.get(WHOLE))
+        if series is not None
+        for entry in series.recent
+    )
+
+
 def judge_session(
     table: Table,
     figures: SessionFigures,
@@ -180,16 +210,18 @@ def judge_session(
 
     `history` changes in place. An accepted finding is dropped before anything is flagged.
     `tape` judges the table's `tape_columns` and nothing else; without it they are left out.
+    A tape column's session starts flagged when the run without `tape` flagged it for the
+    column's group or for the table.
     """
     session = figures.session
     early_close = session.isoformat() in EARLY_CLOSE_DATES
-    tonight: dict[tuple[str, str], Entry] = {}  # (group, column); a group's own has column ""
+    columns: list[tuple[str, str]] = []  # the (group, column) series pushed tonight
 
     def push[F](series: Series[F], group: str, column: str, found: F) -> None:
-        broken = exemptions.is_broken(table.name, group, column, session)
-        entry = Entry(session, found, flagged=broken, early_close=early_close)
-        series.push(entry)
-        tonight[group, column] = entry
+        flagged = exemptions.is_broken(table.name, group, column, session) or (
+            tape and _session_flagged(history, group, session)
+        )
+        series.push(Entry(session, found, flagged=flagged, early_close=early_close))
 
     if not tape:
         groups = {label: GroupRows(rows=0) for label in history.groups}  # on file, none tonight
@@ -200,6 +232,7 @@ def judge_session(
     for (label, column), found in figures.columns.items():
         if (column in table.tape_columns) == tape:
             push(history.columns.setdefault((label, column), Series()), label, column, found)
+            columns.append((label, column))
 
     findings: list[Finding] = []
 
@@ -212,15 +245,24 @@ def judge_session(
                 return hit
         return None
 
-    if not tape:
-        for label, hit in _group_hits(table, figures):
-            if report(label, "", [hit]):
-                # A group takes its columns with it, and the whole table takes everything.
-                for (group, _), entry in tonight.items():
-                    if label in (group, WHOLE):
-                        entry.flagged = True
+    def report_group(label: str, hit: _Hit) -> bool:
+        """Report a finding on a group or the whole table, and flag the sessions it counted."""
+        if not report(label, "", [hit]):
+            return False
+        own = history.groups.get(label)  # a `must` group never seen has no series
+        if own is not None:
+            _flag_covered(history, label, {entry.session for entry in own.recent[-hit.sessions :]})
+        return True
 
-    for group, column in [key for key in tonight if key[1]]:
+    if not tape:
+        must = table.must
+        whole = _table_hit(table, figures)
+        if whole and report_group(WHOLE, whole):
+            must = ()  # the table is reported as a whole: naming its groups adds nothing
+        for label, hit in _group_hits(must, figures):
+            report_group(label, hit)
+
+    for group, column in columns:
         recent = history.columns[group, column].recent
         for hits in (
             _never_negative(table, group, column, recent),
