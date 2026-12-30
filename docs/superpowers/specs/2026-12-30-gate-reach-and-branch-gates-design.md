@@ -2,7 +2,7 @@
 
 **Goal:** a gate runs only the `scripts/` tests its change can reach, and a branch that touches the gate's own files runs the full gate once, before its push, instead of on every commit.
 
-**Status:** APPROVED by the owner, 2026-12-30. Nothing is built yet. Next is the build plan for Part 1.
+**Status:** APPROVED by the owner, 2026-12-30. Part 1 is built (plan: `docs/superpowers/plans/2026-12-30-gate-scripts-reach.md`). Part 2 isn't.
 
 ## Owner decisions
 
@@ -118,7 +118,7 @@ For the spawned scripts in Part 1:
 - `buildPlan` stops adding `SCRIPTS_TESTS`, and the constant goes. A plan with a `scripts` path has `scripts-vitest` in its `vitest` field.
 - `chainFor` and `appChainFor` run `node scripts/gate-select.mjs scripts-vitest` for any plan whose areas include `scripts`. `gate-select` reads the paths and rule tests from the plan record, as it does for `app` plans.
 - A `guarded` or `tooling` plan without a `scripts` path keeps its direct test list.
-- `chainFor`'s two refusals (`EMPTY_VITEST` and `STAGE_MISMATCH`) stay for `guarded` plans. A `scripts` plan is exempt from both, as `app` plans are, because its tests are found at run time.
+- `chainFor`'s two refusals (`EMPTY_VITEST` and `STAGE_MISMATCH`) stay. As built, a `scripts` plan keeps `STAGE_MISMATCH`, with `scripts-vitest` counted as a stage it always needs. `EMPTY_VITEST` doesn't apply to that stage, because `gate-select` finds its tests at run time, though a plan that names no Vitest stage at all is still refused.
 - Type-check, ESLint and Prettier stay as they are.
 
 ### 1.2 Spawned scripts
@@ -163,7 +163,10 @@ For the spawned scripts in Part 1:
 The scripts stage still runs every test when:
 
 - `vitest.scripts.config.ts` changed. It sets how every one of them runs, is in the `scripts` area, and selects only 5 by graph;
-- a changed `scripts`-area path no longer exists. A deleted or renamed module selects nothing by graph, and no tsconfig checks the `.mjs` files that may still import it.
+- a changed `scripts`-area path no longer exists. A deleted or renamed module selects nothing by graph, and no tsconfig checks the `.mjs` files that may still import it;
+- a changed `scripts`-area file with no script extension has no `RULES` row (added by the final review, 2026-12-30). Neither the graph nor the walk sees a file read with `fs`, so a new data file would select no test.
+
+**A known gap.** A branch that changes both app code and scripts, and deletes or renames an `api/` or `src/` module, no longer runs the `.mjs` scripts tests that import it. A spawned script that still imports the module selects no test either, because the walk reaches only files that are there. `spawn-closure-guard.test.mjs`, which a change to any `.ts`, `.tsx` or `.mjs` file under `api/` or `src/` selects, does fail on that import when the test's own source names the script. The 2026-12-04 spec accepts the same gap for `app` plans ("Deleted modules"), and CI catches it.
 
 ### 1.5 Proof before it goes live
 
