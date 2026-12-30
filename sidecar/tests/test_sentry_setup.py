@@ -495,7 +495,7 @@ class TestFrameLocals:
 SECRET = "s3cr3t" + "-pw"
 HUNTER2 = "hunt" + "er2"
 PG_HOST = "db.example.invalid"
-# psycopg2 echoes the offending conninfo for a malformed DSN.
+# A database driver echoes the offending conninfo for a malformed DSN.
 _PG_DSN = _dsn("postgresql", "neon_user", SECRET, PG_HOST, "/neondb")
 PG_DSN_ERROR = f'invalid dsn: missing "=" after "{_PG_DSN}" in connection info string'
 PG_KV_ERROR = (

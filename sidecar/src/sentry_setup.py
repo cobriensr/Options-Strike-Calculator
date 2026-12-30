@@ -46,7 +46,7 @@ _capture_log = get_logger(_CAPTURE_LOGGER_NAME)
 # Credential redaction
 # ---------------------------------------------------------------------------
 #
-# psycopg2/libpq errors can echo the connection string verbatim (e.g.
+# A database driver's errors can echo the connection string verbatim (e.g.
 # ``invalid dsn: missing "=" after "postgresql://user:pass@host/db"``), and
 # Sentry's default scrubber keys on field NAMES ("password", "token"), not on
 # secrets embedded inside free text or in innocuously named locals such as
@@ -59,7 +59,7 @@ _capture_log = get_logger(_CAPTURE_LOGGER_NAME)
 # ``scheme://userinfo@``. The userinfo is masked up to the LAST ``@``
 # (through up to 8 more ``@``-runs, each segment <= 200 chars), so a
 # password holding an unencoded ``@ / # ?`` (an invalid DSN — exactly what
-# psycopg2 echoes back) is masked whole. Segments may span line breaks
+# a database driver echoes back) is masked whole. Segments may span line breaks
 # (``\n``, ``\r\n``), so a DSN wrapped across traceback lines is still
 # caught, but NOT spaces or tabs: otherwise prose such as
 # "fetch https://api.example.com/v1 failed for ops@example.com" would
