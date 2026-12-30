@@ -45,9 +45,9 @@ import { appendFileSync } from 'node:fs';
  * @property {string | null} file
  * @property {string | null} test
  * @property {string} message
- * @property {string | null} expected The first line of an assertion's expected
- *   value, at most 80 characters; null for an error that carries none.
- * @property {string | null} actual The same for its actual value.
+ * @property {string | null} expected An assertion's value, first line, cut at
+ *   80; 'null' if the value is null; null if none, or if String() throws.
+ * @property {string | null} actual The same; a killed child's status is 'null'.
  * @property {string} at
  */
 
