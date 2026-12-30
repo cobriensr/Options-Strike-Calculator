@@ -164,8 +164,9 @@ async function fetchMacroSnapshot(
   asOf: Date,
 ): Promise<MacroSnapshot> {
   // Round asOf down to the minute. flow_data + spot_exposures are
-  // minute-cadence, and the cron's ±30-min lookup is identical for any
-  // timestamp inside the same minute → cache by minute bucket.
+  // minute-cadence, and the cron's lookup (the last 30 minutes, nothing
+  // after asOf) is identical for any timestamp inside the same minute →
+  // cache by minute bucket.
   const bucket = new Date(Math.floor(asOf.getTime() / 60_000) * 60_000);
   const bucketIso = bucket.toISOString();
   const cacheKey = macroCacheKey(rec, bucketIso);
