@@ -1,6 +1,6 @@
 # Astra as a second reader (design)
 
-**Date:** 2026-12-29. **Status:** Phases 1 and 2 approved by the owner on 2026-12-30. Phases 3 and 4 wait for their decision after they see Phase 2's results. Nothing is built. It had two adversarial reviews and every finding is settled here. The second round's fixes weren't reviewed again, because two rounds is the limit.
+**Date:** 2026-12-29. **Status:** Phases 1 and 2 approved by the owner on 2026-12-30. Phases 3 and 4 wait for their decision after they see Phase 2's results. Phases 1 and 2 are done ("As built", at the end of the Phases section). It had two adversarial reviews and every finding is settled here. The second round's fixes weren't reviewed again, because two rounds is the limit.
 
 ## Goal
 
@@ -369,6 +369,40 @@ The local copy of the first test, `docs/tmp/astra-trial-2026-12-29/`, holds the 
 3. **`diff.md` with the extra block on the six commits.** Use the block if Astra catches at least as many known bugs as in step 1. A holiday is on that list, so catching the Christmas bug this way says less than catching it unprompted. If the allowance runs out first, leave the block out.
 
 If step 1 fails, stop and tell the owner, with a recommendation to delete what Phase 1 built. If it passes, show them the results and ask whether to start the trial (owner, 2026-12-30). The results go into this spec as an "As built" note, with when the allowance ran out and came back.
+
+### As built (2026-12-30)
+
+**Phase 1.** The script, its prompts and its tests are on the branch, after a full review and two fix rounds. One small gap is left for Phase 3: if `runs.jsonl` itself can't be written, the script stops with an error before it prints the verdict, and a `tool-use` run then holds nothing.
+
+**Phase 2.** All 15 runs went through between 03:00 and 03:21 CT, on the owner's ChatGPT Plus plan and without reaching its limit. None used a tool. Astra took 22 to 61 s a run and about 1.2 million input tokens in all. The comparison read took 32 to 132 s, so its limit stays. The allowance that ran out on 2026-12-29 came back at 02:59 CT, as Codex had said.
+
+Known bugs in the six commits:
+
+| Known bug                                 | Astra  | Fresh Claude | Astra, extra block | Fresh Claude, extra block |
+| ----------------------------------------- | ------ | ------------ | ------------------ | ------------------------- |
+| Late trades rebuild a pruned bucket       | caught | caught       | caught             | caught                    |
+| Christmas treated as a trading day        | missed | missed       | caught             | missed                    |
+| A hung database write has no time limit   | caught | caught       | missed             | caught                    |
+| Too few IV readings stored as real zeros  | missed | caught       | caught             | caught                    |
+| Sentry throttle loses its held-back count | caught | partly       | caught             | partly                    |
+| Take-It rounding differs from XGBoost's   | missed | missed       | missed             | missed                    |
+
+"Too few IV readings" is scored on the spike count; no claim named the range. Astra's catch with the extra block is the weaker one, because its example is the ratio counter.
+
+Findings labelled `real` (the six commits with the plain prompt, and the three specs):
+
+|             | Astra alone | Fresh Claude alone | Both |
+| ----------- | ----------- | ------------------ | ---- |
+| Six commits | 5           | 5                  | 13   |
+| Three specs | 2           | 4                  | 1    |
+
+- **Step 1 passed** with 3 of 6, the least it needed.
+- **Step 2 passed.** Astra's three real spec findings were in specs that `spec-reviewer` had already read. The newest three on `main` were the streaming detector, the stored-values check and the five-day line, and the last one had already been built.
+- **Step 3: the extra block is used**, because 4 is at least 3. The Christmas catch came with "a holiday" in the prompt.
+- **On these numbers the rule in section 7 would drop Astra for both kinds**: a tie on changes, and fewer than Claude on specs. Both samples are far below its 15 items.
+- **A repeat Claude read added less than Astra did.** The session matched the claims of the two Claude reads of the six commits: the second one repeated the first and added one real finding. Its prompt had the extra block, and nobody else checked the matching.
+- **The labels aren't exact.** One checker called a double count in the net-flow repair `minor` on 2026-12-29 and another called it `real` here. It is one of Astra's five.
+- **The printed list isn't unsigned enough.** The two models lay out their findings differently, so a reader can tell them apart. The checkers got a copy in one format. Phase 3 should make the script print that.
 
 ### Phase 3: the rule
 
