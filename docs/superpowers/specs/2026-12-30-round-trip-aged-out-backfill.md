@@ -72,7 +72,7 @@ For each fire (`id`, `option_chain_id`, `trigger_time_ct`, `dte`), from `aggrega
 
   The bar is Open question 2.
 - **V3, the tape route against the export (10-28).** Run the tape route on 10-28 and compare it fire by fire with the export route: all covered 10-28 fires, including the 1,174 targets. This measures the tape route on the same open-hour fires, on a day before the 11-13 mirror sockets. It is reported, not gated.
-- **`--apply` checks itself.** In the same run and from the same read, `--apply` first runs its route's check (V1 for `export`, V2 for `fulltape`) on that date's valued fires. It refuses to write if the check misses its bar or if any target fire is skipped. So a stale phase 2 pass can't stand in for the real one.
+- **`--apply` checks itself.** In the same run and from the same read, `--apply` first runs its route's check (V1 for `export`, V2 for `fulltape`) on that date's valued fires. It refuses to write if the check misses its bar or if any target fire is skipped. So a stale phase 2 pass can't stand in for the real one. *Added from the code review:* on the `fulltape` route it also refuses if any target sits outside the judged 08:00 CT hour. Otherwise a tape run on 10-28 (6 valued fires in that hour, 522 targets at 09:00) would pass its check on 6 fires.
 - **Dry run.** With neither `--apply` nor `--validate`, the script prints per date:
   - target rows, covered rows, and skipped rows by reason;
   - no-flow rows;
@@ -87,7 +87,7 @@ For each fire (`id`, `option_chain_id`, `trigger_time_ct`, `dte`), from `aggrega
 The script exits non-zero, with the reason and no write, when:
 
 - the source file is missing, or an R2 read fails;
-- the source's prints aren't all on `--date`;
+- the source's first or last print falls outside `--date`'s session window, `[day − 1 day 20:00 ET, day 20:00 ET)`;
 - the DB rejects a statement (the transaction rolls back);
 - under `--apply`: its check misses the bar, any target row is skipped, or a backup file already exists.
 
