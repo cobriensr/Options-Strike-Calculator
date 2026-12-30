@@ -4,6 +4,8 @@
  * One-shot: replay spike detection across the 30-day vega_flow_etf backfill,
  * populating vega_spike_events for historical periods that the live cron
  * missed. Detection algorithm mirrors api/cron/monitor-vega-spike.ts:detectSpike.
+ * Like the cron, it reads the all-expiries series only (`expiry IS NULL`): the
+ * 0DTE rows in the same table are not judged.
  *
  * After this runs, the enrichment cron (enrich-vega-spike-returns) will
  * populate fwd_return_5m/15m/30m on these historical events at its next
@@ -84,7 +86,7 @@ async function getDistinctDates(ticker) {
   const rows = await sql`
     SELECT DISTINCT date::text AS date
     FROM vega_flow_etf
-    WHERE ticker = ${ticker}
+    WHERE ticker = ${ticker} AND expiry IS NULL
     ORDER BY date ASC
   `;
   return rows.map((r) => r.date);
@@ -94,7 +96,7 @@ async function getBarsForDay(ticker, date) {
   const rows = await sql`
     SELECT timestamp, dir_vega_flow
     FROM vega_flow_etf
-    WHERE ticker = ${ticker} AND date = ${date}
+    WHERE ticker = ${ticker} AND date = ${date} AND expiry IS NULL
     ORDER BY timestamp ASC
   `;
   return rows;

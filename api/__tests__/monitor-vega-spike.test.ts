@@ -312,6 +312,14 @@ describe('monitor-vega-spike handler', () => {
     expect(tickers['QQQ']!.fired).toBe(false);
     expect(body).toHaveProperty('durationMs');
 
+    // Both bar reads ask for the all-expiries series alone: the table holds a
+    // 0DTE series too (monitor-vega-spike-pglite.test.ts runs it on real SQL).
+    const barReads = mockSql.mock.calls
+      .map((c) => (c[0] as readonly string[]).join(''))
+      .filter((text) => text.includes('FROM vega_flow_etf'));
+    expect(barReads).toHaveLength(2);
+    for (const text of barReads) expect(text).toContain('AND expiry IS NULL');
+
     // Only one INSERT (SPY)
     const insertCalls = mockSql.mock.calls.filter((c) =>
       (c[0] as readonly string[])

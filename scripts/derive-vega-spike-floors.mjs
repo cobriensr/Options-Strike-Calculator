@@ -4,6 +4,8 @@
  * Derive recommended VEGA_SPIKE_FLOORS from the vega_flow_etf table.
  * Computes p99 / p99.5 / p99.9 of |dir_vega_flow| for each ticker
  * and prints a paste-ready snippet for api/_lib/constants.ts.
+ * Reads the all-expiries series only (`expiry IS NULL`), the one
+ * monitor-vega-spike judges: the 0DTE rows in the same table are left out.
  *
  * Usage:
  *   DATABASE_URL="postgresql://..." node scripts/derive-vega-spike-floors.mjs
@@ -63,7 +65,7 @@ async function main() {
         max(abs(dir_vega_flow::numeric)) AS max_abs,
         count(*) AS n_bars
       FROM vega_flow_etf
-      WHERE ticker = ${ticker}
+      WHERE ticker = ${ticker} AND expiry IS NULL
     `;
 
     const row = rows.at(-1);

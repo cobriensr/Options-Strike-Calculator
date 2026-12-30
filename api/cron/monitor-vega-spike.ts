@@ -13,6 +13,12 @@
  * Uses median + MAD (not mean/std-dev) for the z-score; std-dev is
  * contaminated by the very spike we are detecting.
  *
+ * Judges the all-expiries series only (`expiry IS NULL`). vega_flow_etf also
+ * holds a 0DTE series (`expiry = date`, migration #129) on a ticker's expiry
+ * days. VEGA_SPIKE_FLOORS was sized on the all-expiries series, and the
+ * candidate, the baseline statistics and the elapsed gate each need one row
+ * per minute.
+ *
  * When BOTH tickers spike in the same invocation and their timestamps are
  * within VEGA_SPIKE_CONFLUENCE_WINDOW_SEC seconds, both rows are updated to
  * confluence = true.
@@ -85,8 +91,9 @@ function median(sorted: number[]): number {
  * Detects whether the last bar in `bars` is a vega spike.
  *
  * @param ticker - 'SPY' or 'QQQ'
- * @param bars   - All of today's 1-min bars for this ticker, ordered ascending.
- *                 Must have at least VEGA_SPIKE_MIN_BARS_ELAPSED + 1 entries.
+ * @param bars   - Today's all-expiries 1-min bars for this ticker, one per
+ *                 minute, ordered ascending. Must have at least
+ *                 VEGA_SPIKE_MIN_BARS_ELAPSED + 1 entries.
  * @returns SpikeResult if all 4 gates pass, null otherwise.
  */
 export function detectSpike(
@@ -148,6 +155,7 @@ async function evaluateTicker(
       FROM vega_flow_etf
       WHERE ticker = ${ticker}
         AND date = ${today}
+        AND expiry IS NULL
       ORDER BY timestamp ASC
     `,
   );
