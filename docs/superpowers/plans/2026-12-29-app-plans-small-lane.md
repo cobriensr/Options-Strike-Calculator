@@ -9,6 +9,7 @@
   - a gate-runs ledger and a warm-cache stamp;
   - a cap result from `runGate`;
   - time-limit failures on the ledger (Task 2b, added by the owner on 2026-12-29);
+  - every other failure as a short note on the ledger (Task 2c, added by the owner on 2026-12-29);
   - a try-once lock that tells a full holder apart;
   - a way for gate-select to ask to leave the lane;
   - review-summary reading a moved gate.
@@ -47,7 +48,7 @@
      - **Kept as is on 2026-12-29** ("Keep it, measure it"). The plan review found an app gate can still wait 18–25 min in main's line, behind a `scripts` gate or behind a short gate with a full gate waiting next.
      - The ledger's `mainHolder` (Task 6) and Task 8 measure those waits. If they show up, widening the rule is a follow-up.
 - **Shipping (spec Phases 1–6):**
-  - Each of Tasks 1–6 (2b included) is pushed to `main` once its review is clean, before the next task starts.
+  - Each of Tasks 1–6 (2b and 2c included) is pushed to `main` once its review is clean, before the next task starts.
   - None of their files is a Railway or `nightly` watch path. Vercel skips a `scripts/`-only push, which covers every task but 2b.
   - **Task 2b's push deploys the app:** it changes `vite.config.ts` and an `api/__tests__/` file, which `vercel.json`'s `ignoreCommand` doesn't skip, and it wakes CI's app jobs. Production redeploys once CI's Deploy Gate passes. Neither change alters what the build produces, so the deploy should change nothing for users; watch it reach READY.
   - Task 1's push starts the ledger's baseline. The spec sets no minimum length, so the baseline is whatever accrues before Task 6's push.
@@ -72,6 +73,10 @@
 - **A gate that throws partway** (`review-gate run failed`) still writes its ledger line, with code 1. Task 1 pins it.
 - **A Vitest that a test starts inside a gate's chain** must not append to the running gate's time-limit file. Such a child uses its own config, which doesn't read `REVIEW_GATE_VITEST_REPORTERS`, and child gates drop the variable (`DROPPED_ENV`). Task 2b pins both.
 - **A test failure whose text only quotes a timeout,** such as an assertion on a child's output, is not a time-limit failure. An `AssertionError` never counts. Task 2b pins it.
+- **A failure that is a time limit** goes in `timeLimits` only, never also in `failures`, so no count doubles. Task 2c pins it.
+- **A run where most tests fail** writes at most 200 notes per Vitest process and keeps 20 per hold, so neither the run's writes nor the ledger line grow without bound. Task 2c pins the 200.
+- **A thrower whose wording changes** would stop its failures being counted, with no test failing. Task 2c's contract test ties each pattern to its thrower's source, the installed Vitest's included, and builds each sample from that source.
+- **A wait that fails a stall through an assertion,** such as `gate-lock.test.mjs`'s `handover`, is never a `TimeLimit`. Task 2c rewords it to the `gave up after <N> s waiting for …` shape, and ranks stall-like assertion notes ahead of the rest of the 20 kept.
 
 ---
 
@@ -245,9 +250,14 @@ That is about twelve files, over the soft five. They are one feature that can't 
 
   The `\|` in the first row is the table's escape: the pattern itself is `(Test|Hook)`.
 
+  **Added in fix round 1** (code review, ruling R8: spec Design 6's "What counts" binds over this table):
+  - two `rpc` rows for Vitest's worker start-up limits (`cli-api.*.js`): `/^\[vitest-pool\]: Timeout starting \S+ runner\./`, and `/^\[vitest-pool\]: Failed to start \S+ worker for test files /` only when its `cause`'s first line matches `/^\[vitest-pool-runner\]: Timeout waiting for worker to respond/`. `[vitest-pool]: Timeout terminating …` reaches only Vitest's logger, never a reporter, so it gets no row;
+  - `gate-lock.test.mjs`'s two waits, `no holder line within <N> s` and `clean-up gave up after <N> s with …`, are reworded to the `gave up after <N> s waiting for …` shape, so the `soon` row matches them and no pattern is added.
+
 - **One entry per failure:** entries with the same `kind`, `file`, `test` and `message` are one. So two tests that each hit `Test timed out in 15000ms.` stay two, and a `beforeAll` error that Vitest reports on the suite and again on each skipped test stays one.
 - **The channel, `REVIEW_GATE_VITEST_REPORTERS`:** a JSON array of Vitest reporter entries.
-  - Each config reads it in one expression: the parsed list when the variable is set and not empty, `undefined` otherwise. Unset, Vitest makes its own pick, as today.
+  - Each config reads it in one expression: the parsed list when the variable is set and not empty, `[]` otherwise. Unset, Vitest makes its own pick, as today.
+    - **As built (2026-12-29):** the plan first said `undefined`. Vitest 4.1.12 crashes at start-up on that (`Cannot read properties of undefined (reading 'length')`), since `resolveConfig` spreads the options over its defaults. An empty list takes the same branch as setting nothing.
   - It is the gate's channel to its own chain, like the `VITEST_MAX_WORKERS` that `laneOf` already passes, not a setting (R7). Spec Design 4's rule, the lane kind in the plan record, is unchanged.
   - **R7's env-var checklist doesn't apply, and the reviewer should read why:** `env.ts`, `docs/ENVIRONMENT.md` and `.env.example` cover the app's deploy variables. This one is never read by `api/`, never set by a person, and never present on Vercel or Railway. Its home is `scripts/README.md`, beside `VITEST_MAX_WORKERS`, which Task 7 adds.
   - The configs hold no path literal and import nothing for it. `findStrippedAssetRefs` (`vercel-build-file-set.mjs`) flags a `./` literal in `vite.config.ts`, and `spawn-test-group.test.mjs` follows one to `node:child_process`. `vite build` bundles the config's imports, and `.vercelignore` strips `scripts/`.
@@ -301,7 +311,7 @@ That is about twelve files, over the soft five. They are one feature that can't 
     - `agent` true and false;
     - `githubActions`;
     - the reporter entry's path is absolute and names a file that exists.
-  - **The configs:** with `REVIEW_GATE_VITEST_REPORTERS` set by `vi.stubEnv` to a made-up list, each config's `test.reporters` equals the parsed list. Unset or empty, it is `undefined`.
+  - **The configs:** with `REVIEW_GATE_VITEST_REPORTERS` set by `vi.stubEnv` to a made-up list, each config's `test.reporters` equals the parsed list. Unset or empty, it is `[]`.
   - **The spawn test**, in its own scratch dir:
     - a temp project whose config reads the variable exactly as the repo's configs do;
     - one test that sleeps 200 ms under a 50 ms timeout, and one file whose `beforeAll` sleeps past its 50 ms hook timeout;
@@ -323,6 +333,108 @@ That is about twelve files, over the soft five. They are one feature that can't 
   - The gate's own ledger line has `cap`, `timeLimits` and `timeLimitCount` on its hold.
   - The gate log prints what it did before the change: the minimal reporter's lines under Claude Code.
 - [ ] **Step 6: Commit** `feat(gate): Record each chain's time-limit failures in the gate-runs ledger`, then push.
+
+### Task 2c: The ledger also notes every other failure
+
+Added at the owner's request on 2026-12-29, about 21:20 CT: "Record every failure". It answers a note that the time-limit count is a floor: a time-out in wording no pattern knows never reaches `timeLimits`. Spec Design 6, "Other failures".
+
+**Why it needs the ledger:** the gate writes no log of its own. The chain inherits the terminal (`stdio: 'inherit'` in `runGate`, `gate-runner.mjs`), so a log exists only when whoever ran the gate saved its output, wherever they chose, often a temp folder. Only some gates have one (spec Design 6: 47 app-gate logs against 81 commits). Task 8 reads these notes for the failures the patterns miss.
+
+**Scope:** notes come from Vitest's reporter hooks, so they cover the chain's Vitest stages only. A failure in another stage (type-check, ESLint, Prettier, tooling syntax, `vite build`, the build-output check, the coverage floor) leaves `failures: []`, and Task 8 lists it as "reason unknown".
+
+**Files:**
+- Modify:
+  - `scripts/_lib/gate-time-limits-reporter.mjs`: also writes a `FailureNote` for each failure that isn't a `TimeLimit`;
+  - `scripts/_lib/review-gate.mjs`: `FAILURES_FILE`, `readFailures`, `clearFailures`, and `chainReporters`' `failuresFile`;
+  - `scripts/review-gate.mjs`: `runPlan` clears and reads the second file, and the `Hold` gains two fields;
+  - `scripts/_lib/gate-plan.mjs`: a `RULES` row, `api/__tests__/no-database-guard.test.ts` → `scripts/_lib/gate-time-limits-reporter.test.mjs`, for the thrower contract (below);
+  - `scripts/_lib/gate-lock.test.mjs`: `handover` throws `` `gave up after ${(FALLBACK_MS - RETRY_MS) / 1000} s waiting for a handover, on the fake clock` `` where it now calls `expect(Date.now() - started).toBeLessThan(FALLBACK_MS - RETRY_MS)`. The condition is the same; only the error changes (ruling R9). Today a stalled handover fails as an `AssertionError` (`expected 14750 to be less than 14750`), which is never a `TimeLimit`, though spec Design 6's "What counts" names exactly this kind of wait.
+- Test: `gate-time-limits-reporter.test.mjs` (the notes and the thrower contract), `gate-time-limits-reporter.spawn.test.mjs`, `review-gate.test.mjs`, `review-gate.plan.cli.test.mjs`, and `gate-plan.test.mjs` if a test there pins `RULES` rows.
+
+Ten files at most, one feature: the reporter's notes and the hold's read ship together. No config changes: the configs pass the JSON list through, and only the reporter entry's options grow. So Vercel skips this push (`scripts/` only), and no file is a Railway or `nightly` watch path.
+
+**The reporter keeps its name** (ruling R5). A rename would touch `GATE_LIB_PREFIXES`, `SCRIPTS_SPAWN_TEST_FILES` and `vitest.scripts.config.ts`, a root config that deploys the app, for a name. Its header comment says it records time limits, then notes every other failure.
+
+**Interfaces:**
+- **Consumes (Task 2b):** the reporter class with `{ file }`; its three hooks and wrapped bodies; the patterns, the `AssertionError` rule, the first-line `message` of at most 200 characters, `at`, the `VITEST_TEST_PATH` lookup and the dedup key; `TIME_LIMITS_FILE`, `readTimeLimits`, `clearTimeLimits`, `chainReporters`; the `Hold`'s `cap`, `timeLimits` and `timeLimitCount`.
+- `FailureNote`: `{ where: 'test' | 'suite' | 'error', name: string | null, project: string | null, file: string | null, test: string | null, message: string, expected: string | null, actual: string | null, at: string }`.
+  - `where`: `'test'` for a test case's error; `'suite'` for a suite's or module's own error (a hook, or a file that fails to load); `'error'` for an unhandled error.
+  - `name` is the error's `name` when it is a string (`AssertionError`, `TypeError`, …), else null.
+  - `project`, `file`, `test`, `message` and `at` are built as for a `TimeLimit`, the `VITEST_TEST_PATH` lookup for unhandled errors included.
+  - `expected` and `actual`: for an error that carries them (an `AssertionError`), each is `String(value)`'s first line, at most 80 characters; null otherwise. A custom assertion message, as in `expect(status, output).toBe(0)` (about 30 uses, 16 in `gate-select.cli.test.mjs`), comes first in the message, so the first line is the child's output, not `expected null to be 0`. And `actual: 'null'` on a status check is a killed child, itself a stall sign.
+- **A suite's own error names its suite** (this changes Task 2b's rule for both kinds): `test` is the suite's full name for a suite's own error, and stays null for a module's own error and an unhandled error. So two `describe` blocks in one file whose `beforeAll` both time out stay two entries.
+  - Task 2b's reason for the key, a `beforeAll` error reported again on each skipped test, doesn't arise in Vitest 4.1.12: `markTasksAsSkipped` (`@vitest/runner`) skips the suite's tests, and `TestCase.result()` returns `errors: undefined` for a skipped test (Task 2b's report, its claims list).
+  - So Task 2b's branch that gives a skipped test `test: null` is dead, and it goes (ruling R10). Its test, "writes one hook failure once, seen on its skipped tests and on the suite", is rewritten: the fake suite has a `fullName`, its hook failure gives one entry with `test` that name, and its skipped tests, which carry no errors, add none. Behavior on real runs is the same.
+- **Which errors become notes:** every error the reporter sees on a failed test, suite or module, or among the run's unhandled errors, that is not a `TimeLimit`. An `AssertionError` is a note. An error that is a `TimeLimit` is never also a note. No config sets `retry`, so a passed test carries no errors and gives no note.
+- **One note per failure:** the key is (`where`, `file`, `test`, `message`), as in Task 2b, with the suite rule above.
+- **A bound:** each reporter instance writes at most `MAX_FAILURE_NOTES = 200` notes, then no more notes; time limits are still written. A run where nearly everything fails stays a small file and a few hundred writes. A hold that reaches the bound has a `failureCount` that is a floor.
+- **Writes and errors:** one `appendFileSync` per entry, as it is seen, each in its own `try`, so a note write that throws never skips a later entry in the same hook, a time limit included. A note write that throws prints `gate-time-limits: could not record failures: <message>` to stderr, and the run goes on.
+- The reporter takes `{ file, failuresFile }`. Each is optional, and each kind is written only when its file is given.
+- In `scripts/_lib/review-gate.mjs`:
+  - `FAILURES_FILE = 'review-gate-failures.jsonl'`, beside `TIME_LIMITS_FILE`;
+  - `readFailures(): FailureNote[]`, which skips lines that don't parse;
+  - `clearFailures(): void`;
+  - `chainReporters({ agent, githubActions, file, failuresFile })`: the reporter entry's options become `{ file, failuresFile }`.
+- `runPlan`:
+  - before each chain, it also calls `clearFailures()` and passes `FAILURES_FILE`'s absolute path to `chainReporters`;
+  - after the chain, that chain's `Hold` also gets `failures`, 20 notes from `readFailures()`, and `failureCount`, the number read. The 20 are kept in three tiers, each in the order seen:
+    1. notes not named `AssertionError`, since an unknown-wording time-out is most likely among them;
+    2. `AssertionError` notes that look like a stall: `actual` is `'null'` (a killed child's status), or the message reads `to be less than` (an elapsed-time check, such as `api/__tests__/backup-tables.test.ts`'s `expect(elapsedMs).toBeLessThan(MAX_REAL_MS_AT_DEADLINE)`);
+    3. the other `AssertionError` notes;
+  - a hold under which no chain ran has both `null`. A failed clear or read records both `null` with one warning, as Task 2b does for its two fields, and never changes the exit code.
+- **Line size:** a hold with 20 notes adds about 8 KB to its ledger line. A week of about 200 gates stays under the 1 MB rotation unless many fail; Task 8 says so if its window was cut.
+- **The thrower contract:** the reporter's patterns copy wording from the repo's throwers, and today nothing ties the two, so a reworded thrower would quietly stop being counted. A table in `gate-time-limits-reporter.test.mjs` ties them. It reads files with `node:fs` only, so the test stays in `scripts-main`.
+  - **How it names the files,** because two guards read the test:
+    - Each path is a bare repo-relative string joined to a `ROOT` constant, as `vitest.scripts.config.ts`'s `globalSetup` comment does. No quoted `./` or `../` path, and no `new URL('./…')`: `spawn-test-group.test.mjs` follows those to `node:child_process`, which every thrower file reaches. That would make the reporter test a spawn test, move it into `SCRIPTS_SPAWN_TEST_FILES` in the root `vitest.scripts.config.ts`, and make this push deploy.
+    - Reading repo files makes `readsRepoFiles` flag the test, so `gate-plan.test.mjs` needs it named. The `RULES` row in Files names it, and makes an `app` edit to `runProbe` select it. Without the row, such an edit would run a plan that skips the contract, and the drift would show only in CI. The `scripts` and `global` thrower files are covered by their own areas.
+    - A bare cwd-relative `readFileSync('scripts/_lib/…')` slips past both guards, and with it the `RULES` row's purpose, so it is not used.
+  - Each row has a thrower's file (or, for Vitest, a folder), one or more regexes that each capture a piece of its message template from the source, a fixed value for each `${…}` in order, and the `TimeLimit` kind and `ms` expected.
+  - **The sample is built from the source,** never typed into the row: the test takes each captured template, puts the row's values in its `${…}`s, joins the pieces in the order the thrower joins them, and hands that message to the reporter. So a reworded thrower whose row regex is updated still can't leave a stale sample behind: the sample follows the source.
+  - The test asserts that each regex still matches the source, and that the reporter turns the built message into a `TimeLimit` of the row's kind and `ms`. The regexes allow any expression inside `${…}`, so renaming a variable isn't a failure; changing the words is. A failing row names its file and says to change the pattern and the row together.
+  - Rows, each checked against the source before it is written:
+    - `spawnChild`'s two pieces (`spawn-timeout.fixtures.mjs`): `` `timed out after ${…} s` `` and `` `child process ${why}: ` ``;
+    - `gitTimeoutError` (`git-run.mjs`): the `GitError` message `` `git ${…}: ${detail}` `` with the detail `` `timed out after ${…} s` ``;
+    - the scratch-git runner (`scratch-git.fixtures.mjs`);
+    - `soon` (`review-gate.fixtures.mjs`) and its copies in `gate-lock.test.mjs` and `gate-runner.test.mjs`, plus `gate-runner.test.mjs`'s `waitFor`, which throws the same wording;
+    - `gate-lock.test.mjs`'s `readHolderLine` and `drain`, in the `gave up after <N> s waiting for …` wording that Task 2b's fix round 1 gave them (ruling R8); its `inGrace`, `` `gave up after ${…} s waiting for ${what}, ` + 'with the clock stopped short of the grace' ``; and its `handover`, in this task's new wording;
+    - `until` (`sync-deps.test.mjs`);
+    - `runProbe` (`api/__tests__/no-database-guard.test.ts`);
+    - **Vitest's own wording**, read from the installed package, so a Vitest bump that rewords a limit fails this test (a `package-lock.json` change is `global`, so its plan runs it). Chunk file names carry a hash, so each of these rows names a folder and passes when one `.js` file in it matches:
+      - `node_modules/@vitest/runner/dist/`: `` `${…} timed out in ${…}ms.` ``, built as both `Test` and `Hook`;
+      - `node_modules/vitest/dist/chunks/`: birpc's `` `[birpc] timeout on calling "${…}"` `` (birpc is bundled into Vitest, not installed apart), and the two `[vitest-pool]` start-up messages with the `[vitest-pool-runner]` cause, from fix round 1's rows.
+  - The implementer also runs `grep -rnE "timed out|gave up|within \\$\\{|[Tt]imeout" scripts/_lib api src`, plus `grep -rnE "toBeLessThan\\(" scripts/_lib api src | grep -iE "elapsed|now\\(\\)|started|duration|_MS"` (22 lines on 2026-12-29, of 423 `toBeLessThan` uses) for waits written as an elapsed-time assertion, as `handover` was. It adds a row for any other test-side thrower, or a rewording where a wait fails a stall through an assertion. A product message, such as `gate-lock.mjs`'s `gave up after waiting <N> min for …`, `deploy-gate.mjs`'s `GET … timed out after 30 s` or `tooling-syntax.mjs`'s per-file limit, is not a test limit and gets no row. Neither does a library's own message in a test helper, such as Testing Library's `waitFor` time-out: Task 8's word list finds those among the notes. An elapsed-time assertion that checks a product deadline rather than guarding a wait, such as `backup-tables.test.ts`'s, stays as it is, and its notes rank in the second tier.
+
+- [ ] **Step 1: Write the failing tests.**
+  - **The reporter unit test**, with Task 2b's fakes and a temp `failuresFile`:
+    - an `AssertionError` (`expected 1 to be 2`) gives a note with `where: 'test'`, `name: 'AssertionError'`, and its project, file, full name, `message` and `at`;
+    - an unmatched `connect ETIMEDOUT 10.0.0.1:443` gives a note with `name: 'Error'`;
+    - a `Test timed out in 15000ms.` gives a time-limit entry and no note;
+    - an `AssertionError` quoting `timed out after 60 s` gives a note and no time-limit entry;
+    - a module that fails to load gives `where: 'suite'`;
+    - an unhandled `TypeError` with a made-up `VITEST_TEST_PATH` gives `where: 'error'`, with that module's file and project;
+    - a passing test gives nothing, and no failures writes no file;
+    - the same failure seen twice gives one note, and two tests with the same message give two;
+    - 201 distinct failures give 200 notes, and a time limit after them is still written;
+    - no `failuresFile` writes no notes, while `file` alone still writes time limits;
+    - a note write that throws prints `gate-time-limits: could not record failures: …`, the hook resolves, and a time limit later in the same module's errors is still written;
+    - an `AssertionError` with a custom message (`expect(null, 'child said: x').toBe(0)`) gives `expected: '0'` and `actual: 'null'`; a `TypeError` gives both null; an `actual` of 500 characters is cut to 80;
+    - two suites in one file whose `beforeAll` both fail with `Hook timed out in 50ms.` give two time-limit entries, each `test` the suite's full name; a module's own error keeps `test: null`;
+    - the thrower contract, one row per thrower.
+  - **`chainReporters`:** the reporter entry's options carry both files.
+  - **The spawn test:** the temp project gains one plain failing test (`expect(1).toBe(2)`). The failures file holds one `AssertionError` note for it, and the time-out test and the hooks appear only in the time-limits file.
+  - **The helpers:** the read and clear round trip; a torn line is skipped.
+  - **`runPlan` CLI**, with the fake chain step appending made-up notes to the file named in the reporter entry's `failuresFile`:
+    - the hold has the note, with `failureCount: 1`;
+    - 25 notes give 20 in `failures` and `failureCount: 25`;
+    - 18 plain `AssertionError` notes, then 2 with `actual: 'null'`, then 1 reading `expected 61000 to be less than 60000`, then 4 `TypeError` notes, keep the 4 `TypeError` notes, then the 3 stall-like ones in the order seen, then the first 13 plain ones;
+    - a stale failures file left before the chain is cleared;
+    - a passing chain with none gives `failures: []` and `failureCount: 0`;
+    - a small gate that moves gives its lane hold `failures` and `failureCount` of `null`, and the main hold its own.
+- [ ] **Step 2: Run** `npx vitest run --config vitest.scripts.config.ts scripts/_lib/gate-time-limits-reporter.test.mjs scripts/_lib/review-gate.test.mjs scripts/_lib/review-gate.plan.cli.test.mjs`, then the spawn test alone. Expected: FAIL.
+- [ ] **Step 3: Implement** the notes, the bound, the helpers, `chainReporters`' option, the `runPlan` change and the contract table.
+- [ ] **Step 4: Run** the same tests. Expected: PASS. Then, one at a time, reword one thrower's message by a word and confirm its contract row fails; restore it byte for byte. Do this for a repo thrower and for `handover`; for Vitest's rows, point one row's folder at an empty temp folder and confirm it fails, since `node_modules` is not edited. Then run `gate-lock.test.mjs` alone and confirm it passes with `handover`'s new error.
+- [ ] **Step 5: Gate** (full). Expected: exit 0, and the gate's own ledger line has `failures: []` and `failureCount: 0` on its hold.
+- [ ] **Step 6: Commit** `feat(gate): Note every other chain failure in the gate-runs ledger`, then push.
 
 ### Task 3: Try the main lock once, announce `full`, keep an arrival time
 
@@ -560,7 +672,7 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
 - The decision-4 status line in `docs/superpowers/specs/2026-12-23-gate-small-lane-design.md`, citing this spec's owner decision 2.
 - This spec's As built notes, made with Edit.
 
-- `scripts/README.md` also names `REVIEW_GATE_VITEST_REPORTERS` (Task 2b) beside `VITEST_MAX_WORKERS`: what the gate puts in it, that both Vitest configs read it, and that a test starting Vitest on the repo's configs must drop it.
+- `scripts/README.md` also names `REVIEW_GATE_VITEST_REPORTERS` (Task 2b) beside `VITEST_MAX_WORKERS`: what the gate puts in it (the reporter and its two files, Tasks 2b and 2c), that both Vitest configs read it, and that a test starting Vitest on the repo's configs must drop it.
 
 - [ ] **Step 1: Make the edits.** Name the two lane caps (5 min small, 8 min app) and the "behind a full gate only" rule.
 - [ ] **Step 2: Gate** (guarded plus docs) and run the claim-gate test by hand. Expected: both pass.
@@ -584,10 +696,18 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
 - **The metric:** the spec asks for full gates' Vitest times. The ledger records holds, not stage times, so hold time is the measure. Vitest stage times come from saved gate logs where they exist, and the report says which numbers are which.
 - **Time-limit failures:** each hold's `timeLimits` (Task 2b) lists them by project. The revert rule counts full gates whose main hold has a `timeLimits` entry from the `spawn` or `scripts-spawn` project whose `at` falls inside an app lane hold. A full hold that overlapped a lane hold only at its start, with the failure 20 minutes later, doesn't count.
   - **`rpc` entries** carry the run's end as `at` (Task 2b). They count when an app lane hold overlapped the main hold at any point before that `at`, and the report lists them apart from the others, since this rule is looser.
-  - **A capped chain's entries are a floor:** what was written before the kill.
-  - **Blind spot:** a test that blocks synchronously with no limit of its own fails only through Vitest's check after it returns, if at all. One example is `vercel-ignore-command.test.ts`, with an `execFileSync` and no timeout. The report names such failures as "reason unknown" when a saved log doesn't show them.
-  - Other failure reasons come from saved logs where they exist, and are reported as "reason unknown" otherwise.
-  - Gates from worktrees that predate Task 2b have no `timeLimits` field; the report counts them apart.
+  - **Every time-limit count is reported as "at least N"** (owner, 2026-12-29 ~21:20 CT). A time limit can slip past the ledger in four ways, plus a fifth under "Other failures" below:
+    - its message is in wording no pattern knows (Task 2c's contract test covers the known throwers, not new ones);
+    - **a capped chain's entries are a floor:** what was written before the kill;
+    - **blind spot:** a test that blocks synchronously with no limit of its own fails only through Vitest's check after it returns, if at all. One example is `vercel-ignore-command.test.ts`, with an `execFileSync` and no timeout;
+    - its gate wrote no line, or wrote one from before Task 2b (next bullet).
+  - Gates from worktrees that predate Task 2b have no `timeLimits` field, and those that predate Task 2c no `failures`; the report counts them apart.
+- **Other failures (Task 2c):** before the recommendation, the analyst reads the `failures` of every hold in the window with a `failureCount` above 0, lane and main, whatever the gate's exit code. A lane hold capped mid-run after writing notes, whose gate then moved and passed in main, is the lane-side interference case, so a passing gate's holds count too.
+  - It lists apart any note that reads like a time-out or a stall but matched no pattern: wording with `timed out`, `timeout`, `ETIMEDOUT`, `gave up`, `within`, `stalled` or `hung`; an `AssertionError` with `actual: 'null'` on a status check (a killed child); or an `AssertionError` reading `to be less than` on an elapsed time. It says whether counting those would change the revert verdict, and proposes a pattern for each new wording, for the owner to decide.
+  - **A failed hold** is one whose chain failed. A `Hold` has no exit code, so it is read from the gate: the gate's last hold when its `GateRun`'s `code` isn't 0, or a lane hold the gate moved from for any reason but a leave (`moved`). A lane hold that gate-select asked to leave ends its chain with exit 1 by design, with no failure in it, so it is not a failed hold.
+  - A failed hold with neither `timeLimits` nor `failures` is "reason unknown": it was killed, froze, or failed outside Vitest. Notes cover Vitest stages only, so a limit in another stage, such as `tooling-syntax.mjs`'s 60 s per-file limit (`FILE_CHECK_TIMEOUT_MS`, in every full and app chain), is a fifth way a time limit slips past. Saved logs add detail where they exist.
+  - **Notes are floors too:** a hold keeps 20 notes, in Task 2c's three tiers (not `AssertionError`, then stall-like assertions, then the rest), so with a `failureCount` above 20 the rest go unread; and a process stops writing at 200.
+- **Rotation:** if `gate-runs.1.jsonl` has already rotated past the window's start, the earliest holds are gone, and the report says from when its data runs.
 - **Worktrees the ledger can't see:** each worktree runs its own `review-gate.mjs`, so one branched before Task 1 writes no line. The analyst lists worktrees from `git worktree list` with no ledger line in the window, and reports every count as a floor.
 
 **The result** goes to the owner with a recommendation: keep, keep with a lowered lane priority, or revert Task 6. The author proposes reverting at once if a full gate's spawn test fails on a time limit twice while an app lane gate overlapped it.

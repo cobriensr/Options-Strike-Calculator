@@ -8,6 +8,7 @@
 - **Review 2:** verdict revise, no blockers. One finding was the owner's, answered the same afternoon (owner decision 5); this revision settles the rest. Both allowed reviews are done.
 - **Next:** the build plan, in `docs/superpowers/plans/`.
 - **Amendment (owner, 2026-12-29 ~20:10 CT):** the ledger also records time-limit failures (Design 6), so the Phase 8 revert rule can be checked without saved logs.
+- **Amendment (owner, 2026-12-29 ~21:20 CT, "Record every failure"):** each hold also notes its chain's other failed tests (Design 6), because only some failed gates keep a log to read, and Phase 8 reports every time-limit count as a floor.
 
 ## Owner decisions (2026-12-28)
 
@@ -230,14 +231,19 @@ That rule says to show the time saved, from existing numbers, before building.
      - any move and its reason.
    - **Time-limit failures (owner, 2026-12-29 ~20:10 CT, "lets do this"):** each lock hold that ran a chain also lists that chain's time-limit failures, each with the time it was seen. What counts:
      - Vitest's own limits: a test or hook that timed out, or a worker call that timed out;
-     - the repo's own limits, which its spawn tests use on purpose so that a stall fails below the test timeout: a child process, a git call or a wait that timed out (`spawnChild`, `gitTimeoutError`, the scratch-git runner, `soon`).
+     - the repo's own limits, which its spawn tests use on purpose so that a stall fails below the test timeout: a child process, a git call or a wait that timed out (`spawnChild`, `gitTimeoutError`, the scratch-git runner, `soon`, and the gate-lock test's waits, `handover` among them).
      - An assertion failure that only quotes a timeout doesn't count.
-     - **Why:** the Phase 8 revert rule turns on spawn tests failing on a time limit while an app gate ran beside them. Without this field, only a saved log could show that, and most gates have none.
-     - **How:** the gate hands its chain a Vitest reporter list in one environment variable, as it already hands it `VITEST_MAX_WORKERS`. Both Vitest configs read it, and without it they set no reporters, so Vitest's own pick and every run outside a gate stay as they are.
+     - **Why:** the Phase 8 revert rule turns on spawn tests failing on a time limit while an app gate ran beside them. Without this field, only a saved log could show that, and only some gates have one.
+     - **How:** the gate hands its chain a Vitest reporter list in one environment variable, as it already hands it `VITEST_MAX_WORKERS`. Both Vitest configs read it. Without it they set an empty list, which Vitest treats as none set (an `undefined` crashes Vitest 4.1.12 at start-up), so Vitest's own pick and every run outside a gate stay as they are.
        - The list names Vitest's own pick again, `agent` in a Claude Code shell, then the recording reporter.
        - The reporter writes each failure to a file in the git dir. `runPlan` clears that file before each chain and copies its entries onto the hold afterwards.
        - The variable is the gate's channel to its own chain, not a setting; Design 4's rule for the lane kind stands.
      - **Each hold also carries its chain's cap result,** since a gate that moves runs two chains.
+   - **Other failures (owner, 2026-12-29 ~21:20 CT, "Record every failure"):** each hold also notes up to 20 of its chain's other failed tests: where it failed, the error's name, the file and test, the message's first line, an assertion's expected and actual values, and the time seen.
+     - **Why:** the time-limit list is a floor. A time-out in wording no pattern knows lands here instead, where Phase 8 can read it. The gate writes no log of its own, since its chain prints straight to the terminal; a log exists only where whoever ran the gate saved one, and only some gates have one.
+     - **Scope (owner, 2026-12-29 ~22:50 CT, "Vitest only, say so"):** Vitest stages only, since the notes come from Vitest's reporter. A failure in another stage, such as tooling syntax with its 60 s per-file limit, leaves no note, and Phase 8 lists it as "reason unknown".
+     - **How:** the same reporter, writing a second file. A time limit is never also a note, and each Vitest process writes at most 200 notes.
+     - **Drift:** the patterns copy the repo's throwers' wording. A test ties each pattern to its thrower's source, so rewording a thrower fails a test instead of quietly lowering the count.
    - **Size:** past about 1 MB the writer renames the file to `gate-runs.1.jsonl` and starts a new one, keeping one old file.
    - **Why:** the first week's numbers need every gate's times and outcome, and saved logs cover only some gates (47 app gates logged against 81 commits). Shipped first (Phase 1), it also gives a before-the-switch baseline.
 7. **Moving to main.** A lane gate moves to main when gate-select asks (Design 5), when its kind changes under the lock (Design 3), or when an app gate is capped with a confirmed kill (Design 8).
@@ -341,7 +347,8 @@ That rule says to show the time saved, from existing numbers, before building.
    - a decision-4 status line in `2026-12-23-gate-small-lane-design.md`, citing owner decision 2;
    - this spec's As built notes.
 8. **The first week, starting from Phase 6's push** (owner decision 2).
-   - **The data:** the ledger (Design 6), against its own baseline from Phase 1 on. Time-limit failures come from the ledger's own field (Design 6); saved logs fill in only other failure reasons.
+   - **The data:** the ledger (Design 6), against its own baseline from Phase 1 on. Time-limit failures come from the ledger's own field, and other failures from its notes (Design 6). Saved logs add detail where they exist.
+     - Every time-limit count is a floor, reported as "at least N". Before the recommendation, the notes of every hold that has any are read for time-outs the patterns missed, a passing gate's included: a lane hold can be capped mid-run, notes written, and its gate then move and pass in main.
    - **What it measures:**
      - lane app holds, and moves to main by reason;
      - caps, confirmed or not;
@@ -402,10 +409,10 @@ That rule says to show the time saved, from existing numbers, before building.
 
 ## Data dependencies
 
-No tables, migrations or APIs. Three new local files:
+No tables, migrations or APIs. Four new local files:
 - `.cache/gate-warm.json`, per worktree;
 - `gate-runs.jsonl` and its one rotated copy, in the git common dir;
-- `review-gate-time-limits.jsonl`, per worktree in its git dir. `runPlan` clears it before each chain.
+- `review-gate-time-limits.jsonl` and `review-gate-failures.jsonl`, per worktree in its git dir. `runPlan` clears both before each chain.
 
 One environment variable, `REVIEW_GATE_VITEST_REPORTERS` (Design 6). The gate sets it for its own chain only, as it already sets `VITEST_MAX_WORKERS`. Nothing in `api/` reads it, no person sets it, and it is never present on Vercel or Railway, so it goes in `scripts/README.md`, not `docs/ENVIRONMENT.md`.
 
