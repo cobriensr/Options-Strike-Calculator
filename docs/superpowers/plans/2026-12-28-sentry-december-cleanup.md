@@ -544,9 +544,11 @@ A read-only agent.
   `report_refit` is tested today)
 
 **Behaviour:**
-- At the shadow verdict, when `tuple(verdict.reasons) == ("rho_below_active",)`, the row's
-  status, report and research report are written as today, and no Sentry event is sent. Any
-  other reason, alone or alongside it, still raises. Creation is untouched (it has no rho gate).
+- At the shadow verdict, when `tuple(verdict.reasons) == ("rho_below_active",)` and
+  `verdict.rho_active - verdict.rho_candidate <= 0.01` (owner, 12-29: near-ties only), the
+  row's status, report and research report are written as today, and no Sentry event is sent.
+  A larger loss, or any other reason alone or alongside it, still raises. Creation is untouched
+  (it has no rho gate). Write the 0.01 inline.
 - **Fields:** the SDK keeps 10 keys of `extra` (`MAX_DATABAG_BREADTH = 10` in
   `sentry_sdk/serializer.py`; `_is_databag` covers `extra`, not `contexts`).
   - Move `report_refit`'s extras into a named context.
@@ -556,7 +558,9 @@ A read-only agent.
   add the quiet shadow case.
 
 - [ ] **Step 1: Write the failing tests:**
-  - shadow rejected with only `rho_below_active` → status rejected, no Sentry event;
+  - shadow rejected with only `rho_below_active`, ρ −0.137 against −0.135 → status rejected, no
+    Sentry event;
+  - the gap exactly 0.01 → no event; −0.30 against −0.10 → the event is sent;
   - `("rho_below_active", "tier1_ratio_out_of_band")` → the event is sent;
   - a refit event with 15 extras and a step event with 15 counts keep every key. Assert on what
     the SDK would send (a captured event via a test transport or `before_send`), not on the

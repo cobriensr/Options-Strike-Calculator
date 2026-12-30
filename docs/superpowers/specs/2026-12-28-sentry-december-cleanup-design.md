@@ -494,9 +494,15 @@ owner picked the recommended option for each.
      - One consequence: a single missing session, such as a detect outage on 01-08, leaves every
        later young window incomplete. Then `candidate rejected` mails nightly until the window
        reaches 30 sessions (the 01-27 run), about 12 nights for one past gap.
-  2. **A shadow that only loses to live sends no Sentry event (7a-2, Task 12b).** At the shadow
-     verdict, a rejection whose reasons are exactly `("rho_below_active",)` is recorded as today
-     (the row's status and report, the research report), but no Sentry event is sent.
+  2. **A shadow that only loses to live by a near-tie sends no Sentry event (7a-2, Task 12b).** At
+     the shadow verdict, a rejection whose reasons are exactly `("rho_below_active",)` and whose
+     `rho_active - rho_candidate <= 0.01` (`ShadowVerdict` in `ml/src/lottery_refit_gates.py`) is
+     recorded as today (the row's status and report, the research report), but no Sentry event
+     is sent.
+     - **Owner decision (12-29, after the second review): near-ties only.** A clear loss, such as
+       −0.30 against −0.10, still raises the error. 0.01 is about 1.5 standard errors of ρ at
+       the 12-29 verdict's 23,452 rows; that verdict's gap was 0.0023.
+     - The 0.01 is written inline at the one place it is read, as the other floors are.
      - Any other reason, alone or alongside it, still raises the error: `too_few_eval_rows`,
        `rho_undefined`, and every `*_out_of_band`.
      - `check_creation` has no rho gate, so creation is unaffected.
