@@ -319,12 +319,13 @@ The build plan is `docs/superpowers/plans/2026-12-29-stored-values-check.md`. Re
 17. **A dropped database connection is opened again once.** If it drops twice, the run stops as if it were out of time, so one bad connection can't become a dozen false findings.
 18. **One made-up 20-line email goes to the owner before the real ones start**, because nobody has checked that Sentry's email shows the whole message.
 
-**Corrected 2026-12-30, during the build.** Another session's review found the first two. A check of the other 18 rows against how each bug really looked found the last two. The sources confirm all four.
+**Corrected 2026-12-30, during the build.** Another session's review found the first two. A check of the other 18 rows against how each bug really looked found the next two, and the review of the reader found the last. The sources confirm all five.
 
 19. **`zero` also raises on a single all-zero moment.** The 213-day ladder bug was one empty snapshot at the open (F7 in `live-data-integrity-2026-11-06.md`): 1 of 78 in `strike_exposures`, which a 20-point rise can't see. It applies only where a moment averages 10 or more rows, such as a strike ladder, and only when no healthy session had one. The sweep shows whether it raises false findings.
 20. **"SPXW stored as SPX" moved to the bugs it would have missed.** The stored label was right, and two readers asked for the wrong one (`82f0c31ac`).
 21. **"Dollar index bars stopped" moved there too.** Its rows came from one backfill. The live subscription never worked and was removed six days later (`bc88cc685`), so there was never a feed to see stopping. The table claimed 20 bugs and now claims 18.
 22. **`market_snapshots` is read for live saves only** (`is_backtest IS NOT TRUE`). Replaying a past date stores rows created today under that date, and each one would be a false `wrong day`.
+23. **`futures_blocks` is cut by CME's own trade date.** `executed_at` can be empty, and those rows would have been in no session.
 
 ## Later, not part of this
 
