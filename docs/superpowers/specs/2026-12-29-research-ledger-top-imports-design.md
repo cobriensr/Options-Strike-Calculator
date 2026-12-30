@@ -89,10 +89,11 @@ The rule is blunt by the owner's choice: a standard-library or installed-package
 
 **The scan as a function.** A pure function in `cli.py` takes `{repo path: bytes}` and returns the problem lines. `lock` gives it the blobs at `sha`. A pytest, `ml/tests/test_research_ledger_plan_imports.py`, runs it over every non-template plan under `ml/plans/*/`, on the plan's `code` files and the study's entry files as they are on disk. So a violation fails CI before the push, not at the owner's `lock`. Today it finds no plans, and its self-tests use made-up files.
 
-As built, two limits:
+As built, three limits:
 
 - The test runs only when CI's ml job does (`ml/**`, `scripts/**` and a few named files). So a `.py` in a `code` path elsewhere is caught only by `lock`.
 - It reads locked and superseded plans too. A later function-level import in their files turns CI red, although the locked commit is unaffected.
+- It skips a `code` path that is missing on disk, which `lock` refuses as untracked. No violation gets through that way: a missing file has nothing to scan, and its plan cannot be locked.
 
 **Where.** In `_lock`, right after `_check_commit`, before `store.open_store`. The README's numbered lock checks get it as a new item, and the items after it are renumbered.
 
