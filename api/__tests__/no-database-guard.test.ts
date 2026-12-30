@@ -17,6 +17,12 @@ import { Client, neon, Pool } from '@neondatabase/serverless';
 import { _resetDb, getDb, safeDb } from '../_lib/db.js';
 import * as guard from '../../src/__tests__/db-guard.js';
 
+// The real spawnSync, wrapped so that one test can make a nested run stall.
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
+});
+
 const { BLOCK_MESSAGE, BLOCKED_ENV_NAMES, dbAttempts, trackDbAttempts } = guard;
 const DSN = 'postgres://user:hunter2@invalid.invalid/db';
 
@@ -175,18 +181,32 @@ describe('the setup.ts hooks, run in a one-file project', () => {
       // The run's cwd is the repo root, with the project passed by absolute
       // path: a process that outlives spawnSync (a worker, esbuild) would
       // otherwise hold `dir` as its cwd, and Windows refuses to delete it.
-      const result = spawnSync(
-        process.execPath,
-        [
-          vitestBin,
-          'run',
-          '--root',
-          dir,
-          '--config',
-          path.join(dir, 'vitest.config.mjs'),
-        ],
-        { cwd: repoRoot, env, encoding: 'utf8', timeout: 120_000 },
-      );
+      const args = [
+        vitestBin,
+        'run',
+        '--root',
+        dir,
+        '--config',
+        path.join(dir, 'vitest.config.mjs'),
+      ];
+      const timeout = 120_000;
+      const result = spawnSync(process.execPath, args, {
+        cwd: repoRoot,
+        env,
+        encoding: 'utf8',
+        timeout,
+      });
+      // A stalled run comes back as `status: null`, which fails as "expected
+      // null to be 0". Name the limit instead, as spawnChild does
+      // (scripts/_lib/spawn-timeout.fixtures.mjs).
+      const error: NodeJS.ErrnoException | undefined = result.error;
+      if (error?.code === 'ETIMEDOUT') {
+        const command = `${path.basename(process.execPath)} ${args.join(' ')}`;
+        throw new Error(
+          `child process timed out after ${timeout / 1000} s: ${command}`,
+          { cause: error },
+        );
+      }
       return {
         status: result.status,
         output: `${result.stdout}${result.stderr}`,
@@ -228,6 +248,26 @@ describe('the setup.ts hooks, run in a one-file project', () => {
     expect(output).toContain('this test tried: neon');
     expect(output).not.toContain('hunter2');
   }, 240_000);
+
+  // The gate-runs ledger counts a time limit by this message's first words
+  // (scripts/_lib/gate-time-limits-reporter.mjs).
+  it('names the limit when a nested run stalls, not a null status', () => {
+    vi.mocked(spawnSync).mockReturnValueOnce({
+      pid: 0,
+      output: [],
+      stdout: '',
+      stderr: '',
+      status: null,
+      signal: 'SIGTERM',
+      error: Object.assign(new Error('spawnSync node ETIMEDOUT'), {
+        code: 'ETIMEDOUT',
+      }),
+    });
+
+    expect(() => runProbe(probe('void neon;'))).toThrow(
+      /^child process timed out after 120 s: node(\.exe)? .*vitest\.mjs run /,
+    );
+  });
 
   it('passes the same file when nothing tried', () => {
     const { status, output } = runProbe(probe('void neon;'));
