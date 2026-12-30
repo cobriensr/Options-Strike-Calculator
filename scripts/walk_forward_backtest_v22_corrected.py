@@ -719,7 +719,8 @@ def compute_cluster_bonuses(df: pd.DataFrame, tier1_threshold: float) -> pd.Seri
     scores = df.get("_cluster_base_score", pd.Series(0.0, index=df.index))
 
     times_dt = pd.to_datetime(df["trigger_time_ct"])
-    times_ms = times_dt.astype("int64") // 1_000_000
+    # The column's own unit varies (pandas 3 loads us, not ns), so set it first.
+    times_ms = times_dt.dt.as_unit("ms").astype("int64")
     bucket_idx = times_ms // CLUSTER_WINDOW_MS
 
     work = pd.DataFrame(

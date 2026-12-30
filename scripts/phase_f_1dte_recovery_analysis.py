@@ -171,14 +171,15 @@ def find_recovery_pairs(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     fail_symbol = failures["underlying_symbol"].values
     fail_otype = failures["option_type"].values
     fail_strike = failures["strike"].values
-    fail_time = failures["trigger_time_ct"].values  # numpy datetime64[ns, UTC]
+    fail_time = failures["trigger_time_ct"].values  # UTC, in the column's own unit
 
     cand_symbol = candidates_1dte["underlying_symbol"].values
     cand_otype = candidates_1dte["option_type"].values
     cand_strike = candidates_1dte["strike"].values
     cand_time = candidates_1dte["trigger_time_ct"].values
 
-    window_ns = RECOVERY_WINDOW_HOURS * 3_600 * 1_000_000_000  # hours → ns
+    # A timedelta, not a bare number: numpy reads a number in the array's unit.
+    window = pd.Timedelta(hours=RECOVERY_WINDOW_HOURS).to_timedelta64()
 
     recovery_rows: list[dict] = []
     matched_failure_ids: set[int] = set()
@@ -191,7 +192,7 @@ def find_recovery_pairs(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
         strike_lo = f_strike * (1 - STRIKE_BAND_PCT)
         strike_hi = f_strike * (1 + STRIKE_BAND_PCT)
-        time_hi = f_time + window_ns
+        time_hi = f_time + window
 
         mask = (
             (cand_symbol == f_sym)
@@ -465,7 +466,7 @@ def find_recovery_pairs_band(df: pd.DataFrame, band: float) -> tuple[pd.DataFram
     cand_strike = candidates_1dte["strike"].values
     cand_time = candidates_1dte["trigger_time_ct"].values
 
-    window_ns = RECOVERY_WINDOW_HOURS * 3_600 * 1_000_000_000
+    window = pd.Timedelta(hours=RECOVERY_WINDOW_HOURS).to_timedelta64()
 
     recovery_rows: list[dict] = []
     matched_failure_ids: set[int] = set()
@@ -478,7 +479,7 @@ def find_recovery_pairs_band(df: pd.DataFrame, band: float) -> tuple[pd.DataFram
 
         strike_lo = f_strike * (1 - band)
         strike_hi = f_strike * (1 + band)
-        time_hi = f_time + window_ns
+        time_hi = f_time + window
 
         mask = (
             (cand_symbol == f_sym)
