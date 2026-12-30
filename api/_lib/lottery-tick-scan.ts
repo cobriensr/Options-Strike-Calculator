@@ -44,15 +44,17 @@ type DbSql = ReturnType<typeof getDb>;
 export const SCAN_WINDOW_MIN = 7;
 
 // Per-chain print floor — matches the Python p14.py MIN_PRINTS / 14
-// scaling for a 7-min slice. The detector also gates on cntWindowMin
-// (≥5 in the rolling window) but we filter at the SQL level too so the
-// per-chain group-by stays cheap.
+// scaling for a 7-min slice. The cron applies it to each chain's grouped
+// ticks (the scan SELECT has no print-count filter); the detector also
+// gates on cntWindowMin (≥5 prints in the rolling window).
 export const PER_CHAIN_MIN_PRINTS = 5;
 
 // Prior-fires lookback for the cooldown seed. The detector cooldown is
 // 5 minutes; we look back 10 to absorb clock skew and any retried cron
-// run. Anything older than 10 min can't gate the current window so
-// pulling it would just be wasted bytes.
+// run. That doesn't cover the whole reach: the 7-min scan window plus the
+// 5-min cooldown reaches 12 min back, so a fire 10 to 12 min before the
+// scan end is not seeded, though a tick at the front of the window can
+// still fall within its cooldown.
 export const PRIOR_FIRE_LOOKBACK_MIN = 10;
 
 /** How many times a slice that overflows Neon's response cap may be halved. */

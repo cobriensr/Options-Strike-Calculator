@@ -99,7 +99,7 @@ SCAN_OFFSET_MS = 16_000
 # The versions that run on the cron's 7-minute slices (`walk_windowed`). They differ only in the
 # `cum_volume` handed to the detector: none (the slice's own sizes), UW's counter, the day's sum.
 WINDOWED = ('window7', 'uw-volume', 'day-sum')
-# detect-lottery-fires.ts's PER_CHAIN_MIN_PRINTS and the 10 minutes of PRIOR_FIRE_LOOKBACK_MIN.
+# lottery-tick-scan.ts's PER_CHAIN_MIN_PRINTS and the 10 minutes of PRIOR_FIRE_LOOKBACK_MIN.
 PER_CHAIN_MIN_PRINTS = 5
 PRIOR_FIRE_LOOKBACK_MS = 600_000
 
