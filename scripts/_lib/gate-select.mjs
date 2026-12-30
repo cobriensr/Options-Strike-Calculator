@@ -253,7 +253,7 @@ export function scriptsRunAllReason(changed, root) {
  * run every test file; the selection holds a spawn test other than the build
  * file set's (a child process starts about ten times slower beside a full
  * gate); or it holds more files than the stage's cap. The reasons are fixed
- * text, because the gate-runs ledger keeps them and moves are counted by them.
+ * text, so the gate-runs ledger can keep them and moves can be counted by them.
  *
  * No `runPlan` route reaches the `runAllReason` case: every path
  * `scriptsRunAllReason` reads is in the `scripts` area, its config file
