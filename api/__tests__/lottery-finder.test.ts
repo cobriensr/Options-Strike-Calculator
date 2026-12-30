@@ -1,6 +1,4 @@
 // @vitest-environment node
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   buildFlowQuad,
@@ -15,6 +13,7 @@ import {
   LOTTERY_SPEC_V4,
   type OptionTradeTick,
 } from '../_lib/lottery-finder.js';
+import { TICKERS_WITH_GEX_STRIKE } from '../_lib/lottery-macro-snapshot.js';
 
 // ============================================================
 // Helpers — build a minimal tick stream that satisfies all V4 gates.
@@ -174,41 +173,23 @@ describe('classifyMode', () => {
 // What keeps detect-lottery-fires' strike lookup safe
 // ============================================================
 
-/**
- * The tickers detect-lottery-fires looks a strike up for. The cron's
- * TICKERS_WITH_GEX_STRIKE is module-private, so it is read from the source
- * text instead of being exported for this test.
- */
-function tickersWithGexStrike(): string[] {
-  const src = readFileSync(
-    resolve(process.cwd(), 'api/cron/detect-lottery-fires.ts'),
-    'utf8',
-  );
-  const literal =
-    /const TICKERS_WITH_GEX_STRIKE = new Set\(\[([^\]]*)\]\)/.exec(src);
-  return (literal?.[1] ?? '')
-    .split(',')
-    .map((entry) => entry.trim().replaceAll("'", ''))
-    .filter((entry) => entry !== '');
-}
-
 describe('classifyMode — the tickers that get a strike lookup', () => {
   // fetchMacroSnapshot's strike_exposures query has no expiry filter. That is
   // safe because classifyMode gives SPX and NDX no mode at any DTE, and gives
   // SPXW, NDXP, QQQ and SPY a mode only at DTE 0, where the rows stored for
   // them are 0DTE rows. SPX is the ticker that also holds 1DTE and
   // all-expiry rows, and it never fires. This pins the classifyMode half, so
-  // a change to either ticker list, to classifyMode or to the cron's set
-  // fails loudly.
-  const tickers = tickersWithGexStrike();
+  // a change to either ticker list, to classifyMode or to
+  // TICKERS_WITH_GEX_STRIKE fails loudly.
+  const tickers = [...TICKERS_WITH_GEX_STRIKE];
   const askAtFloor = LOTTERY_SPEC_V4.askPctMin;
   const needsExpiryFilter = (ticker: string, dte: number, got: string) =>
-    `${ticker} at DTE ${dte} classified as ${got}. The strike lookup in fetchMacroSnapshot (api/cron/detect-lottery-fires.ts) has no expiry filter and needs one before any of these tickers can fire on a non-0DTE expiry.`;
+    `${ticker} at DTE ${dte} classified as ${got}. The strike lookup in fetchMacroSnapshot (api/_lib/lottery-macro-snapshot.ts) has no expiry filter and needs one before any of these tickers can fire on a non-0DTE expiry.`;
 
-  it('reads exactly the six tickers out of the cron source', () => {
+  it('reads exactly the six tickers out of api/_lib/lottery-macro-snapshot.ts', () => {
     expect(
       [...tickers].sort(),
-      "TICKERS_WITH_GEX_STRIKE changed: confirm strike_exposures holds only 0DTE rows for any new ticker, or add an expiry filter to fetchMacroSnapshot's strike lookup, then update this list.",
+      "TICKERS_WITH_GEX_STRIKE (api/_lib/lottery-macro-snapshot.ts) changed: confirm strike_exposures holds only 0DTE rows for any new ticker, or add an expiry filter to fetchMacroSnapshot's strike lookup, then update this list.",
     ).toEqual(['NDX', 'NDXP', 'QQQ', 'SPX', 'SPXW', 'SPY']);
   });
 

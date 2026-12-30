@@ -558,9 +558,9 @@ export const RULES = Object.freeze(
       why: 'cron-schedules.test.ts reads api/cron/<job>.ts for each SCHEDULE_MAP job, to check the check-in wrapper and the time gate',
     },
     {
-      pattern: 'api/cron/detect-lottery-fires.ts',
+      pattern: 'api/_lib/lottery-macro-snapshot.ts',
       tests: ['api/__tests__/lottery-finder.test.ts'],
-      why: "lottery-finder.test.ts parses the cron's TICKERS_WITH_GEX_STRIKE Set literal and checks that classifyMode gives none of those tickers a mode its expiry-less strike lookup could misread",
+      why: 'lottery-finder.test.ts imports TICKERS_WITH_GEX_STRIKE from that file and checks that classifyMode gives none of those tickers a mode its expiry-less strike lookup could misread',
     },
     {
       pattern: 'api/_lib/db-migrations.ts',
