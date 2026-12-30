@@ -4,8 +4,8 @@
  * Pure adapter: takes a raw DB row from `lottery_finder_fires` (as returned
  * by neon's tagged-template query) and produces a `LotteryAlertRow` shaped
  * exactly the way the live detect cron constructs it before calling
- * `scoreLottery()`. See `api/cron/detect-lottery-fires.ts` lines ~691-736
- * for the reference shape.
+ * `scoreLottery()`. See `takeitRow` in `scoreFireTakeit`
+ * (`api/_lib/lottery-fire-pipeline.ts`) for the reference shape.
  *
  * The score
  * ─────────
@@ -183,10 +183,10 @@ export function isoDateKey(date: Date): string {
  * PIT-correct lookup of the per-ticker prior-session win-rate map for a
  * specific session date. Returns an empty map if that date has no entry.
  *
- * Live cron parity (api/cron/detect-lottery-fires.ts:422-443): the live
- * detect cron's `fetchPriorSessionWinRateByTicker` filters
- * `date < ${ctx.today}::date` where `ctx.today` is the cron tick's session
- * date. For backfill we re-create that semantics per row by pre-computing
+ * Live cron parity (`loadPriorWinRates` in
+ * api/cron/detect-lottery-fires.ts): the live detect cron's win-rate read
+ * filters `date < ${ctx.today}::date` where `ctx.today` is the cron tick's
+ * session date. For backfill we re-create that semantics per row by pre-computing
  * one map per distinct candidate date and looking up by that key here —
  * NOT by a single global map (which would leak future sessions into early
  * rows; see the spec-review note on the May-5 row).

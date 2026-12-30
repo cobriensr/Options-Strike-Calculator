@@ -72,6 +72,15 @@ vi.mock('../_lib/sentry.js', () => ({
   },
 }));
 vi.mock('../_lib/axiom.js', () => ({ reportCronRun: vi.fn() }));
+// The real module builds its clients at import, and with no KV env the Upstash
+// SDK prints a warning for each.
+vi.mock('../_lib/redis.js', () => ({
+  redis: {},
+  limiterRedis: {},
+  createRedis: () => ({}),
+  safeRedis: vi.fn(),
+  safeRedisVoid: vi.fn(),
+}));
 vi.mock('../_lib/logger.js', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
