@@ -1,4 +1,3 @@
-psycopg2>=2.9.9
 # Below 3: sentry-sdk 3.0 rejects the include_local_variables option that
 # src/sentry_setup.py passes to init ("Unknown option"). The init is wrapped in
 # try/except, so a rebuild on 3.x would run with no Sentry. Move to 3.x

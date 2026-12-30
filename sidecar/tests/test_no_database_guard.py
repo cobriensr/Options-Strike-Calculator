@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from importlib.machinery import PathFinder
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -198,14 +199,23 @@ def test_an_exported_sentry_dsn_never_reaches_a_test(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.skipif(
+    # PathFinder searches sys.path. importlib.util.find_spec would look at the
+    # mock the conftest has put in sys.modules instead.
+    PathFinder.find_spec("psycopg2") is None,
+    reason="psycopg2 is not installed, so there is no real driver to import first",
+)
 def test_the_mock_replaces_a_driver_imported_first(tmp_path):
     # A plugin that imports the real psycopg2 before the conftest loads used
     # to make the conftest skip its mock; the mock is now unconditional.
     #
-    # The plugin records whether it really imported the driver. Without that
-    # the probe would pass vacuously in a venv that lacks psycopg2 (the plugin's
-    # `except ImportError` would leave nothing for the conftest to replace), so
-    # the probe asserts the preload happened.
+    # The sidecar does not depend on psycopg2, so a venv built from its lock
+    # skips this; it runs again wherever the driver is installed.
+    #
+    # The plugin records whether it really imported the driver. Without that a
+    # driver that is installed but fails to import would pass vacuously (the
+    # plugin's `except ImportError` would leave nothing for the conftest to
+    # replace), so the probe asserts the preload happened.
     result = _run_probe(
         tmp_path,
         """

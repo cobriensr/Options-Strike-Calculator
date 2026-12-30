@@ -2,11 +2,7 @@ FROM python:3.12-slim AS builder
 
 WORKDIR /app
 
-# Install build dependencies for psycopg2
 # Restart nudge: 2026-05-20
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends gcc libc-dev libpq-dev && \
-    rm -rf /var/lib/apt/lists/*
 
 # requirements.txt is compiled from requirements.in and pins every package, so
 # install exactly that file: --no-deps resolves nothing, and `pip check` in the
@@ -16,9 +12,9 @@ RUN pip install --no-cache-dir --no-deps --prefix=/install -r requirements.txt
 
 FROM python:3.12-slim
 
-# Runtime dependencies: libpq5 for psycopg2, curl for the health probe.
+# Runtime dependency: curl, for the health probe.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends libpq5 curl && \
+    apt-get install -y --no-install-recommends curl && \
     rm -rf /var/lib/apt/lists/*
 
 RUN addgroup --system --gid 1001 sidecar && \

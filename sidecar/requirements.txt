@@ -30,8 +30,6 @@ pandas==3.1.2
     # via
     #   -r requirements.in
     #   shap
-psycopg2==2.9.13
-    # via -r requirements.in
 pydantic==2.14.4
     # via
     #   -r requirements.in
