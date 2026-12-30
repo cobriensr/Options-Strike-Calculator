@@ -13,9 +13,9 @@
  * (phase 4 D8), so the mapped `score` is that version's, computed here from
  * the weights the caller passes. The stored `score` column belongs to the
  * `active` version, which a promotion rescores, so the mapper never reads it.
- * The scorer input is built the way the cron builds it
- * (`api/cron/detect-lottery-fires.ts`, `scoreInput`): `isAlignedFire` and
- * `weekdayOf` are the shared helpers, and the rest is a column rename. The
+ * The scorer input is built the way the live detector builds it
+ * (`api/_lib/lottery-fire-pipeline.ts`, `scoreFireRecord`): `isAlignedFire`
+ * and `weekdayOf` are the shared helpers, and the rest is a column rename. The
  * parity fixture test replays the cron's cases through this mapper.
  *
  * Strict-clean policy

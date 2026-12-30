@@ -9,7 +9,8 @@
  *   - `scripts/_lib/fire-flow-correction.ts`, the correction of the doubled
  *     flow.
  * One scoring rule, so a fire repaired by any of them gets the score the live
- * detector (`api/cron/detect-lottery-fires.ts`, Pass 1) would have given it.
+ * detector (`api/_lib/lottery-fire-pipeline.ts`, `scoreFireRecord`) would have
+ * given it.
  * Spec: docs/superpowers/specs/lottery-flow-repair-and-indexes-2026-11-15.md.
  */
 

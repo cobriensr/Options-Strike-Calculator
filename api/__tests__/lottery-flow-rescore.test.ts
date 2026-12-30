@@ -63,12 +63,13 @@ function row(over: Partial<CandidateRow> = {}): CandidateRow {
   };
 }
 
-// The cron's own computation, copied from detect-lottery-fires.ts Pass 1 on
-// purpose: `scoreLotteryV2(active.weights, scoreInput)` with the input built
-// from the row's columns. This is what the re-score must stay equal to, under
-// whichever weights the active pointer names. If the cron's derivation of
-// isAligned or the weekday changes, this copy is the thing to update, and the
-// table below then says whether the shared score follows.
+// The detector's own computation, copied from `scoreFireRecord`
+// (api/_lib/lottery-fire-pipeline.ts) on purpose:
+// `scoreLotteryV2(active.weights, scoreInput)` with the input built from the
+// row's columns. This is what the re-score must stay equal to, under whichever
+// weights the active pointer names. If the detector's derivation of isAligned
+// or the weekday changes, this copy is the thing to update, and the table below
+// then says whether the shared score follows.
 function liveScore(weights: LotteryWeights, r: CandidateRow): number | null {
   return scoreLotteryV2(weights, {
     ticker: r.underlying_symbol,
