@@ -3,18 +3,22 @@ import path from 'node:path';
 
 /**
  * The files a module reaches through its relative imports, read from the text
- * of each file, for the two gate-plan guards that follow imports: the one that
- * checks every script the gate runs is `global`, and the spawned-script guard
- * (spawn-closure-guard.test.mjs). Builtin-only, no TypeScript parser: the
- * spawned-script guard walks a closure for every spawn test, and a text read is
- * far cheaper than a parse of each file.
+ * of each file. Its users are the two guards that follow imports (the one in
+ * gate-plan.test.mjs that checks every script the gate runs is `global`, and
+ * the spawned-script guard, spawn-closure-guard.test.mjs) and spawn-reach.mjs,
+ * which follows the scripts each spawn test runs to say which tests a change
+ * reaches. That last one drives test selection: an import a walk misses is a
+ * test a gate can leave out. Builtin-only, no TypeScript parser: a walk runs
+ * for every spawn test, and a text read is far cheaper than a parse of each
+ * file.
  *
  * A walk follows the static imports of the entry files it is given, and
  * nothing else. The `global` guard starts from the gate's top-level scripts.
  * The spawned-script guard starts from each spawn test (`SPAWN_TEST_FILES` in
  * vite.config.ts, `SCRIPTS_SPAWN_TEST_FILES` in vitest.scripts.config.ts) and
  * from each script such a test runs. So it reads the `src/` and `api/` files
- * those entries reach, not the whole of either tree.
+ * those entries reach, not the whole of either tree. spawn-reach.mjs starts
+ * from a spawn test, for its fixture modules, and from each script it runs.
  *
  * It is not value-imports.mjs, which the two api/ and src/ tests use: that one
  * parses with TypeScript and resolves to `.ts` and `.tsx` files only, so it

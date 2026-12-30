@@ -43,6 +43,7 @@ import {
 } from './import-closure.mjs';
 import {
   DECLARED_SPAWNS,
+  QUOTED_STRING,
   fixtureModulesOf,
   scriptFilesOf,
   spawnTestsReaching,
@@ -636,8 +637,6 @@ const MOCK_SPECIFIER =
   /\bvi\.(?:mock|doMock|unmock|doUnmock|importActual|importMock)(?:<[^(]*>)?\(\s*(['"`])[^'"`\r\n]*\1/g;
 /** A shared test module or a fixture folder: not a script a test runs. */
 const FIXTURE_PATH = /fixtures[./]/;
-/** A quoted string, as spawn-reach.mjs reads one: it ends on its own line. */
-const QUOTED_STRING = /'([^'\r\n]*)'|"([^"\r\n]*)"|`([^`\r\n]*)`/g;
 
 /**
  * The scripts a source names outright, which is stricter than spawnedScriptsOf:

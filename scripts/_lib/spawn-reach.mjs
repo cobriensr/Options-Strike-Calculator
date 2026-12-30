@@ -9,10 +9,11 @@
  * the hook runs, or a script no quoted name shows). Each is followed through
  * its imports with `walkImports`.
  *
- * Limits: a script name built at run time is not found, a hook's script is
- * followed only when the hook runs it from beside its own folder
- * (`$(dirname "$0")/../`), and a test file a child runs is not followed
- * (spawn-closure-guard.test.mjs lists the limits of the text scan).
+ * Limits: a script name built at run time is not found; a script that a run
+ * script itself starts, rather than imports, is not followed; out of a hook,
+ * only a `.mjs` script it runs from beside its own folder
+ * (`$(dirname "$0")/../`) is followed; and a test file a child runs is not
+ * followed (spawn-closure-guard.test.mjs lists the limits of the text scan).
  *
  * Node builtins and import-closure.mjs only, and nothing that starts a process,
  * so the test selection can load it.
@@ -27,7 +28,7 @@ const SCRIPT_NAME = /\.(?:mjs|cjs|js|mts|ts|tsx)$/;
 /** A test file by its name. */
 const TEST_FILE = /\.(?:test|spec)\.\w+$/;
 /** A quoted string: single, double or backtick, ending on its own line. */
-const QUOTED_STRING = /'([^'\r\n]*)'|"([^"\r\n]*)"|`([^`\r\n]*)`/g;
+export const QUOTED_STRING = /'([^'\r\n]*)'|"([^"\r\n]*)"|`([^`\r\n]*)`/g;
 /** Where a word ends inside a quoted string: a command line, a flag, a path list. */
 const WORD_BREAK = /[\s:,()=;|&<>]+/;
 /** A module of shared test helpers by its name: `demo.fixtures.mjs`. */
@@ -193,9 +194,12 @@ function runsOf(root, test, scriptFiles) {
 
 /**
  * The spawn tests that run a script which is, or imports, one of the changed
- * files. Sorted, each once. A caller that must cover a deleted or renamed
- * script has to see that itself: nothing reaches a named script or an import
- * that is gone, and a declared file that is gone makes this throw.
+ * files. Sorted, each once. A caller that must cover a deleted or renamed file
+ * has to see that itself, before it calls: nothing reaches a named script or an
+ * import that is gone, and a declared hook or a listed test that is gone makes
+ * this throw. A declared script, or a script a hook runs, that is gone makes it
+ * throw too, unless an earlier script of that test has already reached a
+ * changed file.
  *
  * @param {string} root
  * @param {string[]} spawnTests Repo-relative test files.
