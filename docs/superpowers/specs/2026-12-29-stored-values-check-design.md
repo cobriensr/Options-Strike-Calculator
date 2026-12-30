@@ -1,6 +1,6 @@
 # Daily stored-values check (design)
 
-**Date:** 2026-12-29. **Status:** approved by the owner on 2026-12-29. The build plan is written, and no code before they approve that too. It had two adversarial reviews and every finding is settled here. The second round's fixes weren't reviewed again, because two rounds is the limit; the new rule for what counts as normal (section 3) was tried on made-up data instead.
+**Date:** 2026-12-29. **Status:** approved by the owner on 2026-12-29. The build plan was approved the same evening and is being built. It had two adversarial reviews and every finding is settled here. The second round's fixes weren't reviewed again, because two rounds is the limit; the new rule for what counts as normal (section 3) was tried on made-up data instead.
 
 ## Goal
 
@@ -8,7 +8,7 @@ Every night, compare what the database stored for the last session with what it 
 
 ## Why
 
-The owner wants fewer bugs and wants existing ones found sooner. A read of the project's memory notes (2026-12-28) listed 481 bugs that reached production. 55 of them lived 60 days or more, and about 20 of those left a mark in the stored rows that a simple rule can see: a column all zero, empty, frozen or a new size, or a ticker with no rows. Half of those 20 lived 211 days or more. Two searches of the repo (2026-12-29) found one check that compares stored columns with their own history: `check_stationarity` in `ml/src/health.py`. It covers six `training_features` columns and runs only by hand.
+The owner wants fewer bugs and wants existing ones found sooner. A read of the project's memory notes (2026-12-28) listed 481 bugs that reached production. 55 of them lived 60 days or more, and about 20 of those left a mark in the stored rows that a simple rule can see: a column all zero, empty, frozen or a new size, or a ticker with no rows. The 18 listed under "Which long-lived bugs it would have caught" are the ones this design can catch, and ten of them lived 204 days or more. Two searches of the repo (2026-12-29) found one check that compares stored columns with their own history: `check_stationarity` in `ml/src/health.py`. It covers six `training_features` columns and runs only by hand.
 
 This was planned once. `live-data-integrity-2026-11-06.md`, P1.1, lists most of these checks and was never built. This design replaces P1.1 and changes three things:
 
@@ -150,7 +150,7 @@ I tried this rule and the earlier draft's rule (no wait) on made-up data on 2026
 | `silent`                        | An `events` table that has stopped                                                | Rows in at least 16 of 20, none for 3 sessions in a row                                                                                                                          |
 | `few rows`                      | A partial day                                                                     | Under half the usual count                                                                                                                                                       |
 | `started late`, `stopped early` | A feed that died at noon                                                          | More than 30 min from its usual first or last row                                                                                                                                |
-| `empty`, `zero`                 | Values that turned empty or zero, on all rows, one group's rows, or whole moments | Share up by 20 points, and above any healthy session                                                                                                                             |
+| `empty`, `zero`                 | Values that turned empty or zero, on all rows, one group's rows, or whole moments | Share up by 20 points, and above any healthy session. For `zero`, also a single all-zero moment, where a moment averages 10 or more rows and no healthy session had one          |
 | `frozen`                        | One value all day in a column that normally moves                                 | Lowest = highest over 10 or more rows                                                                                                                                            |
 | `copied`                        | The day before, stored again                                                      | Lowest, highest and sum all equal to the previous session's, over 10 or more rows, in a column that normally changes                                                             |
 | `size`                          | A unit or source change                                                           | Average size over 3× the highest healthy session or under a third of the lowest, over 10 or more rows; or the median of the last 5 sessions over 3× away from the healthy median |
@@ -223,12 +223,11 @@ From the bug list, with the days each one lived. "Rule" is my mapping, and Phase
 | ----------------------------------------------------------- | ---- | --------------------------------------- |
 | SPX and NDX candles stored as fixed multiples of ETF prices | 262  | index is a multiple of its ETF          |
 | Lottery Finder never fires on index chains (open)           | 233  | input without output                    |
-| Pre-open strike polls stored the prior session's book       | 226  | wrong day, outside its window           |
+| Pre-open strike polls stored the prior session's book       | 226  | wrong day                               |
 | Flow ratio stored pre-open rows from the prior close        | 219  | outside its window                      |
 | ETF tide stored as zeros                                    | 218  | zero                                    |
-| All-zero strike ladders stored as data                      | 213  | zero (whole moments)                    |
-| SPXW stored as SPX (readers fixed 2026-12-13)               | 212  | no rows (a group that must be there)    |
-| `iv_monitor` had no writer                                  | 211  | no rows                                 |
+| All-zero strike ladders stored as data                      | 213  | zero (a single all-zero moment)         |
+| `iv_monitor` had no writer                                  | 211  | no rows (skipped now it is replaced)    |
 | Futures snapshots held stale values                         | 208  | frozen                                  |
 | TICK had no negative values                                 | 206  | never negative                          |
 | Breadth internals stored as zero                            | 204  | zero                                    |
@@ -240,9 +239,8 @@ From the bug list, with the days each one lived. "Rule" is my mapping, and Phase
 | Periscope charm changed units with a source change          | 129  | size (grouped by `panel`)               |
 | Vanna changed units (4 to 8 times)                          | 123  | size                                    |
 | Alert enrichment stored as empty                            | 112  | empty                                   |
-| Dollar index bars stopped                                   | 85   | no rows, gone                           |
 
-**It would have missed:** minute candles frozen at their first seconds (222 days), several contract months in one futures bar (215), exit prices 100 times too high (184), and every bug in a formula, a study or a screen.
+**It would have missed:** minute candles frozen at their first seconds (222 days), several contract months in one futures bar (215), two readers asking for SPXW where the rows are stored as SPX (212), exit prices 100 times too high (184), dollar index bars that nothing ever wrote live (85), and every bug in a formula, a study or a screen.
 
 ## Phases
 
@@ -320,6 +318,13 @@ The build plan is `docs/superpowers/plans/2026-12-29-stored-values-check.md`. Re
 16. **Four tables start on trial.** `ws_option_trades`, `ws_gex_strike_expiry`, `gexbot_snapshots` and `gexbot_api_capture` keep only a session or two, so Phase 1 can't tune the rules that need several sessions on them. Until those rules have had five quiet nights there, their findings stay in the report, and the weekly email only counts them. The rules that judge one session on its own email from the start.
 17. **A dropped database connection is opened again once.** If it drops twice, the run stops as if it were out of time, so one bad connection can't become a dozen false findings.
 18. **One made-up 20-line email goes to the owner before the real ones start**, because nobody has checked that Sentry's email shows the whole message.
+
+**Corrected 2026-12-30, during the build.** Another session's review found the first two. A check of the other 18 rows against how each bug really looked found the last two. The sources confirm all four.
+
+19. **`zero` also raises on a single all-zero moment.** The 213-day ladder bug was one empty snapshot at the open (F7 in `live-data-integrity-2026-11-06.md`): 1 of 78 in `strike_exposures`, which a 20-point rise can't see. It applies only where a moment averages 10 or more rows, such as a strike ladder, and only when no healthy session had one. The sweep shows whether it raises false findings.
+20. **"SPXW stored as SPX" moved to the bugs it would have missed.** The stored label was right, and two readers asked for the wrong one (`82f0c31ac`).
+21. **"Dollar index bars stopped" moved there too.** Its rows came from one backfill. The live subscription never worked and was removed six days later (`bc88cc685`), so there was never a feed to see stopping. The table claimed 20 bugs and now claims 18.
+22. **`market_snapshots` is read for live saves only** (`is_backtest IS NOT TRUE`). Replaying a past date stores rows created today under that date, and each one would be a false `wrong day`.
 
 ## Later, not part of this
 
