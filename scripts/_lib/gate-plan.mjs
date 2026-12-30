@@ -234,6 +234,7 @@ export const AREA_PATTERNS = Object.freeze({
     'nightly/src/main.py',
     'nightly/src/constants.py',
     'nightly/src/stored_values_tables.py',
+    'nightly/tests/fixtures/stored_values_sql.json',
     'docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md',
     '.github/workflows/ci.yml',
     // private-content.hook.test.mjs reads its "Push scan setup" lines. Markdown
@@ -422,6 +423,11 @@ export const RULES = Object.freeze(
       pattern: 'nightly/src/stored_values_tables.py',
       tests: [STORED_VALUES_TEST],
       why: 'stored-values-tables.test.ts reads the table list from it',
+    },
+    {
+      pattern: 'nightly/tests/fixtures/stored_values_sql.json',
+      tests: ['api/__tests__/stored-values-sql-pglite.test.ts'],
+      why: 'stored-values-sql-pglite.test.ts runs the SQL it holds',
     },
     {
       pattern: '.githooks/pre-push',

@@ -68,6 +68,8 @@ const PLOT_PROMPTS_TEST = 'api/__tests__/plot-analysis-prompts.test.ts';
 const PIN_ANALYSIS_PY = 'ml/src/pin_analysis.py';
 const STORED_VALUES_TEST = 'api/__tests__/stored-values-tables.test.ts';
 const STORED_VALUES_PY = 'nightly/src/stored_values_tables.py';
+const STORED_VALUES_SQL_TEST = 'api/__tests__/stored-values-sql-pglite.test.ts';
+const STORED_VALUES_SQL = 'nightly/tests/fixtures/stored_values_sql.json';
 const TAKEIT_FIXTURES = 'sidecar/tests/fixtures/takeit';
 const XGB_CLASSIFIER = `${TAKEIT_FIXTURES}/xgb-*_classifier.json`;
 
@@ -313,6 +315,7 @@ describe('classifyPath', () => {
     ['nightly/src/main.py', 'guarded'],
     ['nightly/Dockerfile', 'guarded'],
     [STORED_VALUES_PY, 'guarded'],
+    [STORED_VALUES_SQL, 'guarded'],
     ['ml/src/options_features/calendar.py', 'guarded'],
     ['ml/src/setups_backtest/econ_calendar.csv', 'guarded'],
     ['ml/src/utils/__init__.py', 'guarded'],
@@ -621,6 +624,7 @@ describe('rulesFor', () => {
     [['nightly/src/main.py'], [NIGHTLY_TEST]],
     [['nightly/src/constants.py'], [NIGHTLY_TEST]],
     [[STORED_VALUES_PY], [STORED_VALUES_TEST]],
+    [[STORED_VALUES_SQL], [STORED_VALUES_SQL_TEST]],
     [['.githooks/pre-push'], [NIGHTLY_TEST, PRE_PUSH_TEST, SPAWN_CLOSURE_TEST]],
     [
       ['docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md'],

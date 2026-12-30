@@ -126,6 +126,9 @@ jobs:
               # api/__tests__/stored-values-tables.test.ts holds this table
               # list to the tables db-migrations.ts and db.ts create.
               - 'nightly/src/stored_values_tables.py'
+              # api/__tests__/stored-values-sql-pglite.test.ts runs the SQL
+              # the nightly reader builds, as this file holds it.
+              - 'nightly/tests/fixtures/stored_values_sql.json'
               - '.githooks/**'
               # api/__tests__/cron-schedules.test.ts checks that this spec exists.
               - 'docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md'

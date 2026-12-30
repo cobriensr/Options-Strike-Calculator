@@ -1,0 +1,157 @@
+{
+  "night": [
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(v1) AS v1_n, count(v2) AS v2_n, count(v3) AS v3_n, count(*) FILTER (WHERE v3 = 0) AS v3_z, count(*) FILTER (WHERE v3 < 0) AS v3_neg, min(v3) AS v3_lo, max(v3) AS v3_hi, sum(v3) AS v3_sum, sum(abs(v3)) AS v3_abs\n  FROM (SELECT concat_ws(' ', symbol) AS g, \"ts\" AS t, \"trade_date\" <> (\"ts\" AT TIME ZONE 'America/New_York')::date AS wrong_day, (EXTRACT(HOUR FROM (\"ts\" AT TIME ZONE 'America/Chicago'))::int * 60 + EXTRACT(MINUTE FROM (\"ts\" AT TIME ZONE 'America/Chicago'))::int) < %(window_first)s AND (EXTRACT(HOUR FROM (\"ts\" AT TIME ZONE 'America/Chicago'))::int * 60 + EXTRACT(MINUTE FROM (\"ts\" AT TIME ZONE 'America/Chicago'))::int) > %(window_last)s AS outside, CASE WHEN \"symbol\" IS NOT NULL THEN 1 END AS v0, CASE WHEN \"trade_date\" IS NOT NULL THEN 1 END AS v1, CASE WHEN \"ts\" IS NOT NULL THEN 1 END AS v2, NULLIF(NULLIF(NULLIF(\"price\"::float8, 'NaN'), 'Infinity'), '-Infinity') AS v3\n        FROM \"made_up_night\" WHERE \"ts\" >= %(start)s AND \"ts\" < %(end)s AND (symbol NOT LIKE 'Z%%')) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v1_n)::bigint, sum(v2_n)::bigint, sum(v3_n)::bigint, sum(v3_z)::bigint, sum(v3_neg)::bigint, min(v3_lo), max(v3_hi), sum(v3_sum), sum(v3_abs), count(*) FILTER (WHERE v3_z = n AND t IS NOT NULL)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "start": "2026-12-28T17:00:00-06:00",
+        "end": "2026-12-29T16:00:00-06:00",
+        "window_first": 1080,
+        "window_last": 930
+      }
+    }
+  ],
+  "plain": [
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(v1) AS v1_n, count(*) FILTER (WHERE v1 = 0) AS v1_z, count(*) FILTER (WHERE v1 < 0) AS v1_neg, min(v1) AS v1_lo, max(v1) AS v1_hi, sum(v1) AS v1_sum, sum(abs(v1)) AS v1_abs, count(v2) AS v2_n, count(*) FILTER (WHERE v2 = 0) AS v2_z, count(*) FILTER (WHERE v2 < 0) AS v2_neg, min(v2) AS v2_lo, max(v2) AS v2_hi, sum(v2) AS v2_sum, sum(abs(v2)) AS v2_abs, count(v3) AS v3_n, count(*) FILTER (WHERE v3 = 0) AS v3_z, count(*) FILTER (WHERE v3 < 0) AS v3_neg, min(v3) AS v3_lo, max(v3) AS v3_hi, sum(v3) AS v3_sum, sum(abs(v3)) AS v3_abs\n  FROM (SELECT ''::text AS g, NULL::timestamptz AS t, false AS wrong_day, false AS outside, CASE WHEN \"date\" IS NOT NULL THEN 1 END AS v0, NULLIF(NULLIF(NULLIF(\"value\"::float8, 'NaN'), 'Infinity'), '-Infinity') AS v1, NULLIF(NULLIF(NULLIF(\"flag\"::int::float8, 'NaN'), 'Infinity'), '-Infinity') AS v2, NULLIF(NULLIF(NULLIF(\"zeros\"::float8, 'NaN'), 'Infinity'), '-Infinity') AS v3\n        FROM \"made_up_plain\" WHERE \"date\" = %(session)s) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v1_n)::bigint, sum(v1_z)::bigint, sum(v1_neg)::bigint, min(v1_lo), max(v1_hi), sum(v1_sum), sum(v1_abs), count(*) FILTER (WHERE v1_z = n AND t IS NOT NULL)::bigint, sum(v2_n)::bigint, sum(v2_z)::bigint, sum(v2_neg)::bigint, min(v2_lo), max(v2_hi), sum(v2_sum), sum(v2_abs), count(*) FILTER (WHERE v2_z = n AND t IS NOT NULL)::bigint, sum(v3_n)::bigint, sum(v3_z)::bigint, sum(v3_neg)::bigint, min(v3_lo), max(v3_hi), sum(v3_sum), sum(v3_abs), count(*) FILTER (WHERE v3_z = n AND t IS NOT NULL)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "session": "2026-12-28"
+      }
+    }
+  ],
+  "ticker": [
+    {
+      "sql": "WITH RECURSIVE k(v) AS (\n  (SELECT \"ticker\" FROM \"made_up_ticker\" WHERE (ticker NOT IN ('!SKIP', 'AAA')) ORDER BY \"ticker\" LIMIT 1)\n  UNION ALL\n  SELECT (SELECT \"ticker\" FROM \"made_up_ticker\" WHERE \"ticker\" > k.v AND (ticker NOT IN ('!SKIP', 'AAA')) ORDER BY \"ticker\" LIMIT 1) FROM k WHERE k.v IS NOT NULL)\nSELECT v FROM k WHERE v IS NOT NULL",
+      "params": {}
+    },
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(v1) AS v1_n, count(v2) AS v2_n, count(*) FILTER (WHERE v2 = 0) AS v2_z, count(*) FILTER (WHERE v2 < 0) AS v2_neg, min(v2) AS v2_lo, max(v2) AS v2_hi, sum(v2) AS v2_sum, sum(abs(v2)) AS v2_abs\n  FROM (SELECT concat_ws(' ', ticker) AS g, \"ts\" AS t, false AS wrong_day, false AS outside, CASE WHEN \"ticker\" IS NOT NULL THEN 1 END AS v0, CASE WHEN \"ts\" IS NOT NULL THEN 1 END AS v1, NULLIF(NULLIF(NULLIF(\"value\"::float8, 'NaN'), 'Infinity'), '-Infinity') AS v2\n        FROM \"made_up_ticker\" WHERE \"ts\" >= %(start)s AND \"ts\" < %(end)s AND \"ticker\" = %(ticker)s AND (ticker NOT IN ('!SKIP', 'AAA'))) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v1_n)::bigint, sum(v2_n)::bigint, sum(v2_z)::bigint, sum(v2_neg)::bigint, min(v2_lo), max(v2_hi), sum(v2_sum), sum(v2_abs), count(*) FILTER (WHERE v2_z = n AND t IS NOT NULL)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "start": "2026-12-28T00:00:00-05:00",
+        "end": "2026-12-29T00:00:00-05:00",
+        "ticker": "$TICK"
+      }
+    },
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(v1) AS v1_n, count(v2) AS v2_n, count(*) FILTER (WHERE v2 = 0) AS v2_z, count(*) FILTER (WHERE v2 < 0) AS v2_neg, min(v2) AS v2_lo, max(v2) AS v2_hi, sum(v2) AS v2_sum, sum(abs(v2)) AS v2_abs\n  FROM (SELECT concat_ws(' ', ticker) AS g, \"ts\" AS t, false AS wrong_day, false AS outside, CASE WHEN \"ticker\" IS NOT NULL THEN 1 END AS v0, CASE WHEN \"ts\" IS NOT NULL THEN 1 END AS v1, NULLIF(NULLIF(NULLIF(\"value\"::float8, 'NaN'), 'Infinity'), '-Infinity') AS v2\n        FROM \"made_up_ticker\" WHERE \"ts\" >= %(start)s AND \"ts\" < %(end)s AND \"ticker\" = %(ticker)s AND (ticker NOT IN ('!SKIP', 'AAA'))) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v1_n)::bigint, sum(v2_n)::bigint, sum(v2_z)::bigint, sum(v2_neg)::bigint, min(v2_lo), max(v2_hi), sum(v2_sum), sum(v2_abs), count(*) FILTER (WHERE v2_z = n AND t IS NOT NULL)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "start": "2026-12-28T00:00:00-05:00",
+        "end": "2026-12-29T00:00:00-05:00",
+        "ticker": "BRK.B"
+      }
+    }
+  ],
+  "sampled": [
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(v1) AS v1_n, count(v2) AS v2_n, count(*) FILTER (WHERE v2 = 0) AS v2_z, count(*) FILTER (WHERE v2 < 0) AS v2_neg, min(v2) AS v2_lo, max(v2) AS v2_hi, sum(v2) AS v2_sum, sum(abs(v2)) AS v2_abs\n  FROM (SELECT concat_ws(' ', ticker) AS g, \"executed_at\" AS t, false AS wrong_day, false AS outside, CASE WHEN \"ticker\" IS NOT NULL THEN 1 END AS v0, CASE WHEN \"executed_at\" IS NOT NULL THEN 1 END AS v1, NULLIF(NULLIF(NULLIF(\"delta\"::float8, 'NaN'), 'Infinity'), '-Infinity') AS v2\n        FROM \"made_up_trades\" WHERE \"executed_at\" >= %(start)s AND \"executed_at\" < %(end)s) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v1_n)::bigint, sum(v2_n)::bigint, sum(v2_z)::bigint, sum(v2_neg)::bigint, min(v2_lo), max(v2_hi), sum(v2_sum), sum(v2_abs), count(*) FILTER (WHERE v2_z = n AND t IS NOT NULL)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "start": "2026-12-28T09:45:00-05:00",
+        "end": "2026-12-28T09:46:00-05:00"
+      }
+    },
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(v1) AS v1_n, count(v2) AS v2_n, count(*) FILTER (WHERE v2 = 0) AS v2_z, count(*) FILTER (WHERE v2 < 0) AS v2_neg, min(v2) AS v2_lo, max(v2) AS v2_hi, sum(v2) AS v2_sum, sum(abs(v2)) AS v2_abs\n  FROM (SELECT concat_ws(' ', ticker) AS g, \"executed_at\" AS t, false AS wrong_day, false AS outside, CASE WHEN \"ticker\" IS NOT NULL THEN 1 END AS v0, CASE WHEN \"executed_at\" IS NOT NULL THEN 1 END AS v1, NULLIF(NULLIF(NULLIF(\"delta\"::float8, 'NaN'), 'Infinity'), '-Infinity') AS v2\n        FROM \"made_up_trades\" WHERE \"executed_at\" >= %(start)s AND \"executed_at\" < %(end)s) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v1_n)::bigint, sum(v2_n)::bigint, sum(v2_z)::bigint, sum(v2_neg)::bigint, min(v2_lo), max(v2_hi), sum(v2_sum), sum(v2_abs), count(*) FILTER (WHERE v2_z = n AND t IS NOT NULL)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "start": "2026-12-28T11:30:00-05:00",
+        "end": "2026-12-28T11:31:00-05:00"
+      }
+    },
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(v1) AS v1_n, count(v2) AS v2_n, count(*) FILTER (WHERE v2 = 0) AS v2_z, count(*) FILTER (WHERE v2 < 0) AS v2_neg, min(v2) AS v2_lo, max(v2) AS v2_hi, sum(v2) AS v2_sum, sum(abs(v2)) AS v2_abs\n  FROM (SELECT concat_ws(' ', ticker) AS g, \"executed_at\" AS t, false AS wrong_day, false AS outside, CASE WHEN \"ticker\" IS NOT NULL THEN 1 END AS v0, CASE WHEN \"executed_at\" IS NOT NULL THEN 1 END AS v1, NULLIF(NULLIF(NULLIF(\"delta\"::float8, 'NaN'), 'Infinity'), '-Infinity') AS v2\n        FROM \"made_up_trades\" WHERE \"executed_at\" >= %(start)s AND \"executed_at\" < %(end)s) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v1_n)::bigint, sum(v2_n)::bigint, sum(v2_z)::bigint, sum(v2_neg)::bigint, min(v2_lo), max(v2_hi), sum(v2_sum), sum(v2_abs), count(*) FILTER (WHERE v2_z = n AND t IS NOT NULL)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "start": "2026-12-28T14:00:00-05:00",
+        "end": "2026-12-28T14:01:00-05:00"
+      }
+    },
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(v1) AS v1_n, count(v2) AS v2_n, count(*) FILTER (WHERE v2 = 0) AS v2_z, count(*) FILTER (WHERE v2 < 0) AS v2_neg, min(v2) AS v2_lo, max(v2) AS v2_hi, sum(v2) AS v2_sum, sum(abs(v2)) AS v2_abs\n  FROM (SELECT concat_ws(' ', ticker) AS g, \"executed_at\" AS t, false AS wrong_day, false AS outside, CASE WHEN \"ticker\" IS NOT NULL THEN 1 END AS v0, CASE WHEN \"executed_at\" IS NOT NULL THEN 1 END AS v1, NULLIF(NULLIF(NULLIF(\"delta\"::float8, 'NaN'), 'Infinity'), '-Infinity') AS v2\n        FROM \"made_up_trades\" WHERE \"executed_at\" >= %(start)s AND \"executed_at\" < %(end)s) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v1_n)::bigint, sum(v2_n)::bigint, sum(v2_z)::bigint, sum(v2_neg)::bigint, min(v2_lo), max(v2_hi), sum(v2_sum), sum(v2_abs), count(*) FILTER (WHERE v2_z = n AND t IS NOT NULL)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "start": "2026-12-28T15:50:00-05:00",
+        "end": "2026-12-28T15:51:00-05:00"
+      }
+    }
+  ],
+  "array": [
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(v1) AS v1_n\n  FROM (SELECT concat_ws(' ', ticker) AS g, \"snapshot_ts\" AS t, false AS wrong_day, false AS outside, CASE WHEN \"ticker\" IS NOT NULL THEN 1 END AS v0, CASE WHEN \"snapshot_ts\" IS NOT NULL THEN 1 END AS v1\n        FROM \"made_up_array\" WHERE \"snapshot_ts\" >= %(start)s AND \"snapshot_ts\" < %(end)s) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v1_n)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "start": "2026-12-28T00:00:00-05:00",
+        "end": "2026-12-29T00:00:00-05:00"
+      }
+    },
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(*) FILTER (WHERE v0 = 0) AS v0_z, count(*) FILTER (WHERE v0 < 0) AS v0_neg, min(v0) AS v0_lo, max(v0) AS v0_hi, sum(v0) AS v0_sum, sum(abs(v0)) AS v0_abs\n  FROM (SELECT concat_ws(' ', ticker) AS g, \"snapshot_ts\" AS t, false AS wrong_day, false AS outside, NULLIF(NULLIF(NULLIF(u.item::float8, 'NaN'), 'Infinity'), '-Infinity') AS v0\n        FROM \"made_up_array\" LEFT JOIN LATERAL unnest(\"gamma\") AS u(item) ON true WHERE \"snapshot_ts\" >= %(start)s AND \"snapshot_ts\" < %(end)s) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v0_z)::bigint, sum(v0_neg)::bigint, min(v0_lo), max(v0_hi), sum(v0_sum), sum(v0_abs), count(*) FILTER (WHERE v0_z = n AND t IS NOT NULL)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "start": "2026-12-28T00:00:00-05:00",
+        "end": "2026-12-29T00:00:00-05:00"
+      }
+    }
+  ],
+  "array_walked": [
+    {
+      "sql": "WITH RECURSIVE k(v) AS (\n  (SELECT \"ticker\" FROM \"made_up_array\" WHERE (ticker <> 'QQQ') ORDER BY \"ticker\" LIMIT 1)\n  UNION ALL\n  SELECT (SELECT \"ticker\" FROM \"made_up_array\" WHERE \"ticker\" > k.v AND (ticker <> 'QQQ') ORDER BY \"ticker\" LIMIT 1) FROM k WHERE k.v IS NOT NULL)\nSELECT v FROM k WHERE v IS NOT NULL",
+      "params": {}
+    },
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(v1) AS v1_n\n  FROM (SELECT concat_ws(' ', ticker) AS g, \"snapshot_ts\" AS t, false AS wrong_day, false AS outside, CASE WHEN \"ticker\" IS NOT NULL THEN 1 END AS v0, CASE WHEN \"snapshot_ts\" IS NOT NULL THEN 1 END AS v1\n        FROM \"made_up_array\" WHERE \"snapshot_ts\" >= %(start)s AND \"snapshot_ts\" < %(end)s AND \"ticker\" = %(ticker)s AND (ticker <> 'QQQ')) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v1_n)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "start": "2026-12-28T00:00:00-05:00",
+        "end": "2026-12-29T00:00:00-05:00",
+        "ticker": "SPX"
+      }
+    },
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(*) FILTER (WHERE v0 = 0) AS v0_z, count(*) FILTER (WHERE v0 < 0) AS v0_neg, min(v0) AS v0_lo, max(v0) AS v0_hi, sum(v0) AS v0_sum, sum(abs(v0)) AS v0_abs\n  FROM (SELECT concat_ws(' ', ticker) AS g, \"snapshot_ts\" AS t, false AS wrong_day, false AS outside, NULLIF(NULLIF(NULLIF(u.item::float8, 'NaN'), 'Infinity'), '-Infinity') AS v0\n        FROM \"made_up_array\" LEFT JOIN LATERAL unnest(\"gamma\") AS u(item) ON true WHERE \"snapshot_ts\" >= %(start)s AND \"snapshot_ts\" < %(end)s AND \"ticker\" = %(ticker)s AND (ticker <> 'QQQ')) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v0_z)::bigint, sum(v0_neg)::bigint, min(v0_lo), max(v0_hi), sum(v0_sum), sum(v0_abs), count(*) FILTER (WHERE v0_z = n AND t IS NOT NULL)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "start": "2026-12-28T00:00:00-05:00",
+        "end": "2026-12-29T00:00:00-05:00",
+        "ticker": "SPX"
+      }
+    },
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(v1) AS v1_n\n  FROM (SELECT concat_ws(' ', ticker) AS g, \"snapshot_ts\" AS t, false AS wrong_day, false AS outside, CASE WHEN \"ticker\" IS NOT NULL THEN 1 END AS v0, CASE WHEN \"snapshot_ts\" IS NOT NULL THEN 1 END AS v1\n        FROM \"made_up_array\" WHERE \"snapshot_ts\" >= %(start)s AND \"snapshot_ts\" < %(end)s AND \"ticker\" = %(ticker)s AND (ticker <> 'QQQ')) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v1_n)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "start": "2026-12-28T00:00:00-05:00",
+        "end": "2026-12-29T00:00:00-05:00",
+        "ticker": "SPY"
+      }
+    },
+    {
+      "sql": "WITH moment AS (\n  SELECT g, t, count(*) AS n, count(*) FILTER (WHERE wrong_day) AS wrong, count(*) FILTER (WHERE outside) AS outside, count(v0) AS v0_n, count(*) FILTER (WHERE v0 = 0) AS v0_z, count(*) FILTER (WHERE v0 < 0) AS v0_neg, min(v0) AS v0_lo, max(v0) AS v0_hi, sum(v0) AS v0_sum, sum(abs(v0)) AS v0_abs\n  FROM (SELECT concat_ws(' ', ticker) AS g, \"snapshot_ts\" AS t, false AS wrong_day, false AS outside, NULLIF(NULLIF(NULLIF(u.item::float8, 'NaN'), 'Infinity'), '-Infinity') AS v0\n        FROM \"made_up_array\" LEFT JOIN LATERAL unnest(\"gamma\") AS u(item) ON true WHERE \"snapshot_ts\" >= %(start)s AND \"snapshot_ts\" < %(end)s AND \"ticker\" = %(ticker)s AND (ticker <> 'QQQ')) AS r\n  GROUP BY g, t)\nSELECT g, sum(n)::bigint, count(t)::bigint, min(t), max(t), sum(wrong)::bigint, sum(outside)::bigint, sum(v0_n)::bigint, sum(v0_z)::bigint, sum(v0_neg)::bigint, min(v0_lo), max(v0_hi), sum(v0_sum), sum(v0_abs), count(*) FILTER (WHERE v0_z = n AND t IS NOT NULL)::bigint\nFROM moment GROUP BY g",
+      "params": {
+        "start": "2026-12-28T00:00:00-05:00",
+        "end": "2026-12-29T00:00:00-05:00",
+        "ticker": "SPY"
+      }
+    }
+  ],
+  "columns": [
+    {
+      "sql": "SELECT c.table_name, c.column_name, c.data_type, c.udt_name\nFROM information_schema.columns AS c\nJOIN information_schema.tables AS t\n  ON t.table_schema = c.table_schema AND t.table_name = c.table_name\nWHERE c.table_schema = 'public' AND t.table_type = 'BASE TABLE'\nORDER BY c.table_name, c.ordinal_position",
+      "params": null
+    }
+  ],
+  "etf_ratio": [
+    {
+      "sql": "SELECT symbol, sum(c)::bigint, max(c)::bigint\nFROM (\n  SELECT i.\"symbol\" AS symbol, round(i.\"close\" / NULLIF(e.\"close\", 0), 4) AS ratio, count(*) AS c\n  FROM \"index_candles_1m\" AS i\n  JOIN \"etf_candles_1m\" AS e\n    ON e.\"timestamp\" = i.\"timestamp\"\n   AND e.\"ticker\" = CASE i.\"symbol\" WHEN 'SPX' THEN 'SPY' WHEN 'NDX' THEN 'QQQ' END\n  WHERE i.\"date\" = %(session)s AND i.\"symbol\" IN ('SPX', 'NDX')\n  GROUP BY 1, 2) AS r\nWHERE ratio IS NOT NULL\nGROUP BY symbol",
+      "params": {
+        "session": "2026-12-28"
+      }
+    }
+  ],
+  "pairs": [
+    {
+      "sql": "SELECT DISTINCT 'traded', \"ticker\" FROM \"ws_option_trades\" WHERE ((\"executed_at\" >= %(start_0)s AND \"executed_at\" < %(end_0)s) OR (\"executed_at\" >= %(start_1)s AND \"executed_at\" < %(end_1)s) OR (\"executed_at\" >= %(start_2)s AND \"executed_at\" < %(end_2)s) OR (\"executed_at\" >= %(start_3)s AND \"executed_at\" < %(end_3)s))\nUNION ALL\nSELECT DISTINCT 'lottery', \"underlying_symbol\" FROM \"lottery_finder_fires\" WHERE \"date\" = %(session)s\nUNION ALL\nSELECT DISTINCT 'silent_boom', \"underlying_symbol\" FROM \"silent_boom_alerts\" WHERE \"date\" = %(session)s",
+      "params": {
+        "session": "2026-12-28",
+        "start_0": "2026-12-28T09:45:00-05:00",
+        "end_0": "2026-12-28T09:46:00-05:00",
+        "start_1": "2026-12-28T11:30:00-05:00",
+        "end_1": "2026-12-28T11:31:00-05:00",
+        "start_2": "2026-12-28T14:00:00-05:00",
+        "end_2": "2026-12-28T14:01:00-05:00",
+        "start_3": "2026-12-28T15:50:00-05:00",
+        "end_3": "2026-12-28T15:51:00-05:00"
+      }
+    }
+  ]
+}

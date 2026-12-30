@@ -1,8 +1,8 @@
 """The two stores the post-landing steps work against: Neon and the R2 tape lake.
 
 Logs and errors carry class names only, never an exception's text: a psycopg2 message
-can carry the Neon host (main.py states the rule). `connect_db` logs nothing itself,
-and its retry lines name the exception class alone.
+can carry the Neon host (main.py states the rule). `open_db` and `connect_db` log nothing
+themselves, and the retry lines name the exception class alone.
 """
 
 from __future__ import annotations
@@ -45,18 +45,27 @@ def direct_dsn(url: str) -> str:
 
 
 @contextmanager
-def connect_db(settings: Settings) -> Iterator[connection]:
+def open_db(
+    database_url: str,
+    *,
+    statement_timeout_ms: int = DB_STATEMENT_TIMEOUT_MS,
+    read_only: bool = False,
+) -> Iterator[connection]:
     """A direct, autocommit Neon connection that closes on exit, exceptions included.
 
+    `read_only` makes every transaction on it read only, so a statement that writes fails.
     A failed connect propagates unchanged once the retries run out: no log line here
     holds its text.
     """
+    options = f"-c statement_timeout={statement_timeout_ms}"
+    if read_only:
+        options += " -c default_transaction_read_only=on"
     conn = connect_with_retry(
-        direct_dsn(settings.database_url.get_secret_value()),
+        direct_dsn(database_url),
         error_detail=False,
         connect_timeout=DB_CONNECT_TIMEOUT_SECONDS,
         application_name="nightly",
-        options=f"-c statement_timeout={DB_STATEMENT_TIMEOUT_MS}",
+        options=options,
         keepalives=1,
         keepalives_idle=30,
         keepalives_interval=10,
@@ -67,6 +76,13 @@ def connect_db(settings: Settings) -> Iterator[connection]:
         yield conn
     finally:
         conn.close()
+
+
+@contextmanager
+def connect_db(settings: Settings) -> Iterator[connection]:
+    """`open_db` on the job's database, with the job's statement timeout."""
+    with open_db(settings.database_url.get_secret_value()) as conn:
+        yield conn
 
 
 def open_reader(settings: Settings, cache_dir: Path) -> TapeReader:

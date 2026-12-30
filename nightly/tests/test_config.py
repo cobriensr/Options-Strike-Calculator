@@ -279,6 +279,32 @@ def test_connect_db_sets_timeouts_and_autocommit_and_closes(
     )
 
 
+def test_open_db_can_be_read_only_with_its_own_statement_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = MagicMock()
+    connect = MagicMock(return_value=conn)
+    monkeypatch.setattr(resources, "connect_with_retry", connect)
+
+    with resources.open_db(POOLED_URL, statement_timeout_ms=60_000, read_only=True) as got:
+        assert got is conn
+        assert conn.autocommit is True
+        conn.close.assert_not_called()
+
+    conn.close.assert_called_once_with()
+    connect.assert_called_once_with(
+        DIRECT_URL,
+        error_detail=False,
+        connect_timeout=DB_CONNECT_TIMEOUT_SECONDS,
+        application_name="nightly",
+        options="-c statement_timeout=60000 -c default_transaction_read_only=on",
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5,
+    )
+
+
 def test_connect_db_closes_when_the_body_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     conn = MagicMock()
     monkeypatch.setattr(resources, "connect_with_retry", MagicMock(return_value=conn))
