@@ -257,8 +257,9 @@ export interface LotteryFire {
   /** Vol/OI in the rolling 5-min window. */
   triggerVolToOiWindow: number;
   /**
-   * Cumulative-since-open vol/OI, counted from the batch's first print. In
-   * `streaming` it is that of the 7-min slice the cron would have read.
+   * Cumulative vol/OI, counted from the batch's first print through the
+   * trigger. In `streaming` it is that of the 7-min slice the cron would have
+   * read.
    */
   triggerVolToOiCum: number;
   /**
@@ -471,7 +472,8 @@ export function isCheapCallPm(
  *
  * `streaming` takes a live feed, every uncanceled print of one chain-day, and
  * picks its fires as the study's `streaming_fires` does
- * (scripts/_cumvol_engine.py). It builds the OI and the day's volume itself.
+ * (scripts/_cumvol_engine.py), except that the OI is the largest seen so far,
+ * not the whole day's. It builds the OI and the day's volume itself.
  * `scanEndsMs` is the day's `cronScanEnds` (lottery-tick-scan.ts), ascending.
  */
 export type ChainDetectorConfig =
@@ -523,8 +525,9 @@ function usableSpot(tick: OptionTradeTick): number | null {
  * - The OI is the largest seen so far, and nothing fires while it is 0.
  * - The cumulative gate reads the day's volume inside the cron's reach, from
  *   7 min before the first scan end through the last, and 0 outside it.
- * - Prints before the chain's first usable spot count toward that volume and
- *   the OI only. The window and its print count start at that spot.
+ * - Prints before the chain's first usable spot count toward that volume, the
+ *   OI and the 7-min slice behind `triggerVolToOiCum`. The window and its
+ *   print count start at that spot.
  * - `triggerVolToOiCum` and `spotAtFirst` are those of the 7-min slice the
  *   cron would have read; `triggerVolToOiDay` is the day's.
  * - Every fire carries `alertSeq` 1 and `minutesSincePrevFire` 0.
@@ -747,7 +750,8 @@ export function createChainDetector(
 
   return {
     push(tick) {
-      // `streaming` keeps the prints the study's loader keeps.
+      // `streaming` applies the study loader's size and price filters; the
+      // caller has dropped canceled and repeated prints.
       if (streaming != null && !(tick.size > 0 && tick.price > 0)) return [];
       // Resolve before evaluating: this print is the waiting fire's entry, and
       // whether that fire stands decides this print's cooldown.

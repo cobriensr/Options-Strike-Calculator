@@ -69,7 +69,8 @@ export const PRIOR_FIRE_LOOKBACK_MIN =
  */
 export const SCAN_OFFSET_MS = 16_000;
 
-// The cron runs from this long before the open to this long after the close.
+// The cron runs from this long before the open to this long after the close:
+// the two 5s of `isMarketHours` (api/_lib/cron-helpers.ts).
 const CRON_MARGIN_MIN = 5;
 
 /** How many times a slice that overflows Neon's response cap may be halved. */

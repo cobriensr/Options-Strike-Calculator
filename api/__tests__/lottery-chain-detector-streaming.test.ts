@@ -212,10 +212,11 @@ describe('createChainDetector streaming', () => {
   it('streaming: a size-0 print and a price-0 print are both dropped', () => {
     const t0 = ct('10:00:00');
     const detector = detectorFor();
-    // Kept, the size-0 print would fill the window's count, the negative one
-    // would empty the day, and the price-0 print's 500 lots would trigger.
+    // Kept, the size-0 print would fill the window's count and raise the OI,
+    // the negative one would empty the day, and the price-0 print's 500 lots
+    // would trigger.
     const dropped = (atMs: number): OptionTradeTick[] => [
-      print(atMs, { size: 0 }),
+      print(atMs, { size: 0, openInterest: 5000 }),
       print(atMs, { size: -100 }),
       print(atMs, { price: 0, size: 500 }),
     ];
@@ -236,6 +237,7 @@ describe('createChainDetector streaming', () => {
           triggerTimeCt: new Date(t0 + 5000),
           entryTimeCt: entry.executedAt,
           entryPrice: 0.62,
+          openInterest: 1000,
           triggerWindowPrints: 5,
           triggerWindowSize: 100,
           triggerVolToOiCum: 0.1,
