@@ -2,6 +2,9 @@
 
 **Date:** 2026-12-28. **Status:** Approved by the owner 12-28 (20:02 CT), after adversarial
 reviews 1 and 2 the same day. The build plan is next.
+**As built (2026-12-29):** built and live 12-28 to 12-29 (plan
+`docs/superpowers/plans/2026-12-28-sentry-december-cleanup.md`), except Phase 4 (plan Tasks 7a/7b,
+uw-stream), which goes on its own branch in a uw-stream push window.
 
 **Source:** the 2026-12-28 triage of the 49 Sentry issues with activity from 12-01 to 12-28
 (project `sentry-emerald-desert`, org `no-org-jc`). Five read-only agents traced each issue

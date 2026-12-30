@@ -632,6 +632,9 @@ A read-only agent.
   --only-binary=:all: --platform manylinux2014_x86_64 --python-version 3.12 --implementation cp
   -r sidecar/requirements.txt -d <a fresh mktemp -d>`. Every pin must resolve to a wheel; name
   the result in the report.
+  - As built (2026-12-29): `docker build` was the check. The `pip download` fallback would fail:
+    duckdb 1.5.6 publishes only `manylinux_2_28_x86_64` wheels for Linux x86_64, so it needs
+    `--platform manylinux_2_28_x86_64`, not `manylinux2014_x86_64`.
 - [ ] **Step 4: Run sidecar's `make review`, then `npm run review` (ci.yml is guarded).**
 - [ ] **Step 5: Commit** `chore(sidecar): Drop psycopg2 and libpq now that nothing reads Neon`.
   Push 13a and 13b together after 15:00 CT.
