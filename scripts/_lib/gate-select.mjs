@@ -1,28 +1,33 @@
 /**
  * gate-select: run only the tests a change reaches, through Vitest's Node API.
  * The CLI is scripts/gate-select.mjs, which `npm run review` runs for the
- * Vitest stages of an `app` plan.
- * Spec: docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design 3.
+ * Vitest stages of an `app` or `scripts` plan.
+ * Specs: docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design 3, and
+ * 2026-12-30-gate-reach-and-branch-gates-design.md, Part 1, in the same folder.
  *
- * The selection is the union of two parts: the tests whose Vitest transform
+ * The selection is the union of these parts: the tests whose Vitest transform
  * graph reaches a changed file (`getRelevantTestSpecifications`, the part
- * `vitest related` uses), and the tests the plan's rules name for files that
- * are read, not imported (`matchExtraTests`). No file list goes through argv,
- * which has a 32,767-character limit on Windows.
+ * `vitest related` uses); the tests the plan's rules name for files that are
+ * read, not imported (`matchExtraTests`); and, for the scripts stage alone,
+ * the tests that spawn a script which is, or imports, a changed file
+ * (`spawnTestsReaching`). That stage runs every test instead when its config
+ * changed or a path of the `scripts` area is gone (`scriptsRunAllReason`). No
+ * file list goes through argv, which has a 32,767-character limit on Windows.
  *
  * Coverage (the app stage only) is collected for the changed files that
  * `coverage.include` matches and `coverage.exclude` does not (`coverageSet`),
  * and the per-file floors apply to them. The global and folder thresholds are
  * off for that run: over a few files they would fail on an aggregate the full
  * run absorbs, and CI checks them on every push. When more than half of the
- * test files are selected the run is the full one instead, with the thresholds.
+ * app's test files are selected the run is the full one instead, with the
+ * thresholds. The scripts stage has no thresholds, so it runs what it selected.
  *
  * Imports only builtins, Vitest's dependency tree, TypeScript and the
- * coverage-floor and gate-plan modules, and nothing that reaches
+ * coverage-floor, gate-plan and spawn-reach modules, and nothing that reaches
  * `node:child_process`: gate-select.test.mjs stays in the `scripts-main`
  * project because of it. The plan record is read by the CLI.
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import ts from 'typescript';
@@ -34,7 +39,8 @@ import {
   formatViolation,
   parseLcov,
 } from './coverage-floor.mjs';
-import { normalizePath, vitestStageOf } from './gate-plan.mjs';
+import { classifyPath, normalizePath, vitestStageOf } from './gate-plan.mjs';
+import { spawnTestsReaching } from './spawn-reach.mjs';
 
 // picomatch and tinyglobby load through Vitest's own dependency tree, as
 // coverage-thresholds.test.mjs does: the copies its coverage provider matches
@@ -53,6 +59,10 @@ const NO_COVERAGE_SET_LINE =
 const LOWERCASE_DRIVE_HINT =
   'The known cause is a lowercase-drive cwd (f:\\); run the gate from F:\\';
 const LCOV_REPORT = 'coverage/lcov.info';
+/** The config of the scripts stage: its change runs every scripts test. */
+const SCRIPTS_CONFIG = 'vitest.scripts.config.ts';
+/** The project of that config whose tests start child processes (spawn-test-group.test.mjs pins it). */
+const SPAWN_PROJECT = 'scripts-spawn';
 
 /** A path with forward slashes. */
 function slash(file) {
@@ -169,21 +179,50 @@ export function coverageSet(changed, coverage, root) {
 /**
  * What to do with a selection.
  *
- * - `run-all`: more than half of the test files are selected, so the subset
- *   saves little and the full run also checks the thresholds.
+ * - `run-all`: with coverage, more than half of the test files are selected, so
+ *   the subset saves little and the full run also checks the thresholds.
+ *   Without coverage (the scripts stage) there is nothing more to check, so no
+ *   share of the tests turns into a full run.
  * - `none`: nothing is selected and nothing needs coverage.
  * - `unreached`: nothing is selected, though a changed file needs coverage: no
  *   test reaches it, and the full gate would fail it at 0%.
  * - `run`: anything else.
  *
- * @param {{ selected: number, total: number, coverageSet: string[] }} input
- *   `total` is the number of test files of the config being run.
+ * @param {{ selected: number, total: number, coverage: boolean,
+ *   coverageSet: string[] }} input `total` is the number of test files of the
+ *   config being run.
  * @returns {'none' | 'run' | 'run-all' | 'unreached'}
  */
-export function decideSelection({ selected, total, coverageSet: set }) {
-  if (selected > total / 2) return 'run-all';
+export function decideSelection({
+  selected,
+  total,
+  coverage,
+  coverageSet: set,
+}) {
+  if (coverage && selected > total / 2) return 'run-all';
   if (selected === 0) return set.length === 0 ? 'none' : 'unreached';
   return 'run';
+}
+
+/**
+ * Why the scripts stage runs every one of its tests, or null when the selection
+ * stands. Two changes get past the selection: the scripts config, which says
+ * what the tests are and how they run, and a file of the `scripts` area that is
+ * gone, which neither the import graph nor the walk over spawned scripts
+ * reaches. `spawnTestsReaching` may even throw on a gone file, so ask this
+ * first and skip that call when there is a reason.
+ *
+ * @param {string[]} changed Repo-relative POSIX paths.
+ * @param {string} root
+ * @returns {string | null} The reason, as the count line words it.
+ */
+export function scriptsRunAllReason(changed, root) {
+  if (changed.includes(SCRIPTS_CONFIG)) return `${SCRIPTS_CONFIG} changed`;
+  const gone = changed.find(
+    (file) =>
+      classifyPath(file) === 'scripts' && !existsSync(path.join(root, file)),
+  );
+  return gone === undefined ? null : `${gone} is gone`;
 }
 
 /**
@@ -355,7 +394,8 @@ async function runSpecs(vitest, specs) {
  * true for the app stage: then the coverage set, the threshold override, the
  * full run's second instance and the per-file floor all apply. When false (the
  * scripts stage) the coverage set is empty, nothing is collected and no floor
- * line is printed.
+ * line is printed, and the selection also follows the scripts that tests spawn,
+ * or is every test (`scriptsRunAllReason`).
  *
  * Instance 1 does the walk: `createVitest` with `related` set to the changed
  * files. Its options merge over the config's `test` block at `configResolved`
@@ -364,9 +404,9 @@ async function runSpecs(vitest, specs) {
  * case b pins that). `coverage.include` is the coverage set, so a run that
  * loads every test adds only the set's untested files, at 0%.
  *
- * When most of the tests are selected, instance 1 closes and, with coverage, a
- * second instance runs every test under the config as it is: the full run,
- * thresholds and all, then the floor over the whole report.
+ * When `decideSelection` says `run-all` (the app stage only), instance 1 closes
+ * and a second instance runs every test under the config as it is: the full
+ * run, thresholds and all, then the floor over the whole report.
  *
  * The exit code is 1 when the run failed (`runSpecs`) or the floor fails, and a
  * later step never lowers it. A failed run prints no coverage line: Vitest
@@ -469,9 +509,31 @@ async function selectAndRun(
   }
   if (unmatched.length > 0) return 1;
 
-  const byRule = matched.filter((id) => !byGraph.has(id));
-  const selected = [...byGraph, ...byRule].sort();
-  const how = `${byGraph.size} by import graph, ${byRule.length} by rule`;
+  // The scripts stage alone (no coverage) looks further than the graph. A
+  // reason to run every test skips the walk over spawned scripts, which can
+  // throw on the gone file that is the reason.
+  const reason = coverage ? null : scriptsRunAllReason(repoChanged, root);
+  let bySpawn = new Set();
+  if (!coverage && reason === null) {
+    const spawnTests = [...all]
+      .filter(([, spec]) => spec.project.name === SPAWN_PROJECT)
+      .map(([id]) => id);
+    bySpawn = new Set(
+      spawnTestsReaching(root, spawnTests, repoChanged).filter(
+        (id) => !byGraph.has(id),
+      ),
+    );
+  }
+  // A test counts once: by the graph, else its spawned script, else a rule.
+  const byRule = matched.filter((id) => !byGraph.has(id) && !bySpawn.has(id));
+  const selected =
+    reason === null
+      ? [...byGraph, ...bySpawn, ...byRule].sort()
+      : [...all.keys()].sort();
+  const counts = [`${byGraph.size} by import graph`];
+  if (!coverage) counts.push(`${bySpawn.size} by spawned script`);
+  counts.push(`${byRule.length} by rule`);
+  const how = reason === null ? counts.join(', ') : `${reason}, so all of them`;
   const coverageText = coverage
     ? `coverage on ${set.length} changed files`
     : 'no coverage';
@@ -482,6 +544,7 @@ async function selectAndRun(
   const decision = decideSelection({
     selected: selected.length,
     total: all.size,
+    coverage,
     coverageSet: set,
   });
   if (decision === 'unreached') {
@@ -499,11 +562,10 @@ async function selectAndRun(
     return coverage ? checkChangedFiles(set, root) : 0;
   }
 
-  // run-all
+  // run-all, which only the app stage reaches
   console.log(
     'gate-select: more than half the test files are selected, so all of them run',
   );
-  if (!coverage) return (await runSpecs(walker, [...all.values()])) ? 1 : 0;
   await walker.close();
   const full = await open({ coverage: { enabled: true } });
   if (await runSpecs(full, await full.globTestSpecifications())) return 1;

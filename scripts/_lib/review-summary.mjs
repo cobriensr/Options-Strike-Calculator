@@ -78,7 +78,8 @@
  * failed:` line is their detail, since nothing else in the log says why.
  *
  * An `app` plan runs each Vitest stage through `gate-select`
- * (scripts/gate-select.mjs), whose own lines the summary reads too. Its count
+ * (scripts/gate-select.mjs), and a `scripts` plan runs its scripts stage through
+ * it; the summary reads its lines too. Its count
  * line (`gate-select: 11 of 914 test files selected ...`) opens the stage's zone
  * as Vitest's banner does, since a stage that selected nothing prints no banner
  * and no totals: it reads `pass` once the chain has moved past it, with the
@@ -175,12 +176,14 @@ const VITEST_FAIL = /^ FAIL {2}(\S.*)$/;
 const VITEST_UNHANDLED = /^Vitest caught \d+ unhandled errors?\b/;
 const VITEST_COVERAGE_ERROR = /^ERROR: (?:Coverage|Uncovered) /;
 // What `node scripts/gate-select.mjs <stage>` (scripts/gate-select.mjs and
-// scripts/_lib/gate-select.mjs) prints for a Vitest stage of an `app` plan.
-// The count line, on stdout, opens the stage's output ahead of Vitest's own
-// banner (`gate-select: 11 of 914 test files selected (9 by import graph, 2 by
-// rule); coverage on 1 changed files`), and is all a stage that selected
-// nothing prints. The run-all notice (`gate-select: more than half the test
-// files are selected, so all of them run`) is also stdout, and not a failure.
+// scripts/_lib/gate-select.mjs) prints for a Vitest stage of an `app` or a
+// `scripts` plan. The count line, on stdout, opens the stage's output ahead of
+// Vitest's own banner (`gate-select: 11 of 914 test files selected (9 by import
+// graph, 2 by rule); coverage on 1 changed files`; the scripts stage adds `by
+// spawned script`, or gives its reason for running them all), and is all a
+// stage that selected nothing prints. The run-all notice (`gate-select: more
+// than half the test files are selected, so all of them run`), of the app stage
+// only, is also stdout, and not a failure.
 // Every other `gate-select:` line is a failure and ends the run, on stderr, so
 // it allows the `npm : ` PowerShell puts on the first one: a rule that matches
 // no test file (before any count line), a stage it does not know, no plan on
@@ -356,7 +359,7 @@ function emptyScan() {
      * What each Vitest run printed, by stage id (`VITEST_STAGES`): the failed
      * tests, the errors Vitest itself reported (and the lines `gate-select`
      * fails a stage with), its two totals lines, and the `gate-select` count
-     * line of an `app` plan's stage.
+     * line of a stage run through it.
      *
      * @type {Record<string, { failedTests: Set<string>, errors: string[], testFiles: string, tests: string, selection: string }>}
      */
@@ -695,8 +698,8 @@ function totalsOf(run) {
 }
 
 /**
- * The note of a Vitest stage that passed: the `gate-select` count line of an
- * `app` plan's stage, then the totals. A stage that selected nothing prints no
+ * The note of a Vitest stage that passed: the `gate-select` count line of a
+ * stage run through it, then the totals. A stage that selected nothing prints no
  * totals, so the count line is all of its note.
  */
 function vitestNote(run) {

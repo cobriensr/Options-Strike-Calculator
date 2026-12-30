@@ -15,6 +15,7 @@ import {
   decideSelection,
   hasRuntimeCode,
   matchExtraTests,
+  scriptsRunAllReason,
   testsForStage,
 } from './gate-select.mjs';
 
@@ -247,6 +248,8 @@ describe('hasRuntimeCode', () => {
 });
 
 describe('decideSelection', () => {
+  // With coverage, the app stage: half of its files is where the whole run,
+  // thresholds and all, costs less than it gives back.
   it.each([
     ['more than half selected', 3, 4, ['a.ts'], 'run-all'],
     ['exactly half selected', 2, 4, ['a.ts'], 'run'],
@@ -258,10 +261,58 @@ describe('decideSelection', () => {
     ['none selected, nothing to cover', 0, 4, [], 'none'],
     ['none selected, a file to cover', 0, 4, ['a.ts'], 'unreached'],
     ['no tests at all, nothing to cover', 0, 0, [], 'none'],
-  ])('%s', (_what, selected, total, set, expected) => {
-    expect(decideSelection({ selected, total, coverageSet: set })).toBe(
-      expected,
-    );
+  ])('app: %s', (_what, selected, total, set, expected) => {
+    expect(
+      decideSelection({ selected, total, coverage: true, coverageSet: set }),
+    ).toBe(expected);
+  });
+
+  // Without coverage, the scripts stage: it has no thresholds to check, so it
+  // runs what was selected however much of the folder that is.
+  it.each([
+    ['more than half selected', 3, 4, 'run'],
+    ['everything selected', 4, 4, 'run'],
+    ['none selected', 0, 4, 'none'],
+  ])('scripts: %s', (_what, selected, total, expected) => {
+    expect(
+      decideSelection({ selected, total, coverage: false, coverageSet: [] }),
+    ).toBe(expected);
+  });
+});
+
+describe('scriptsRunAllReason', () => {
+  const root = makeProject({ 'scripts/here.mjs': 'export const v = 1;\n' });
+
+  it.each([
+    ['a script that is there', ['scripts/here.mjs'], null],
+    [
+      'the scripts config',
+      ['vitest.scripts.config.ts', 'api/x.ts'],
+      'vitest.scripts.config.ts changed',
+    ],
+    [
+      'the scripts config ahead of a path that is gone',
+      ['scripts/gone.mjs', 'vitest.scripts.config.ts'],
+      'vitest.scripts.config.ts changed',
+    ],
+    [
+      'a script that is gone, beside one that is there',
+      ['scripts/here.mjs', 'scripts/gone.mjs'],
+      'scripts/gone.mjs is gone',
+    ],
+    [
+      'a scripts test that is gone',
+      ['scripts/_lib/gone.test.mjs'],
+      'scripts/_lib/gone.test.mjs is gone',
+    ],
+    ['a hook that is gone', ['.githooks/gone'], '.githooks/gone is gone'],
+    [
+      'gone paths outside the scripts area',
+      ['api/gone.ts', 'docs/gone.md', 'scripts/gone.py'],
+      null,
+    ],
+  ])('reads %s', (_what, changed, expected) => {
+    expect(scriptsRunAllReason(changed, root)).toBe(expected);
   });
 });
 

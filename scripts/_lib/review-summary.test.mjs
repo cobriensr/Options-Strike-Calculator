@@ -981,6 +981,83 @@ describe('a plan that leaves stages out', () => {
     });
   });
 
+  // A scripts plan runs its tests through gate-select, whose count line comes
+  // between the stage marker and the Vitest banner. Hand-made from the real log
+  // of a scripts plan, with made-up counts.
+  describe('a scripts plan whose tests gate-select picked', () => {
+    const real = fixture('pass-scripts-plan.txt');
+    const MARKER_LINE = 'review-gate: stage scripts-vitest';
+    const COUNT =
+      'gate-select: 12 of 173 test files selected (3 by import graph, 2 by spawned script, 7 by rule); no coverage';
+    const COUNT_NONE =
+      'gate-select: 0 of 173 test files selected (0 by import graph, 0 by spawned script, 0 by rule); no coverage';
+    const picked = insertBefore(real, ' RUN ', COUNT)
+      .replace(' Test Files  120 passed (120)', ' Test Files  12 passed (12)')
+      .replace(
+        '      Tests  6745 passed (6745)',
+        '      Tests  340 passed (340)',
+      );
+    const sealLine = real
+      .split('\n')
+      .find((l) => l.startsWith('review-gate: sealed tree'));
+    const PASSED = planStatuses({
+      'type-check': 'pass',
+      eslint: 'pass',
+      prettier: 'pass',
+      'scripts-vitest': 'pass',
+      seal: 'pass',
+    });
+
+    it('passes the scripts tests, with the count line and the totals as its note', () => {
+      expect(picked).toContain(`${MARKER_LINE}\n${COUNT}\n RUN `);
+      expect(statusesOf(picked)).toEqual(PASSED);
+      expect(noteOfStage(picked, 'scripts-vitest')).toBe(
+        `${COUNT}; Test Files 12 passed (12); Tests 340 passed (340)`,
+      );
+      expect(summarizeReviewLog(picked).ok).toBe(true);
+    });
+
+    it('fails the scripts tests when a selected test fails, and names it', () => {
+      const failed = insertBefore(
+        picked,
+        ' Test Files',
+        ' FAIL  scripts/_lib/x.test.mjs > a case',
+      )
+        .replace(
+          ' Test Files  12 passed (12)',
+          ' Test Files  1 failed | 11 passed (12)',
+        )
+        .replace(
+          '      Tests  340 passed (340)',
+          '      Tests  1 failed | 339 passed (340)',
+        )
+        .replace(`${sealLine}`, '');
+
+      expect(statusesOf(failed)).toEqual(
+        planStatuses({
+          'type-check': 'pass',
+          eslint: 'pass',
+          prettier: 'pass',
+          'scripts-vitest': 'fail',
+          seal: 'not reached',
+        }),
+      );
+      expect(detailOf(failed, 'scripts-vitest')[0]).toBe(
+        'FAIL scripts/_lib/x.test.mjs > a case',
+      );
+      expect(summarizeReviewLog(failed).ok).toBe(false);
+    });
+
+    it('passes a stage that selected nothing: the count line, no Vitest banner, then the seal', () => {
+      const none = `${cutAfter(real, MARKER_LINE)}${COUNT_NONE}\n\n${sealLine}\n`;
+      expect(none).not.toContain(' RUN ');
+
+      expect(statusesOf(none)).toEqual(PASSED);
+      expect(noteOfStage(none, 'scripts-vitest')).toBe(COUNT_NONE);
+      expect(summarizeReviewLog(none).ok).toBe(true);
+    });
+  });
+
   describe('a guarded plan that passed (real log)', () => {
     // nightly-push-window.test.mjs is a scripts test, so this plan's Vitest
     // stage is the scripts run, behind its marker.

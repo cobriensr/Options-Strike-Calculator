@@ -20,15 +20,18 @@
  * plan of its own, not the full one: its chain type-checks, lints, checks the
  * Claude Code tooling's syntax and builds as a full run does, then runs
  * `scripts/gate-select.mjs` once per Vitest config, which selects the tests the
- * change reaches (Design 3).
+ * change reaches (Design 3). A plan with a `scripts` path runs it for the
+ * scripts config.
  *
  * The chain runs Vitest twice (gate-stages.mjs `VITEST_STAGES`): the app run
  * (`vitest`, over `src/` and `api/`) and the scripts run (`scripts-vitest`,
  * its own config, over `scripts/_lib/`). A plan's `vitest` field says which of
- * the two its extra tests need, and the plan line shows it in brackets. An
- * `app` plan names both, whatever its extra tests hold: what each walk selects
- * is known only when it runs.
- * Spec: docs/superpowers/specs/2026-12-05-scripts-test-split-design.md.
+ * the two it runs, and the plan line shows it in brackets: the runs its extra
+ * tests need, and the scripts run for a `scripts` path, whose tests are found
+ * when `gate-select` runs. An `app` plan names both, whatever its extra tests
+ * hold, for the same reason.
+ * Spec: docs/superpowers/specs/2026-12-05-scripts-test-split-design.md and
+ * 2026-12-30-gate-reach-and-branch-gates-design.md, Part 1.
  *
  * A plan of a few test files, with at most Prettier and the tooling syntax
  * check beside them (isSmallPlan), can run in the small lane, a one-slot lock
@@ -51,16 +54,17 @@ import { STAGES, VITEST_STAGES } from './gate-stages.mjs';
  * @property {boolean} full Every check runs, as before the tiers.
  * @property {string[]} areas Every area the changed paths are in, in AREAS
  *   order. A path that matches no area is not listed: it makes the plan full.
- * @property {string[]} extraTests Vitest file filters for the non-full chain:
- *   the tests the RULES name for the changed paths, then `scripts/_lib/` when
- *   `scripts` is in `areas`.
- * @property {string[]} vitest The Vitest stage ids `extraTests` need, in
- *   STAGES order: `vitest` for a test under `src/` or `api/`, `scripts-vitest`
- *   for one under `scripts/`. An `app` plan names both whatever `extraTests`
- *   holds, since each `gate-select` walk finds its own tests at run time. The
- *   plan line carries it in brackets, but the plan record the seal reads does
- *   not: `readPlanRecord` rebuilds the plan from named fields, and the seal
- *   keeps `{ full, areas }`.
+ * @property {string[]} extraTests The tests the RULES name for the changed
+ *   paths. The tests a `scripts` path reaches are not here: `gate-select` finds
+ *   them when the chain runs.
+ * @property {string[]} vitest The Vitest stage ids the plan runs, in STAGES
+ *   order: `vitest` for a test under `src/` or `api/`, `scripts-vitest` for one
+ *   under `scripts/`, and `scripts-vitest` for a plan with a `scripts` path,
+ *   whether a rule names a test or not. An `app` plan names both whatever
+ *   `extraTests` holds, since each `gate-select` walk finds its own tests at
+ *   run time. The plan line carries it in brackets, but the plan record the
+ *   seal reads does not: `readPlanRecord` rebuilds the plan from named fields,
+ *   and the seal keeps `{ full, areas }`.
  * @property {string[]} paths The changed paths: normalized, unique, sorted.
  * @property {string} reason Why the plan is full when the changed paths
  *   aren't the cause: `--full`, `CI` or `git could not list the changes`.
@@ -107,11 +111,12 @@ export const SEALED_AREAS = Object.freeze([
 ]);
 
 /**
- * The areas whose plan always has tests to run: a `scripts` change adds every
- * scripts test, a `guarded` file has a RULES row, and an `app` change runs
- * both `gate-select` walks. A plan that is not full and has one of them names
- * a Vitest stage (`chainFor` refuses a `scripts` or `guarded` plan that does
- * not), and its plan line always carries the stages in brackets
+ * The areas whose plan always runs a Vitest stage: a `scripts` change runs the
+ * scripts one, whose tests `gate-select` finds, a `guarded` file has a RULES
+ * row, and an `app` change runs both `gate-select` walks. A plan that is not
+ * full and has one of them names a Vitest stage (`chainFor` refuses a
+ * `scripts` or `guarded` plan that does not), and its plan line always carries
+ * the stages in brackets
  * (`parsePlanLine` reads a `scripts` or `guarded` one without them as a gate
  * from before the split, with the app Vitest stage, an `app` one without them
  * as no plan line, and brackets on a label with none of these as no plan
@@ -436,8 +441,10 @@ export const RULES = Object.freeze(
     },
     // The `scripts` rows: the tests that read a scripts file or a hook without
     // importing it, which neither Vitest's graph nor the spawned-script walk
-    // (spawn-reach.mjs) finds. No row matches a Python, shell or Markdown file
-    // under scripts/: a plan of those runs no Vitest stage.
+    // (spawn-reach.mjs) finds. None of them names a Python, shell or Markdown
+    // file directly in scripts/, whose plan runs no Vitest stage
+    // (scripts/README.md has its own guarded row above). Inside scripts/_lib/ a
+    // file of any kind is in the `scripts` area.
     {
       pattern: 'scripts/**/*.{ts,tsx,mts,mjs,js,jsx,cjs}',
       tests: [
@@ -768,9 +775,6 @@ export const SPAWN_RULE_TESTS = Object.freeze([
   BUILD_FILE_SET_TEST,
 ]);
 
-/** What the `scripts` area adds to the vitest filters: every scripts/_lib test. */
-const SCRIPTS_TESTS = 'scripts/_lib/';
-
 /** The folder whose first segment names a gate module and its fixtures. */
 const LIB_DIR = 'scripts/_lib/';
 
@@ -952,6 +956,23 @@ export function vitestStagesOf(tests) {
 }
 
 /**
+ * The Vitest stages a plan runs, in stage order. An `app` plan runs both: what
+ * each `gate-select` walk selects is known only when it runs. Any other plan
+ * runs the stages its `extraTests` need, and the scripts stage for a `scripts`
+ * path, whose tests `gate-select` finds the same way.
+ *
+ * @param {string[]} areas
+ * @param {string[]} extraTests
+ * @returns {string[]}
+ */
+function vitestStagesFor(areas, extraTests) {
+  if (areas.includes('app')) return [...VITEST_STAGES];
+  const needed = new Set(vitestStagesOf(extraTests));
+  if (areas.includes('scripts')) needed.add('scripts-vitest');
+  return VITEST_STAGES.filter((id) => needed.has(id));
+}
+
+/**
  * The plan for a set of changed paths.
  *
  * It is full when git failed (`paths` is null), when `--full` or CI asks for
@@ -968,7 +989,6 @@ export function buildPlan({ paths, full, ci }) {
   const found = new Set(kept.map(classifyPath));
   const areas = AREAS.filter((area) => found.has(area));
   const extraTests = rulesFor(kept);
-  if (areas.includes('scripts')) extraTests.push(SCRIPTS_TESTS);
   return {
     full:
       paths === null ||
@@ -978,9 +998,7 @@ export function buildPlan({ paths, full, ci }) {
       areas.includes('global'),
     areas,
     extraTests,
-    vitest: areas.includes('app')
-      ? [...VITEST_STAGES]
-      : vitestStagesOf(extraTests),
+    vitest: vitestStagesFor(areas, extraTests),
     paths: kept,
     reason: reasonFor({ paths, full, ci }),
   };
@@ -1053,10 +1071,10 @@ export function stagesFor(plan) {
  * one whose checks run (`SEALED_AREAS`), so every changed path is in `docs`,
  * `python` or `none`, or nothing changed.
  *
- * It reads the areas, not the stages. A `guarded` or `scripts` plan with no
- * tests has only the seal among its stages, and `run` would seal it with no
- * lock and no check before `chainFor` could refuse it. Read from the areas, it
- * reaches `chainFor`, which throws for the empty Vitest stage.
+ * It reads the areas, not the stages. A `guarded` plan with no tests has only
+ * the seal among its stages, and `run` would seal it with no lock and no check
+ * before `chainFor` could refuse it. Read from the areas, it reaches
+ * `chainFor`, which throws for the empty Vitest stage.
  *
  * @param {{ full: boolean, areas: string[] }} plan
  * @returns {boolean}
@@ -1079,8 +1097,6 @@ export const SMALL_MAX_TEST_FILES = 3;
  *   check or coverage floor. A scripts or app plan gets Prettier too, but
  *   beside type-check, which keeps it out;
  * - `extraTests` names at most SMALL_MAX_TEST_FILES files;
- * - none of them is a folder filter (ends in `/`, as the scripts tier's
- *   `scripts/_lib/` does);
  * - none of them is a spawn test (SPAWN_RULE_TESTS).
  *
  * The first is checked through the second: stagesFor gives a full plan every
@@ -1101,9 +1117,7 @@ export function isSmallPlan(plan) {
   );
   if (!laneStages) return false;
   if (plan.extraTests.length > SMALL_MAX_TEST_FILES) return false;
-  return plan.extraTests.every(
-    (test) => !test.endsWith('/') && !SPAWN_RULE_TESTS.includes(test),
-  );
+  return plan.extraTests.every((test) => !SPAWN_RULE_TESTS.includes(test));
 }
 
 /**
@@ -1291,29 +1305,24 @@ function scriptsVitestSegment(steps) {
 /**
  * The chain of an `app` plan (one that is not full): `clear && npm run
  * type-check && eslint && prettier && check-tooling-syntax && vite build &&
- * check-build-output && gate-select vitest && stage marker && <scripts part>
- * && seal`. Every step before `gate-select` is copied from `review:steps`,
- * except `clear`, which is a fixed one as the full chain has it.
- * `gate-select` takes the Vitest stage's own tests and the changed paths from
- * the plan record, so the plan's `extraTests` never reach the command line.
- *
- * The scripts part is `gate-select scripts-vitest`. When the plan's areas
- * include `scripts`, it is the scripts segment of `review:steps` with the
- * plan's scripts tests, `scripts/_lib/` among them: every scripts test runs
- * then, so a walk would select nothing it leaves out.
+ * check-build-output && gate-select vitest && stage marker && gate-select
+ * scripts-vitest && seal`. Every step before `gate-select` is copied from
+ * `review:steps`, except `clear`, which is a fixed one as the full chain has
+ * it. `gate-select` takes the Vitest stage's own tests and the changed paths
+ * from the plan record, so the plan's `extraTests` never reach the command
+ * line. The chain is the same whether or not the plan has `scripts` paths.
  *
  * The per-stage checks of the other chains (`EMPTY_VITEST` for a stage with no
- * tests, `STAGE_MISMATCH` for tests outside the plan's stages) don't apply
+ * tests, `STAGE_MISMATCH` for stages that differ from the plan's) don't apply
  * here: the `vitest` field of an `app` plan is fixed, and `gate-select` may
- * have no rule tests for a stage. Only the scripts segment needs tests.
+ * have no rule tests for a stage.
  *
- * @param {Plan} plan
  * @param {Record<string, string>} scripts package.json's `scripts`.
  * @returns {string}
  */
-function appChainFor(plan, scripts) {
+function appChainFor(scripts) {
   const steps = reviewSteps(scripts);
-  const chain = [
+  return [
     CLEAR_STEP,
     segmentFor(steps, TYPE_CHECK_TOOL),
     segmentFor(steps, 'eslint'),
@@ -1323,18 +1332,9 @@ function appChainFor(plan, scripts) {
     segmentFor(steps, BUILD_OUTPUT_TOOL),
     `${GATE_SELECT_STEP} vitest`,
     SCRIPTS_MARKER_STEP,
-  ];
-  if (plan.areas.includes('scripts')) {
-    const tests = plan.extraTests.filter(
-      (test) => vitestStageOf(test) === 'scripts-vitest',
-    );
-    if (tests.length === 0) throw new Error(EMPTY_VITEST);
-    chain.push(`${scriptsVitestSegment(steps)} ${tests.join(' ')}`);
-  } else {
-    chain.push(`${GATE_SELECT_STEP} scripts-vitest`);
-  }
-  chain.push(SEAL_STEP);
-  return chain.join(' && ');
+    `${GATE_SELECT_STEP} scripts-vitest`,
+    SEAL_STEP,
+  ].join(' && ');
 }
 
 /**
@@ -1342,18 +1342,21 @@ function appChainFor(plan, scripts) {
  * `review:steps` script as it stands, and a plan with an `app` area gets the
  * chain `appChainFor` builds. Any other plan gets
  * `clear && [type-check:scripts && eslint &&] [prettier &&] [syntax check &&]
- * [vitest run <app tests> &&] [stage marker && <scripts run> <scripts tests>
- * &&] seal`, with the ESLint, Prettier, syntax-check and scripts-run segments
- * copied from `review:steps` so their flags stay in one place. The marker step
- * comes ahead of the scripts run, as it does in `review:steps`: review-summary
- * opens the scripts zone on it.
+ * [vitest run <app tests> &&] [stage marker && <scripts part> &&] seal`, with
+ * the ESLint, Prettier and syntax-check segments copied from `review:steps` so
+ * their flags stay in one place. The scripts part is `gate-select
+ * scripts-vitest` for a plan with a `scripts` path, which finds the tests when
+ * it runs. For any other plan it is the scripts segment of `review:steps` with
+ * the rule tests. The marker step comes ahead of it, as it does in
+ * `review:steps`: review-summary opens the scripts zone on it.
  *
- * It throws for a plan that has nothing to run, and for a Vitest stage with no
- * tests: a bare `vitest run` would run every test file. A partial plan whose
- * areas include `scripts` or `guarded` always has tests, so one with an empty
- * `vitest` field is refused here, not sealed. It also throws when the plan's
- * `vitest` field differs from the stages its `extraTests` need, so no test is
- * dropped from the chain. An `app` plan is exempt from both: see `appChainFor`.
+ * It throws for a plan that has nothing to run, and for a `vitest run` with no
+ * tests: a bare one would run every test file. A partial plan whose areas
+ * include `scripts` or `guarded` always runs a Vitest stage, so one with an
+ * empty `vitest` field is refused here, not sealed. It also throws when the
+ * plan's `vitest` field differs from the stages `vitestStagesFor` gives, so no
+ * stage is dropped from the chain. An `app` plan is exempt from both: see
+ * `appChainFor`.
  *
  * @param {Plan} plan
  * @param {Record<string, string>} scripts package.json's `scripts`.
@@ -1366,7 +1369,7 @@ export function chainFor(plan, scripts) {
       'nothing to check for this plan: run never builds a chain for it',
     );
   }
-  if (plan.areas.includes('app')) return appChainFor(plan, scripts);
+  if (plan.areas.includes('app')) return appChainFor(scripts);
   const stages = stagesFor(plan);
   const chain = [CLEAR_STEP];
   if (stages.includes('type-check')) {
@@ -1381,13 +1384,18 @@ export function chainFor(plan, scripts) {
   if (stages.includes('tooling-syntax')) {
     chain.push(segmentFor(reviewSteps(scripts), TOOLING_SYNTAX_TOOL));
   }
-  // A `scripts` or `guarded` area always has tests, so it is refused when the
-  // plan lists no Vitest stage for them: its areas are sealed ones, so
-  // `isNothingToCheck` let it through, and a chain with only the seal would
-  // seal a change nothing checked.
+  // A `scripts` or `guarded` area always runs a Vitest stage, so it is refused
+  // when the plan lists none: its areas are sealed ones, so `isNothingToCheck`
+  // let it through, and a chain with only the seal would seal a change nothing
+  // checked.
   const hasTests = plan.areas.some((area) => TESTED_AREAS.includes(area));
   if (hasTests && plan.vitest.length === 0) throw new Error(EMPTY_VITEST);
   for (const id of VITEST_STAGES.filter((stage) => stages.includes(stage))) {
+    // gate-select takes the paths and the rule tests from the plan record.
+    if (id === 'scripts-vitest' && plan.areas.includes('scripts')) {
+      chain.push(SCRIPTS_MARKER_STEP, `${GATE_SELECT_STEP} ${id}`);
+      continue;
+    }
     const tests = plan.extraTests.filter((test) => vitestStageOf(test) === id);
     if (tests.length === 0) throw new Error(EMPTY_VITEST);
     if (id === 'scripts-vitest') {
@@ -1397,11 +1405,13 @@ export function chainFor(plan, scripts) {
       chain.push(`vitest run ${tests.join(' ')}`);
     }
   }
-  // The loop above takes only the stages the plan lists, so a test whose stage
-  // it leaves out would be dropped and the plan sealed without that test
-  // running. Every stage the loop ran has tests, so a difference here is a
-  // stage the plan lacks.
-  if (vitestStagesOf(plan.extraTests).join() !== plan.vitest.join()) {
+  // The loop above takes only the stages the plan lists, so a stage it leaves
+  // out would be dropped and the plan sealed without its tests running. Every
+  // `vitest run` the loop added has tests, so a difference here is a stage the
+  // plan lacks.
+  if (
+    vitestStagesFor(plan.areas, plan.extraTests).join() !== plan.vitest.join()
+  ) {
     throw new Error(STAGE_MISMATCH);
   }
   chain.push(SEAL_STEP);

@@ -270,10 +270,11 @@ describe('importChain', () => {
 // A spawn test runs a repo script as a child process, and Vitest's graph stops
 // at the spawn: the `src/` and `api/` files that script imports are not in the
 // test's graph, so a change to one selects nothing. A change to the script
-// itself is safe (the `scripts` area runs every scripts test). This guard finds
-// the scripts each spawn test names, follows their static imports, and fails on
-// a `src/` or `api/` file that is neither in the test's own import closure nor
-// named by a RULES row for the test.
+// itself is safe: a `scripts` plan also selects the spawn tests whose scripts
+// reach a changed file (spawn-reach.mjs). This guard finds the scripts each
+// spawn test names, follows their static imports, and fails on a `src/` or
+// `api/` file that is neither in the test's own import closure nor named by a
+// RULES row for the test.
 //
 // The guard reads app files, so a RULES row selects it for any `.ts`, `.tsx` or
 // `.mjs` file under `src/` or `api/` (an import added to a file a spawned
@@ -621,6 +622,9 @@ const STARTS_NO_SCRIPT = Object.freeze({
 
 /** A test whose text mentions .githooks and that runs no hook, and why. */
 const MENTIONS_NO_HOOK = Object.freeze({
+  'scripts/_lib/gate-select.cli.test.mjs':
+    'names .githooks/pre-push only as a changed path it hands to gate-select; ' +
+    'its children are node runs over copies of the fixture project, and git',
   'scripts/_lib/sync-deps.test.mjs':
     'imports only the two preload helpers from review-gate.fixtures.mjs, ' +
     'which holds the hooks path',

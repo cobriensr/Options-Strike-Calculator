@@ -158,6 +158,9 @@ const TOP_SCRIPT_TESTS = sorted([...EVERY_SCRIPT, SIDECAR_HEADERS_TEST]);
 // run's `vitest run --coverage` has no `--config`).
 const MARKER_STEP = 'node scripts/review-gate.mjs stage scripts-vitest';
 const SCRIPTS_RUN = 'vitest run --config vitest.scripts.config.ts';
+// What a plan with a `scripts` path runs in the scripts zone instead: the tests
+// the change reaches, which gate-select finds when the chain runs.
+const SCRIPTS_SELECT = 'node scripts/gate-select.mjs scripts-vitest';
 
 /** A plan from changed paths, as `npm run review` would build it. */
 function planFor(paths, { full = false, ci = false } = {}) {
@@ -840,8 +843,10 @@ describe('rulesFor: the app rules', () => {
 
   // The scripts tests that read a scripts file (or a hook) without importing
   // it. Whole lists, so a row that stops matching fails here as much as one
-  // that matches too much. No list for a Python, shell or Markdown file under
-  // scripts/: those plans run no Vitest stage.
+  // that matches too much. None of these rows names a Python, shell or Markdown
+  // file directly in scripts/, whose plan runs no Vitest stage
+  // (scripts/README.md has its own guarded row). Inside scripts/_lib/ a file of
+  // any kind is in the `scripts` area.
   it.each([
     ['a module', 'scripts/_lib/x.mjs', EVERY_SCRIPT],
     ['a TypeScript script', 'scripts/_lib/x.ts', EVERY_SCRIPT],
@@ -968,11 +973,26 @@ describe('buildPlan', () => {
     });
   });
 
-  it('plans scripts with the scripts/_lib/ test prefix', () => {
-    expect(planFor(['scripts/a.mjs'])).toMatchObject({
+  it('plans scripts with the rule tests alone, no folder, and the scripts run', () => {
+    const plan = planFor(['scripts/a.mjs']);
+
+    expect(plan).toMatchObject({
       full: false,
       areas: ['scripts'],
-      extraTests: [...TOP_SCRIPT_TESTS, 'scripts/_lib/'],
+      extraTests: rulesFor(['scripts/a.mjs']),
+      vitest: ['scripts-vitest'],
+    });
+    expect(plan.extraTests).toEqual(TOP_SCRIPT_TESTS);
+  });
+
+  // The selection is found when gate-select runs, so the plan names the run
+  // even when no rule names a test.
+  it('names the scripts run for a scripts path that no rule names', () => {
+    expect(planFor(['scripts/_lib/data.json'])).toMatchObject({
+      full: false,
+      areas: ['scripts'],
+      extraTests: [],
+      vitest: ['scripts-vitest'],
     });
   });
 
@@ -1071,13 +1091,10 @@ describe('buildPlan', () => {
     });
   });
 
-  it('puts the rule tests before the scripts/_lib/ prefix', () => {
+  it('gives the rule tests of a scripts plan and nothing else', () => {
     expect(planFor(['.githooks/pre-push', 'scripts/a.mjs'])).toMatchObject({
       areas: ['scripts'],
-      extraTests: [
-        ...sorted([NIGHTLY_TEST, PRE_PUSH_TEST, ...TOP_SCRIPT_TESTS]),
-        'scripts/_lib/',
-      ],
+      extraTests: sorted([NIGHTLY_TEST, PRE_PUSH_TEST, ...TOP_SCRIPT_TESTS]),
     });
   });
 
@@ -1157,7 +1174,8 @@ describe('buildPlan', () => {
       areas: ['app', 'scripts'],
       vitest: ['vitest', 'scripts-vitest'],
     });
-    expect(plan.extraTests.at(-1)).toBe('scripts/_lib/');
+    expect(plan.extraTests).toEqual(expect.arrayContaining(TOP_SCRIPT_TESTS));
+    expect(plan.extraTests).not.toContain('scripts/_lib/');
   });
 
   it('names the areas present in a full plan, unknown left out', () => {
@@ -1610,11 +1628,11 @@ describe('isSmallPlan', () => {
       false,
     ],
     [
-      'is not small for scripts: lint stages and a folder filter',
+      'is not small for scripts: its lint stages keep it out',
       ['scripts/foo.mjs'],
       ['scripts'],
-      // the five tests RULES names for a top-level script, and the folder
-      6,
+      // the five tests RULES names for a top-level script
+      5,
       false,
     ],
     [
@@ -1643,20 +1661,6 @@ describe('isSmallPlan', () => {
     expect(isSmallPlan(plan)).toBe(small);
   });
 
-  it('is not small with a folder filter, even one test in a guarded plan', () => {
-    const plan = {
-      full: false,
-      areas: ['guarded'],
-      extraTests: ['scripts/_lib/'],
-      vitest: ['scripts-vitest'],
-      paths: [PIN_ANALYSIS_PY],
-      reason: '',
-    };
-
-    expect(stagesFor(plan)).toEqual(['scripts-vitest', 'seal']);
-    expect(isSmallPlan(plan)).toBe(false);
-  });
-
   it('is not small for a full plan, whatever its tests: a full plan runs every stage', () => {
     const plan = { ...planFor([PIN_ANALYSIS_PY]), full: true };
 
@@ -1665,9 +1669,8 @@ describe('isSmallPlan', () => {
   });
 
   // The lane takes Prettier and the tooling syntax check, which a tooling plan
-  // runs without type-check, but no other lint stage. A scripts plan always has
-  // a folder filter as well, so this hand-made one has a test the lane would
-  // take and only its stages keep it out.
+  // runs without type-check, but no other lint stage. This hand-made plan has a
+  // test the lane would take, so only its stages keep it out.
   it('is not small when type-check and ESLint run, even with one non-spawn test', () => {
     const plan = {
       full: false,
@@ -1895,13 +1898,37 @@ describe('chainFor', () => {
         eslint,
         prettier,
         MARKER_STEP,
-        `${SCRIPTS_RUN} ${TOP_SCRIPT_TESTS.join(' ')} scripts/_lib/`,
+        SCRIPTS_SELECT,
         'node scripts/review-gate.mjs seal',
       ].join(' && '),
     );
     expect(chain).not.toContain('vite build');
     expect(chain).not.toContain('--coverage');
     expect(chain).not.toContain('npm run type-check &&');
+  });
+
+  it('leaves the scripts tests of a scripts plan to gate-select: no folder filter and no vitest run', () => {
+    for (const paths of [['scripts/a.mjs'], ['scripts/_lib/x.ts']]) {
+      const chain = chainFor(planFor(paths), PACKAGE_JSON.scripts);
+      // the ESLint and Prettier segments name no test folder of their own
+      expect(chain, String(paths)).not.toContain('scripts/_lib/');
+      expect(chain, String(paths)).not.toContain('vitest run');
+      expect(chain, String(paths)).toContain(
+        `${MARKER_STEP} && ${SCRIPTS_SELECT} && `,
+      );
+    }
+  });
+
+  it('builds a chain for a scripts plan that no rule names a test for', () => {
+    const plan = planFor(['scripts/_lib/data.json']);
+
+    expect(plan.extraTests).toEqual([]);
+    const chain = chainFor(plan, PACKAGE_JSON.scripts);
+    expect(chain.split(' && ').slice(-3)).toEqual([
+      MARKER_STEP,
+      SCRIPTS_SELECT,
+      'node scripts/review-gate.mjs seal',
+    ]);
   });
 
   it("a scripts plan's chain has no tooling syntax check", () => {
@@ -1924,7 +1951,7 @@ describe('chainFor', () => {
       `${SCRIPTS_RUN} --reporter=dot`,
       'node scripts/review-gate.mjs seal',
     ].join(' && ');
-    // the scripts segment's own flag reaches the partial chain
+
     expect(chainFor(scriptsPlan, { 'review:steps': steps })).toBe(
       [
         'node scripts/review-gate.mjs clear',
@@ -1932,9 +1959,13 @@ describe('chainFor', () => {
         'eslint . --max-warnings 0',
         'prettier --check "x/**"',
         MARKER_STEP,
-        `${SCRIPTS_RUN} --reporter=dot ${TOP_SCRIPT_TESTS.join(' ')} scripts/_lib/`,
+        SCRIPTS_SELECT,
         'node scripts/review-gate.mjs seal',
       ].join(' && '),
+    );
+    // a guarded plan still copies the scripts segment, flags and all
+    expect(chainFor(guardedPlan, { 'review:steps': steps })).toContain(
+      `${SCRIPTS_RUN} --reporter=dot ${NIGHTLY_TEST}`,
     );
   });
 
@@ -1992,13 +2023,15 @@ describe('chainFor', () => {
     );
   });
 
-  it('lists every test of a plan that mixes scripts and guarded files', () => {
+  // gate-select reads the rule tests from the plan record, so none of them
+  // reaches the command line, the guarded file's included.
+  it('leaves every scripts test of a plan that mixes scripts and guarded files to gate-select', () => {
     const plan = planFor(['scripts/a.mjs', 'nightly/src/constants.py']);
     const chain = chainFor(plan, PACKAGE_JSON.scripts);
-    const tests = sorted([NIGHTLY_TEST, ...TOP_SCRIPT_TESTS]);
-    expect(chain).toContain(
-      `${MARKER_STEP} && ${SCRIPTS_RUN} ${tests.join(' ')} scripts/_lib/ && `,
-    );
+
+    expect(plan.extraTests).toContain(NIGHTLY_TEST);
+    expect(chain).toContain(`${MARKER_STEP} && ${SCRIPTS_SELECT} && `);
+    expect(chain).not.toContain(NIGHTLY_TEST);
     expect(chain).toContain('npm run type-check:scripts');
   });
 
@@ -2014,7 +2047,7 @@ describe('chainFor', () => {
         segmentOf('prettier'),
         `vitest run ${FOMC_TEST}`,
         MARKER_STEP,
-        `${SCRIPTS_RUN} ${TOP_SCRIPT_TESTS.join(' ')} scripts/_lib/`,
+        SCRIPTS_SELECT,
         'node scripts/review-gate.mjs seal',
       ].join(' && '),
     );
@@ -2057,13 +2090,16 @@ describe('chainFor', () => {
       'node scripts/review-gate.mjs seal',
     ].join(' && ');
 
-    it.each([
-      ['a scripts plan', scriptsPlan],
-      ['a guarded plan of scripts tests', guardedPlan],
-    ])('throws for %s', (_label, plan) => {
-      expect(() => chainFor(plan, { 'review:steps': NO_SCRIPTS_RUN })).toThrow(
-        'review:steps has no scripts Vitest segment',
-      );
+    it('throws for a guarded plan of scripts tests', () => {
+      expect(() =>
+        chainFor(guardedPlan, { 'review:steps': NO_SCRIPTS_RUN }),
+      ).toThrow('review:steps has no scripts Vitest segment');
+    });
+
+    it('builds the chain of a scripts plan, which copies no segment for it', () => {
+      expect(
+        chainFor(scriptsPlan, { 'review:steps': NO_SCRIPTS_RUN }),
+      ).toContain(`${MARKER_STEP} && ${SCRIPTS_SELECT} && `);
     });
 
     it('does not take a segment that only mentions the config for the scripts run', () => {
@@ -2199,67 +2235,15 @@ describe('chainFor', () => {
       expect(steps[3]).toBe(segmentOf('prettier'));
     });
 
-    it('gives an app+scripts plan the same chain up to the marker, then the scripts segment with scripts/_lib/', () => {
-      const chain = chainFor(
-        planFor(['api/x.ts', 'scripts/a.mjs']),
-        PACKAGE_JSON.scripts,
-      );
+    it('gives an app+scripts plan the app chain, with gate-select for both Vitest configs', () => {
+      const plan = planFor(['api/x.ts', 'scripts/a.mjs']);
+      const chain = chainFor(plan, PACKAGE_JSON.scripts);
 
-      // The scripts tests the api/ and scripts/ rules name come first, as in a
-      // scripts plan; scripts/_lib/ runs every scripts test anyway.
-      const ruleTests = new Set([
-        API_GUARD_TEST,
-        API_SRC_SCOPE_TEST,
-        BUILD_FILE_SET_TEST,
-        COVERAGE_THRESHOLDS_TEST,
-        IMPORT_CYCLES_TEST,
-        ...TOP_SCRIPT_TESTS,
-      ]);
-      expect(chain).toBe(
-        [
-          ...appHead(),
-          `${SCRIPTS_RUN} ${sorted(ruleTests).join(' ')} scripts/_lib/`,
-          SEAL,
-        ].join(' && '),
-      );
+      expect(plan.areas).toEqual(['app', 'scripts']);
+      expect(chain).toBe(appChain());
       expect(chain).toContain(`${GATE_SELECT} vitest`);
-      expect(chain).not.toContain(`${GATE_SELECT} scripts-vitest`);
-    });
-
-    it('gives an app+scripts plan the scripts segment as review:steps has it, flags included', () => {
-      const steps = [
-        'node scripts/review-gate.mjs clear',
-        'npm run type-check',
-        'eslint . --max-warnings 0',
-        'prettier --check "x/**"',
-        `${TOOLING_SYNTAX} --quiet`,
-        VITE_BUILD,
-        BUILD_OUTPUT,
-        'vitest run --coverage',
-        MARKER_STEP,
-        `${SCRIPTS_RUN} --reporter=dot`,
-        SEAL,
-      ].join(' && ');
-
-      expect(
-        chainFor(planFor(['public/x.json', 'scripts/a.mjs']), {
-          'review:steps': steps,
-        }),
-      ).toBe(
-        [
-          'node scripts/review-gate.mjs clear',
-          'npm run type-check',
-          'eslint . --max-warnings 0',
-          'prettier --check "x/**"',
-          `${TOOLING_SYNTAX} --quiet`,
-          VITE_BUILD,
-          BUILD_OUTPUT,
-          `${GATE_SELECT} vitest`,
-          MARKER_STEP,
-          `${SCRIPTS_RUN} --reporter=dot ${TOP_SCRIPT_TESTS.join(' ')} scripts/_lib/`,
-          SEAL,
-        ].join(' && '),
-      );
+      expect(chain).toContain(`${GATE_SELECT} scripts-vitest`);
+      expect(chain).not.toContain('vitest run');
     });
 
     it('gives an app+guarded plan the app+docs chain: each gate-select step takes its own tests from the plan record', () => {
@@ -2301,20 +2285,6 @@ describe('chainFor', () => {
       }
     });
 
-    it('still refuses an app+scripts plan with no scripts tests: a bare vitest run is the whole suite', () => {
-      const plan = {
-        full: false,
-        areas: ['app', 'scripts'],
-        paths: ['api/x.ts', 'scripts/a.mjs'],
-        extraTests: [FOMC_TEST],
-        vitest: ['vitest', 'scripts-vitest'],
-        reason: '',
-      };
-      expect(() => chainFor(plan, PACKAGE_JSON.scripts)).toThrow(
-        'a vitest stage with no tests would run the whole suite',
-      );
-    });
-
     it.each([
       ['npm run type-check', 'npm run type-check'],
       ['eslint', 'eslint'],
@@ -2332,19 +2302,17 @@ describe('chainFor', () => {
       ).toThrow(`review:steps has no ${missing} step`);
     });
 
-    it('needs no scripts segment in review:steps when the plan runs no scripts of its own', () => {
+    it('needs no scripts segment in review:steps, with scripts paths or without', () => {
       const steps = REVIEW_STEPS.split(' && ')
         .filter((part) => !part.includes('--config vitest.scripts.config.ts'))
         .join(' && ');
       expect(steps).not.toBe(REVIEW_STEPS);
-      expect(chainFor(planFor(['api/x.ts']), { 'review:steps': steps })).toBe(
-        appChain(),
-      );
-      expect(() =>
-        chainFor(planFor(['api/x.ts', 'scripts/a.mjs']), {
-          'review:steps': steps,
-        }),
-      ).toThrow('review:steps has no scripts Vitest segment');
+      for (const paths of [['api/x.ts'], ['api/x.ts', 'scripts/a.mjs']]) {
+        expect(
+          chainFor(planFor(paths), { 'review:steps': steps }),
+          String(paths),
+        ).toBe(appChain());
+      }
     });
   });
 
@@ -2400,24 +2368,27 @@ describe('chainFor', () => {
   });
 
   // The other direction: a test whose Vitest stage the plan does not name would
-  // be dropped from the chain, and the plan sealed with that test never run.
+  // be dropped from the chain, and the plan sealed with that test never run. A
+  // `scripts` plan needs the scripts stage whether a rule names a test for it or
+  // not.
   it.each([
     [
-      'a scripts filter next to an app test, with only the app stage named',
+      'a scripts path next to an app test, with only the app stage named',
+      ['scripts/a.mjs', CALENDAR_PY],
       ['vitest'],
     ],
     [
-      'an app test next to a scripts filter, with only the scripts stage named',
+      'a scripts path next to an app test, with only the scripts stage named',
+      ['scripts/a.mjs', CALENDAR_PY],
       ['scripts-vitest'],
     ],
-  ])('refuses %s', (_what, vitest) => {
-    const plan = {
-      full: false,
-      areas: ['guarded', 'scripts'],
-      paths: ['scripts/a.mjs', 'ml/src/options_features/calendar.py'],
-      extraTests: [FOMC_TEST, 'scripts/_lib/'],
-      vitest,
-    };
+    [
+      'a scripts path no rule names, with only the app stage named',
+      ['scripts/_lib/data.json', CALENDAR_PY],
+      ['vitest'],
+    ],
+  ])('refuses %s', (_what, paths, vitest) => {
+    const plan = { ...planFor(paths), vitest };
     expect(() => chainFor(plan, PACKAGE_JSON.scripts)).toThrow(
       'the plan lists Vitest stages that differ from the ones its tests need',
     );
@@ -2518,7 +2489,7 @@ describe('a plan with tooling paths', () => {
       PRETTIER,
       SYNTAX,
       MARKER_STEP,
-      `${SCRIPTS_RUN} ${TOP_SCRIPT_TESTS.join(' ')} scripts/_lib/`,
+      SCRIPTS_SELECT,
       SEAL,
     ]);
   });
@@ -3051,7 +3022,8 @@ const CWD_WORD = /\bcwd\b/;
  * import (backfill-cli.test.mjs and backfill-sidecar-startup.test.mjs resolve
  * `scripts/<file>` from `process.cwd()` and run it). Such a test is not a
  * reader, and an edit to the script it spawns is safe: the script is in the
- * `scripts` area, which runs every scripts test. The `src/` or `api/` file the
+ * `scripts` area, whose selection follows the scripts each spawn test names
+ * (spawn-reach.mjs). The `src/` or `api/` file the
  * script imports is not: no graph links it to the test, so a change to it
  * selects nothing (greek-nope-backfill.cli.test.mjs and `api/_lib/bulk-upsert.ts`
  * were the first such case). spawn-closure-guard.test.mjs catches it: every

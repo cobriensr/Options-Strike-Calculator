@@ -2,6 +2,7 @@
 import {
   cpSync,
   existsSync,
+  mkdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -644,7 +645,7 @@ describe('gate-select, through drive.mjs', () => {
 
     expect(result.status, result.output).toBe(0);
     expect(result.output).toMatch(
-      /gate-select: 1 of 2 test files selected \(1 by import graph, 0 by rule\); no coverage$/m,
+      /gate-select: 1 of 3 test files selected \(1 by import graph, 0 by spawned script, 0 by rule\); no coverage$/m,
     );
     expect(result.output).toContain('scripts/a.fixture-test.mjs');
     expect(result.output).not.toContain('scripts/f.fixture-test.mjs');
@@ -662,9 +663,146 @@ describe('gate-select, through drive.mjs', () => {
     });
 
     expect(result.status, result.output).toBe(0);
-    expect(result.output).toContain('gate-select: 0 of 2 test files selected');
+    expect(result.output).toContain('gate-select: 0 of 3 test files selected');
     expect(result.output).not.toContain('no test reaches');
     expect(result.output).not.toContain('coverage floor:');
+  });
+});
+
+// The scripts stage beyond the import graph: the spawn tests whose named
+// scripts reach a change, and the two cases that run every test. The fixture's
+// spawn test, scripts/s.fixture-test.mjs, names run-s.mjs, which imports
+// deep-s.mjs.
+describe('gate-select, the scripts stage, through drive.mjs', () => {
+  /** runGateSelect over the fixture's scripts config, with no coverage. */
+  const scriptsStage = (copy, options) =>
+    drive(copy, {
+      config: 'vitest.scripts.config.ts',
+      coverage: false,
+      ...options,
+    });
+
+  it('runs the spawn test whose script reaches the changed file, and no other', () => {
+    const copy = copyProject();
+    const result = scriptsStage(copy, { changed: ['scripts/deep-s.mjs'] });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain(
+      'gate-select: 1 of 3 test files selected (0 by import graph, 1 by spawned script, 0 by rule); no coverage',
+    );
+    expect(result.output).toContain('scripts/s.fixture-test.mjs');
+    expect(result.output).not.toContain('scripts/a.fixture-test.mjs');
+    expect(result.output).not.toContain('scripts/f.fixture-test.mjs');
+  });
+
+  // Only the scripts-spawn project's tests are followed: a test in
+  // scripts-main starts no child, so a script name in it is only a word.
+  it('follows the script names of the spawn project alone', () => {
+    const copy = copyProject();
+    edit(
+      copy,
+      'scripts/f.fixture-test.mjs',
+      "describe('scripts f', () => {",
+      "const UNRUN = 'run-s.mjs';\n\ndescribe(`scripts f, ${UNRUN}`, () => {",
+    );
+    const result = scriptsStage(copy, { changed: ['scripts/deep-s.mjs'] });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain(
+      'gate-select: 1 of 3 test files selected (0 by import graph, 1 by spawned script, 0 by rule)',
+    );
+    expect(result.output).not.toContain('scripts/f.fixture-test.mjs');
+  });
+
+  it.each([
+    [
+      'a spawn test a rule also names, as spawned',
+      { changed: ['scripts/deep-s.mjs'] },
+      ['scripts/s.fixture-test.mjs'],
+      '(0 by import graph, 1 by spawned script, 0 by rule)',
+    ],
+    [
+      'a spawn test the graph also reaches, by the graph',
+      { changed: ['scripts/s.fixture-test.mjs', 'scripts/deep-s.mjs'] },
+      [],
+      '(1 by import graph, 0 by spawned script, 0 by rule)',
+    ],
+  ])('counts %s', (_what, { changed }, extraTests, how) => {
+    const copy = copyProject();
+    const result = scriptsStage(copy, { changed, extraTests });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain(
+      `gate-select: 1 of 3 test files selected ${how}; no coverage`,
+    );
+  });
+
+  it('runs what the graph and the spawned script select, though that is over half', () => {
+    const copy = copyProject();
+    const result = scriptsStage(copy, {
+      changed: ['src/a.mjs', 'scripts/deep-s.mjs'],
+    });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain(
+      'gate-select: 2 of 3 test files selected (1 by import graph, 1 by spawned script, 0 by rule); no coverage',
+    );
+    expect(result.output).not.toContain('more than half');
+    expect(result.output).toMatch(/Test Files\s+2 passed \(2\)/);
+    expect(result.output).not.toContain('scripts/f.fixture-test.mjs');
+  });
+
+  it('runs every test, and says why, when a changed scripts path is gone', () => {
+    const copy = copyProject();
+    const result = scriptsStage(copy, {
+      changed: ['scripts/gone.mjs', 'src/a.mjs'],
+    });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain(
+      'gate-select: 3 of 3 test files selected (scripts/gone.mjs is gone, so all of them); no coverage',
+    );
+    expect(result.output).toMatch(/Test Files\s+3 passed \(3\)/);
+  });
+
+  // spawnTestsReaching throws on a hook it cannot read: a listed test that
+  // declares one (DECLARED_SPAWNS) stands in for that. The gone hook runs every
+  // test, and the spawned-script walk is not made.
+  it('does not walk the spawned scripts when it runs every test anyway', () => {
+    const copy = copyProject();
+    mkdirSync(path.join(copy, 'scripts/_lib'));
+    put(
+      copy,
+      'scripts/_lib/pre-push.test.mjs',
+      "/* global describe, it, expect */\n\ndescribe('push', () => {\n  it('passes', () => {\n    expect(1).toBe(1);\n  });\n});\n",
+    );
+    edit(
+      copy,
+      'vitest.scripts.config.ts',
+      "include: ['scripts/s.fixture-test.mjs'],",
+      "include: ['scripts/s.fixture-test.mjs', 'scripts/_lib/pre-push.test.mjs'],",
+    );
+    const result = scriptsStage(copy, { changed: ['.githooks/pre-push'] });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain(
+      'gate-select: 4 of 4 test files selected (.githooks/pre-push is gone, so all of them); no coverage',
+    );
+  });
+
+  it('fails a rule that names no test file before it looks for a reason', () => {
+    const copy = copyProject();
+    const result = scriptsStage(copy, {
+      changed: ['scripts/gone.mjs'],
+      extraTests: ['scripts/nope.fixture-test.mjs'],
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.output).toContain(
+      'gate-select: rule test scripts/nope.fixture-test.mjs matches no test file',
+    );
+    expect(result.output).not.toContain('is gone');
+    expect(result.output).not.toContain('Test Files');
   });
 });
 
@@ -693,8 +831,12 @@ describe('gate-select, through the CLI', () => {
     const result = cli(copy, 'scripts-vitest');
 
     expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain(
+      'gate-select: 2 of 3 test files selected (1 by import graph, 0 by spawned script, 1 by rule); no coverage',
+    );
     expect(result.output).toContain('scripts/a.fixture-test.mjs');
     expect(result.output).toContain('scripts/f.fixture-test.mjs');
+    expect(result.output).not.toContain('scripts/s.fixture-test.mjs');
     expect(result.output).not.toContain('matches no test file');
     expect(result.output).toContain('no coverage');
   });
