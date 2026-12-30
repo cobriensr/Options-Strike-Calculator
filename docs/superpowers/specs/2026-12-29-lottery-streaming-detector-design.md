@@ -1,5 +1,5 @@
 ---
-status: Draft
+status: Approved (owner, 2026-12-29 ~23:50 CT)
 date: 2026-12-29
 ---
 

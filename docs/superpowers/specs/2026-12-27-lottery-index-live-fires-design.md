@@ -211,6 +211,8 @@ This phase ships on its own and isn't an owner read.
 ### Phase 3: rebuild 2026-06-11 → the go-live session
 
 > **Status, 2026-12-27: on hold.** The live "volume since the open" gate counts only the 7-minute scan, but the gate was tuned on whole-day volume (confirmed 2026-12-27). This phase copies the 7-minute behavior, so it waits on the owner's decision from `2026-12-27-lottery-cumvol-gate-study-design.md`. Phases 1 and 2 don't touch the gate.
+>
+> **Update, 2026-12-29: no longer on hold.** The owner chose the study's `streaming` version, and `2026-12-29-lottery-streaming-detector-design.md` (approved) builds it. This phase's rebuild uses that spec's streaming core (its Phase 2), not the 7-minute walk, and its modules carry this spec's names.
 
 **A new script, `scripts/backfill-lottery-index-fires.ts` (name is the builder's call).** For one ET date at a time:
 
