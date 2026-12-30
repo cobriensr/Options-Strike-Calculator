@@ -4,9 +4,10 @@
  * Real Vitest runs of the line the repo's configs read the gate's reporter list
  * in by. With the list: Vitest imports the recording reporter from the absolute
  * path chainReporters names, hands it the error objects it makes for a
- * timed-out test and a timed-out beforeAll, and still prints its own failure
- * lines. Without it, as outside a gate: the run starts and Vitest makes its own
- * pick. The reporter's own rules are in gate-time-limits-reporter.test.mjs.
+ * timed-out test, a timed-out beforeAll and a plain failed assertion, and still
+ * prints its own failure lines. Without it, as outside a gate: the run starts
+ * and Vitest makes its own pick. The reporter's own rules are in
+ * gate-time-limits-reporter.test.mjs.
  *
  * Each run is a throwaway project in a temp dir, whose config reads the
  * variable the way the repo's two configs do, so it can't import anything of
@@ -66,7 +67,15 @@ const SUITE_HOOK = `describe('a suite whose setup outlives its limit', () => {
 });
 `;
 
-/** The project, in a temp dir: one timed-out test and two timed-out hooks. */
+const PLAIN_FAILURE = `test('a plain failure', () => {
+  expect(1).toBe(2);
+});
+`;
+
+/**
+ * The project, in a temp dir: one timed-out test, two timed-out hooks and one
+ * plain failure.
+ */
 function project() {
   const dir = makeTempDir('gate-time-limits-run-');
   mkdirSync(path.join(dir, 'inner'));
@@ -74,8 +83,17 @@ function project() {
   writeFileSync(path.join(dir, 'inner', 'slow.test.mjs'), SLOW_TEST);
   writeFileSync(path.join(dir, 'module-hook.test.mjs'), MODULE_HOOK);
   writeFileSync(path.join(dir, 'suite-hook.test.mjs'), SUITE_HOOK);
+  writeFileSync(path.join(dir, 'plain.test.mjs'), PLAIN_FAILURE);
   return dir;
 }
+
+/** The entries a file of JSON lines holds, sorted by their `file`. */
+const linesByFile = (file) =>
+  readFileSync(file, 'utf8')
+    .trimEnd()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+    .toSorted((a, b) => a.file.localeCompare(b.file));
 
 /**
  * The repo's Vitest on that project, with the variable set to `list` or, given
@@ -120,24 +138,25 @@ describe('a Vitest run of the config line', () => {
     vi.unstubAllEnvs();
   });
 
-  it('records its timed-out test and hooks, and still prints their failures', () => {
+  it('records its time-outs, notes its plain failure, and still prints them', () => {
     const dir = project();
     const file = path.join(dir, 'limits.jsonl');
+    const failuresFile = path.join(dir, 'failures.jsonl');
 
     const { status, output } = runVitest(
       dir,
-      chainReporters({ agent: true, githubActions: false, file }),
+      chainReporters({
+        agent: true,
+        githubActions: false,
+        file,
+        failuresFile,
+      }),
     );
 
     expect(status, output).toBe(1);
     expect(output).toContain('Test timed out in 50ms.');
     expect(output).toContain('Hook timed out in 50ms.');
-    const entries = readFileSync(file, 'utf8')
-      .trimEnd()
-      .split('\n')
-      .map((line) => JSON.parse(line))
-      .toSorted((a, b) => a.file.localeCompare(b.file));
-    expect(entries, output).toEqual([
+    expect(linesByFile(file), output).toEqual([
       expect.objectContaining({
         kind: 'test',
         file: 'inner/slow.test.mjs',
@@ -154,8 +173,19 @@ describe('a Vitest run of the config line', () => {
       expect.objectContaining({
         kind: 'hook',
         file: 'suite-hook.test.mjs',
-        test: null,
+        test: 'a suite whose setup outlives its limit',
         ms: 50,
+      }),
+    ]);
+    expect(linesByFile(failuresFile), output).toEqual([
+      expect.objectContaining({
+        where: 'test',
+        name: 'AssertionError',
+        file: 'plain.test.mjs',
+        test: 'a plain failure',
+        message: expect.stringMatching(/^expected 1 to be 2/),
+        expected: '2',
+        actual: '1',
       }),
     ]);
   });
@@ -172,8 +202,9 @@ describe('a Vitest run of the config line', () => {
 
     expect(status, output).toBe(1);
     expect(output).toContain('Test timed out in 50ms.');
-    expect(output).toContain('Test Files  3 failed (3)');
+    expect(output).toContain('Test Files  4 failed (4)');
     expect(existsSync(path.join(dir, 'limits.jsonl'))).toBe(false);
+    expect(existsSync(path.join(dir, 'failures.jsonl'))).toBe(false);
     // The runner's reporter was in the pick, and the runner's summary was not
     // this run's to write.
     expect(output).toContain('::error ');

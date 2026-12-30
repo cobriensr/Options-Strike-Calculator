@@ -428,7 +428,7 @@ function startSync(
       child.kill();
       reject(
         new Error(
-          `sync-deps did not finish in ${timeoutMs / 1000} s; output so far:\n${out}${err}`,
+          `gave up after ${timeoutMs / 1000} s waiting for sync-deps to finish; output so far:\n${out}${err}`,
         ),
       );
     }, timeoutMs);
@@ -494,7 +494,12 @@ async function expectLockFree(fx, pipeName = fx.pipe) {
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(
-      () => reject(new Error(`${what} was still held 10 s after the run`)),
+      () =>
+        reject(
+          new Error(
+            `gave up after 10 s waiting for ${what} to be free after the run`,
+          ),
+        ),
       10_000,
     );
   });

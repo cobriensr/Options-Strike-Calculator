@@ -624,7 +624,9 @@ async function pass(ms) {
 /**
  * fakeHolder, on a name a holder has just released: the OS can list the name
  * for a moment after its holder went, and a listen then fails with
- * EADDRINUSE, so this tries again until it gets the name.
+ * EADDRINUSE, so this tries again until it gets the name. A name still taken
+ * after WAIT_DEADLINE_MS fails in words the gate's reporter counts as a time
+ * limit; any other error is rethrown as it is.
  */
 async function fakeHolderOnceFree(pipeName, onConnection) {
   const started = performance.now();
@@ -632,8 +634,13 @@ async function fakeHolderOnceFree(pipeName, onConnection) {
     try {
       return await fakeHolder(pipeName, onConnection);
     } catch (error) {
-      const late = performance.now() - started > WAIT_DEADLINE_MS;
-      if (error?.code !== 'EADDRINUSE' || late) throw error;
+      if (error?.code !== 'EADDRINUSE') throw error;
+      if (performance.now() - started > WAIT_DEADLINE_MS) {
+        throw new Error(
+          `gave up after ${WAIT_DEADLINE_MS / 1000} s waiting for ${pipeName} to be free: ${error.message}`,
+          { cause: error },
+        );
+      }
       await realSleep(20);
     }
   }
