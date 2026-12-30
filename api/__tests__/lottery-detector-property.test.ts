@@ -170,7 +170,14 @@ describe('detectChainFires against the frozen oracle', () => {
   it('property: detectChainFires equals the frozen oracle on 2,000 seeded streams', () => {
     for (const seed of SEEDS) {
       const { ticks, oi, dte, priorLastFireMs } = makeRandomTickStream(seed);
-      const expected = detectChainFiresOracle(ticks, oi, dte, priorLastFireMs);
+      // The oracle predates the `streaming` day count, which `slice` leaves
+      // null.
+      const expected = detectChainFiresOracle(
+        ticks,
+        oi,
+        dte,
+        priorLastFireMs,
+      ).map((fire) => ({ ...fire, triggerVolToOiDay: null }));
       expect(
         detectChainFires(ticks, oi, dte, priorLastFireMs),
         `seed ${seed}`,

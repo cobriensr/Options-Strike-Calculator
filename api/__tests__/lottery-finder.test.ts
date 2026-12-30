@@ -705,11 +705,13 @@ describe('createChainDetector', () => {
       },
     ]);
     // The frozen batch loop gives the same fire. It also numbers the run,
-    // which the stepper leaves to detectChainFires.
+    // which the stepper leaves to detectChainFires, and predates the
+    // `streaming` day count.
     expect(fires).toStrictEqual(
       detectChainFiresOracle(ticks, 1000, 0, priorMs).map((fire) => ({
         ...fire,
         alertSeq: 0,
+        triggerVolToOiDay: null,
       })),
     );
   });
@@ -749,12 +751,6 @@ describe('createChainDetector', () => {
     const events = ticks.flatMap((tick) => detector.push(tick));
 
     expect([...events, ...detector.finish()]).toEqual([]);
-  });
-
-  it('throws on a streaming config, as that mode is not built yet', () => {
-    expect(() =>
-      createChainDetector({ mode: 'streaming', dte: 0, scanEndsMs: [] }),
-    ).toThrow("streaming mode isn't built yet");
   });
 });
 
@@ -796,6 +792,7 @@ describe('enrichFires', () => {
         entryPrice: 0.5,
         triggerVolToOiWindow: 0.06,
         triggerVolToOiCum: 0.12,
+        triggerVolToOiDay: null,
         triggerIv: 0.4,
         triggerDelta: 0.2,
         triggerGamma: 0.03,
@@ -814,6 +811,7 @@ describe('enrichFires', () => {
         entryPrice: 0.3, // -40% from 0.5
         triggerVolToOiWindow: 0.06,
         triggerVolToOiCum: 0.12,
+        triggerVolToOiDay: null,
         triggerIv: 0.4,
         triggerDelta: 0.2,
         triggerGamma: 0.03,

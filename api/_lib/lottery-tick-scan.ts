@@ -30,18 +30,25 @@
  * `option_chain, executed_at`, which left same-millisecond ties unordered.
  */
 
+import {
+  CASH_OPEN_MIN_ET,
+  cashSessionMinutes,
+} from '../../src/data/marketHours.js';
+import { etWallClockToUtcIso } from '../../src/utils/timezone.js';
 import type { getDb } from './db.js';
 import { withDbRetry } from './db.js';
-import { LOTTERY_SPEC_V4, type OptionTradeTick } from './lottery-finder.js';
+import {
+  LOTTERY_SPEC_V4,
+  SCAN_WINDOW_MIN,
+  type OptionTradeTick,
+} from './lottery-finder.js';
 
 type DbSql = ReturnType<typeof getDb>;
 
-/**
- * Scan window length in minutes, and so the number of one-minute slices.
- * 7 = the 5-min v4 window plus 2 min of slack, so a slow cron tick can't drop
- * a trigger that landed at the start of its window.
- */
-export const SCAN_WINDOW_MIN = 7;
+// The scan's length in minutes. It is defined with the detector, which reads
+// the same length: importing it from here would pull the database layer into
+// the detector.
+export { SCAN_WINDOW_MIN };
 
 // Per-chain print floor — matches the Python p14.py MIN_PRINTS / 14
 // scaling for a 7-min slice. The cron applies it to each chain's grouped
@@ -55,6 +62,15 @@ export const PER_CHAIN_MIN_PRINTS = 5;
 // fire this far back can still block one.
 export const PRIOR_FIRE_LOOKBACK_MIN =
   SCAN_WINDOW_MIN + LOTTERY_SPEC_V4.cooldownMin;
+
+/**
+ * How far past its minute a cron run's scan end is taken to fall, as the
+ * study takes it (SCAN_OFFSET_MS in scripts/_cumvol_engine.py).
+ */
+export const SCAN_OFFSET_MS = 16_000;
+
+// The cron runs from this long before the open to this long after the close.
+const CRON_MARGIN_MIN = 5;
 
 /** How many times a slice that overflows Neon's response cap may be halved. */
 export const MAX_SPLIT_DEPTH = 3;
@@ -119,6 +135,24 @@ interface Slice {
   /** Where the slice ends; for the open slice, where it would end if closed. */
   toMs: number;
   open: boolean;
+}
+
+/**
+ * The scan ends of the cron's runs on `date` (YYYY-MM-DD), as epoch ms in
+ * ascending order: one a minute from 5 min before the open through 5 min after
+ * the close, each SCAN_OFFSET_MS past its minute. [] on a weekend or holiday.
+ * A `streaming` chain detector takes them as its `scanEndsMs`.
+ */
+export function cronScanEnds(date: string): number[] {
+  // 0 on a day with no session.
+  const sessionMin = cashSessionMinutes(date);
+  if (sessionMin === 0) return [];
+  // One conversion covers the day: the clocks never change within a session.
+  const openMs = Date.parse(etWallClockToUtcIso(date, CASH_OPEN_MIN_ET)!);
+  return Array.from(
+    { length: sessionMin + 2 * CRON_MARGIN_MIN + 1 },
+    (_, i) => openMs + (i - CRON_MARGIN_MIN) * SLICE_MS + SCAN_OFFSET_MS,
+  );
 }
 
 /**

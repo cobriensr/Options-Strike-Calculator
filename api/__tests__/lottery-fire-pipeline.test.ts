@@ -164,6 +164,7 @@ function record(over: Partial<LotteryFireRecord> = {}): LotteryFireRecord {
     entryPrice: 0.5,
     triggerVolToOiWindow: 0.15,
     triggerVolToOiCum: 0.15,
+    triggerVolToOiDay: null,
     triggerIv: 0.5,
     triggerDelta: 0.18,
     triggerGamma: null,

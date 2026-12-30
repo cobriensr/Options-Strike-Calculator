@@ -41,6 +41,15 @@ export const LOTTERY_SPEC_V4 = {
 export const LOTTERY_WINDOW_MIN = 5;
 
 /**
+ * The minutes of prints one cron run reads, and so the number of one-minute
+ * slices its tick scan makes (lottery-tick-scan.ts). 7 = the 5-min v4 window
+ * plus 2 min of slack, so a slow cron tick can't drop a trigger that landed at
+ * the start of its window. A `streaming` detector reads its virtual slice and
+ * the cron's reach from the same length.
+ */
+export const SCAN_WINDOW_MIN = 7;
+
+/**
  * Mode A V3 ticker list (intraday 0DTE scalp universe + SPY/IWM/SPXW).
  *
  * Curation methodology: see docs/tmp/ticker-discovery-audit-2026-05-06.md.
@@ -247,8 +256,16 @@ export interface LotteryFire {
 
   /** Vol/OI in the rolling 5-min window. */
   triggerVolToOiWindow: number;
-  /** Cumulative-since-open vol/OI. */
+  /**
+   * Cumulative-since-open vol/OI, counted from the batch's first print. In
+   * `streaming` it is that of the 7-min slice the cron would have read.
+   */
   triggerVolToOiCum: number;
+  /**
+   * `streaming`: the day's volume up to the trigger / OI, which its cumulative
+   * gate read. Null in `slice`, whose gate read `triggerVolToOiCum`.
+   */
+  triggerVolToOiDay: number | null;
   /** Mean IV in the rolling window. */
   triggerIv: number;
   /** Mean delta in the rolling window. */
@@ -266,9 +283,12 @@ export interface LotteryFire {
   triggerWindowPrints: number;
   /** Sum of contract sizes in the rolling window. */
   triggerWindowSize: number;
-  /** OI used in vol/OI calculations (max across day). */
+  /** OI used in vol/OI calculations (max across day; `streaming`: so far). */
   openInterest: number;
-  /** Underlying spot at the chain's first qualifying print. */
+  /**
+   * Underlying spot at the chain's first qualifying print. In `streaming`, the
+   * first one in the slice the cron would have read.
+   */
   spotAtFirst: number;
   /** Underlying spot at this fire's trigger tick (matches triggerTimeCt). */
   spotAtTrigger: number;
@@ -444,9 +464,15 @@ export function isCheapCallPm(
 // ============================================================
 
 /**
- * How a chain's detector is set up. `slice` takes a batch scan's ticks: the OI
- * is fixed, the volume count starts at the first pushed tick, and that tick's
- * spot is `spotAtFirst`. `streaming`, for a live feed, isn't built yet.
+ * How a chain's detector is set up.
+ *
+ * `slice` takes a batch scan's ticks: the OI is fixed, the volume count starts
+ * at the first pushed tick, and that tick's spot is `spotAtFirst`.
+ *
+ * `streaming` takes a live feed, every uncanceled print of one chain-day, and
+ * picks its fires as the study's `streaming_fires` does
+ * (scripts/_cumvol_engine.py). It builds the OI and the day's volume itself.
+ * `scanEndsMs` is the day's `cronScanEnds` (lottery-tick-scan.ts), ascending.
  */
 export type ChainDetectorConfig =
   | { mode: 'slice'; dte: number; oi: number; priorLastFireMs: number | null }
@@ -454,7 +480,11 @@ export type ChainDetectorConfig =
       mode: 'streaming';
       dte: number;
       scanEndsMs: readonly number[];
-      /** Whether a trigger at `triggerMs` may fire. Default: always. */
+      /**
+       * Whether a trigger at `triggerMs` may fire. Asked only about a trigger
+       * every other rule lets through; one it refuses starts no cooldown.
+       * Default: always.
+       */
       canFire?: (triggerMs: number) => boolean;
     };
 
@@ -483,35 +513,63 @@ function usableSpot(tick: OptionTradeTick): number | null {
  * that passes every gate triggers a fire, which comes out once its entry is
  * known: the next print pushed, or at `finish()` the trigger print itself.
  *
- * Fires carry `alertSeq` 0 and `minutesSincePrevFire` 0: numbering the run is
- * the caller's job.
+ * In `slice`, a fire whose entry price is not positive is dropped and starts
+ * no cooldown. Its fires carry `alertSeq` 0 and `minutesSincePrevFire` 0:
+ * numbering the run is the caller's job.
+ *
+ * In `streaming`:
+ * - A print without a positive size and price is dropped, and is no fire's
+ *   entry.
+ * - The OI is the largest seen so far, and nothing fires while it is 0.
+ * - The cumulative gate reads the day's volume inside the cron's reach, from
+ *   7 min before the first scan end through the last, and 0 outside it.
+ * - Prints before the chain's first usable spot count toward that volume and
+ *   the OI only. The window and its print count start at that spot.
+ * - `triggerVolToOiCum` and `spotAtFirst` are those of the 7-min slice the
+ *   cron would have read; `triggerVolToOiDay` is the day's.
+ * - Every fire carries `alertSeq` 1 and `minutesSincePrevFire` 0.
  */
 export function createChainDetector(
   config: ChainDetectorConfig,
 ): ChainDetector {
-  if (config.mode === 'streaming') {
-    throw new Error("createChainDetector: streaming mode isn't built yet");
-  }
-  const { dte, oi, priorLastFireMs } = config;
+  const { dte } = config;
+  // Null in `slice`.
+  const streaming = config.mode === 'streaming' ? config : null;
 
   const windowMs = LOTTERY_WINDOW_MIN * 60 * 1000;
   const cooldownMs = LOTTERY_SPEC_V4.cooldownMin * 60 * 1000;
+  const scanWindowMs = SCAN_WINDOW_MIN * 60 * 1000;
 
+  // The span in which the cumulative gate counts: always in `slice`; in
+  // `streaming` the cron's reach, which is empty on a day with no scan.
+  const reachFromMs =
+    streaming == null
+      ? -Infinity
+      : (streaming.scanEndsMs[0] ?? Infinity) - scanWindowMs;
+  const reachToMs =
+    streaming == null ? Infinity : (streaming.scanEndsMs.at(-1) ?? -Infinity);
+
+  // The OI the gates divide by. `streaming` raises it as its prints come.
+  let oi = config.mode === 'slice' ? config.oi : 0;
   // First-tick underlying spot: undefined until a print arrives, null when the
   // first one has none. Matches Python p14 `iloc[0]` exactly so the TS
   // detector can't silently emit fires on a stream Python would skip (per
-  // feedback_no_silent_methodology_changes).
+  // feedback_no_silent_methodology_changes). `streaming` waits for a print
+  // that has one.
   let spotAtFirst: number | null | undefined;
   // Seed from caller so the cooldown gate honors fires emitted in
   // prior cron invocations on the same chain.
-  let lastFireTs: number | null = priorLastFireMs;
+  let lastFireTs = config.mode === 'slice' ? config.priorLastFireMs : null;
   // The triggered fire whose entry isn't known yet; its trigger print stands
   // in for the entry until the next print arrives.
   let waiting: LotteryFire | null = null;
 
+  // `streaming` only: the kept prints of the last 7 min, oldest first, for the
+  // cron's slice. Apart from the window: it holds pre-spot prints too.
+  const recent: OptionTradeTick[] = [];
   // The prints of the trailing 5-min window, oldest first, and their sums.
   const inWindow: OptionTradeTick[] = [];
-  // Cumulative size (for cum vol/OI).
+  // Cumulative size (for cum vol/OI): every print pushed and not dropped.
   let cumVol = 0;
   let askSum = 0;
   let abSum = 0;
@@ -546,7 +604,6 @@ export function createChainDetector(
   /** Count the print in, and drop what has now left the window. */
   const advance = (cur: OptionTradeTick): void => {
     applyTick(cur, 1);
-    cumVol += cur.size;
     inWindow.push(cur);
     const tsMs = cur.executedAt.getTime();
 
@@ -556,6 +613,50 @@ export function createChainDetector(
     while (tsMs - inWindow[0]!.executedAt.getTime() >= windowMs) {
       applyTick(inWindow.shift()!, -1);
     }
+  };
+
+  /** `streaming`: raise the OI to the print's, and keep it for the slice. */
+  const keep = (tick: OptionTradeTick): void => {
+    if (tick.openInterest != null && tick.openInterest > oi) {
+      oi = tick.openInterest;
+    }
+    recent.push(tick);
+    // A later slice starts at most 7 min before its trigger, so nothing older
+    // than that is read again. The loop stops at the print just added.
+    const oldestMs = tick.executedAt.getTime() - scanWindowMs;
+    while (recent[0]!.executedAt.getTime() < oldestMs) recent.shift();
+  };
+
+  /**
+   * The `streaming` form of a fire triggered at `triggerMs`. What Take-It
+   * learned on comes from the slice the cron would have read: from 7 min
+   * before its first scan end at or after the trigger, up to the trigger. The
+   * day's volume, which the gate read, goes in `triggerVolToOiDay`.
+   */
+  const asStreamingFire = (
+    fire: LotteryFire,
+    scanEndsMs: readonly number[],
+    triggerMs: number,
+  ): LotteryFire => {
+    // A trigger that passed the cumulative gate is inside the reach, so a
+    // scan end at or after it exists.
+    const fromMs =
+      scanEndsMs.find((endMs) => endMs >= triggerMs)! - scanWindowMs;
+    let size = 0;
+    let firstSpot: number | null = null;
+    for (const print of recent) {
+      if (print.executedAt.getTime() < fromMs) continue;
+      size += print.size;
+      firstSpot ??= usableSpot(print);
+    }
+    return {
+      ...fire,
+      triggerVolToOiCum: size / oi,
+      triggerVolToOiDay: cumVol / oi,
+      // The trigger print is in the slice and has a usable spot.
+      spotAtFirst: firstSpot!,
+      alertSeq: 1,
+    };
   };
 
   /**
@@ -570,7 +671,9 @@ export function createChainDetector(
     const volToOiWindow = sizeSum / oi;
     if (volToOiWindow < LOTTERY_SPEC_V4.volToOiWindowMin) return null;
 
-    const volToOiCum = cumVol / oi;
+    const tsMs = cur.executedAt.getTime();
+    const inReach = tsMs >= reachFromMs && tsMs <= reachToMs;
+    const volToOiCum = (inReach ? cumVol : 0) / oi;
     if (volToOiCum < LOTTERY_SPEC_V4.volToOiCumMin) return null;
 
     if (ivCount === 0) return null;
@@ -586,7 +689,6 @@ export function createChainDetector(
     if (askPct < LOTTERY_SPEC_V4.askPctMin) return null;
 
     // Cooldown gate.
-    const tsMs = cur.executedAt.getTime();
     if (lastFireTs != null && tsMs - lastFireTs < cooldownMs) return null;
 
     // Per-fire spot — captured from the trigger tick so successive
@@ -596,12 +698,15 @@ export function createChainDetector(
     const spotAtTrigger = usableSpot(cur);
     if (spotAtTrigger == null) return null;
 
-    return {
+    if (streaming?.canFire?.(tsMs) === false) return null;
+
+    const fire: LotteryFire = {
       triggerTimeCt: cur.executedAt,
       entryTimeCt: cur.executedAt,
       entryPrice: cur.price,
       triggerVolToOiWindow: volToOiWindow,
       triggerVolToOiCum: volToOiCum,
+      triggerVolToOiDay: null,
       triggerIv: ivMean,
       triggerDelta: deltaMean,
       // Mean gamma over the same window. NULL when no tick carried
@@ -618,6 +723,9 @@ export function createChainDetector(
       alertSeq: 0,
       minutesSincePrevFire: 0,
     };
+    return streaming == null
+      ? fire
+      : asStreamingFire(fire, streaming.scanEndsMs, tsMs);
   };
 
   /**
@@ -639,10 +747,19 @@ export function createChainDetector(
 
   return {
     push(tick) {
+      // `streaming` keeps the prints the study's loader keeps.
+      if (streaming != null && !(tick.size > 0 && tick.price > 0)) return [];
       // Resolve before evaluating: this print is the waiting fire's entry, and
       // whether that fire stands decides this print's cooldown.
       const events = settle(tick);
-      if (spotAtFirst === undefined) spotAtFirst = usableSpot(tick);
+      cumVol += tick.size;
+      if (streaming != null) keep(tick);
+      if (spotAtFirst === undefined) {
+        const spot = usableSpot(tick);
+        // The chain's ticks start at its first usable spot in `streaming`.
+        if (streaming != null && spot == null) return events;
+        spotAtFirst = spot;
+      }
       advance(tick);
       waiting = triggerAt(tick);
       return events;

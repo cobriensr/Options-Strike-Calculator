@@ -22,9 +22,11 @@ const mockWithDbRetry = vi.hoisted(() =>
 vi.mock('../_lib/db.js', () => ({ withDbRetry: mockWithDbRetry }));
 
 import {
+  cronScanEnds,
   groupTickRows,
   isResponseTooLargeError,
   MAX_SPLIT_DEPTH,
+  SCAN_OFFSET_MS,
   scanLotteryTicks,
   SCAN_WINDOW_MIN,
   type TickRow,
@@ -593,5 +595,38 @@ describe('isResponseTooLargeError', () => {
     expect(isResponseTooLargeError(null)).toBe(false);
     expect(isResponseTooLargeError('HTTP status 507')).toBe(false);
     expect(isResponseTooLargeError(new Error('fetch failed'))).toBe(false);
+  });
+});
+
+describe('cronScanEnds', () => {
+  const ends = (date: string): string[] => cronScanEnds(date).map(iso);
+
+  it('cronScanEnds: a full day runs 08:25:16 → 15:05:16 CT, 401 ends', () => {
+    const msEnds = cronScanEnds('2026-11-04');
+    expect(msEnds).toHaveLength(401);
+    expect(ends('2026-11-04')[0]).toBe('2026-11-04T14:25:16.000Z');
+    expect(ends('2026-11-04').at(-1)).toBe('2026-11-04T21:05:16.000Z');
+    // Ascending, one a minute, each 16 s past its minute.
+    expect(SCAN_OFFSET_MS).toBe(16_000);
+    expect(new Set(msEnds.slice(1).map((ms, i) => ms - msEnds[i]!))).toEqual(
+      new Set([MINUTE]),
+    );
+  });
+
+  it('cronScanEnds: a half day ends 12:05:16 CT', () => {
+    expect(ends('2026-11-27')).toHaveLength(221);
+    expect(ends('2026-11-27')[0]).toBe('2026-11-27T14:25:16.000Z');
+    expect(ends('2026-11-27').at(-1)).toBe('2026-11-27T18:05:16.000Z');
+  });
+
+  it('cronScanEnds: a holiday and a Saturday give []', () => {
+    expect(cronScanEnds('2026-11-26')).toEqual([]);
+    expect(cronScanEnds('2026-11-07')).toEqual([]);
+    expect(cronScanEnds('2026-11-31')).toEqual([]);
+  });
+
+  it('cronScanEnds: 2026-10-30 (CDT) and 2026-11-04 (CST) both start at 08:25:16 CT', () => {
+    expect(ends('2026-10-30')[0]).toBe('2026-10-30T13:25:16.000Z');
+    expect(ends('2026-11-04')[0]).toBe('2026-11-04T14:25:16.000Z');
   });
 });
