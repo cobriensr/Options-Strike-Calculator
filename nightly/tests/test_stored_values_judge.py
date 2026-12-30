@@ -1,4 +1,5 @@
-"""Tests for the judge of the nightly stored-values check.
+"""Tests for the judge of the nightly stored-values check: the history, the flags and the rules
+that need no healthy past. The rules that compare with it are in `test_stored_values_normal.py`.
 
 The judge is pure: figures and a history go in, findings come out. All data is made up.
 """
@@ -18,104 +19,30 @@ from stored_values_figures import ColumnFigures, GroupRows, SessionFigures
 from stored_values_judge import (
     WHOLE,
     Entry,
-    Finding,
     Series,
     TableHistory,
     judge_session,
 )
 from stored_values_tables import TABLES, Table
-
-SESSIONS = trading_days(date(2026, 3, 2), date(2026, 6, 30))  # no early close in these months
-ADDED = date(2026, 7, 1)
-
-FEED = Table("made_up_feed", "feed", ts="ts", group=("ticker",))
-SIGNED = Table("made_up_signed", "feed", ts="ts", group=("ticker",), signed=(("*", "price"),))
-FIRES = Table(
-    "made_up_fires", "events", ts="ts", group=("ticker",), must=("AAA",), tape_columns=("outcome",)
+from tests._stored_values import (
+    ADDED,
+    FEED,
+    FIRES,
+    SIGNED,
+    col,
+    day,
+    empty_col,
+    flag_col,
+    judge_all,
+    marked,
+    names,
+    night,
+    one_column,
+    one_value_col,
+    positive_col,
+    rows,
+    zero_col,
 )
-
-
-def day(i: int) -> date:
-    return SESSIONS[i]
-
-
-def col(i: int, **changes) -> ColumnFigures:
-    """A healthy column of 390 rows in session `i`; its total moves a little each day."""
-    healthy = ColumnFigures(
-        rows=390,
-        empty=0,
-        zero=3,
-        negative=40,
-        low=-2.5,
-        high=4.5,
-        total=500.0 + i,
-        size=1.25,
-        moments=390,
-        zero_moments=3,
-    )
-    return replace(healthy, **changes)
-
-
-def rows(i: int, **changes) -> GroupRows:
-    """A healthy group of 390 rows in session `i`; its times move a little each day."""
-    healthy = GroupRows(rows=390, moments=390, first_min=570 + i % 2, last_min=959 - i % 3)
-    return replace(healthy, **changes)
-
-
-def empty_col(i: int) -> ColumnFigures:
-    return col(i, empty=390, zero=0, negative=0, low=None, high=None, total=None, size=None)
-
-
-def zero_col(i: int) -> ColumnFigures:
-    return col(i, zero=390, negative=0, low=0.0, high=0.0, total=0.0, size=0.0)
-
-
-def one_value_col(i: int, value: float = 6123.45) -> ColumnFigures:
-    return col(i, zero=0, negative=0, low=value, high=value, total=value * 390, size=value)
-
-
-def positive_col(i: int, **changes) -> ColumnFigures:
-    """A healthy column with no negative value."""
-    return col(i, **{"negative": 0, "zero": 0, "zero_moments": 0, "low": 0.5} | changes)
-
-
-def night(
-    i: int,
-    *,
-    groups: Mapping[str, GroupRows] | None = None,
-    columns: Mapping[tuple[str, str], ColumnFigures] | None = None,
-    booleans: frozenset[str] = frozenset(),
-    empty_windows: int = 0,
-) -> SessionFigures:
-    """Session `i`: one healthy group with one healthy column, unless told otherwise."""
-    groups = {"AAA": rows(i)} if groups is None else groups
-    columns = {("AAA", "price"): col(i)} if columns is None else columns
-    return SessionFigures(day(i), groups, columns, empty_windows, booleans)
-
-
-def one_column(
-    figures: Callable[[int], ColumnFigures], count: int, **kwargs
-) -> list[SessionFigures]:
-    """`count` sessions of the one column, each as `figures` makes it."""
-    return [night(i, columns={("AAA", "price"): figures(i)}, **kwargs) for i in range(count)]
-
-
-def judge_all(
-    table: Table,
-    nights: list[SessionFigures],
-    history: TableHistory | None = None,
-    exemptions: Exemptions | None = None,
-    *,
-    tape: bool = False,
-) -> list[list[Finding]]:
-    """Each night's findings, judged in order into one history."""
-    history = TableHistory() if history is None else history
-    exemptions = Exemptions() if exemptions is None else exemptions
-    return [judge_session(table, found, history, exemptions, tape=tape) for found in nights]
-
-
-def names(findings: list[Finding]) -> list[tuple[str, str, str]]:
-    return [(finding.group, finding.column, finding.rule) for finding in findings]
 
 
 def flagged(history: TableHistory) -> set[tuple[str, str]]:
@@ -512,20 +439,6 @@ def test_dead_column_takes_one_form_in_every_session(
     assert names(got) == ([("AAA", "price", "dead column")] if dead else [])
 
 
-def flag_col(i: int, flag: bool, row_count: int) -> ColumnFigures:
-    """A boolean column whose `row_count` rows are all `flag`."""
-    value = float(flag)
-    return ColumnFigures(
-        rows=row_count,
-        empty=0,
-        zero=0 if flag else row_count,
-        low=value,
-        high=value,
-        total=value * row_count,
-        size=value,
-    )
-
-
 @pytest.mark.parametrize(
     ("flag", "row_counts", "form"),
     [
@@ -601,26 +514,24 @@ def test_accepting_one_of_the_two_leaves_the_other(accepted: str, left: str) -> 
 
 
 @pytest.mark.parametrize(
-    ("exemptions", "raised"),
+    ("accepted", "raised"),
     [
-        pytest.param(Exemptions(), "size", id="the first that applies"),
-        pytest.param(accepting("size"), "dead column", id="an accepted rule is passed over"),
+        pytest.param((), "zero", id="the first that applies"),
+        pytest.param(("zero",), "frozen", id="zero accepted"),
+        pytest.param(("zero", "frozen"), "copied", id="zero and frozen accepted"),
+        pytest.param(("zero", "frozen", "copied"), "dead column", id="all but the last accepted"),
     ],
 )
 def test_the_ladder_gives_one_finding_the_first_not_accepted(
-    monkeypatch: pytest.MonkeyPatch, exemptions: Exemptions, raised: str
+    accepted: tuple[str, ...], raised: str
 ) -> None:
-    """The ladder holds one rule so far, so a made-up one is put ahead of it."""
-    real = judge._ladder
+    """Twenty healthy sessions, then ten of zeros: on the last of them four rules apply."""
+    exemptions = Exemptions(
+        accepts=tuple(accept for rule in accepted for accept in accepting(rule).accepts)
+    )
+    nights = one_column(lambda i: col(i) if i < 20 else zero_col(i), 30)
 
-    def two_rules(recent: list, boolean: bool):
-        yield judge._Hit("size", "made up")
-        yield from real(recent, boolean)
-
-    monkeypatch.setattr(judge, "_ladder", two_rules)
-    table = replace(SIGNED, signed=())
-
-    got = judge_all(table, one_column(zero_col, 10), exemptions=exemptions)[-1]
+    got = judge_all(replace(SIGNED, signed=()), nights, exemptions=exemptions)[-1]
 
     assert names(got) == [("AAA", "price", raised)]
 
@@ -709,15 +620,6 @@ def series_of(sessions: list[int]) -> Series:
     return series
 
 
-def marked(history: TableHistory) -> dict[tuple[str, str], list[int]]:
-    """Per series, the sessions of its flagged entries, as indexes into `SESSIONS`."""
-    every = {(group, ""): series for group, series in history.groups.items()} | history.columns
-    return {
-        key: [SESSIONS.index(entry.session) for entry in series.recent if entry.flagged]
-        for key, series in every.items()
-    }
-
-
 @pytest.mark.parametrize(
     ("label", "covered"),
     [
@@ -767,9 +669,9 @@ def test_a_finding_over_several_sessions_flags_them_by_date(label: str, covered:
 def test_a_group_hit_counts_back_over_its_own_series(
     monkeypatch: pytest.MonkeyPatch, label: str, flagged_sessions: dict
 ) -> None:
-    """No rule on a group counts more than tonight yet, so a made-up one counts three."""
+    """Only `silent` counts more than tonight, and only on `*`, so a made-up hit counts three."""
 
-    def over_three(must: tuple, figures: SessionFigures):
+    def over_three(must: tuple, figures: SessionFigures, history: TableHistory):
         if figures.session == day(3):
             yield label, judge._Hit("silent", "made up", 3)
 
