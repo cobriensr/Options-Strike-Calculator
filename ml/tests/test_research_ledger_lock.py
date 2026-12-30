@@ -52,6 +52,8 @@ TUNE = (date(2026, 10, 1), date(2026, 12, 31))
 PLAN_PATH = f"ml/plans/{STUDY}/{PLAN_ID}.yaml"
 CODE = "ml/src/lock_demo/"
 FORWARD = "ml/src/research_ledger/forward.py"
+# A study's entry file that no `code` path holds, for the tests of the import rule.
+ENTRY = "ml/src/lock_study.py"
 CALENDAR = "nightly/src/calendar_nyse.py"
 ML_ROOT = Path(__file__).resolve().parents[1]
 FAKE_SIGNATURE = "-----BEGIN SSH SIGNATURE-----\ngood\n-----END SSH SIGNATURE-----\n"
@@ -258,6 +260,40 @@ def fake_git(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeGit:
     answered = FakeGit(tmp_path / "checkout")
     monkeypatch.setattr("research_ledger.cli._git_run", answered)
     return answered
+
+
+def tracks(fake_git: FakeGit, files: dict[str, str | bytes]) -> None:
+    """git tracks the plan and `files` at SHA, and `cat-file blob` gives each file's
+    bytes. `cat-file -e`, the forward check, shares the key and succeeds."""
+    fake_git.answers["ls-tree"] = "".join(
+        f"{name}\0" for name in [PLAN_PATH, *files]
+    ).encode()
+
+    def cat_file(args: tuple[str, ...]) -> bytes:
+        if args[1] == "-e":
+            return b""
+        sha, _, path = args[2].partition(":")
+        assert sha == SHA
+        body = files[path]
+        return body.encode("utf-8") if isinstance(body, str) else body
+
+    fake_git.answers["cat-file"] = cat_file
+
+
+def register_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    study = registry.Study(
+        slug=STUDY, entry_files=(ENTRY,), modules=(), make_targets=()
+    )
+    monkeypatch.setitem(registry.STUDIES, STUDY, study)
+
+
+def blobs_read(fake_git: FakeGit) -> list[str]:
+    """The files whose bytes `lock` asked git for."""
+    return [
+        args[2].partition(":")[2]
+        for args, _ in fake_git.calls
+        if args[:2] == ("cat-file", "blob")
+    ]
 
 
 @pytest.fixture
@@ -534,8 +570,10 @@ def test_lock_writes_a_signed_plan_object(built, monkeypatch, capsys, fake, type
 
 
 def test_lock_signs_the_commit_it_pinned_even_if_head_moves(
-    capsys, fake, signer, signed, fake_git, checkout_dir, typed
+    monkeypatch, capsys, fake, signer, signed, fake_git, checkout_dir, typed
 ):
+    register_entry(monkeypatch)
+    tracks(fake_git, {f"{CODE}load.py": "x = 1\n", ENTRY: "y = 2\n"})
     heads = iter([SHA, MOVED, MOVED])
     fake_git.answers["rev-parse"] = lambda args: f"{next(heads)}\n".encode()
     typed(PLAN_ID, "yes")
@@ -551,12 +589,20 @@ def test_lock_signs_the_commit_it_pinned_even_if_head_moves(
         "ls-tree",
         "status",
         "cat-file",
+        "cat-file",
+        "cat-file",
     ]
     later = [args for args, _ in fake_git.calls[1:]]
     assert not any("HEAD" in word for args in later for word in args)
-    for command in ("show", "merge-base", "ls-tree", "cat-file"):
+    for command in ("show", "merge-base", "ls-tree"):
         [args] = [args for args in later if args[0] == command]
         assert any(word == SHA or word.startswith(f"{SHA}:") for word in args)
+    # The forward check, then each scanned file's bytes, all at the pinned commit.
+    assert [args for args in later if args[0] == "cat-file"] == [
+        ("cat-file", "-e", f"{SHA}:{FORWARD}"),
+        ("cat-file", "blob", f"{SHA}:{CODE}load.py"),
+        ("cat-file", "blob", f"{SHA}:{ENTRY}"),
+    ]
     assert dict((args[0], timeout) for args, timeout in fake_git.calls)["fetch"] == 120
     record = json.loads(fake.objects[plan_key()].body)
     assert record["locked_sha"] == SHA
@@ -797,6 +843,247 @@ def test_lock_refuses_without_forward_py(capsys, fake, signed, fake_git, checkou
 
     assert f"has no {FORWARD}" in err and "Phase 5a" in err
     assert fake_git.calls[-1][0] == ("cat-file", "-e", f"{SHA}:{FORWARD}")
+
+
+# ── lock: the study files import everything at the top ──────────────────────
+
+
+@pytest.fixture
+def no_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The refusals of the import rule end before the ledger is opened."""
+    monkeypatch.setattr("research_ledger.store.open_store", _never)
+
+
+@pytest.mark.parametrize(
+    "source, problem",
+    [
+        pytest.param("def f():\n    import x\n", "2: imports x inside f", id="import"),
+        pytest.param(
+            "class C:\n    def m(self):\n        from x import y\n",
+            "3: imports x inside m",
+            id="from-in-a-method",
+        ),
+        pytest.param(
+            "async def go():\n    import x\n",
+            "2: imports x inside go",
+            id="async-def",
+        ),
+        pytest.param(
+            "def f():\n    importlib.import_module('x')\n",
+            "2: imports x inside f",
+            id="import-module",
+        ),
+        pytest.param(
+            "def f():\n    def g():\n        __import__('x')\n",
+            "3: imports x inside g",
+            id="nested",
+        ),
+        pytest.param(
+            "load = lambda: import_module('x')\n",
+            "1: imports x inside a lambda",
+            id="lambda",
+        ),
+        pytest.param(
+            'if __name__ == "__main__":\n    with research_run("s"):\n        pass\n',
+            "2: opens research_run outside a function",
+            id="run-in-main-block",
+        ),
+        pytest.param(
+            "def f():\n    @importlib.import_module('x').wrap\n"
+            "    def g():\n        pass\n",
+            "2: imports x inside f",
+            id="decorator-of-a-nested-def",
+        ),
+    ],
+)
+def test_lock_refuses_an_import_in_a_function_or_an_early_run(
+    source, problem, capsys, fake, signed, fake_git, checkout_dir, no_store
+):
+    tracks(fake_git, {f"{CODE}load.py": source})
+
+    err = refused(capsys, fake, checkout_dir, signed)
+
+    assert "lock refused: " in err
+    assert f"\n{CODE}load.py:{problem}\n" in err
+
+
+def test_lock_lists_the_problems_of_every_file_sorted(
+    capsys, fake, signed, fake_git, checkout_dir, no_store
+):
+    late = "def f():\n    import {}\n"
+    tracks(fake_git, {f"{CODE}b.py": late.format("y"), f"{CODE}a.py": late.format("x")})
+
+    err = refused(capsys, fake, checkout_dir, signed)
+
+    assert err.endswith(
+        f"\n{CODE}a.py:2: imports x inside f\n{CODE}b.py:2: imports y inside f\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "count, more", [(20, None), (21, "and 1 more"), (25, "and 5 more")]
+)
+def test_lock_shows_twenty_problems_and_counts_the_rest(
+    count, more, capsys, fake, signed, fake_git, checkout_dir, no_store
+):
+    source = "def f():\n" + "".join(f"    import m{i:02}\n" for i in range(count))
+    tracks(fake_git, {f"{CODE}load.py": source})
+
+    err = refused(capsys, fake, checkout_dir, signed)
+
+    listed = err.splitlines()[1:]  # after the line that says why
+    shown = [f"{CODE}load.py:{i + 2}: imports m{i:02} inside f" for i in range(20)]
+    assert listed == shown + ([more] if more else [])
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        pytest.param(
+            {
+                f"{CODE}load.py": "try:\n    import x\n"
+                "except ImportError:\n    x = None\n"
+            },
+            id="try-except",
+        ),
+        pytest.param(
+            {
+                f"{CODE}load.py": "if TYPE_CHECKING:\n    import x\n"
+                'if __name__ == "__main__":\n    import y\n'
+            },
+            id="type-checking-and-main",
+        ),
+        pytest.param({f"{CODE}load.py": "class C:\n    import x\n"}, id="class-body"),
+        pytest.param(
+            {
+                f"{CODE}load.py": "@importlib.import_module('x').wrap\n"
+                "def f(m=__import__('y')):\n    return m\n"
+            },
+            id="decorator-and-default",
+        ),
+        pytest.param(
+            {f"{CODE}load.py": "module = importlib.import_module(name)\n"},
+            id="module-level-import-module",
+        ),
+        pytest.param({f"{CODE}load.py": b"\xef\xbb\xbfimport x\n"}, id="bom"),
+    ],
+)
+def test_lock_takes_load_time_imports(
+    files, capsys, fake, signer, signed, fake_git, checkout_dir, typed
+):
+    tracks(fake_git, files)
+    typed(PLAN_ID, "yes")
+
+    code, _, err = lock(capsys, checkout_dir)
+
+    assert code == 0, err
+    assert puts(fake) == [plan_key()]
+    assert blobs_read(fake_git) == list(files)  # so the file was scanned
+
+
+def test_lock_skips_a_file_that_is_not_python(
+    capsys, fake, signer, signed, fake_git, checkout_dir, typed
+):
+    late = "def f():\n    import x\n"
+    tracks(fake_git, {f"{CODE}load.py": "x = 1\n", f"{CODE}panel.ts": late})
+    typed(PLAN_ID, "yes")
+
+    code, _, err = lock(capsys, checkout_dir)
+
+    assert code == 0, err
+    assert blobs_read(fake_git) == [f"{CODE}load.py"]
+
+
+@pytest.mark.parametrize(
+    "name", [f"{CODE}deep/er.py", ENTRY], ids=["under-a-folder", "entry-file"]
+)
+def test_lock_scans_every_code_file_and_every_entry_file(
+    name, monkeypatch, capsys, fake, signed, fake_git, checkout_dir, no_store
+):
+    register_entry(monkeypatch)
+    late = "def f():\n    import x\n"
+    tracks(fake_git, {f"{CODE}load.py": "x = 1\n", ENTRY: "y = 2\n", name: late})
+
+    err = refused(capsys, fake, checkout_dir, signed)
+
+    assert f"\n{name}:2: imports x inside f\n" in err
+
+
+def test_lock_refuses_an_entry_file_that_is_not_tracked(
+    monkeypatch, capsys, fake, signed, fake_git, checkout_dir, no_store
+):
+    register_entry(monkeypatch)
+    tracks(fake_git, {f"{CODE}load.py": "x = 1\n"})
+
+    err = refused(capsys, fake, checkout_dir, signed)
+
+    assert f"{ENTRY} is not tracked at {SHA[:12]}" in err
+
+
+def test_lock_refuses_a_dirty_entry_file_before_it_scans(
+    monkeypatch, capsys, fake, signed, fake_git, checkout_dir, no_store
+):
+    register_entry(monkeypatch)
+    tracks(fake_git, {f"{CODE}load.py": "x = 1\n", ENTRY: "y = 2\n"})
+    changed = f"1 .M N... 100644 100644 100644 {SHA} {SHA} {ENTRY}"
+    fake_git.answers["status"] = f"# branch.oid {SHA}\n{changed}\n".encode()
+
+    err = refused(capsys, fake, checkout_dir, signed)
+
+    assert "the study's entry files must be clean" in err and f"\n{changed}" in err
+    [args] = [args for args, _ in fake_git.calls if args[0] == "status"]
+    assert args[args.index("--") + 1 :] == (PLAN_PATH, CODE, ENTRY)
+    assert blobs_read(fake_git) == []
+
+
+@pytest.mark.parametrize(
+    "source, line",
+    [
+        pytest.param(b"def (:\n", "1", id="syntax"),
+        pytest.param(b"a = 1\x00\n", "unknown", id="nul-byte"),
+        pytest.param(
+            b"a = " + b"-" * 200_000 + b"1\n", "unknown", id="parser-overflow"
+        ),
+        pytest.param(b"a = 1" + b"+1" * 200_000 + b"\n", "unknown", id="too-deep"),
+    ],
+)
+def test_lock_refuses_a_file_that_does_not_parse(
+    source, line, capsys, fake, signed, fake_git, checkout_dir, no_store
+):
+    tracks(fake_git, {f"{CODE}load.py": source})
+
+    err = refused(capsys, fake, checkout_dir, signed)
+
+    assert f"\n{CODE}load.py cannot be parsed (line {line})\n" in err
+    assert "Traceback" not in err
+
+
+def test_lock_exits_1_when_git_cannot_give_a_file(
+    capsys, fake, signed, fake_git, checkout_dir, no_store
+):
+    def cat_file(args: tuple[str, ...]) -> bytes:
+        if args[1] == "blob":
+            raise cli._GitFailed("git cat-file failed (exit 128): made up", 128)
+        return b""
+
+    fake_git.answers["cat-file"] = cat_file
+
+    err = refused(capsys, fake, checkout_dir, signed)
+
+    assert "git cat-file failed (exit 128): made up" in err
+
+
+def test_a_module_name_cannot_drive_the_terminal(
+    capsys, fake, signed, fake_git, checkout_dir, no_store
+):
+    # The file's text holds the escape `\x1b`: the constant is a real ESC.
+    source = "def f():\n    import_module('\\x1b[2Kx')\n"
+    tracks(fake_git, {f"{CODE}load.py": source})
+
+    err = refused(capsys, fake, checkout_dir, signed)
+
+    assert f"{CODE}load.py:2: imports \\x1b[2Kx inside f\n" in err
+    assert "\x1b" not in err
 
 
 def test_a_second_lock_of_the_same_id_is_refused(

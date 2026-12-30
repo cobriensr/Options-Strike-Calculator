@@ -70,6 +70,7 @@ only a character UTF-8 cannot encode (a lone surrogate).
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import ntpath
 import os
@@ -78,7 +79,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -586,6 +587,115 @@ def _refuse_secrets(plan: plan_module.Plan, text: str, known: dict[str, str]) ->
             )
 
 
+def _callee(call: ast.Call) -> str | None:
+    """The name a call gives its callee: `f(...)` and `m.f(...)` are both "f"."""
+    match call.func:
+        case ast.Name(id=name) | ast.Attribute(attr=name):
+            return name
+    return None
+
+
+def _imported(node: ast.AST) -> list[str | None]:
+    """The modules `node` imports: none for most nodes, and None for one that a call
+    does not name with a constant."""
+    match node:
+        case ast.Import():
+            return [alias.name for alias in node.names]
+        case ast.ImportFrom():
+            return ["." * node.level + (node.module or "")]
+        case ast.Call() if _callee(node) in ("__import__", "import_module"):
+            match node.args[:1]:
+                case [ast.Constant(value=str(name))]:
+                    return [name]
+            return [None]
+    return []
+
+
+def _walk(tree: ast.Module) -> Iterator[tuple[ast.AST, str | None]]:
+    """Every node of the file, with the name of the function whose body holds it, or
+    None for a node that runs when the file loads. A function's decorators and
+    defaults are not its body: they run where its `def` runs, as a class body does.
+
+    A stack, not a recursive visitor, so a deep tree cannot raise RecursionError.
+    """
+    todo: list[tuple[ast.AST, str | None]] = [(tree, None)]
+    while todo:
+        node, inside = todo.pop()
+        yield node, inside
+        name, body = inside, []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            name, body = node.name, node.body
+        elif isinstance(node, ast.Lambda):
+            name, body = "a lambda", [node.body]
+        in_body = {id(child) for child in body}
+        todo += [
+            (child, name if id(child) in in_body else inside)
+            for child in ast.iter_child_nodes(node)
+        ]
+
+
+def _shown(text: str) -> str:
+    """Text from a scanned file, as a problem line holds it."""
+    return report.ascii_inline(text)[:80]
+
+
+def _import_problems(sources: Mapping[str, bytes]) -> list[str]:
+    """What breaks the import rule in `sources` (repo path to the file's bytes), one
+    line each, sorted by path and line: an import inside a function, a
+    `research_run` call outside one, or a file that does not parse. The bytes go to
+    the parser, so a BOM or a coding cookie is read as Python reads it.
+    """
+    found: list[tuple[str, int, str]] = []
+    for path, source in sources.items():
+        where = report.ascii_inline(path)
+        try:
+            tree = ast.parse(source, filename=where)
+        except (SyntaxError, ValueError, MemoryError, RecursionError) as error:
+            line = getattr(error, "lineno", None) or "unknown"
+            found.append((path, 0, f"{where} cannot be parsed (line {line})"))
+            continue
+        for node, inside in _walk(tree):
+            if not isinstance(node, (ast.stmt, ast.expr)):
+                continue
+            problems: list[str] = []
+            if inside is not None:
+                problems = [
+                    f"imports {'a module' if name is None else _shown(name)} "
+                    f"inside {_shown(inside)}"
+                    for name in _imported(node)
+                ]
+            elif isinstance(node, ast.Call) and _callee(node) == "research_run":
+                problems = ["opens research_run outside a function"]
+            found += [
+                (path, node.lineno, f"{where}:{node.lineno}: {problem}")
+                for problem in problems
+            ]
+    return [text for _, _, text in sorted(found)]
+
+
+def _refuse_late_imports(sha: str, tracked: Sequence[str]) -> None:
+    """Refuse a study file that imports inside a function or opens the run outside
+    one. Each `.py` file among `tracked` is read as `sha` holds it. Start check 6 of
+    a confirmatory run compares what is loaded by then; a module imported later is
+    compared only at the finish, after the held-back days were read.
+    """
+    problems = _import_problems(
+        {
+            name: _git_run("cat-file", "blob", f"{sha}:{name}", timeout=_GIT_SECONDS)
+            for name in tracked
+            if name.endswith(".py")
+        }
+    )
+    if not problems:
+        return
+    if len(problems) > 20:
+        problems[20:] = [f"and {len(problems) - 20} more"]
+    raise _refusal(
+        "the plan's code and the study's entry files must import everything at the "
+        "top, and open research_run inside a function:\n" + "\n".join(problems)
+    )
+
+
 def _check_tree(sha: str, paths: Sequence[str]) -> None:
     """HEAD is still the pinned commit and nothing under `paths` differs from it.
 
@@ -612,13 +722,15 @@ def _check_tree(sha: str, paths: Sequence[str]) -> None:
     dirty = [line for line in lines if not line.startswith("#")]
     if dirty:
         raise _refusal(
-            "the plan file and its code paths must be clean:\n" + "\n".join(dirty)
+            "the plan file, its code paths and the study's entry files must be "
+            "clean:\n" + "\n".join(dirty)
         )
 
 
-def _check_commit(sha: str, plan: plan_module.Plan) -> None:
-    """The pinned commit is on origin/main, holds the plan and its code exactly as
-    they are on disk, and can run its own forward test."""
+def _check_commit(sha: str, plan: plan_module.Plan) -> list[str]:
+    """The pinned commit is on origin/main, holds the plan, its code and its study's
+    entry files exactly as they are on disk, and can run its own forward test.
+    Returns the names git tracks under those paths."""
     _git_run("fetch", "origin", timeout=_FETCH_SECONDS)
     try:
         _git_run(
@@ -631,7 +743,7 @@ def _check_commit(sha: str, plan: plan_module.Plan) -> None:
             f"commit {sha[:12]} is not on origin/main: push it first, so a later "
             "rebase cannot strand the locked commit"
         ) from None
-    paths = [_plan_path(plan), *plan.code]
+    paths = [_plan_path(plan), *plan.code, *registry.STUDIES[plan.study].entry_files]
     listed = _git_run(
         "ls-tree", "-r", "-z", "--name-only", sha, "--", *paths, timeout=_GIT_SECONDS
     )
@@ -651,6 +763,7 @@ def _check_commit(sha: str, plan: plan_module.Plan) -> None:
             "own forward test: no plan can be locked until Phase 5a lands "
             f"({error})"
         ) from None
+    return tracked
 
 
 def _check_history(plan: plan_module.Plan, now: datetime) -> None:
@@ -788,8 +901,9 @@ def _lock(args: argparse.Namespace) -> int:
     """Sign a plan and write it to the ledger once every check has passed.
 
     The checks run in this order, and the first that fails ends the command with
-    nothing written: the plan file and the commit, the ledger's plans and signer,
-    the owner's two answers, then the signature and the object itself.
+    nothing written: the plan file and the commit, the study files' imports, the
+    ledger's plans and signer, the owner's two answers, then the signature and the
+    object itself.
     """
     if _claude_refused("lock"):
         return 2
@@ -799,7 +913,7 @@ def _lock(args: argparse.Namespace) -> int:
     plan, text = _committed_plan(Path(args.plan), sha)
     known = redact.secret_values()
     _refuse_secrets(plan, text, known)
-    _check_commit(sha, plan)
+    _refuse_late_imports(sha, _check_commit(sha, plan))
 
     ledger_store = store.open_store()
     key = records.plan_key(plan.study, plan.plan_id)
