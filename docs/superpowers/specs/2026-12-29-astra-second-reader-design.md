@@ -116,7 +116,7 @@ node .claude/scripts/astra-review.mjs diff [--base <commit>] [--head <commit>]
 
 Both take `--test`, which marks a run that isn't part of the trial. It does everything a normal run does, and `summary` counts it apart.
 
-It reads only committed content, through `git show` and `git diff`, so an untracked file can't get in. Before sending, it runs `scripts/_lib/private-content.mjs --files` on the finished text, because the pre-commit check doesn't read commit messages. A hit stops the run. The scan also checks the file's own path, and a temp folder sits under the home folder, so the script runs it from the folder that holds the text and passes only the file name.
+It reads only committed content, through `git show` and `git diff`, so an untracked file can't get in. Before sending, it runs `scripts/_lib/private-content.mjs --files` on the finished text, because the pre-commit check doesn't read commit messages. A hit stops the run. The scan also checks the file's own path, so the script runs it from the folder that holds the text and passes only the file name. It can't read past a NUL, so a text that holds one is stopped before the scan.
 
 **`diff`** runs in the change's worktree and covers the merge base with `origin/main` up to `HEAD`. When the owner reads a long branch in parts, `--base` names the last commit they already approved. The script fills the text in this order until it is full:
 
@@ -125,7 +125,7 @@ It reads only committed content, through `git show` and `git diff`, so an untrac
 3. the diff of the source files;
 4. the changed source files after the change, with line numbers;
 5. the diff of the tests, then of the docs;
-6. the tracked files the changed files import directly, in order of first import;
+6. the tracked files the changed source files import directly, in order of first import;
 7. a "Not included" list.
 
 **`doc`**, filled the same way:
@@ -171,6 +171,7 @@ codex exec --model gpt-6.3-astra --effort high --sandbox read-only \
 
 The text goes in on stdin. Asked what it had left, Astra listed 14 tools and said none could read a file. They include `apply_patch`, so the read-only sandbox is still what stops a write. It used no tool in six runs. Disabling `apps` matters: in an earlier run without that flag, the ChatGPT account's connected apps were on offer.
 
+- **The run's folder is outside the home folder** (under `ProgramData` on Windows), because Codex may send its path.
 - **The version is pinned to `0.180.0`.** The script reads the installed version first and stops as `wrong-version` on any other. A newer Codex could switch on a tool this list doesn't name. To move the pin, ask the new version what tools it has, check that none reads files, and change the constant in the same commit.
 - **On Windows, start `codex.js` with Node**, from `node_modules/@openai/codex/bin/` beside the `codex` found on `PATH`. The `codex.cmd` shim can't be started without a shell.
 - **Time limit:** 3 minutes, then stop the process tree the script started, by its own process id. The slowest of the six runs took 51 s.
@@ -180,18 +181,18 @@ The text goes in on stdin. Asked what it had left, Astra listed 14 tools and sai
 
 The script ends in one of two states. `ran` exits 0. `did-not-run` exits 3, with one of these reasons:
 
-| Reason            | When                                                                                           |
-| ----------------- | ---------------------------------------------------------------------------------------------- |
-| `usage-limit`     | Codex reports the usage limit. The line includes the reset time Codex gave                     |
-| `not-installed`   | No `codex` on `PATH`                                                                           |
-| `wrong-version`   | Not the pinned version                                                                         |
-| `timeout`         | Over 3 minutes                                                                                 |
-| `codex-error`     | Any other failed turn or non-zero exit, such as a lapsed login. The line includes Codex's text |
-| `tool-use`        | The log shows a tool that isn't on the harmless list                                           |
-| `held`            | An earlier `tool-use` hasn't been cleared                                                      |
-| `too-large`       | The parts that must be sent don't fit                                                          |
-| `private-content` | The scan found a home path or a real session id. Nothing was sent                              |
-| `bad-output`      | The answer is empty, or has neither a `### Finding` heading nor `NO FINDINGS`                  |
+| Reason            | When                                                                                                                           |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `usage-limit`     | Codex reports the usage limit. The line includes the reset time Codex gave                                                     |
+| `not-installed`   | No `codex` on `PATH`                                                                                                           |
+| `wrong-version`   | Not the pinned version                                                                                                         |
+| `timeout`         | Over 3 minutes                                                                                                                 |
+| `codex-error`     | Any other failed turn or non-zero exit, such as a lapsed login, or a log with no finished turn. The line includes Codex's text |
+| `tool-use`        | The log shows a tool that isn't on the harmless list                                                                           |
+| `held`            | An earlier `tool-use` hasn't been cleared                                                                                      |
+| `too-large`       | The parts that must be sent don't fit                                                                                          |
+| `private-content` | A home path or real session id, a NUL, or a run folder under the home folder. Nothing was sent                                 |
+| `bad-output`      | The answer is empty, or has neither a `### Finding` heading nor `NO FINDINGS`                                                  |
 
 A usage error exits 2 and sends nothing. For `diff` that includes uncommitted changes to tracked files in the worktree. For `doc` it is only a doc that isn't committed or has uncommitted edits, because the main checkout is shared and another session's open edits there don't matter.
 

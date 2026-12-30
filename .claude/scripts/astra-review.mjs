@@ -11,6 +11,7 @@
 //   node astra-review.mjs summary
 //
 // Exit: 0 done, 3 a run that did not happen (its reason is printed and logged), 2 a usage error (nothing is sent).
+// A run can take over 6 minutes: give the call a 10-minute timeout or run it in the background.
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomInt } from 'node:crypto';
 import {
@@ -19,12 +20,22 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, posix, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import {
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  posix,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -223,9 +234,10 @@ function patch(root, base, head, file, context = 3) {
 // --- the imports a changed file names --------------------------------------------------------------------------------
 
 // A static `import ... from` or `export ... from` with a relative path. A comment is stepped over whole, so a quote or
-// a semicolon in one doesn't end the statement.
+// a semicolon in one doesn't end the statement. A block comment can end only at its first `*/`: a pattern that may
+// stretch past it takes twice as long for each comment in a long `export const`, which hangs the script.
 const TS_IMPORT =
-  /^[ \t]*(?:import|export)\b(?:[^;'"`/]|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/|\/(?![/*]))*?\bfrom\s*['"](\.\.?(?:\/[^'"\n]*)?)['"]/gm;
+  /^[ \t]*(?:import|export)\b(?:[^;'"`/]|\/\/[^\n]*\n|\/\*(?:[^*]|\*(?!\/))*\*\/|\/(?![/*]))*?\bfrom\s*['"](\.\.?(?:\/[^'"\n]*)?)['"]/gm;
 
 function tsImports(text, file, tree) {
   return [...text.matchAll(TS_IMPORT)].flatMap(([, spec]) => {
@@ -411,12 +423,11 @@ function textOf(root, head, tree, path) {
 function changedSource(root, base, head, tree, file) {
   const { text, why } = textOf(root, head, tree, file.path);
   if (why) return leftOut(file.path, why);
+  const spans = () => changedSpans(patch(root, base, head, file, 0));
+  if (text.length > DIFF_WHOLE && spans().length === 0)
+    return leftOut(file.path, 'renamed only, no changed lines');
   const around = () => {
-    const part = excerpt(
-      linesOf(text),
-      changedSpans(patch(root, base, head, file, 0)),
-      DIFF_RADIUS,
-    );
+    const part = excerpt(linesOf(text), spans(), DIFF_RADIUS);
     return part && block(file.path, part, ' (excerpt)');
   };
   return {
@@ -443,7 +454,6 @@ function diffText(root, base, head, changed) {
     changed.filter((f) => !big(f) && kindOf(f.path) === kind);
   const after = (files) => files.filter((f) => tree.has(f.path));
   const source = of('source');
-  const tests = of('test');
 
   const messages = git(root, [
     'log',
@@ -468,11 +478,12 @@ function diffText(root, base, head, changed) {
       blocks: [() => `\n${patch(root, base, head, file)}`],
     }));
   const given = new Set(source.map((f) => f.path));
+  // The source files' imports only: what a test imports says little about what the change does.
   const imported = importsOf(
     root,
     head,
     tree,
-    after([...source, ...tests]).map((f) => f.path),
+    after(source).map((f) => f.path),
   ).filter((path) => !given.has(path));
 
   return assemble(
@@ -488,7 +499,7 @@ function diffText(root, base, head, changed) {
           changedSource(root, base, head, tree, f),
         ),
       },
-      { title: 'Diff of the tests', files: diffs(tests) },
+      { title: 'Diff of the tests', files: diffs(of('test')) },
       { title: 'Diff of the docs', files: diffs(of('doc')) },
       {
         title: 'Files the changed files import',
@@ -785,21 +796,26 @@ function judgeItem(item, tools, notes) {
   else if (type === 'todo_list') notes.add('todo_list');
   else if (
     type === 'tool_call' &&
-    (HARMLESS_TOOLS.has(tool) || tool?.startsWith('goals__'))
+    typeof tool === 'string' &&
+    (HARMLESS_TOOLS.has(tool) || tool.startsWith('goals__'))
   )
     notes.add(`tool_call ${tool}`);
-  else
+  else {
+    // Whatever shape the tool has, it must be named and held on, never thrown on.
+    const name = typeof tool === 'string' ? tool : JSON.stringify(tool);
     tools.add(
-      [type ?? 'unrecognised item', server ? `${server}.${tool}` : tool]
+      [type ?? 'unrecognised item', server ? `${server}.${name}` : name]
         .filter(Boolean)
         .join(' '),
     );
+  }
 }
 
 function readEvents(log) {
   const tools = new Set();
   const notes = new Set();
   let tokens = null;
+  let finished = false;
   let failed = false;
   let message = '';
   for (const line of log.split('\n')) {
@@ -816,14 +832,23 @@ function readEvents(log) {
       failed = true;
       message = event.error?.message ?? message;
     }
-    if (type === 'turn.completed')
+    if (type === 'turn.completed') {
+      finished = true;
       tokens = {
         input: event.usage?.input_tokens,
         cached: event.usage?.cached_input_tokens,
         output: event.usage?.output_tokens,
       };
+    }
   }
-  return { tools: [...tools], notes: [...notes], tokens, failed, message };
+  return {
+    tools: [...tools],
+    notes: [...notes],
+    tokens,
+    finished,
+    failed,
+    message,
+  };
 }
 
 const answered = (answer) => FINDING.test(answer) || NOTHING.test(answer);
@@ -855,6 +880,9 @@ function codexFailure(result, events, answer) {
     const reset = /try again ((?:at|in) .+?)\.?\s*$/i.exec(said);
     return new DidNotRun('usage-limit', reset ? `try again ${reset[1]}` : said);
   }
+  // The log is the only evidence that no tool was used, so it has to reach the end of the turn.
+  if (!events.finished)
+    return new DidNotRun('codex-error', 'the event log has no finished turn');
   if (!answered(answer))
     return new DidNotRun(
       'bad-output',
@@ -966,10 +994,31 @@ async function checkVersion([command, first], cwd) {
     );
 }
 
+/** Whether a folder, once links and short names are resolved, is the home folder or inside it. */
+function underHome(folder) {
+  const from = relative(
+    realpathSync.native(homedir()),
+    realpathSync.native(folder),
+  );
+  return !isAbsolute(from) && from.split(sep)[0] !== '..';
+}
+
 /** The private-content scan of the finished text: the pre-commit check never reads a commit message. */
 function scan(text, work) {
+  // Codex may send the path of the folder it works in, which holds the user name there and which no scan sees.
+  if (underHome(work))
+    throw new DidNotRun(
+      'private-content',
+      'the working folder is under the home folder',
+    );
+  // The scan skips the contents of a file with a NUL near its start, and passes it.
+  if (text.includes('\0'))
+    throw new DidNotRun(
+      'private-content',
+      'the text holds a NUL character, which the scan cannot read',
+    );
   writeFileSync(join(work, 'text.txt'), text);
-  // By name, from its own folder: the scan reads a file's path too, and a temp folder is under the home folder.
+  // By name, from its own folder: the scan reads a file's path too.
   const result = spawnSync(process.execPath, [SCANNER, '--files', 'text.txt'], {
     cwd: work,
     encoding: 'utf8',
@@ -987,36 +1036,40 @@ async function ask(text, work, [command, first], run, store) {
   const answerFile = join(work, 'answer.md');
   delete process.env.CLAUDE_CODE_EFFORT_LEVEL; // a session's own setting must not change the read
   const claude = startClaude(text, claudeFolder);
-  const codex = start(
-    command,
-    [...first, ...codexArgs(astraFolder, answerFile)],
-    { cwd: astraFolder, input: text, limitMs: CODEX_LIMIT_MS },
-  );
-
-  const result = await codex.done;
-  const events = readEvents(result.stdout);
-  const answer = existsSync(answerFile) ? readFileSync(answerFile, 'utf8') : '';
-  const failure = codexFailure(result, events, answer);
-  const { tools, notes, tokens } = events;
-  run.astra = {
-    state: failure ? 'failed' : 'ran',
-    reason: failure?.reason ?? null,
-    seconds: result.seconds,
-    tokens,
-    notes,
-    tools,
-  };
-  if (failure) claude.stop(); // its answer alone could not count
-  const { answer: other = '', ...comparison } = await claude.done;
-  run.claude = comparison;
-  if (failure) {
-    if (['tool-use', 'codex-error', 'bad-output'].includes(failure.reason)) {
-      mkdirSync(store, { recursive: true });
-      writeFileSync(join(store, `${run.id}.codex.jsonl`), result.stdout);
+  try {
+    const result = await start(
+      command,
+      [...first, ...codexArgs(astraFolder, answerFile)],
+      { cwd: astraFolder, input: text, limitMs: CODEX_LIMIT_MS },
+    ).done;
+    const events = readEvents(result.stdout);
+    const answer = existsSync(answerFile)
+      ? readFileSync(answerFile, 'utf8')
+      : '';
+    const failure = codexFailure(result, events, answer);
+    const { tools, notes, tokens } = events;
+    run.astra = {
+      state: failure ? 'failed' : 'ran',
+      reason: failure?.reason ?? null,
+      seconds: result.seconds,
+      tokens,
+      notes,
+      tools,
+    };
+    if (failure) claude.stop(); // its answer alone could not count
+    const { answer: other = '', ...comparison } = await claude.done;
+    run.claude = comparison;
+    if (failure) {
+      if (['tool-use', 'codex-error', 'bad-output'].includes(failure.reason)) {
+        mkdirSync(store, { recursive: true });
+        writeFileSync(join(store, `${run.id}.codex.jsonl`), result.stdout);
+      }
+      throw failure;
     }
-    throw failure;
+    return { astra: findingsIn(answer), claude: findingsIn(other) };
+  } finally {
+    claude.stop(); // an unexpected error must not leave it running; one that has ended is left alone
   }
-  return { astra: findingsIn(answer), claude: findingsIn(other) };
 }
 
 const countOfClaims = (n) => `${n} claim${n === 1 ? '' : 's'}`;
@@ -1049,7 +1102,9 @@ async function review(type, plan, store, isTest) {
     claude: { state: 'not-started' },
     sources: [],
   };
-  const work = mkdtempSync(join(tmpdir(), 'astra-review-'));
+  // Outside the home folder: on Windows the temp folder is inside it.
+  const base = (WINDOWS && process.env.ProgramData) || tmpdir();
+  const work = mkdtempSync(join(base, 'astra-review-'));
   const file = join(store, `${run.id}.md`);
   let said;
   try {

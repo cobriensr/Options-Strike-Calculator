@@ -16,7 +16,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir, userInfo } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -37,6 +37,7 @@ const fresh = (label) => {
 // --- the world the script runs in ------------------------------------------------------------------------------------
 
 const home = fresh('home');
+const programData = fresh('programdata'); // stands in for Windows' ProgramData
 const gitConfig = join(home, 'gitconfig');
 writeFileSync(gitConfig, '');
 
@@ -66,6 +67,7 @@ const envFor = (bin, temp) => ({
     SystemRoot: process.env.SystemRoot,
     ComSpec: process.env.ComSpec,
     PATHEXT: '.COM;.EXE;.BAT;.CMD',
+    ProgramData: programData,
   }),
 });
 
@@ -156,7 +158,9 @@ function standIn(role, bin) {
         for (const event of plan.events)
           process.stdout.write(`${JSON.stringify(event)}\n`);
         const out = args[args.indexOf('--output-last-message') + 1];
-        if (plan.answer !== null) fs.writeFileSync(out, plan.answer);
+        // A folder where the answer should be: something the script doesn't expect.
+        if (plan.answerIsFolder) fs.mkdirSync(out);
+        else if (plan.answer !== null) fs.writeFileSync(out, plan.answer);
       } else process.stdout.write(plan.answer);
       process.stderr.write(plan.stderr);
       process.exitCode = plan.exit;
@@ -316,6 +320,8 @@ const nothingSent = (bin) => {
   assert.equal(seen(bin, 'codex'), null, 'codex was sent a text');
   assert.equal(seen(bin, 'claude'), null, 'claude was sent a text');
 };
+/** A path the private-content scan must stop: this user's, built here so that no file holds it. */
+const homePath = () => ['', 'home', userInfo().username, 'notes'].join('/');
 
 // --- reading the text that was sent ----------------------------------------------------------------------------------
 
@@ -547,6 +553,30 @@ describe('astra-review', { concurrency: 4 }, () => {
     assert.match(r.line, /it broke/);
   });
 
+  test('did-not-run: a log with no finished turn is codex-error, however clean the answer', async () => {
+    for (const events of [[], [{ type: 'turn.started' }]]) {
+      const dir = changedRepo();
+      const bin = standins({
+        codex: { events, answer: 'NO FINDINGS' },
+        claude: { answer: 'NO FINDINGS' },
+      });
+      const r = await run(dir, ['diff'], { bin });
+      expectDidNotRun(r, 'codex-error');
+      assert.match(r.line, /the event log has no finished turn/);
+      assert.ok(existsSync(join(astraDir(dir), `${r.id}.codex.jsonl`)));
+    }
+  });
+
+  test('a tool item whose tool is not a name is tool-use, not a crash, and holds the next run', async () => {
+    const dir = changedRepo();
+    const odd = item('tool_call', { tool: { name: 'exec' } });
+    const bin = standins({ codex: { events: [odd, ...GOOD_EVENTS] } });
+    const r = await run(dir, ['diff'], { bin });
+    expectDidNotRun(r, 'tool-use');
+    assert.match(r.line, /tool_call \{"name":"exec"\}/);
+    expectDidNotRun(await run(dir, ['diff']), 'held');
+  });
+
   test('did-not-run: an answer that is empty, or neither a finding nor NO FINDINGS, is bad-output', async () => {
     for (const answer of [null, '  \n', 'I had a look and it seems fine.']) {
       const dir = changedRepo();
@@ -660,7 +690,7 @@ describe('astra-review', { concurrency: 4 }, () => {
   });
 
   test('a commit message with the home path stops the run before anything is sent', async () => {
-    const path = ['', 'home', userInfo().username, 'notes'].join('/');
+    const path = homePath();
     const dir = changedRepo(`feat(a): Add the sum\n\nSee ${path} for why.`);
     const bin = standins();
     const r = await run(dir, ['diff'], { bin });
@@ -673,6 +703,56 @@ describe('astra-review', { concurrency: 4 }, () => {
     const sent = await run(same, ['diff']);
     expectRan(sent);
     assert.match(sent.sent, /See the notes for why\./);
+  });
+
+  // The scan skips the contents of a file with a NUL near its start, so such a text must never reach it.
+  const stopsForNul = async (dir, args) => {
+    const bin = standins();
+    const r = await run(dir, args, { bin });
+    expectDidNotRun(r, 'private-content');
+    assert.match(r.line, /holds a NUL character/);
+    nothingSent(bin);
+  };
+
+  test('a doc with a NUL and the home path stops the run before anything is sent', async () => {
+    const doc = `The plan.\0\nSee ${homePath()} for more.\n`;
+    await stopsForNul(repo({ 'docs/plan.md': doc }), ['doc', 'docs/plan.md']);
+  });
+
+  test('a diff that carries a NUL stops the run, so a home path in a message is not sent', async () => {
+    // Git calls a file text when its first NUL is past 8,000 bytes, so the diff carries the NUL.
+    const lines = filler('line', 300, 60);
+    const dir = repo({ 'src/a.ts': `${lines.join('\n')}\n` });
+    lines[199] = "const separator = '\0';";
+    commit(dir, `feat: Split on NUL\n\nSee ${homePath()} for why.`, {
+      'src/a.ts': `${lines.join('\n')}\n`,
+    });
+    await stopsForNul(dir, ['diff']);
+  });
+
+  test('the run’s folder is outside the home folder, so no name or argument holds it', async () => {
+    const bin = standins();
+    const real = WIN ? { ProgramData: process.env.ProgramData } : {};
+    const r = await run(changedRepo(), ['diff'], { bin, env: real });
+    expectRan(r);
+    for (const role of ['codex', 'claude']) {
+      const { cwd, args } = seen(bin, role);
+      for (const text of [cwd, ...args])
+        assert.ok(!text.toLowerCase().includes(homedir().toLowerCase()), text);
+      assert.ok(!existsSync(dirname(cwd)), 'the folder was left behind');
+    }
+  });
+
+  test('a run’s folder that would be under the home folder stops the run', async () => {
+    const under = join(home, 'data');
+    mkdirSync(under, { recursive: true });
+    const bin = standins();
+    const env = { ProgramData: under, TMPDIR: under, TEMP: under, TMP: under };
+    const r = await run(changedRepo(), ['diff'], { bin, env });
+    expectDidNotRun(r, 'private-content');
+    assert.match(r.line, /the working folder is under the home folder/);
+    nothingSent(bin);
+    assert.deepEqual(readdirSync(under), []);
   });
 
   // --- only committed content ----------------------------------------------------------------------------------------
@@ -879,6 +959,59 @@ describe('astra-review', { concurrency: 4 }, () => {
       'api/folder/index.ts',
       'lib/script.mjs',
     ]);
+  });
+
+  test('diff: a long object of commented fields is read without hanging, and its import is found', async () => {
+    const fields = Array.from(
+      { length: 40 },
+      (_, i) => `  /** Field ${i + 1}. */\n  field${i + 1}: ${i + 1},`,
+    );
+    const dir = repo({ 'src/used.ts': 'export const used = 1;\n' });
+    commit(dir, 'feat: Add the constants', {
+      'src/constants.ts': [
+        'export const LIMITS = {',
+        ...fields,
+        '};',
+        "export { used } from './used.js';",
+        '',
+      ].join('\n'),
+    });
+    const r = await run(dir, ['diff']);
+    expectRan(r);
+    assert.deepEqual(filesIn(part(r.sent, 'Files the changed files import')), [
+      'src/used.ts',
+    ]);
+  });
+
+  test('diff: a file that only a changed test imports is not sent', async () => {
+    const dir = repo({
+      'src/helper.ts': "export const helper = 'for-the-test-only';\n",
+      'src/used.ts': 'export const used = 1;\n',
+    });
+    commit(dir, 'feat: Add a', {
+      'src/a.ts': "export { used } from './used';\n",
+      'src/a.test.ts': "import { helper } from './helper';\n",
+    });
+    const r = await run(dir, ['diff']);
+    expectRan(r);
+    assert.deepEqual(filesIn(part(r.sent, 'Files the changed files import')), [
+      'src/used.ts',
+    ]);
+    assert.doesNotMatch(r.sent, /for-the-test-only/);
+  });
+
+  test('diff: a file over 100,000 characters that was only renamed is listed as that', async () => {
+    const dir = repo({
+      'src/old.ts': `${filler('line', 991, 100).join('\n')}\n`,
+    });
+    git(dir, 'mv', 'src/old.ts', 'src/new.ts');
+    commit(dir, 'refactor: Move the long file', {});
+    const r = await run(dir, ['diff']);
+    expectRan(r);
+    assert.match(
+      part(r.sent, 'Not included'),
+      /- src\/new\.ts \(renamed only, no changed lines\)/,
+    );
   });
 
   test('diff: it follows each Python import form, under the service folder and its src', async () => {
@@ -1157,6 +1290,23 @@ describe('astra-review', { concurrency: 4 }, () => {
     const { pid } = seen(bin, 'claude');
     assert.throws(() => process.kill(pid, 0), /ESRCH/);
     assert.equal(logOf(dir)[0].claude.state, 'stopped');
+  });
+
+  test('an unexpected error leaves no program running', async () => {
+    const bin = standins({
+      codex: { answerIsFolder: true, waitFor: 'claude-seen.json' },
+      claude: { hang: true },
+    });
+    const r = await run(changedRepo(), ['diff'], { bin });
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /EISDIR/);
+    const { pid, cwd } = seen(bin, 'claude');
+    assert.throws(() => process.kill(pid, 0), /ESRCH/);
+    assert.ok(
+      !existsSync(join(bin, 'claude-survived')),
+      'the comparison read ran on to its own end',
+    );
+    assert.ok(!existsSync(dirname(cwd)), 'the folder was left behind');
   });
 
   // --- the log -------------------------------------------------------------------------------------------------------
