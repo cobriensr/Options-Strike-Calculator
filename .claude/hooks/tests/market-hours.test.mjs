@@ -157,18 +157,34 @@ test('a "])" in a comment inside the set does not cut the calendar short', () =>
   );
 });
 
-test('an entry in a shape the hook cannot read makes it refuse the calendar', () => {
-  const dir = mutant(
-    'fractional',
-    "['2026-12-24', 13]",
-    "['2026-12-24', 12.5]",
-  );
-  expectLine(
-    '2026-11-26T13:52:00-06:00',
-    'Market: OPEN (68m to close; holiday calendar unavailable) — 1:52 PM CT, Thursday',
-    dir,
-  );
-});
+// Each entry here is one the hook cannot read. Skipping it would report that
+// holiday or half day as an ordinary session, so the whole calendar is refused.
+// [name, text in marketHours.ts, its replacement]
+const unreadable = [
+  ['a fractional hour', "['2026-12-24', 13]", "['2026-12-24', 12.5]"],
+  ['a named hour', "['2026-12-24', 13]", "['2026-12-24', EARLY_HOUR]"],
+  [
+    'a named date in the Map',
+    "['2026-12-24', 13],",
+    "['2026-12-24', 13],\n  [BLACK_FRIDAY_2029, 13],",
+  ],
+  [
+    'a named date in the Set',
+    "'2026-12-25',",
+    "'2026-12-25',\n  GOOD_FRIDAY_2029,",
+  ],
+  ['a spread', "'2026-12-25',", "'2026-12-25',\n  ...CLOSED_2029,"],
+];
+
+for (const [name, from, to] of unreadable) {
+  test(`${name} makes the hook refuse the calendar`, () => {
+    expectLine(
+      '2026-11-26T13:52:00-06:00',
+      'Market: OPEN (68m to close; holiday calendar unavailable) — 1:52 PM CT, Thursday',
+      mutant(name.replaceAll(' ', '-'), from, to),
+    );
+  });
+}
 
 test('a reshaped declaration makes it refuse the calendar', () => {
   const dir = mutant(

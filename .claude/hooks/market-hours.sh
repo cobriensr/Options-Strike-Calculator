@@ -46,17 +46,19 @@ def block(src, name, ctor):
     m = re.search(rf'export const {name}\b[^=]*=\s*new {ctor}\(\[(.*?)^\]\);', src, re.S | re.M)
     if not m:
         raise ValueError(f'{name} not found')
-    body = COMMENT.sub('', m.group(1))
-    if '...' in body:
-        raise ValueError(f'{name} has a spread entry')
-    return body
+    return COMMENT.sub('', m.group(1))
 
 
-def every_date_read(name, body, read):
-    """Refuse a date written in a shape the patterns don't read (a fractional
-    hour, a backtick string): skipping it would report a holiday as open."""
-    if set(re.findall(DATE, body)) - set(read):
-        raise ValueError(f'{name} has dates the hook cannot read')
+def read_entries(name, body, entry):
+    """Every match of `entry`, once nothing but separators is left without them.
+
+    An entry in any other shape (a named date or hour, a spread, a fractional
+    hour, a backtick string) would otherwise be skipped, and the hook would
+    report that holiday as open.
+    """
+    if re.sub(entry, '', body).strip(' \r\n\t,'):
+        raise ValueError(f'{name} has an entry the hook cannot read')
+    return re.findall(entry, body)
 
 
 def load_calendar(path):
@@ -64,14 +66,14 @@ def load_calendar(path):
     with open(path, encoding='utf-8') as f:
         src = f.read()
     closed_body = block(src, 'MARKET_CLOSED_DATES', 'Set')
-    closed_dates = set(re.findall(rf"['\"]{DATE}['\"]", closed_body))
-    every_date_read('MARKET_CLOSED_DATES', closed_body, closed_dates)
+    closed_dates = set(
+        read_entries('MARKET_CLOSED_DATES', closed_body, rf"['\"]{DATE}['\"]")
+    )
     early_body = block(src, 'EARLY_CLOSE_DATES', 'Map')
+    pair = rf"\[\s*['\"]{DATE}['\"]\s*,\s*(\d+)\s*,?\s*\]"
     early_hours = {
-        d: int(h)
-        for d, h in re.findall(rf"\[\s*['\"]{DATE}['\"]\s*,\s*(\d+)\s*,?\s*\]", early_body)
+        d: int(h) for d, h in read_entries('EARLY_CLOSE_DATES', early_body, pair)
     }
-    every_date_read('EARLY_CLOSE_DATES', early_body, early_hours)
     if not closed_dates:
         raise ValueError('no closed dates')
     return closed_dates, early_hours
