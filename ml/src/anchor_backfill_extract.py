@@ -71,8 +71,9 @@ MULTI_LEG_TRADE_CODES: tuple[str, ...] = (
 LOTTERY_TABLE = "lottery_finder_fires"
 SILENT_BOOM_TABLE = "silent_boom_alerts"
 
-# Window arithmetic, the same windows the crons build (detect-lottery-fires.ts
-# ~L806: trigger ± 30 s; detect-silent-boom.ts ~L948: bucket + 5 min).
+# Window arithmetic, the same windows the crons build (lookupFireAnchors in
+# api/_lib/lottery-fire-pipeline.ts: trigger ± 30 s; detect-silent-boom.ts
+# ~L948: bucket + 5 min).
 LOTTERY_HALF_WINDOW = timedelta(seconds=30)
 SILENT_BOOM_WINDOW = timedelta(minutes=5)
 

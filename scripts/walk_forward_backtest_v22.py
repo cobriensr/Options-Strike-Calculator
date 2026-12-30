@@ -77,7 +77,7 @@ CONTEXT_SCALE = 3.0
 MIN_OBS_BUCKET = 30
 MIN_OBS_TICKER = 100
 
-# Cluster bonus constants from detect-lottery-fires.ts
+# Cluster bonus constants from api/_lib/lottery-fire-pipeline.ts
 CLUSTER_WINDOW_MS = 5 * 60 * 1000  # 5 minutes in ms
 # Applied at tier1 threshold from training window
 CLUSTER_BONUS_ISOLATED = 0
@@ -422,7 +422,7 @@ def compute_cluster_bonuses(df: pd.DataFrame, tier1_threshold: float) -> pd.Seri
     cross-join the per-fire bucket against the relevant tier1-bucket set to
     count distinct other tickers. No Python row loop.
 
-    Mirrors detect-lottery-fires.ts computeClusterSize logic.
+    Mirrors computeClusterSize in api/_lib/lottery-fire-pipeline.ts.
     """
     if "trigger_time_ct" not in df.columns:
         return pd.Series(0, index=df.index, dtype=int)

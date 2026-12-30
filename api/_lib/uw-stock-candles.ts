@@ -41,8 +41,8 @@ export interface UWStockCandle {
  * This used to catch everything and return [], which hid a keyless
  * 401 on every lottery fire for months (spec
  * range-pos-fix-and-backfill-2026-10-28.md). A caller that must not
- * fail on a candle error (detect-lottery-fires) catches, counts and
- * reports it.
+ * fail on a candle error (fetchFireRangePos, for detect-lottery-fires)
+ * catches and counts it, and the cron reports it.
  */
 export async function fetchStockCandles1m(
   apiKey: string,

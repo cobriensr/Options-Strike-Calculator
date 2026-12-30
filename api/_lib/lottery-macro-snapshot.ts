@@ -1,7 +1,7 @@
 /**
  * The macro snapshot of one Lottery Finder fire: an asof read of flow_data,
- * spot_exposures and strike_exposures. Used per fire by
- * api/cron/detect-lottery-fires.ts, which maps a rejection to EMPTY_MACRO.
+ * spot_exposures and strike_exposures. Used per fire by fetchFireMacro
+ * (api/_lib/lottery-fire-pipeline.ts), which maps a rejection to EMPTY_MACRO.
  */
 
 import { withDbRetry } from './db.js';
