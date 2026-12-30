@@ -57,6 +57,7 @@ export const SCRIPTS_SPAWN_TEST_FILES = [
   'scripts/_lib/gate-lock.test.mjs',
   'scripts/_lib/gate-runner.test.mjs',
   'scripts/_lib/gate-select.cli.test.mjs',
+  'scripts/_lib/gate-time-limits-reporter.spawn.test.mjs',
   'scripts/_lib/git-run.test.mjs',
   'scripts/_lib/greek-nope-backfill.cli.test.mjs',
   'scripts/_lib/ignored-adds.cleanup.test.mjs',
@@ -112,6 +113,11 @@ export default defineConfig({
     // literals, and one here would reach deps-sync.mjs, which runs git, and
     // make that test itself one that must be listed in SCRIPTS_SPAWN_TEST_FILES.
     globalSetup: ['scripts/_lib/deps-sync-global-setup.mjs'],
+    // As in vite.config.ts: the commit gate's reporter list for its own chain,
+    // else an empty list, which leaves the pick to Vitest (never `undefined`).
+    reporters: process.env.REVIEW_GATE_VITEST_REPORTERS
+      ? JSON.parse(process.env.REVIEW_GATE_VITEST_REPORTERS)
+      : [],
     // No `include` here, on purpose: a project that extends this config gets
     // its own `include` concatenated onto the root one (vite's mergeConfig
     // joins arrays), so a root list would put every test file in

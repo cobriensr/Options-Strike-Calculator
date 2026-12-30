@@ -228,6 +228,16 @@ export default defineConfig({
     // SCRIPTS_SPAWN_TEST_FILES (vitest.scripts.config.ts), the list that
     // holds the scripts/_lib/ tests.
     globalSetup: ['scripts/_lib/deps-sync-global-setup.mjs'],
+    // The commit gate's channel to its own chain, not a setting: `npm run
+    // review` puts Vitest's own pick and the reporter that records time-limit
+    // failures in this variable (chainReporters in review-gate.mjs). Unset or
+    // empty, as outside a gate, the list is empty and Vitest makes its own
+    // pick. Empty and not `undefined`: Vitest 4.1 spreads this block over its
+    // defaults, and an `undefined` there stops every run at start-up. No path
+    // and no import here: `vite build` bundles what this file imports.
+    reporters: process.env.REVIEW_GATE_VITEST_REPORTERS
+      ? JSON.parse(process.env.REVIEW_GATE_VITEST_REPORTERS)
+      : [],
     // No `include` here, on purpose: a project that extends this config gets
     // its own `include` concatenated onto the root one (vite's mergeConfig
     // joins arrays), so a root list would put every test file in `spawn` too.

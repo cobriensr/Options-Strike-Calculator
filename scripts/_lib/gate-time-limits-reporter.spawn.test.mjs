@@ -1,0 +1,168 @@
+// @vitest-environment node
+
+/**
+ * Real Vitest runs of the line the repo's configs read the gate's reporter list
+ * in by. With the list: Vitest imports the recording reporter from the absolute
+ * path chainReporters names, hands it the error objects it makes for a
+ * timed-out test and a timed-out beforeAll, and still prints its own failure
+ * lines. Without it, as outside a gate: the run starts and Vitest makes its own
+ * pick. The reporter's own rules are in gate-time-limits-reporter.test.mjs.
+ *
+ * Each run is a throwaway project in a temp dir, whose config reads the
+ * variable the way the repo's two configs do, so it can't import anything of
+ * theirs.
+ */
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { chainReporters } from './review-gate.mjs';
+import {
+  cleanEnv,
+  makeTempDir,
+  setupScratchGit,
+} from './scratch-git.fixtures.mjs';
+import { spawnChild } from './spawn-timeout.fixtures.mjs';
+
+setupScratchGit();
+
+const VITEST_BIN = path.join(
+  path.dirname(createRequire(import.meta.url).resolve('vitest/package.json')),
+  'vitest.mjs',
+);
+
+/** The nested Vitest's own limit, as in api/__tests__/no-database-guard.test.ts. */
+const VITEST_TIMEOUT = 120_000;
+
+/** As the repo's configs read it. */
+const CONFIG = `export default {
+  test: {
+    globals: true,
+    include: ['**/*.test.mjs'],
+    reporters: process.env.REVIEW_GATE_VITEST_REPORTERS
+      ? JSON.parse(process.env.REVIEW_GATE_VITEST_REPORTERS)
+      : [],
+  },
+};
+`;
+
+const SLOW_TEST = `test('a test that outlives its limit', async () => {
+  await new Promise((resolve) => setTimeout(resolve, 200));
+}, 50);
+`;
+
+const MODULE_HOOK = `beforeAll(async () => {
+  await new Promise((resolve) => setTimeout(resolve, 200));
+}, 50);
+test('never runs', () => {});
+`;
+
+const SUITE_HOOK = `describe('a suite whose setup outlives its limit', () => {
+  beforeAll(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }, 50);
+  test('never runs', () => {});
+});
+`;
+
+/** The project, in a temp dir: one timed-out test and two timed-out hooks. */
+function project() {
+  const dir = makeTempDir('gate-time-limits-run-');
+  mkdirSync(path.join(dir, 'inner'));
+  writeFileSync(path.join(dir, 'vitest.config.mjs'), CONFIG);
+  writeFileSync(path.join(dir, 'inner', 'slow.test.mjs'), SLOW_TEST);
+  writeFileSync(path.join(dir, 'module-hook.test.mjs'), MODULE_HOOK);
+  writeFileSync(path.join(dir, 'suite-hook.test.mjs'), SUITE_HOOK);
+  return dir;
+}
+
+/**
+ * The repo's Vitest on that project, with the variable set to `list` or, given
+ * none, unset; its exit code and everything it printed.
+ */
+function runVitest(dir, list) {
+  // A nested run must not think it is a worker of this one, and the gate this
+  // test may run under must not hand it its own list.
+  const inherited = Object.keys(process.env).filter((name) =>
+    name.toUpperCase().startsWith('VITEST'),
+  );
+  const { status, stdout, stderr } = spawnChild(
+    process.execPath,
+    [
+      VITEST_BIN,
+      'run',
+      '--root',
+      dir,
+      '--config',
+      path.join(dir, 'vitest.config.mjs'),
+    ],
+    {
+      env: cleanEnv(
+        {
+          NO_COLOR: '1',
+          FORCE_COLOR: undefined,
+          REVIEW_GATE_VITEST_REPORTERS: list && JSON.stringify(list),
+        },
+        [...inherited, 'NODE_OPTIONS'],
+      ),
+      encoding: 'utf8',
+      timeout: VITEST_TIMEOUT,
+      windowsHide: true,
+    },
+  );
+  return { status, output: `${stdout}${stderr}` };
+}
+
+describe('a Vitest run of the config line', () => {
+  it('records its timed-out test and hooks, and still prints their failures', () => {
+    const dir = project();
+    const file = path.join(dir, 'limits.jsonl');
+
+    const { status, output } = runVitest(
+      dir,
+      chainReporters({ agent: true, githubActions: false, file }),
+    );
+
+    expect(status, output).toBe(1);
+    expect(output).toContain('Test timed out in 50ms.');
+    expect(output).toContain('Hook timed out in 50ms.');
+    const entries = readFileSync(file, 'utf8')
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+      .toSorted((a, b) => a.file.localeCompare(b.file));
+    expect(entries, output).toEqual([
+      expect.objectContaining({
+        kind: 'test',
+        file: 'inner/slow.test.mjs',
+        test: 'a test that outlives its limit',
+        ms: 50,
+        message: 'Test timed out in 50ms.',
+      }),
+      expect.objectContaining({
+        kind: 'hook',
+        file: 'module-hook.test.mjs',
+        test: null,
+        ms: 50,
+      }),
+      expect.objectContaining({
+        kind: 'hook',
+        file: 'suite-hook.test.mjs',
+        test: null,
+        ms: 50,
+      }),
+    ]);
+  });
+
+  it("runs, and prints its failures, with the variable unset: Vitest's own pick", () => {
+    const dir = project();
+
+    const { status, output } = runVitest(dir);
+
+    expect(status, output).toBe(1);
+    expect(output).toContain('Test timed out in 50ms.');
+    expect(output).toContain('Test Files  3 failed (3)');
+    expect(existsSync(path.join(dir, 'limits.jsonl'))).toBe(false);
+  });
+});
