@@ -41,13 +41,13 @@ This page maps each part to the code and ends with the known gaps, most serious 
 2. **Context.** The server assembles more than thirty blocks from Postgres and market-data APIs: options flow, dealer exposure, futures, the expected-move cone, dark pool, IV term structure and more. The same endpoint also replays past dates (backtest mode), so `parseEntryTimeAsUtc` turns the entry time ("9:35 AM CT") into a cutoff: a replay of 9:35 AM should see only what was known at 9:35. The flow, dealer-exposure, cone, futures and Periscope reads take it as `asOf` and return no later rows. Some blocks don't take it yet (see Known gaps). When a market-data fetch fails, a "Data Sources Unavailable" list names it, and the prompt lowers the model's confidence cap as primary sources go missing.
 3. **Tool use.** Before the main call, `runAnalysisPreCheck` gives Sonnet four read-only tools: `get_spot_exposures`, `get_strike_exposures`, `get_net_gex_heatmap` and `get_spx_candles`. It allows up to 3 turns within a 90-second budget. When an entry time is given, the tools read nothing later. Their findings are appended to the user message. If the pre-check fails, the analysis goes ahead without it.
 4. **Main call.** `runCachedAnthropicCall` streams from Opus 4.7 with adaptive thinking. The browser gets a keepalive line every 30 seconds, so a long call survives proxies. On any error except 400, 401 and 403 it falls back to Sonnet 4.6. A fallback is captured in Sentry and counted.
-5. **Prompt caching.** The prompt has one cache breakpoint, with a 1-hour TTL, on the stable system block: the rules, the market-mechanics reference and one worked example per mode. Lessons and similar analyses go in later system blocks with no breakpoint, so they never invalidate the cache. A test checks that the cached block is byte-identical across data-source variants. `prompt_hash` (the first 12 hex characters of a SHA-256 of that block) is saved with every analysis, so each result records which version of the cached block produced it. The user-message template and the pre-check prompt aren't hashed (see Known gaps).
+5. **Prompt caching.** The prompt has one cache breakpoint, with a 1-hour TTL, on the stable system block: the rules, the market-mechanics reference and one worked example per mode. Lessons and similar analyses go in later system blocks with no breakpoint, so they never invalidate the cache. A test checks that the cached block is byte-identical across data-source variants. `prompt_hash` (the first 12 hex characters of a SHA-256 of that block) has been saved with every analysis since April 6, 2026, so each later result records which version of the cached block produced it. The user-message template and the pre-check prompt aren't hashed (see Known gaps).
 6. **Output.** The model returns JSON, which is parsed and checked against `analysisResponseSchema`. An empty response, corrupt JSON or a refusal goes back to the browser as an error. The browser then offers a retry, up to 3 attempts in all, each confirmed by the user. A schema mismatch is counted and logged, and the analysis is still saved: a long answer with one malformed field is worth more than a forced retry in the middle of the trading day.
 7. **Storage.** Each analysis is saved in full with its `prompt_hash`. It is also embedded with OpenAI `text-embedding-3-large` at 2,000 dimensions, the most pgvector's HNSW index takes on a `vector` column. After the close, the `fetch-outcomes` cron re-embeds the day's analyses with the settlement price added.
 
 ## Retrieval and memory
 
-- **Similar analyses.** In entry mode, the three nearest past entry analyses by cosine distance (`findSimilarAnalyses`) go into the prompt.
+- **Similar analyses.** In entry mode, the three nearest entry analyses from other days, by cosine distance (`findSimilarAnalyses`), go into the prompt.
 - **Lessons.** The end-of-day review returns `lessonsLearned`. Once a week (Saturday 03:00 UTC), `curate-lessons` embeds each new lesson, finds its five nearest active lessons, and asks Opus to ADD, SUPERSEDE or SKIP it. The rules forbid editing or merging a lesson, and say to add when in doubt. Each review's decisions are written in one transaction. Up to 20 recent active lessons, 500 characters each, go into every prompt.
 - **Analog days.** `day_embeddings` holds one embedding per trading day, and `findSimilarDays` searches only earlier dates. The search starts from a day summary that the sidecar (a Python service) serves from a frozen archive ending at 2026-04-17. The range-forecast block uses the same summary (see Known gaps).
 - **Win-rate hint.** `getHistoricalWinRate` counts how often lessons from similar conditions were marked correct by the review, and the hint tells the model whether to raise or lower its confidence by one level (see Known gaps).
@@ -68,7 +68,7 @@ Today the analyze pipeline is graded only by Claude itself. The code-only grader
 
 ## Testing LLM code
 
-No test calls a real model or host. A guard in the test setup fails any run that tries.
+No test calls a real model. In the app's test suites, a guard fails a test that opens a connection to an outside host.
 
 - **`analyze.test.ts`** covers auth and limits, the model parameters, fallback (including a 529 overload), refusal, empty and corrupt output, code-fence stripping, where the cache breakpoint sits, keepalive and the pre-check timeout.
 - **`anthropic-call.test.ts`** covers cache metrics, fallback rules, a retry of a stream cut mid-way, and `onUsage`.
@@ -113,16 +113,18 @@ What a reviewer should discount, most serious first.
 
 ### Affects backtests and calls set to an earlier time
 
+- Chart screenshots aren't cut off at the entry time. A Market Tide or Net Flow chart opened for a past date shows that whole session. When the 103 replays ran (March 15–22, 2026), options flow reached the model only as screenshots, and by the model's own report all 35 entry-mode replays read at least one such chart, so none is clean enough to grade. A code grader has to rest on calls run at their own entry time.
 - Not every block is cut off at the entry time. A call run at its own entry time is unaffected; a backtest, or a live call set to an earlier time, is not:
   - dark pool, OI change, max pain, IV term structure, NYSE internals, and realized vol with IV rank read the whole day;
   - the cross-asset regime, VIX divergence and UW-deltas blocks read today's date, whatever day is being analyzed;
   - the analog-day and range-forecast blocks search with the day's full summary, its close included, so a backtest on or before 2026-04-17 sees the day's outcome;
-  - SPX candles and the previous recommendation are skipped in backtests, but a live call set to an earlier time reads past it.
+  - SPX candles are skipped in backtests, but a live call set to an earlier time reads past it;
+  - the previous recommendation is read in backtests too. In midday mode it is the newest analysis stored for that date, so a replay can read a review written after the close.
 - The lessons, similar-analyses and win-rate blocks have no date bound, so a backtest can see later days' lessons and grades.
 
 ### Limits and missing pieces
 
 - The analog-day and range-forecast blocks need the sidecar's archive, which ends at 2026-04-17. For any later date they are empty and listed as unavailable.
-- Token counts are logged per call, but nothing turns them into cost.
+- Token counts are logged for the main call (the pre-check logs none), but nothing turns them into cost.
 - The pre-check's four tools are defined in-process; they aren't exposed as an MCP server.
 - The Periscope grader scores archived playbooks only, and is run by hand.
