@@ -3449,25 +3449,28 @@ describe('tryGateLock', { timeout: TEST_TIMEOUT }, () => {
     await handover(waiter);
   });
 
-  it('gives what the holder line of a held name says, full included, and takes no place in its line', async () => {
-    const pipe = uniquePipe();
-    await acquire(pipe, 'wt-A', undefined, { full: true, holdCapMin: 75 });
+  it.each([true, false])(
+    'gives what the holder line of a held name says, full: %s included, and takes no place in its line',
+    async (full) => {
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A', undefined, { full, holdCapMin: 75 });
 
-    const result = await outcome(tryLock(pipe));
+      const result = await outcome(tryLock(pipe));
 
-    expect(result).toEqual({
-      holder: {
-        pid: process.pid,
-        worktree: 'wt-A',
-        startedAt: T0,
-        full: true,
-      },
-    });
-    const wait = recorder();
-    acquire(pipe, 'wt-B', wait.onWait);
-    await wait.reach(1);
-    expect(wait.calls[0].place).toEqual({ k: 1, n: 1 });
-  });
+      expect(result).toEqual({
+        holder: {
+          pid: process.pid,
+          worktree: 'wt-A',
+          startedAt: T0,
+          full,
+        },
+      });
+      const wait = recorder();
+      acquire(pipe, 'wt-B', wait.onWait);
+      await wait.reach(1);
+      expect(wait.calls[0].place).toEqual({ k: 1, n: 1 });
+    },
+  );
 
   it('sends a holder that keeps a line no ticket, and hangs up', async () => {
     const pipe = uniquePipe();

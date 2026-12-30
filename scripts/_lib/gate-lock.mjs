@@ -52,11 +52,13 @@ export const PROGRESS_MS = 60_000;
 export const FALLBACK_MS = 15_000;
 
 /**
- * How long a holder gets to send its identifying line, from the waiter's
- * connect; a holder that keeps a line has the same time to send the waiter's
- * place. A holder that is slow (a loaded machine) is named when its line does
- * arrive; this only bounds the wait for the first "waiting for the gate" line,
- * which would otherwise never print.
+ * How long a holder gets to send its identifying line, from the connect; a
+ * holder that keeps a line has the same time to send a waiter's place. For a
+ * waiter (acquireGateLock) a holder that is slow (a loaded machine) is named
+ * when its line does arrive; this only bounds the wait for the first "waiting
+ * for the gate" line, which would otherwise never print. takeWorktreeLock and
+ * tryGateLock give a holder no longer than this: at the deadline they settle on
+ * an unknown holder.
  */
 export const HANDSHAKE_MS = 2_000;
 
@@ -83,7 +85,9 @@ export const RETRY_MS = 250;
  * the blip a handover makes (the name is listed for a moment after its holder
  * went), two is still a blip; three in a row, about half a second at RETRY_MS,
  * is a name that is taken but answers nobody, and the waiter would otherwise
- * stay silent for the whole wait cap.
+ * stay silent for the whole wait cap. The callers that don't wait settle at the
+ * same count: tryGateLock on that third refusal, takeWorktreeLock on its third
+ * blip.
  */
 export const REFUSALS_BEFORE_ANNOUNCING = 3;
 
