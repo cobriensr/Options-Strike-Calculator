@@ -73,7 +73,9 @@ Task 3 is unchanged: Part 1 touched none of its files.
 - **Two gates appending or rotating at the same moment** must leave whole lines: one `appendFileSync` call per line, and a rotation is a single `renameSync`. A reader of the ledger skips a line that doesn't parse. Task 1 pins the skip.
   - A rename that fails with ENOENT means another gate rotated first: it is ignored and the append goes ahead.
   - **Accepted, not pinned:** two gates rotating in the same instant can overwrite `gate-runs.1.jsonl`. A line is about 300 bytes, so a rotation comes about once per 3,000 gates.
-- **A main-lock holder that exits between the refused listen and the connect** (ECONNREFUSED or ENOENT on connect, or a hang-up before its line) must not throw out of `runPlan`. `tryGateLock` resolves `{ holder: 'gone' }`, and the gate queues in main's line, which it will likely reach at once.
+- **A main-lock holder that exits between the refused listen and the connect** must not throw out of `runPlan`.
+  - A hang-up before its line, or ENOENT on the last connect try, means the holder is leaving. `tryGateLock` resolves `{ holder: 'gone' }`, and the gate queues in main's line, which it will likely reach at once.
+  - **A refusal (ECONNREFUSED):** retried, listen first, up to `REFUSALS_BEFORE_ANNOUNCING` tries in all. A listen that succeeds gives `{ lock }`. Refusals on every try give `{ holder: 'unknown' }` (Task 3's interface, as built in f488d525f).
 - **A holder that doesn't say what it is** (no line within `HANDSHAKE_MS`, or a line that doesn't parse) resolves `{ holder: 'unknown' }`, and the gate takes the lane (owner decision 5). Task 3 pins both shapes.
 - **A second process listing that fails after a cap** (a `listProcesses` timeout or tool error) gives `'unconfirmed'`, never an empty survivor list. Task 2 pins it.
 - **A leave request that can't be parsed** (a partial write) after an app lane chain still moves the gate, with the reason "gate-select asked to leave (its request was unreadable)". Task 6 pins it.
