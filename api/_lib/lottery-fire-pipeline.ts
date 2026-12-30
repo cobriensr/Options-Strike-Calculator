@@ -125,11 +125,11 @@ export interface LotteryRunCounters {
   // included), days UW returned no candles for, cash-index days skipped
   // by design, days skipped once the breaker opened, and days skipped
   // because deadlines.candlesAllowed() said no (for the cron: the run was
-  // past CANDLE_RUN_CUTOFF_MS). All go in the Axiom payload (→ `meta`). Failures and empty days each raise one
-  // Sentry warning per run, after the insert loop, and all but the index
-  // skips make a run that wrote fires 'partial' (see the cron's Status
-  // comment). A cutoff skip alone raises no warning: the counter and the
-  // status show it.
+  // past CANDLE_RUN_CUTOFF_MS). All go in the Axiom payload (→ `meta`).
+  // Failures and empty days each raise one Sentry warning per run, after the
+  // insert loop, and all but the index skips make a run that wrote fires
+  // 'partial' (see the cron's Status comment). A cutoff skip alone raises no
+  // warning: the counter and the status show it.
   candleFetchFailures: number;
   candleFetchEmpty: number;
   candleFetchSkippedIndex: number;
@@ -691,6 +691,11 @@ export async function fetchFireMacro(
  * failure, deadline, empty day, breaker skip, deadlines.candlesAllowed false)
  * it is null and the fire is still written. A failed or skipped lookup caches
  * [] so it isn't retried per fire.
+ *
+ * A cached entry is only good for fires triggered before its lookup: its bars
+ * stop there, so a later fire would get a range_pos from a partial session,
+ * with no error. A caller whose context outlives one run must evict it (the
+ * cron's context lasts one run).
  */
 export async function fetchFireRangePos(
   ctx: LotteryScoringContext,

@@ -422,7 +422,8 @@ def compute_cluster_bonuses(df: pd.DataFrame, tier1_threshold: float) -> pd.Seri
     cross-join the per-fire bucket against the relevant tier1-bucket set to
     count distinct other tickers. No Python row loop.
 
-    Mirrors computeClusterSize in api/_lib/lottery-fire-pipeline.ts.
+    Approximates computeClusterSize in api/_lib/lottery-fire-pipeline.ts
+    (±1 five-minute bucket, so up to ~10 min).
     """
     if "trigger_time_ct" not in df.columns:
         return pd.Series(0, index=df.index, dtype=int)
