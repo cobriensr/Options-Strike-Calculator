@@ -1,6 +1,6 @@
 # Vega spike alert: judge finished minutes, then rebuild its history
 
-**Status:** for the owner to read, 2026-12-30. The adversarial review found 13 points, all settled here. Phase 1 is trade math (an alert score) and Phase 2 writes production data, so each needs the owner's yes.
+**Status:** approved by the owner, 2026-12-30 16:06 CT: build Phase 1 with the same thresholds, and rebuild the history with the summer sessions. The adversarial review found 13 points, all settled here. Phase 1 is trade math (an alert score), so the owner still reads its diff before it ships. Phase 2 writes production data: the owner sees the dry run and two hand-checked rows before anything is written.
 
 ## Goal
 
