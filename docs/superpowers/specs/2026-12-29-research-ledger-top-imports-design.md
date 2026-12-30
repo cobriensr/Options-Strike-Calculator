@@ -165,7 +165,7 @@ None new.
 ## Open questions
 
 - **Parse version (default taken):** the `ast.parse` of the interpreter that runs `lock`, which is the owner's ml venv. A file that only a newer Python can parse is refused as unparsable.
-- **A commit whose study cannot load (owner; default (d) taken until the owner answers):** what `lock` does about a commit whose study can't import cleanly. Review 3 raised it, and the owner's automate-don't-operate rule rules out a manual "confirm it imports" step. (d) builds nothing, so (b) or (c) can be added later without undoing this work. Options:
+- **A commit whose study cannot load (owner, 2026-12-29: (d), "Do nothing more"):** what `lock` does about a commit whose study can't import cleanly. Review 3 raised it, and the owner's automate-don't-operate rule rules out a manual "confirm it imports" step. (d) builds nothing, so (b) or (c) can be added later without undoing this work. Options:
   - **(b)** `lock` requires CI's green ML run for the commit;
   - **(c)** `lock` tries importing the entry files in a throwaway clean checkout of the commit;
   - **(d)** do nothing, and accept that such a plan wastes a place in `m`. No held-back day is read, and main's red ML job flags the commit.
