@@ -7,19 +7,25 @@
  * gives null and does not fall back to an older row.
  *
  * Why: gex_target_features keeps the top 10 strikes by |gex| per mode per
- * ladder. On a broken opening ladder (all or mostly zero gamma) the ties land
- * on the lowest strikes with gex_dollars = 0 and call_ratio = 0. A later fire
- * at such a strike read that zero row. A zero call_ratio sits under the put
- * gate's CALL_RATIO_MAX and a zero gex_dollars under the call gate's
- * GEX_DOLLARS_MAX, so both gates passed on a ladder that carried no reading.
+ * ladder. A ladder with fewer than 10 strikes of non-zero gamma fills the rest
+ * of its top 10 with zero-gex ties, lowest strike first, which are written
+ * with gex_dollars = 0 (and call_ratio = 0 where the strike had no volume
+ * gamma either). A later fire at such a strike read that zero row. A zero
+ * call_ratio sits under the put gate's CALL_RATIO_MAX and a zero gex_dollars
+ * under the call gate's GEX_DOLLARS_MAX, so both gates passed on a row that
+ * carried no reading.
  *
- * A zero row is a ladder with no reading, so the lookup gives null and
- * neither gate fires (owner decision, 2026-12-28). It never reads the strike's
- * last non-zero row instead: on history that would have re-fired 261 of the
- * 341 deleted put fires, on readings 2 to 30+ days old. Once the ladder
- * recovers, the next non-zero row answers again. There is no same-session
- * bound: a strike that was not in the day's top 10 reads an earlier day's
- * row, as the thresholds were tuned.
+ * A zero row is no reading, so the lookup gives null and neither gate fires
+ * (owner decision, 2026-12-28). It never reads the strike's last non-zero row
+ * instead: on history that would have re-fired 261 of the 341 deleted put
+ * fires, on readings 2 to 30+ days old. The zero row stays the strike's latest
+ * row, on later days too, until a later ladder ranks that strike in its top 10
+ * again. There is no same-session bound: a strike that was not in the day's
+ * top 10 reads an earlier day's row, as the thresholds were tuned.
+ *
+ * Known gap, accepted by the owner on 2026-12-30: an all-zero ladder, and the
+ * day's first stored ladder, write no feature rows, so the strike's older row
+ * answers. See fetchGexTarget for what must close it, and when.
  *
  * pglite is real Postgres in WASM. Only the Neon driver is replaced, with a
  * Neon-shaped tagged template. gex_target_features, periscope_snapshots,

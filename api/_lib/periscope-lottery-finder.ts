@@ -156,15 +156,30 @@ async function fetchCandidates(
  * keeps only the top 10 strikes by |gex| per mode per ladder, so a strike
  * outside that day's top 10 has its latest row on an earlier day.
  *
- * A zero row (gex_dollars = 0) is a broken opening ladder (all or mostly zero
- * gamma), whose ties fall on the lowest strikes with call_ratio = 0 too: no
- * reading, so the function returns null and neither gate fires (owner
- * decision, 2026-12-28). A zero passes both gates (call_ratio under the put
- * gate's CALL_RATIO_MAX, gex_dollars under the call gate's GEX_DOLLARS_MAX),
- * so it must not reach them. The function deliberately does not fall back to
- * the strike's last non-zero row: on history that would have re-fired 261 of
- * the 341 deleted put fires, on readings 2 to 30+ days old. Once the ladder
- * recovers, its later non-zero row is the latest row and answers again.
+ * A zero row (gex_dollars = 0) is written only for a ladder with fewer than 10
+ * strikes of non-zero gamma: pickUniverse (src/utils/gex-target/pipeline.ts)
+ * then fills its top 10 with zero-gex ties, lowest strike first. Those rows
+ * also carry call_ratio = 0 where the strike had no volume gamma either. A
+ * zero row is no reading, so the function returns null and neither gate fires
+ * (owner decision, 2026-12-28). A zero passes both gates (call_ratio under the
+ * put gate's CALL_RATIO_MAX, gex_dollars under the call gate's
+ * GEX_DOLLARS_MAX), so it must not reach them. The function deliberately does
+ * not fall back to the strike's last non-zero row: on history that would have
+ * re-fired 261 of the 341 deleted put fires, on readings 2 to 30+ days old.
+ * The zero row stays the strike's latest row, on later days too, until a later
+ * ladder ranks that strike in its top 10 again. Until then the function
+ * returns null and the strike does not fire.
+ *
+ * Known gap, accepted by the owner on 2026-12-30: the live cron writes no rows
+ * for an all-zero ladder (judgeLadder in api/_lib/strike-ladder.ts returns
+ * all_zero, and api/cron/fetch-gex-0dte.ts returns before storing). The day's
+ * first stored ladder writes no feature rows either (the snapshots.length < 2
+ * check in fetch-gex-0dte.ts). On such a morning the strike's latest row is an
+ * older one, and when that one is real the gates read it and can fire. This
+ * must be closed with a ladder-level health check before the Periscope lottery
+ * detectors are un-paused (isUwTunedRulePausedForDay in
+ * src/utils/uw-tuned-pause.ts) or their backfill
+ * (scripts/backfill-periscope-lottery-fires.ts) is re-run.
  *
  * gex_dollars is NUMERIC, which the driver returns as a string, so the zero
  * test is numeric ('0', '0.00' and '-0' are all zero).
