@@ -61,6 +61,7 @@ import {
   CACHE_DIR,
   GATE_RUNS_FILE,
   PLAN_FILE,
+  TIME_LIMITS_FILE,
   WARM_STAMP,
 } from './review-gate.mjs';
 import { makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
@@ -114,8 +115,48 @@ const lingering = () => lingerPreload(cleanups).preload;
 /** A time as the ledger writes it. */
 const ISO = expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
 
+/** A hold under which a chain ran to its end and hit no time limit. */
+const RAN_QUIETLY = { cap: 'none', timeLimits: [], timeLimitCount: 0 };
+
+/** A hold under which no chain ran. */
+const NO_CHAIN = { cap: null, timeLimits: null, timeLimitCount: null };
+
 /** A hold as the ledger records one that was given back. */
-const held = (pipe, kind) => ({ pipe, kind, lockedAt: ISO, releasedAt: ISO });
+const held = (pipe, kind, chain = RAN_QUIETLY) => ({
+  pipe,
+  kind,
+  lockedAt: ISO,
+  releasedAt: ISO,
+  ...chain,
+});
+
+/** A made-up time-limit entry, told apart from another by `n`. */
+const limitEntry = (n) => ({
+  kind: 'test',
+  project: 'scripts-main',
+  file: 'scripts/_lib/made-up.test.mjs',
+  test: `made up ${n}`,
+  ms: 15_000,
+  message: 'Test timed out in 15000ms.',
+  at: '2026-01-02T03:04:05.000Z',
+});
+
+/**
+ * A chain script that does what the reporter does: append `$LIMITS` made-up
+ * entries (one, by default) to the file the gate's reporter list names. With
+ * `$LIST_TO` set, it also writes the list there, as it was handed over.
+ */
+const APPEND_LIMITS = [
+  "const fs = require('node:fs');",
+  'const list = process.env.REVIEW_GATE_VITEST_REPORTERS;',
+  'if (process.env.LIST_TO) fs.writeFileSync(process.env.LIST_TO, list);',
+  'const [, { file }] = JSON.parse(list).at(-1);',
+  'for (let n = 0; n < Number(process.env.LIMITS ?? 1); n++) {',
+  `  const entry = ${JSON.stringify(limitEntry(0))};`,
+  "  entry.test = 'made up ' + n;",
+  "  fs.appendFileSync(file, JSON.stringify(entry) + '\\n');",
+  '}',
+].join('\n');
 
 /** The gate-runs ledger of `repo`, one run a line; none before the first. */
 function ledger(repo) {
@@ -133,9 +174,10 @@ function ledger(repo) {
  * steps run it), and `vitest` is a stand-in first on the PATH that writes down
  * each run it is asked for as `$VITEST_MAX_WORKERS|<its arguments>`: a line
  * starts `1|` under the small lane's worker cap, and `|` with none. With
- * STANDIN_HOLD set to a path, the stand-in then prints `stand-in vitest is
- * holding` and waits until that file exists (60 s at most), so a test can read
- * the lock while the chain runs; `letGo()` makes the file.
+ * STANDIN_APPEND set, it appends a made-up time-limit entry as APPEND_LIMITS
+ * does. With STANDIN_HOLD set to a path, the stand-in then prints `stand-in
+ * vitest is holding` and waits until that file exists (60 s at most), so a
+ * test can read the lock while the chain runs; `letGo()` makes the file.
  *
  * Returns the merge-base (`repo` is level with origin/main, so a test adds the
  * files whose plan it is after), the env a run needs (as `npm run review`, on
@@ -147,6 +189,7 @@ function partialChain(repo, steps = RAN_MARKER_CHAIN) {
   const bin = makeTempDir('review-gate-bin-');
   const trace = path.join(bin, 'vitest-calls.txt');
   const hold = path.join(bin, 'go');
+  write(bin, 'append.cjs', APPEND_LIMITS);
   write(
     bin,
     'hold.cjs',
@@ -166,6 +209,9 @@ function partialChain(repo, steps = RAN_MARKER_CHAIN) {
     [
       '#!/usr/bin/env bash',
       `echo "$VITEST_MAX_WORKERS|$@" >> "${forBash(trace)}"`,
+      'if [ -n "$STANDIN_APPEND" ]; then',
+      `  node "${forBash(path.join(bin, 'append.cjs'))}"`,
+      'fi',
       'if [ -n "$STANDIN_HOLD" ]; then',
       "  echo 'stand-in vitest is holding'",
       `  exec node "${forBash(path.join(bin, 'hold.cjs'))}" "$STANDIN_HOLD"`,
@@ -482,7 +528,7 @@ describe('review-gate run', () => {
       // queued with, as it ran no chain. The full gate's line is the second.
       expect(ledger(repo)).toHaveLength(2);
       expect(ledger(repo)[0]).toMatchObject({
-        holds: [held('main', 'main')],
+        holds: [held('main', 'main', NO_CHAIN)],
         full: false,
         areas: ['scripts', 'docs'],
         code: 0,
@@ -560,7 +606,7 @@ describe('review-gate run', () => {
       // held is on it as given back.
       expect(ledger(repo)).toEqual([
         expect.objectContaining({
-          holds: [held('main', 'main')],
+          holds: [held('main', 'main', NO_CHAIN)],
           full: false,
           areas: ['scripts'],
           code: 1,
@@ -607,7 +653,6 @@ describe('review-gate run', () => {
           full: true,
           areas: ['global'],
           code: 0,
-          cap: 'none',
         },
       ]);
       const [{ queuedAt, holds, end }] = ledger(repo);
@@ -656,7 +701,7 @@ describe('review-gate run', () => {
       expect(ledger(repo)).toEqual([expect.objectContaining({ code: 3 })]);
     });
 
-    it('records no cap for a chain that could not be started', () => {
+    it('records no cap or time limits for a chain that could not be started', () => {
       writePackage(repo, 'node chain.cjs');
 
       const missing = path.join(repo, 'no-such-shell');
@@ -672,9 +717,8 @@ describe('review-gate run', () => {
       expect(result.stderr).toMatch(/^review-gate run failed: .*ENOENT/m);
       expect(ledger(repo)).toEqual([
         expect.objectContaining({
-          holds: [held('main', 'main')],
+          holds: [held('main', 'main', NO_CHAIN)],
           code: 1,
-          cap: 'none',
         }),
       ]);
     });
@@ -726,6 +770,132 @@ describe('review-gate run', () => {
       expect(result.status).toBe(code);
       expect(ledger(repo)).toEqual([expect.objectContaining({ code })]);
       expect(stamp() !== null).toBe(stamped);
+    });
+
+    /** The time-limit file of `repo`'s own worktree. */
+    const limitsFile = () => path.join(repo, '.git', TIME_LIMITS_FILE);
+
+    /** The holds of the one line `repo`'s ledger has. */
+    const holds = () => ledger(repo)[0].holds;
+
+    it.each([
+      ['a terminal', {}, ['default']],
+      ['a Claude Code shell', { CLAUDECODE: '1' }, ['agent']],
+      [
+        'a GitHub Actions runner',
+        { GITHUB_ACTIONS: 'true' },
+        ['default', 'github-actions'],
+      ],
+    ])(
+      "hands its chain Vitest's own pick for %s and the reporter, and puts what it wrote on the hold",
+      (_where, extra, own) => {
+        const list = path.join(makeTempDir('review-gate-list-'), 'list.json');
+        write(repo, 'chain.cjs', APPEND_LIMITS);
+        fullPlanRepo();
+
+        const result = runCli(repo, { ...extra, LIST_TO: list });
+
+        expect(result.status).toBe(0);
+        const names = JSON.parse(readFileSync(list, 'utf8'));
+        expect(names).toEqual([
+          ...own,
+          [
+            expect.stringMatching(/gate-time-limits-reporter\.mjs$/),
+            { file: expect.any(String) },
+          ],
+        ]);
+        expect(path.resolve(names.at(-1)[1].file)).toBe(
+          path.resolve(limitsFile()),
+        );
+        expect(holds()).toEqual([
+          held('main', 'main', {
+            cap: 'none',
+            timeLimits: [limitEntry(0)],
+            timeLimitCount: 1,
+          }),
+        ]);
+      },
+    );
+
+    it('keeps the first 50 entries on the hold, and counts them all', () => {
+      write(repo, 'chain.cjs', APPEND_LIMITS);
+      fullPlanRepo();
+
+      const result = runCli(repo, { LIMITS: '53' });
+
+      expect(result.status).toBe(0);
+      const [{ timeLimits, timeLimitCount }] = holds();
+      expect(timeLimits).toHaveLength(50);
+      expect(timeLimits.at(-1)).toEqual(limitEntry(49));
+      expect(timeLimitCount).toBe(53);
+    });
+
+    it("clears an earlier chain's file before the chain starts", () => {
+      writePackage(repo, 'node chain.cjs');
+      writeFileSync(limitsFile(), `${JSON.stringify(limitEntry(7))}\n`);
+
+      const result = runCli(repo);
+
+      expect(result.status).toBe(0);
+      expect(holds()).toEqual([held('main', 'main')]);
+    });
+
+    it('records null, and keeps the exit code, when the file cannot be read', () => {
+      // The chain leaves a folder where the file goes.
+      write(
+        repo,
+        'chain.cjs',
+        [
+          'const [, { file }] = JSON.parse(',
+          '  process.env.REVIEW_GATE_VITEST_REPORTERS,',
+          ').at(-1);',
+          "require('node:fs').mkdirSync(file);",
+          'process.exit(3);',
+        ].join('\n'),
+      );
+      fullPlanRepo();
+
+      const result = runCli(repo);
+
+      expect(result.status).toBe(3);
+      expect(result.stderr).toMatch(
+        /^review-gate: could not read the time limits: .*EISDIR/m,
+      );
+      expect(holds()).toEqual([
+        held('main', 'main', {
+          cap: 'none',
+          timeLimits: null,
+          timeLimitCount: null,
+        }),
+      ]);
+    });
+
+    it('records null, and keeps the chain running, when the file cannot be cleared', () => {
+      write(repo, 'chain.cjs', APPEND_LIMITS);
+      fullPlanRepo();
+
+      const result = run(
+        repo,
+        process.execPath,
+        ['--require', gatePreload(), CLI, 'run'],
+        {
+          npm_config_script_shell: chainShell(),
+          PRELOAD_FAIL_RM: TIME_LIMITS_FILE,
+        },
+      );
+
+      expect(result.status).toBe(0);
+      expect(result.stderr).toMatch(
+        /^review-gate: could not clear the time limits: EBUSY/m,
+      );
+      // What the file holds may be an earlier chain's, so none of it is kept.
+      expect(holds()).toEqual([
+        held('main', 'main', {
+          cap: 'none',
+          timeLimits: null,
+          timeLimitCount: null,
+        }),
+      ]);
     });
 
     it('keeps a passing chain passing, and says so, when the stamp cannot be written', () => {
@@ -828,7 +998,12 @@ describe('review-gate run', () => {
       expect(ledger(repo)).toEqual([
         expect.objectContaining({
           code: 1,
-          cap: expect.stringMatching(/^(?:un)?confirmed$/),
+          holds: [
+            held('lane', 'small', {
+              ...RAN_QUIETLY,
+              cap: expect.stringMatching(/^(?:un)?confirmed$/),
+            }),
+          ],
         }),
       ]);
     });
@@ -892,17 +1067,16 @@ describe('review-gate run', () => {
      *
      * @param {string[]} [nodeArgs]
      */
-    async function startMove(nodeArgs = []) {
+    async function startMove(nodeArgs = [], extraEnv = {}) {
       const chain = partialChain(repo);
       write(repo, ...SMALL_CHANGE);
       const laneHolder = await startHolder(repo, 'holder-lane', lanePipe());
       const mainHolder = await startHolder(repo, 'holder-main');
 
-      const gateRun = spawnCollected(
-        [...nodeArgs, CLI, 'run'],
-        repo,
-        chain.env,
-      );
+      const gateRun = spawnCollected([...nodeArgs, CLI, 'run'], repo, {
+        ...chain.env,
+        ...extraEnv,
+      });
       await soon(
         gateRun.reaches(
           'stderr',
@@ -923,14 +1097,25 @@ describe('review-gate run', () => {
     }
 
     it("records a moved gate's two holds, the lane's and then the gate lock's", async () => {
-      const { gateRun, mainHolder } = await startMove();
+      const { gateRun, mainHolder } = await startMove([], {
+        STANDIN_APPEND: '1',
+      });
       mainHolder.child.kill();
       const { code } = await soon(gateRun.exited, 'the run to end');
 
       expect(code).toBe(0);
       expect(ledger(repo)).toEqual([
         expect.objectContaining({
-          holds: [held('lane', 'small'), held('main', 'main')],
+          // No chain ran in the lane. The one under the gate lock ran both
+          // Vitest runs, and each added its entry to the same file.
+          holds: [
+            held('lane', 'small', NO_CHAIN),
+            held('main', 'main', {
+              cap: 'none',
+              timeLimits: [limitEntry(0), limitEntry(0)],
+              timeLimitCount: 2,
+            }),
+          ],
           full: false,
           areas: ['guarded'],
           code: 0,
@@ -1012,9 +1197,8 @@ describe('review-gate run', () => {
       // One line, with the lane's hold only: the one hold it had.
       expect(ledger(repo)).toEqual([
         expect.objectContaining({
-          holds: [held('lane', 'small')],
+          holds: [held('lane', 'small', NO_CHAIN)],
           code: 1,
-          cap: 'none',
         }),
       ]);
     });

@@ -85,8 +85,10 @@ import { STAGES } from './_lib/gate-stages.mjs';
 import { git } from './_lib/git-run.mjs';
 import {
   appendGateRun,
+  chainReporters,
   clear,
   clearCaches,
+  clearTimeLimits,
   decideCommit,
   decidePlanCoverage,
   driftedPaths,
@@ -94,8 +96,10 @@ import {
   needsMarker,
   planFlags,
   readMarker,
+  readTimeLimits,
   seal,
   stagedPaths,
+  timeLimitsPath,
   writePlanRecord,
   writeWarmStamp,
 } from './_lib/review-gate.mjs';
@@ -106,6 +110,9 @@ import {
 
 const USAGE =
   'usage: node scripts/review-gate.mjs <clear|seal|check|run [--full]|stage <id>>';
+
+/** The most time-limit failures a hold lists; it counts them all. */
+const MAX_HOLD_TIME_LIMITS = 50;
 
 /** The flags each command takes; any other extra argument is a usage error. */
 const FLAGS = new Map([['run', ['--full']]]);
@@ -230,11 +237,12 @@ function queueFor(pipeName, worktree) {
 /**
  * Queue for the lock named `pipeName` and add the hold to `holds`: when the
  * lock became this gate's, and, once its release resolves, when it went back.
+ * The hold starts with no chain on it (`recordChain` adds that).
  *
  * @param {string} pipeName
  * @param {string} worktree
  * @param {Hold[]} holds
- * @returns {Promise<{ release: () => Promise<void> }>}
+ * @returns {Promise<{ hold: Hold, release: () => Promise<void> }>}
  */
 async function queueAndRecordHold(pipeName, worktree, holds) {
   const lock = await queueFor(pipeName, worktree);
@@ -243,14 +251,61 @@ async function queueAndRecordHold(pipeName, worktree, holds) {
     pipe: kind === 'small' ? 'lane' : 'main',
     kind,
     lockedAt: new Date().toISOString(),
+    cap: null,
+    timeLimits: null,
+    timeLimitCount: null,
   };
   holds.push(hold);
   return {
+    hold,
     async release() {
       await lock.release();
       hold.releasedAt = new Date().toISOString();
     },
   };
+}
+
+/**
+ * Empty the time-limit file before a chain, so what it holds afterwards is that
+ * chain's. False when it could not be emptied: then nothing in it can be
+ * trusted. A ledger detail, so it is a warning line and no more.
+ *
+ * @returns {boolean}
+ */
+function emptiedTimeLimits() {
+  try {
+    clearTimeLimits();
+    return true;
+  } catch (err) {
+    console.error(
+      `review-gate: could not clear the time limits: ${err.message}`,
+    );
+    return false;
+  }
+}
+
+/**
+ * Put on `hold` what the chain that just ran under it did: what runGate said of
+ * the hold cap, and the failures on a time limit its reporter wrote, when the
+ * file was emptied first. A file that cannot be read leaves them null, and the
+ * exit code stays the chain's.
+ *
+ * @param {Hold} hold
+ * @param {NonNullable<Hold['cap']>} cap
+ * @param {boolean} emptied
+ */
+function recordChain(hold, cap, emptied) {
+  hold.cap = cap;
+  if (!emptied) return;
+  try {
+    const limits = readTimeLimits();
+    hold.timeLimits = limits.slice(0, MAX_HOLD_TIME_LIMITS);
+    hold.timeLimitCount = limits.length;
+  } catch (err) {
+    console.error(
+      `review-gate: could not read the time limits: ${err.message}`,
+    );
+  }
 }
 
 /**
@@ -291,8 +346,8 @@ function recordGateRun(commonDir, run) {
 /**
  * Steps 2 to 4 of `runPlan`, from the first queue on: take the lock, plan
  * again, move when the plan grew, and run the chain. Adds to `record` each
- * lock held, the plan of the chain it ran and what runGate said of the hold
- * cap.
+ * lock held, with what the chain under it did, and the plan of the chain it
+ * ran.
  *
  * @param {{
  *   flags: string[],
@@ -300,8 +355,8 @@ function recordGateRun(commonDir, run) {
  *   worktree: string,
  *   mainPipe: string,
  *   lanePipe: string,
- *   record: { holds: Hold[], plan: Plan, cap: GateRun['cap'] },
- * }} run `record.plan` comes in as the early plan, `record.cap` as 'none'.
+ *   record: { holds: Hold[], plan: Plan },
+ * }} run `record.plan` comes in as the early plan.
  * @returns {Promise<number>}
  */
 async function runQueued({
@@ -336,17 +391,29 @@ async function runQueued({
     if (shouldClearCaches(plan)) clearCaches(worktree);
     rmSync(path.join(worktree, 'coverage'), { recursive: true, force: true });
     writePlanRecord({ plan });
+    // Before the lock is handed over: from then on only runGate gives it back.
+    const env = {
+      ...lane.env,
+      REVIEW_GATE_VITEST_REPORTERS: JSON.stringify(
+        chainReporters({
+          agent: Boolean(process.env.CLAUDECODE),
+          githubActions: process.env.GITHUB_ACTIONS === 'true',
+          file: timeLimitsPath(),
+        }),
+      ),
+    };
+    const emptied = emptiedTimeLimits();
     handedOver = true;
     const { code, cap } = await runGate({
       stepsCmd,
       shell: process.env.npm_config_script_shell || true,
       lock,
       holdCapMs: lane.holdCapMs,
-      env: lane.env,
+      env,
       capHint: lane.capHint,
     });
     record.plan = plan;
-    record.cap = cap;
+    recordChain(lock.hold, cap, emptied);
     // Only a full or an `app` chain type-checks src and api.
     if (code === 0 && (plan.full || plan.areas.includes('app'))) {
       stampWarm(worktree);
@@ -395,16 +462,18 @@ async function runQueued({
  *    Then the chain is built (a bad `review:steps` fails before anything is
  *    deleted), the caches go when the plan says so (a gate ahead may have
  *    been using them until now), `coverage/` goes (every chain starts without
- *    the last run's), and the plan is recorded for `seal`. The chain runs
- *    under that lane's hold cap, environment (the lane's one Vitest worker)
- *    and cap-line hint.
+ *    the last run's), and the plan is recorded for `seal`. The time-limit file
+ *    is emptied, and the chain runs under that lane's hold cap, environment
+ *    (the lane's one Vitest worker, and for every lock the reporter list that
+ *    records its time-limit failures) and cap-line hint.
  * 5. Two records (spec: 2026-12-28-app-plans-small-lane-design.md, Design 2
  *    and 6). A chain that passes under a full or `app` plan leaves the warm
  *    stamp. A gate that queued for a lock adds one line to the gate-runs
- *    ledger as its run returns or throws, with each lock it held. A gate
- *    killed first (Ctrl+C while queued, or a closed terminal) adds none, nor
- *    does one refused its worktree, or sealed with nothing to check before it
- *    queued. Neither record can change the exit code.
+ *    ledger as its run returns or throws, with each lock it held and, under
+ *    the ones a chain ran, its cap and its time-limit failures. A gate killed
+ *    first (Ctrl+C while queued, or a closed terminal) adds none, nor does one
+ *    refused its worktree, or sealed with nothing to check before it queued.
+ *    Neither record can change the exit code.
  *
  * The lock rules (R6): each lock is the OS's, tied to this process, so it is
  * freed however the process ends. Even so, a lock is given back as soon as the
@@ -440,7 +509,7 @@ async function runPlan(flags) {
     const mainPipe = gatePipeName(commonDir, process.cwd());
     const lanePipe = lanePipeName(commonDir, process.cwd());
     const queuedAt = new Date().toISOString();
-    const record = { holds: [], plan: early.plan, cap: 'none' };
+    const record = { holds: [], plan: early.plan };
     // What the ledger says of a run that throws: the CLI exits 1.
     let code = 1;
     try {
@@ -463,7 +532,6 @@ async function runPlan(flags) {
         full: record.plan.full,
         areas: record.plan.areas,
         code,
-        cap: record.cap,
       });
     }
   } finally {

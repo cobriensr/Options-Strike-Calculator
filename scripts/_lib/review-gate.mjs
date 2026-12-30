@@ -19,7 +19,9 @@
  *
  * `run` also keeps two records that no commit check reads: the gate-runs
  * ledger (one line a gate, in the git common dir) and the warm stamp (in
- * CACHE_DIR, so clearing the caches removes it). Spec:
+ * CACHE_DIR, so clearing the caches removes it). A third file, this
+ * worktree's `review-gate-time-limits.jsonl`, is how a chain tells the gate
+ * which of its tests failed on a time limit. Spec:
  * docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md, Design 2
  * and 6.
  *
@@ -45,11 +47,13 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { changedPaths } from './gate-changes.mjs';
 import { AREAS, SEALED_AREAS, classifyPath } from './gate-plan.mjs';
 import { git } from './git-run.mjs';
 
 /** @typedef {import('./gate-plan.mjs').Plan} Plan */
+/** @typedef {import('./gate-time-limits-reporter.mjs').TimeLimit} TimeLimit */
 /** @typedef {{ full: boolean, areas: string[] }} MarkerPlan */
 /**
  * @typedef {object} Marker
@@ -121,6 +125,13 @@ export function clearCaches(worktreeRoot) {
  * @property {string} lockedAt When the lock became the gate's (ISO).
  * @property {string} [releasedAt] When its release resolved (ISO); absent
  *   only when the release failed, which the gate reports.
+ * @property {'none' | 'confirmed' | 'unconfirmed' | null} cap What runGate
+ *   said of the hold cap; null when no chain ran under the lock. Lines written
+ *   before this moved here carry it on the GateRun instead.
+ * @property {TimeLimit[] | null} timeLimits The chain's first 50 failures on a
+ *   time limit; null when no chain ran, or its file could not be cleared or
+ *   read. A capped chain's are a floor.
+ * @property {number | null} timeLimitCount How many there were; null as above.
  */
 /**
  * @typedef {object} GateRun One line of the gate-runs ledger: a gate that
@@ -136,8 +147,6 @@ export function clearCaches(worktreeRoot) {
  *   early plan when it ran none.
  * @property {string[]} areas The same plan's.
  * @property {number} code The gate's exit code.
- * @property {'none' | 'confirmed' | 'unconfirmed'} cap What runGate said of
- *   the hold cap; 'none' too when no chain ran.
  */
 
 /** The gate-runs ledger's name in the git common dir: one JSON line a gate. */
@@ -175,13 +184,14 @@ export function appendGateRun(commonDir, entry) {
 }
 
 /**
- * The runs one ledger file holds, oldest first; none when there is no file. A
- * line that does not parse (a torn write) is skipped.
+ * The values a file of JSON lines holds, oldest first; none when there is no
+ * file. A line that does not parse (a torn write) is skipped. Throws on any
+ * other failure to read.
  *
  * @param {string} file
- * @returns {GateRun[]}
+ * @returns {any[]}
  */
-function runsIn(file) {
+function jsonLinesIn(file) {
   let text;
   try {
     text = readFileSync(file, 'utf8');
@@ -206,8 +216,37 @@ function runsIn(file) {
  */
 export function readGateRuns(commonDir) {
   return [OLD_GATE_RUNS_FILE, GATE_RUNS_FILE].flatMap((name) =>
-    runsIn(path.join(commonDir, name)),
+    jsonLinesIn(path.join(commonDir, name)),
   );
+}
+
+/**
+ * The time-limit failures of the chain running in this worktree, one JSON line
+ * each, in the git dir. `run` clears it before each chain, and the chain's
+ * reporter appends to it.
+ */
+export const TIME_LIMITS_FILE = 'review-gate-time-limits.jsonl';
+
+/** The reporter that appends to it. */
+const TIME_LIMITS_REPORTER = fileURLToPath(
+  new URL('./gate-time-limits-reporter.mjs', import.meta.url),
+);
+
+/**
+ * The reporter list a chain's Vitest runs take (`test.reporters`): Vitest's own
+ * pick, named again because any list replaces it, then the reporter that
+ * writes the time-limit failures to `file`. Vitest's pick is `agent` in an
+ * agent's shell, else `default`, plus `github-actions` on a runner of its.
+ *
+ * @param {{ agent: boolean, githubActions: boolean, file: string }} chain
+ * @returns {(string | [string, { file: string }])[]}
+ */
+export function chainReporters({ agent, githubActions, file }) {
+  return [
+    agent ? 'agent' : 'default',
+    ...(githubActions ? ['github-actions'] : []),
+    [TIME_LIMITS_REPORTER, { file }],
+  ];
 }
 
 /** The warm stamp's name in CACHE_DIR. */
@@ -290,6 +329,25 @@ function nulSeparated(text) {
 /** @returns {string} Absolute path of this worktree's marker. */
 export function markerPath() {
   return gitPath(MARKER_FILE);
+}
+
+/** @returns {string} Absolute path of this worktree's time-limit file. */
+export function timeLimitsPath() {
+  return gitPath(TIME_LIMITS_FILE);
+}
+
+/** Delete the time-limit file; a no-op when there is none. */
+export function clearTimeLimits() {
+  rmSync(timeLimitsPath(), { force: true });
+}
+
+/**
+ * What the time-limit file holds; none when there is no file.
+ *
+ * @returns {TimeLimit[]}
+ */
+export function readTimeLimits() {
+  return jsonLinesIn(timeLimitsPath());
 }
 
 /** Delete this worktree's marker; a no-op when there is none. */

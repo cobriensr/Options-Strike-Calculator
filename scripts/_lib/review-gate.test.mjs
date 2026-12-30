@@ -28,6 +28,7 @@
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   readFileSync,
   readdirSync,
   renameSync,
@@ -53,6 +54,7 @@ import {
   NO_MARKER,
   ROOT,
   claudeCommit,
+  gateEnv,
   git,
   headSubject,
   initRepo,
@@ -67,10 +69,13 @@ import {
   GATE_RUNS_FILE,
   GATE_RUNS_MAX_BYTES,
   PLAN_FILE,
+  TIME_LIMITS_FILE,
   WARM_STAMP,
   appendGateRun,
   cachesWarm,
+  chainReporters,
   clearCaches,
+  clearTimeLimits,
   decideCommit,
   decidePlanCoverage,
   needsMarker,
@@ -78,7 +83,9 @@ import {
   readGateRuns,
   readMarker,
   readPlanRecord,
+  readTimeLimits,
   seal,
+  timeLimitsPath,
   writePlanRecord,
   writeWarmStamp,
 } from './review-gate.mjs';
@@ -738,6 +745,99 @@ describe('the warm stamp', () => {
     write(worktree, `${CACHE_DIR}/${WARM_STAMP}`, body);
 
     expect(isWarm()).toBe(false);
+  });
+});
+
+describe('the time-limit file', () => {
+  // The library reads the git dir of the current directory, so each test moves
+  // into its own repo.
+  let repo = '';
+
+  beforeEach(() => {
+    repo = initRepo(makeTempDir('review-gate-limits-'));
+    process.chdir(repo);
+  });
+
+  afterEach(() => {
+    process.chdir(ROOT);
+  });
+
+  const file = () => path.join(adminDir(repo), TIME_LIMITS_FILE);
+
+  it("is this worktree's, in its git dir", () => {
+    expect(timeLimitsPath()).toBe(path.resolve(file()));
+  });
+
+  it('holds no entry where there is no file', () => {
+    expect(readTimeLimits()).toEqual([]);
+  });
+
+  it('gives back what was appended, skipping a torn line', () => {
+    const first = { kind: 'test', test: 'one' };
+    const second = { kind: 'hook', test: null };
+    appendFileSync(file(), `${JSON.stringify(first)}\n`);
+    appendFileSync(file(), '{"kind":\n');
+    appendFileSync(file(), `${JSON.stringify(second)}\n`);
+
+    expect(readTimeLimits()).toEqual([first, second]);
+  });
+
+  it('is emptied by a clear, which is fine with nothing to clear', () => {
+    appendFileSync(file(), '{"kind":"rpc"}\n');
+
+    clearTimeLimits();
+    clearTimeLimits();
+
+    expect(existsSync(file())).toBe(false);
+    expect(readTimeLimits()).toEqual([]);
+  });
+
+  it('throws when the file cannot be read, for the caller to report', () => {
+    mkdirSync(file());
+
+    expect(() => readTimeLimits()).toThrow(/EISDIR/);
+  });
+});
+
+describe('chainReporters', () => {
+  const file = 'C:/made-up/review-gate-time-limits.jsonl';
+  const reporter = expect.stringMatching(/gate-time-limits-reporter\.mjs$/);
+
+  it.each([
+    [true, false, ['agent']],
+    [false, false, ['default']],
+    [true, true, ['agent', 'github-actions']],
+    [false, true, ['default', 'github-actions']],
+  ])(
+    'names Vitest own pick for agent %s and githubActions %s, then the recorder',
+    (agent, githubActions, own) => {
+      expect(chainReporters({ agent, githubActions, file })).toEqual([
+        ...own,
+        [reporter, { file }],
+      ]);
+    },
+  );
+
+  it('names the recorder by its absolute path, a file that is there', () => {
+    const [name] = chainReporters({
+      agent: true,
+      githubActions: false,
+      file,
+    }).at(-1);
+
+    expect(path.isAbsolute(name)).toBe(true);
+    expect(existsSync(name)).toBe(true);
+  });
+
+  it('leaves the outer gate and CI out of a child gate', () => {
+    const names = ['REVIEW_GATE_VITEST_REPORTERS', 'GITHUB_ACTIONS'];
+    const before = names.map((name) => process.env[name]);
+    for (const name of names) vi.stubEnv(name, 'set-by-the-test');
+
+    const env = gateEnv();
+    for (const [i, name] of names.entries()) vi.stubEnv(name, before[i]);
+
+    for (const name of names) expect(env).not.toHaveProperty(name);
   });
 });
 
