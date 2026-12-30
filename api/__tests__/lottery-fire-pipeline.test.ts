@@ -28,17 +28,70 @@ vi.mock('../_lib/logger.js', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+vi.mock('../_lib/sentry.js', () => ({
+  Sentry: { captureException: vi.fn(), captureMessage: vi.fn() },
+  metrics: { increment: vi.fn() },
+}));
+
+// The real module builds its clients at import and warns with no KV env.
+vi.mock('../_lib/redis.js', () => ({
+  redis: {},
+  limiterRedis: {},
+  createRedis: () => ({}),
+  safeRedis: vi.fn(),
+  safeRedisVoid: vi.fn(),
+}));
+
+// The candle, anchor and GexBot reads are outside calls; computeRangePos and
+// mapToGexbotTicker stay real.
+vi.mock('../_lib/uw-stock-candles.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../_lib/uw-stock-candles.js')>()),
+  fetchStockCandles1m: vi.fn(),
+}));
+vi.mock('../_lib/anchor-legs.js', () => ({ lookupAnchorLegs: vi.fn() }));
+vi.mock('../_lib/gexbot-queries.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../_lib/gexbot-queries.js')>()),
+  getLatestGexbotSnapshotAt: vi.fn(),
+}));
+
+// The real scorer behind a spy: a null context answers all null on its own.
+vi.mock('../_lib/takeit-detect.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../_lib/takeit-detect.js')>();
+  return { ...actual, scoreLottery: vi.fn(actual.scoreLottery) };
+});
+
+import { lookupAnchorLegs, type AnchorLegs } from '../_lib/anchor-legs.js';
 import { isRetryableDbError, withDbRetry } from '../_lib/db.js';
 import {
+  getLatestGexbotSnapshotAt,
+  type FireTimeGexbotSnapshot,
+} from '../_lib/gexbot-queries.js';
+import {
+  anchorKey,
+  applyClusterBonus,
+  buildCofireEntries,
+  computeClusterSize,
   createLotteryRunCounters,
+  fetchFireGexbot,
+  fetchFireMacro,
+  fetchFireRangePos,
+  lookupFireAnchors,
   lotteryTakeitLookbacks,
   prepareFires,
   scoreFireRecord,
+  scoreFireTakeit,
+  type CommittedFireEntry,
   type LotteryFiresTable,
   type LotteryScoringContext,
+  type PreparedFire,
 } from '../_lib/lottery-fire-pipeline.js';
 import type { LotteryFireRecord } from '../_lib/lottery-finder.js';
-import type { DbClient } from '../_lib/lottery-macro-snapshot.js';
+import {
+  EMPTY_MACRO,
+  type DbClient,
+  type MacroSnapshot,
+} from '../_lib/lottery-macro-snapshot.js';
 import { scoreLotteryV2 } from '../_lib/lottery-score-weights-v2.js';
 import type { ChainGroup } from '../_lib/lottery-tick-scan.js';
 import type { LotteryWeights } from '../_lib/lottery-weights-schema.js';
@@ -47,6 +100,15 @@ import {
   SEED_LOTTERY_WEIGHTS_VERSION,
 } from '../_lib/lottery-weights-seed.js';
 import logger from '../_lib/logger.js';
+import { Sentry } from '../_lib/sentry.js';
+import {
+  scoreLottery,
+  type TakeitDetectContext,
+} from '../_lib/takeit-detect.js';
+import {
+  fetchStockCandles1m,
+  type UWStockCandle,
+} from '../_lib/uw-stock-candles.js';
 
 // 2026-05-01 is a Friday, in daylight time: ET midnight is 04:00Z.
 const DATE = '2026-05-01';
@@ -179,10 +241,14 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockDb.mockReset();
   mockDb.mockResolvedValue([]);
+  vi.mocked(fetchStockCandles1m).mockReset().mockResolvedValue([]);
+  vi.mocked(lookupAnchorLegs).mockReset().mockResolvedValue(new Map());
+  vi.mocked(getLatestGexbotSnapshotAt).mockReset().mockResolvedValue(null);
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe('createLotteryRunCounters', () => {
@@ -604,5 +670,548 @@ describe('lotteryTakeitLookbacks', () => {
 
     await expect(lookbacks.fetchRecentSameType(35)).rejects.toBe(down);
     await expect(lookbacks.fetchRecentOtherTypeByChain(10)).rejects.toBe(down);
+  });
+});
+
+// ── Pass 2's per-fire steps ──────────────────────────────────
+
+const ANCHOR: AnchorLegs = {
+  anchorWsTradeId: '0c9d8e7f-6a5b-4c3d-9e2f-1a0b9c8d7e6f',
+  anchorTradeCode: 'auto',
+  legKind: 'single',
+  spreadShape: null,
+  spreadLegs: null,
+};
+
+const otherChain = () =>
+  record({
+    underlyingSymbol: 'RKLB',
+    optionChainId: 'RKLB260501C00030000',
+    strike: 30,
+  });
+
+describe('lookupFireAnchors', () => {
+  it('asks for each fire’s anchor at its trigger ± 30 s, with one retry and a 5 s cap', async () => {
+    const rec = record();
+    const answer = new Map([[anchorKey(rec), ANCHOR]]);
+    vi.mocked(lookupAnchorLegs).mockResolvedValue(answer);
+
+    const anchors = await lookupFireAnchors(makeContext(), [rec]);
+
+    expect(anchorKey(rec)).toBe('SNDK260501C01175000|2026-05-01T13:32:30.000Z');
+    expect(lookupAnchorLegs).toHaveBeenCalledWith([
+      {
+        key: anchorKey(rec),
+        ticker: 'SNDK',
+        optionChain: 'SNDK260501C01175000',
+        windowStart: new Date('2026-05-01T13:32:00Z'),
+        windowEnd: new Date('2026-05-01T13:33:00Z'),
+      },
+    ]);
+    expect(withDbRetry).toHaveBeenCalledWith(expect.any(Function), 1, 5_000);
+    expect(anchors).toEqual({ byKey: answer, error: null });
+  });
+
+  it('counts anchors found, missing and without a trade code, adding up over one-fire calls', async () => {
+    const found = record();
+    const missing = otherChain();
+    vi.mocked(lookupAnchorLegs)
+      .mockResolvedValueOnce(
+        new Map([[anchorKey(found), { ...ANCHOR, legKind: null }]]),
+      )
+      .mockResolvedValueOnce(new Map([[anchorKey(missing), null]]));
+    const ctx = makeContext();
+
+    await lookupFireAnchors(ctx, [found]);
+    await lookupFireAnchors(ctx, [missing]);
+
+    expect(ctx.counters).toMatchObject({
+      anchorsFound: 1,
+      anchorsMissing: 1,
+      anchorsNoCode: 1,
+    });
+  });
+
+  it('a lookup reject leaves every anchor null, records the error and warns once', async () => {
+    const down = new Error('fetch failed');
+    vi.mocked(lookupAnchorLegs).mockRejectedValue(down);
+    const ctx = makeContext();
+    const recs = [record(), otherChain()];
+
+    const anchors = await lookupFireAnchors(ctx, recs);
+
+    expect(anchors.error).toBe(down);
+    expect(recs.map((r) => anchors.byKey.get(anchorKey(r)) ?? null)).toEqual([
+      null,
+      null,
+    ]);
+    expect(ctx.counters).toMatchObject({
+      anchorsFound: 0,
+      anchorsMissing: 0,
+      anchorsNoCode: 0,
+    });
+    const message =
+      'test-source: anchor_legs.lookup_failed; fires written without anchor legs';
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      { err: down, fires: 2, transient: true },
+      message,
+    );
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(down, {
+      level: 'warning',
+      fingerprint: ['test-source', 'anchor_legs.lookup_failed'],
+      tags: {
+        'cron.job': 'test-source',
+        'cron.anomaly': 'anchor_legs.lookup_failed',
+      },
+      extra: { fires: 2 },
+    });
+  });
+
+  it('a broken lookup query is logged and reported as an error', async () => {
+    const broken = new Error('column "trade_code" does not exist');
+    vi.mocked(lookupAnchorLegs).mockRejectedValue(broken);
+
+    await lookupFireAnchors(makeContext(), [record()]);
+
+    expect(logger.error).toHaveBeenCalledWith(
+      { err: broken, fires: 1, transient: false },
+      'test-source: anchor_legs.lookup_failed; fires written without anchor legs',
+    );
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(Sentry.captureException).toHaveBeenCalledWith(
+      broken,
+      expect.objectContaining({ level: 'error' }),
+    );
+  });
+
+  it('a rejection with no value still reads as a failure', async () => {
+    vi.mocked(lookupAnchorLegs).mockRejectedValue(undefined);
+
+    const anchors = await lookupFireAnchors(makeContext(), [record()]);
+
+    expect(anchors.error).toEqual(new Error('undefined'));
+  });
+});
+
+describe('fetchFireMacro', () => {
+  it('reads the macro as of the fire’s own trigger', async () => {
+    mockDb.mockImplementation((strings) =>
+      Promise.resolve(
+        strings.join('').includes('FROM flow_data')
+          ? [{ source: 'market_tide', ncp: '5', npp: '2' }]
+          : [],
+      ),
+    );
+    const ctx = makeContext();
+
+    const macro = await fetchFireMacro(ctx, record());
+
+    expect(macro.mkt_tide_diff).toBe(3);
+    expect(sqlOf(0).params).toContain('2026-05-01T13:32:30.000Z');
+    expect(ctx.counters.macroSnapshotFailures).toBe(0);
+  });
+
+  it('a reject returns EMPTY_MACRO, counts macroSnapshotFailures and reports to Sentry with cron = ctx.source', async () => {
+    const down = new Error('relation "flow_data" does not exist');
+    mockDb.mockRejectedValue(down);
+    const ctx = makeContext();
+
+    const macro = await fetchFireMacro(ctx, record());
+
+    expect(macro).toBe(EMPTY_MACRO);
+    expect(ctx.counters.macroSnapshotFailures).toBe(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      { err: down, optionChain: 'SNDK260501C01175000' },
+      'test-source macro snapshot failed; using EMPTY_MACRO',
+    );
+    expect(Sentry.captureException).toHaveBeenCalledWith(down, {
+      level: 'warning',
+      tags: { cron: 'test-source', stage: 'macro_snapshot' },
+      extra: { optionChain: 'SNDK260501C01175000' },
+    });
+  });
+});
+
+describe('fetchFireRangePos', () => {
+  // Two 1-min bars before the 13:32:30Z trigger: the range is 1160 to 1180,
+  // so a spot of 1170 sits at 0.5.
+  const BARS: UWStockCandle[] = [
+    {
+      start_time: '2026-05-01T13:30:00Z',
+      open: '1165',
+      high: '1175',
+      low: '1160',
+      close: '1170',
+    },
+    {
+      start_time: '2026-05-01T13:31:00Z',
+      open: '1170',
+      high: '1180',
+      low: '1168',
+      close: '1172',
+    },
+  ];
+
+  it('asks once per ticker-day, adds the lookup’s time and places the spot in the range', async () => {
+    vi.mocked(fetchStockCandles1m).mockResolvedValue(BARS);
+    vi.spyOn(performance, 'now')
+      .mockReturnValueOnce(100)
+      .mockReturnValueOnce(350);
+    const ctx = makeContext();
+
+    await expect(fetchFireRangePos(ctx, record())).resolves.toBe(0.5);
+    await expect(
+      fetchFireRangePos(ctx, record({ spotAtFirst: 1180 })),
+    ).resolves.toBe(1);
+
+    expect(fetchStockCandles1m).toHaveBeenCalledTimes(1);
+    expect(fetchStockCandles1m).toHaveBeenCalledWith(
+      'test-uw-key',
+      'SNDK',
+      DATE,
+    );
+    expect(ctx.stageMs.candles).toBe(250);
+    expect([...ctx.candleCache.keys()]).toEqual([`SNDK_${DATE}`]);
+  });
+
+  it('an index root is skipped and counted, and nothing is fetched', async () => {
+    const ctx = makeContext();
+
+    const pos = await fetchFireRangePos(
+      ctx,
+      record({ underlyingSymbol: 'SPXW' }),
+    );
+
+    expect(pos).toBeNull();
+    expect(ctx.counters.candleFetchSkippedIndex).toBe(1);
+    expect(fetchStockCandles1m).not.toHaveBeenCalled();
+    expect(ctx.stageMs.candles).toBe(0);
+  });
+
+  it('a 5xx opens the breaker, and the next ticker’s fetch is skipped and counted', async () => {
+    vi.useFakeTimers();
+    vi.mocked(fetchStockCandles1m).mockRejectedValue(
+      new Error('UW API 500: Internal Server Error'),
+    );
+    const ctx = makeContext();
+
+    const pending = fetchFireRangePos(ctx, record());
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(pending).resolves.toBeNull();
+
+    // The one retry, then the failure.
+    expect(fetchStockCandles1m).toHaveBeenCalledTimes(2);
+    expect(ctx.counters.candleFetchFailures).toBe(1);
+    expect(ctx.counters.firstCandleFetchError).toEqual({
+      ticker: 'SNDK',
+      date: DATE,
+      error: 'UW API 500: Internal Server Error',
+    });
+    expect(ctx.counters.candleBreakerOpen).toBe(true);
+
+    await expect(fetchFireRangePos(ctx, otherChain())).resolves.toBeNull();
+
+    expect(fetchStockCandles1m).toHaveBeenCalledTimes(2);
+    expect(ctx.counters.candleFetchSkippedBreaker).toBe(1);
+  });
+
+  it.each([
+    { error: 'UW API 404: Not Found', opens: false },
+    { error: 'UW API 422: cboe_index_access_missing', opens: false },
+    { error: 'UW API 429: too many requests', opens: true },
+    { error: 'fetch failed', opens: true },
+  ])('$error opens the breaker: $opens', async ({ error, opens }) => {
+    vi.useFakeTimers();
+    vi.mocked(fetchStockCandles1m).mockRejectedValue(new Error(error));
+    const ctx = makeContext();
+
+    const pending = fetchFireRangePos(ctx, record());
+    await vi.advanceTimersByTimeAsync(5_000);
+    await pending;
+
+    expect(ctx.counters.candleFetchFailures).toBe(1);
+    expect(ctx.counters.candleBreakerOpen).toBe(opens);
+  });
+
+  it('keeps the text of a rejection that is no Error', async () => {
+    vi.mocked(fetchStockCandles1m).mockRejectedValue('socket closed');
+    const ctx = makeContext();
+
+    await expect(fetchFireRangePos(ctx, record())).resolves.toBeNull();
+
+    expect(ctx.counters.firstCandleFetchError?.error).toBe('socket closed');
+    expect(ctx.counters.candleBreakerOpen).toBe(true);
+  });
+
+  it('a stalled lookup is cut at 5 s, counted as a failure, and opens the breaker', async () => {
+    vi.useFakeTimers();
+    vi.mocked(fetchStockCandles1m).mockReturnValue(new Promise(() => {}));
+    const ctx = makeContext();
+
+    const pending = fetchFireRangePos(ctx, record());
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    await expect(pending).resolves.toBeNull();
+    expect(ctx.counters.firstCandleFetchError?.error).toBe(
+      'stock candle fetch passed its 5000 ms deadline',
+    );
+    expect(ctx.counters.candleBreakerOpen).toBe(true);
+  });
+
+  it('candlesAllowed false skips the fetch, counts it and caches [] for the ticker-day', async () => {
+    const ctx = makeContext({
+      deadlines: {
+        flowSeriesMs: () => 15_000,
+        candlesAllowed: () => false,
+      },
+    });
+
+    await expect(fetchFireRangePos(ctx, record())).resolves.toBeNull();
+    await expect(fetchFireRangePos(ctx, record())).resolves.toBeNull();
+
+    expect(fetchStockCandles1m).not.toHaveBeenCalled();
+    // The second fire of the ticker-day reads the cached [], uncounted.
+    expect(ctx.counters.candleFetchSkippedCutoff).toBe(1);
+    expect(ctx.candleCache.get(`SNDK_${DATE}`)).toEqual([]);
+  });
+
+  it('an empty candle answer counts candleFetchEmpty and gives null', async () => {
+    const ctx = makeContext();
+
+    await expect(fetchFireRangePos(ctx, record())).resolves.toBeNull();
+
+    expect(ctx.counters.candleFetchEmpty).toBe(1);
+    expect(ctx.counters.firstCandleFetchEmpty).toEqual({
+      ticker: 'SNDK',
+      date: DATE,
+    });
+    expect(ctx.counters.candleFetchFailures).toBe(0);
+  });
+});
+
+function prepared(over: Partial<PreparedFire> = {}): PreparedFire {
+  return {
+    rec: record(),
+    score: 20,
+    takeitScore: 17,
+    isAligned: true,
+    cumNcpAtFire: 5_000_000,
+    cumNppAtFire: 1_000_000,
+    ...over,
+  };
+}
+
+const macroWithOtm = (otm: number | null): MacroSnapshot => ({
+  ...EMPTY_MACRO,
+  mkt_tide_otm_diff: otm,
+});
+
+// A loaded context; scoreLottery is answered by hand, so nothing reads it.
+const TAKEIT_CTX = {} as TakeitDetectContext;
+
+describe('scoreFireTakeit', () => {
+  it.each([
+    { optionType: 'C' as const, otm: -150_000_001, gated: true },
+    { optionType: 'C' as const, otm: -150_000_000, gated: false },
+    { optionType: 'C' as const, otm: 150_000_001, gated: false },
+    { optionType: 'C' as const, otm: null, gated: false },
+    { optionType: 'P' as const, otm: -150_000_001, gated: false },
+    { optionType: 'P' as const, otm: 150_000_001, gated: false },
+  ])(
+    'a $optionType with mkt_tide_otm_diff $otm is gated: $gated',
+    ({ optionType, otm, gated }) => {
+      const result = scoreFireTakeit(
+        makeContext(),
+        prepared({ rec: record({ optionType }) }),
+        macroWithOtm(otm),
+      );
+
+      expect(result.directionGated).toBe(gated);
+    },
+  );
+
+  it('a null takeitCtx gives null prob, version and features and counts no failure', () => {
+    const ctx = makeContext();
+
+    const result = scoreFireTakeit(ctx, prepared(), EMPTY_MACRO);
+
+    expect(result).toEqual({
+      directionGated: false,
+      takeitProb: null,
+      takeitVersion: null,
+      takeitFeaturesJson: null,
+    });
+    expect(ctx.counters.takeitScoreFailures).toBe(0);
+  });
+
+  it('scores the takeit-version score, the macro and the gate, and serialises the features', () => {
+    vi.mocked(scoreLottery).mockReturnValueOnce({
+      prob: 0.71,
+      version: 'bundle-v1',
+      features: { dte: 0 },
+    });
+    const ctx = makeContext({ takeitCtx: TAKEIT_CTX });
+    const rec = record();
+
+    const result = scoreFireTakeit(
+      ctx,
+      prepared({ rec }),
+      macroWithOtm(-200_000_000),
+    );
+
+    expect(result).toEqual({
+      directionGated: true,
+      takeitProb: 0.71,
+      takeitVersion: 'bundle-v1',
+      takeitFeaturesJson: '{"dte":0}',
+    });
+    expect(scoreLottery).toHaveBeenCalledWith(
+      TAKEIT_CTX,
+      expect.objectContaining({
+        fire_time: rec.triggerTimeCt,
+        date: new Date(`${DATE}T00:00:00Z`),
+        option_chain_id: rec.optionChainId,
+        score: 17,
+        mkt_tide_otm_diff: -200_000_000,
+        direction_gated: true,
+      }),
+    );
+    expect(ctx.counters.takeitScoreFailures).toBe(0);
+  });
+
+  it('a loaded context whose scoring gave no version counts takeitScoreFailures', () => {
+    vi.mocked(scoreLottery).mockReturnValueOnce({
+      prob: null,
+      version: null,
+      features: null,
+    });
+    const ctx = makeContext({ takeitCtx: TAKEIT_CTX });
+
+    scoreFireTakeit(ctx, prepared(), EMPTY_MACRO);
+
+    expect(ctx.counters.takeitScoreFailures).toBe(1);
+  });
+});
+
+describe('fetchFireGexbot', () => {
+  const SNAPSHOT: FireTimeGexbotSnapshot = {
+    oneCvroflow: 1,
+    netPutDex: 2,
+    oneDexoflow: 3,
+    oneGexoflow: 4,
+    zcvr: 5,
+    zeroGamma: 5790,
+    spot: 5800,
+    capturedAt: new Date('2026-05-01T13:32:00Z'),
+  };
+
+  it('looks up the mapped ticker at the trigger and counts a hit', async () => {
+    vi.mocked(getLatestGexbotSnapshotAt).mockResolvedValue(SNAPSHOT);
+    const ctx = makeContext();
+    const rec = record({ underlyingSymbol: 'SPXW' });
+
+    await expect(fetchFireGexbot(ctx, rec)).resolves.toBe(SNAPSHOT);
+
+    expect(getLatestGexbotSnapshotAt).toHaveBeenCalledWith(
+      'SPX',
+      rec.triggerTimeCt,
+    );
+    expect(ctx.counters).toMatchObject({ gexHits: 1, gexMisses: 0 });
+  });
+
+  it('no fresh snapshot counts a miss and no failure', async () => {
+    const ctx = makeContext();
+
+    await expect(
+      fetchFireGexbot(ctx, record({ underlyingSymbol: 'SPY' })),
+    ).resolves.toBeNull();
+
+    expect(ctx.counters).toMatchObject({
+      gexHits: 0,
+      gexMisses: 1,
+      gexLookupFailures: 0,
+    });
+  });
+
+  it('an unmapped ticker gives null and counts gexOutOfUniverse; a lookup reject gives null, counts gexLookupFailures and reports to Sentry', async () => {
+    const ctx = makeContext();
+
+    await expect(fetchFireGexbot(ctx, record())).resolves.toBeNull();
+
+    expect(ctx.counters).toMatchObject({
+      gexOutOfUniverse: 1,
+      gexHits: 0,
+      gexMisses: 0,
+    });
+    expect(getLatestGexbotSnapshotAt).not.toHaveBeenCalled();
+
+    const down = new Error('fetch failed');
+    vi.mocked(getLatestGexbotSnapshotAt).mockRejectedValue(down);
+    await expect(
+      fetchFireGexbot(ctx, record({ underlyingSymbol: 'SPY' })),
+    ).resolves.toBeNull();
+
+    expect(ctx.counters).toMatchObject({
+      gexLookupFailures: 1,
+      gexMisses: 1,
+      gexHits: 0,
+    });
+    expect(Sentry.captureException).toHaveBeenCalledWith(down, {
+      tags: {
+        cron: 'test-source',
+        op: 'getLatestGexbotSnapshotAt',
+        ticker: 'SPY',
+      },
+    });
+  });
+});
+
+describe('cluster bonus', () => {
+  const AT = Date.parse('2026-05-01T13:32:00Z');
+  const entry = (
+    ticker: string,
+    offsetMs = 0,
+    score: number | null = 20,
+  ): CommittedFireEntry => ({ ticker, triggerTimeMs: AT + offsetMs, score });
+
+  it('buildCofireEntries keeps each fire’s ticker, trigger time and feed score', () => {
+    expect(
+      buildCofireEntries([
+        prepared(),
+        prepared({ rec: otherChain(), score: null }),
+      ]),
+    ).toEqual([
+      { ticker: 'SNDK', triggerTimeMs: AT + 30_000, score: 20 },
+      { ticker: 'RKLB', triggerTimeMs: AT + 30_000, score: null },
+    ]);
+  });
+
+  it('computeClusterSize counts the fire itself plus each other tier1 ticker within ±5 min', () => {
+    const entries = [
+      entry('SNDK'),
+      entry('SNDK', 60_000),
+      entry('AAA', 300_000),
+      entry('BBB', -300_000),
+      entry('BBB', 1_000),
+      entry('CCC', 300_001),
+      entry('DDD', 0, 19),
+      entry('EEE', 0, null),
+    ];
+
+    expect(computeClusterSize(entries, 'SNDK', AT, 20)).toBe(3);
+  });
+
+  it.each([
+    [1, 0],
+    [2, 1],
+    [3, 2],
+    [4, 2],
+    [5, 1],
+    [9, 1],
+  ])('applyClusterBonus(%i) is %i', (size, bonus) => {
+    expect(applyClusterBonus(size)).toBe(bonus);
   });
 });
