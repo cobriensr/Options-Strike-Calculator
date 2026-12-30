@@ -100,43 +100,24 @@ beforeEach(async () => {
   await pg.query('TRUNCATE vega_flow_etf, vega_spike_events RESTART IDENTITY');
 });
 
-/** One SPY bar, `minute` minutes after 13:30 UTC on DAY. */
-async function addBar(
-  minute: number,
+/** One SPY series of `expiry`: a row per minute from 13:30 UTC on DAY. */
+async function addSeries(
   expiry: string | null,
-  flow: number,
+  flows: number[],
 ): Promise<void> {
-  const timestamp = new Date(
-    Date.parse(`${DAY}T13:30:00Z`) + minute * 60_000,
-  ).toISOString();
-  await pg.query(
-    `INSERT INTO vega_flow_etf
-       (ticker, date, timestamp, expiry, dir_vega_flow, otm_dir_vega_flow,
-        total_vega_flow, otm_total_vega_flow, dir_delta_flow,
-        otm_dir_delta_flow, total_delta_flow, otm_total_delta_flow,
-        transactions, volume)
-     VALUES ('SPY', $1, $2, $3, $4, 0, 0, 0, 0, 0, 0, 0, 1, 1)`,
-    [DAY, timestamp, expiry, flow],
-  );
-}
-
-/**
- * Both series, a row each per minute. The order the two rows of a minute go in
- * is the case's to choose: a query that reads both has no tie-break for them.
- */
-async function addSession(
-  allExpiries: number[],
-  zeroDte: number[],
-  insert: 'all-expiries first' | '0DTE first',
-): Promise<void> {
-  expect(zeroDte).toHaveLength(allExpiries.length);
-  for (const [minute, flow] of allExpiries.entries()) {
-    const pair: Array<[string | null, number]> = [
-      [null, flow],
-      [DAY, zeroDte[minute]!],
-    ];
-    if (insert === '0DTE first') pair.reverse();
-    for (const [expiry, value] of pair) await addBar(minute, expiry, value);
+  for (const [minute, flow] of flows.entries()) {
+    const timestamp = new Date(
+      Date.parse(`${DAY}T13:30:00Z`) + minute * 60_000,
+    ).toISOString();
+    await pg.query(
+      `INSERT INTO vega_flow_etf
+         (ticker, date, timestamp, expiry, dir_vega_flow, otm_dir_vega_flow,
+          total_vega_flow, otm_total_vega_flow, dir_delta_flow,
+          otm_dir_delta_flow, total_delta_flow, otm_total_delta_flow,
+          transactions, volume)
+       VALUES ('SPY', $1, $2, $3, $4, 0, 0, 0, 0, 0, 0, 0, 1, 1)`,
+      [DAY, timestamp, expiry, flow],
+    );
   }
 }
 
@@ -173,11 +154,8 @@ async function run(spyFired: boolean): Promise<void> {
 
 describe('monitor-vega-spike on real SQL: the all-expiries series only', () => {
   it('stores a spike with the numbers of the all-expiries rows alone', async () => {
-    await addSession(
-      [...ALL_BASELINE, ALL_SPIKE],
-      [...ZERO_DTE_BASELINE, -5_000],
-      'all-expiries first',
-    );
+    await addSeries(null, [...ALL_BASELINE, ALL_SPIKE]);
+    await addSeries(DAY, [...ZERO_DTE_BASELINE, -5_000]);
 
     await run(true);
 
@@ -197,36 +175,31 @@ describe('monitor-vega-spike on real SQL: the all-expiries series only', () => {
   });
 
   it('counts minutes, not rows, at the elapsed gate', async () => {
-    // 29 baseline minutes and the spike: one short of the gate. 60 rows.
-    await addSession(
-      [...ALL_BASELINE.slice(0, 29), ALL_SPIKE],
-      ZERO_DTE_BASELINE.slice(0, 30),
-      '0DTE first',
-    );
+    // 29 baseline minutes and the spike: one short of the gate. With the 29
+    // 0DTE minutes of the baseline, 59 rows.
+    await addSeries(null, [...ALL_BASELINE.slice(0, 29), ALL_SPIKE]);
+    await addSeries(DAY, ZERO_DTE_BASELINE.slice(0, 29));
 
     await run(false);
 
     expect(await events()).toEqual([]);
   });
 
+  // In the next two cases the 0DTE series runs one minute past the
+  // all-expiries one, as when the all-expiries fetch fails for a run. The
+  // table's latest row is then a 0DTE row, with no tie for it.
   it('stores nothing for a jump that only the 0DTE series has', async () => {
-    await addSession(
-      [...ALL_BASELINE, 25_000],
-      [...ZERO_DTE_BASELINE, 700_000],
-      'all-expiries first',
-    );
+    await addSeries(null, [...ALL_BASELINE, 25_000]);
+    await addSeries(DAY, [...ZERO_DTE_BASELINE, 300, 700_000]);
 
     await run(false);
 
     expect(await events()).toEqual([]);
   });
 
-  it('stores a spike whose minute also holds a small 0DTE row', async () => {
-    await addSession(
-      [...ALL_BASELINE, ALL_SPIKE],
-      [...ZERO_DTE_BASELINE, 300],
-      'all-expiries first',
-    );
+  it('stores a spike though a later, small 0DTE row is the latest', async () => {
+    await addSeries(null, [...ALL_BASELINE, ALL_SPIKE]);
+    await addSeries(DAY, [...ZERO_DTE_BASELINE, 300, 300]);
 
     await run(true);
 
@@ -237,9 +210,7 @@ describe('monitor-vega-spike on real SQL: the all-expiries series only', () => {
 
   it('stores nothing, and stays ok, when only 0DTE rows are stored', async () => {
     // A series that passes every gate, all of it 0DTE.
-    for (const [minute, flow] of [...ALL_BASELINE, ALL_SPIKE].entries()) {
-      await addBar(minute, DAY, flow);
-    }
+    await addSeries(DAY, [...ALL_BASELINE, ALL_SPIKE]);
 
     await run(false);
 
