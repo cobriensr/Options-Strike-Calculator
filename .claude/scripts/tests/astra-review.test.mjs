@@ -746,6 +746,51 @@ describe('astra-review', { concurrency: 4 }, () => {
     );
   });
 
+  test('a list inside a numbered part keeps its numbers, however far it counts', async () => {
+    const [inProblem, inPlace] = await claimsFor(
+      md(
+        '1. **File and line:** `src/f0.ts:6`',
+        '2. **What is wrong:** Three things:',
+        '1. one row is read twice;',
+        '2. one is skipped;',
+        '3. one is lost.',
+        '3. **Example:** Nothing is saved.',
+      ),
+      md(
+        '1. **File and line:** Two places:',
+        '1. `src/f1.ts`',
+        '2. the job that calls it',
+        '2. **What is wrong:** Both round down.',
+        '3. A total of 1.5 is saved as 1.',
+      ),
+    );
+    assert.equal(
+      inProblem,
+      md(
+        '**Where:** `src/f0.ts:6`',
+        '',
+        '**Problem:** Three things:',
+        '1. one row is read twice;',
+        '2. one is skipped;',
+        '3. one is lost.',
+        '',
+        '**Example:** Nothing is saved.',
+      ),
+    );
+    assert.equal(
+      inPlace,
+      md(
+        '**Where:** Two places:',
+        '1. `src/f1.ts`',
+        '2. the job that calls it',
+        '',
+        '**Problem:** Both round down.',
+        '',
+        '**Example:** A total of 1.5 is saved as 1.',
+      ),
+    );
+  });
+
   test('the confidence goes with its explanation, and text after it stays with the part before', async () => {
     const [numberedOne, bold] = await claimsFor(
       md(

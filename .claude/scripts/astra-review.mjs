@@ -939,6 +939,7 @@ function partsOf(lines) {
   const opened = new Set();
   let into = lead; // where a line with no place of its own goes
   let number = 0; // of the last part, in the numbered layout
+  let listed = 0; // of the last item of a numbered list inside that part
   let rating = null; // set inside the confidence
 
   /** A part with no label of its own, which only a new paragraph can start. */
@@ -964,14 +965,18 @@ function partsOf(lines) {
 
   for (const [i, line] of lines.entries()) {
     let start = starts[i];
-    // A part starts at its label when it has not started yet, or at the next number.
+    // A part starts at its label when it has not started yet, or at the next number, unless that number carries on a
+    // list inside the part before.
+    const carriesOn = listed > 0 && start?.number === listed + 1;
     if (
       start &&
       start.part !== RATING &&
       !(start.labelled && !opened.has(start.part)) &&
-      start.number !== number + 1
-    )
+      (start.number !== number + 1 || carriesOn)
+    ) {
+      listed = start.number || listed;
       start = null;
+    }
     start ??= unnamed(line, i);
 
     if (start?.part === RATING) {
@@ -992,6 +997,7 @@ function partsOf(lines) {
 
     if (start) {
       number = start.number || number;
+      listed = 0;
       opened.add(start.part);
       into = parts[start.part];
       gap(into);
