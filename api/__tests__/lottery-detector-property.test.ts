@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import {
   detectChainFires,
+  LOTTERY_SPEC_V4,
   type OptionTradeTick,
 } from '../_lib/lottery-finder.js';
 import {
@@ -122,6 +123,49 @@ function gateDecided(
   return !isDeepStrictEqual(strip(fires), strip(relieved));
 }
 
+/**
+ * The stream with one print of `oi` lots ten minutes ahead of it, which eases
+ * the cumulative gate alone. It can't fire (a window of one print), it has left
+ * the window before the first real print, its side, IV, delta and gamma add
+ * nothing, and it carries the first print's spot.
+ */
+function easeCumulativeGate(
+  ticks: OptionTradeTick[],
+  oi: number,
+): OptionTradeTick[] {
+  const first = ticks[0]!;
+  const early: OptionTradeTick = {
+    ...first,
+    executedAt: new Date(first.executedAt.getTime() - 600_000),
+    size: oi,
+    side: 'mid',
+    impliedVolatility: null,
+    delta: null,
+    gamma: null,
+  };
+  return [early, ...ticks];
+}
+
+/**
+ * The stream with `oi` extra lots on each print from the first at which the
+ * day's volume clears the cumulative gate, which eases the window gate alone.
+ * Each of those prints now clears the window gate by its own size, and no
+ * print changes sides of the cumulative one. So a tick that both gates stop
+ * stays stopped, and only the window gate's own decisions count.
+ */
+function easeWindowGate(
+  ticks: OptionTradeTick[],
+  oi: number,
+): OptionTradeTick[] {
+  let dayVol = 0;
+  return ticks.map((t) => {
+    dayVol += t.size;
+    return dayVol / oi >= LOTTERY_SPEC_V4.volToOiCumMin
+      ? { ...t, size: t.size + oi }
+      : t;
+  });
+}
+
 describe('detectChainFires against the frozen oracle', () => {
   it('property: detectChainFires equals the frozen oracle on 2,000 seeded streams', () => {
     for (const seed of SEEDS) {
@@ -140,7 +184,8 @@ describe('detectChainFires against the frozen oracle', () => {
     let seedBlocked = 0;
     let lastTickTrigger = 0;
     let priceZeroMattered = 0;
-    let oiDecided = 0;
+    let cumDecided = 0;
+    let windowDecided = 0;
     let ivDecided = 0;
     let deltaDecided = 0;
     let withSizeZero = 0;
@@ -165,20 +210,28 @@ describe('detectChainFires against the frozen oracle', () => {
       if (!isDeepStrictEqual(fires, repriced)) priceZeroMattered++;
 
       // Each relief moves one input so far that its gate can't stop a tick:
-      // OI / 100 for both vol/OI gates, then IV and |delta| at the top of the
-      // generator's range.
-      const smallOi = detectChainFiresOracle(
-        ticks,
-        oi / 100,
+      // extra volume for each vol/OI gate, then IV and |delta| at the top of
+      // the generator's range.
+      const cumEased = detectChainFiresOracle(
+        easeCumulativeGate(ticks, oi),
+        oi,
         dte,
         priorLastFireMs,
       );
-      const rewrittenByOi: (keyof OracleFire)[] = [
-        'openInterest',
+      if (gateDecided(fires, cumEased, ['triggerVolToOiCum'])) cumDecided++;
+
+      const windowEased = detectChainFiresOracle(
+        easeWindowGate(ticks, oi),
+        oi,
+        dte,
+        priorLastFireMs,
+      );
+      const rewrittenByVolume: (keyof OracleFire)[] = [
         'triggerVolToOiWindow',
         'triggerVolToOiCum',
+        'triggerWindowSize',
       ];
-      if (gateDecided(fires, smallOi, rewrittenByOi)) oiDecided++;
+      if (gateDecided(fires, windowEased, rewrittenByVolume)) windowDecided++;
 
       const highIv = detectChainFiresOracle(
         ticks.map((t) => ({ ...t, impliedVolatility: 1.2 })),
@@ -216,9 +269,14 @@ describe('detectChainFires against the frozen oracle', () => {
       priceZeroMattered,
       'seeds a price-0 print changed',
     ).toBeGreaterThanOrEqual(20);
-    expect(oiDecided, 'seeds a vol/OI gate decided').toBeGreaterThanOrEqual(
-      100,
-    );
+    expect(
+      cumDecided,
+      'seeds the cumulative vol/OI gate decided',
+    ).toBeGreaterThanOrEqual(50);
+    expect(
+      windowDecided,
+      'seeds the window vol/OI gate decided',
+    ).toBeGreaterThanOrEqual(50);
     expect(ivDecided, 'seeds the IV gate decided').toBeGreaterThanOrEqual(20);
     expect(deltaDecided, 'seeds the delta gate decided').toBeGreaterThanOrEqual(
       20,
