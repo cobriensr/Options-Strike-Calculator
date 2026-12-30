@@ -209,9 +209,9 @@ describe('detectChainFires against the frozen oracle', () => {
       );
       if (!isDeepStrictEqual(fires, repriced)) priceZeroMattered++;
 
-      // Each relief moves one input so far that its gate can't stop a tick:
-      // extra volume for each vol/OI gate, then IV and |delta| at the top of
-      // the generator's range.
+      // Each relief moves one input so far that its gate can't stop a tick the
+      // other gates would let through: extra volume for each vol/OI gate, then
+      // IV and |delta| at the top of the generator's range.
       const cumEased = detectChainFiresOracle(
         easeCumulativeGate(ticks, oi),
         oi,
