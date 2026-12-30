@@ -12,7 +12,7 @@
  * never written.
  *
  * The rule for history (`historyPick`, the owner's open question 1). Live's
- * `fetchMacroSnapshot` (api/cron/detect-lottery-fires.ts) keeps the newest row
+ * `fetchMacroSnapshot` (api/_lib/lottery-macro-snapshot.ts) keeps the newest row
  * of each source labelled in [trigger - 30 min, trigger], among the rows that
  * existed when it ran. A repaired row was written on 2026-12-17, so the time it
  * would have existed is not known; a row counts once its label is at least
