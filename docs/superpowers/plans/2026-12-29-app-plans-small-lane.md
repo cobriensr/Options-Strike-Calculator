@@ -76,7 +76,7 @@
 - **A failure that is a time limit** goes in `timeLimits` only, never also in `failures`, so no count doubles. Task 2c pins it.
 - **A run where most tests fail** writes at most 200 notes per Vitest process and keeps 20 per hold, so neither the run's writes nor the ledger line grow without bound. Task 2c pins the 200.
 - **A thrower whose wording changes** would stop its failures being counted, with no test failing. Task 2c's contract test ties each pattern to its thrower's source, the installed Vitest's included, and builds each sample from that source.
-- **A wait that fails a stall through an assertion,** such as `gate-lock.test.mjs`'s `handover`, is never a `TimeLimit`. Task 2c rewords it to the `gave up after <N> s waiting for …` shape, and ranks stall-like assertion notes ahead of the rest of the 20 kept.
+- **A wait that fails a stall through an assertion,** such as `gate-lock.test.mjs`'s `handover`, is never a `TimeLimit`. Task 2b's fix round 2 rewords it to the `gave up after <N> s waiting for …` shape, Task 2c's contract pins that, and Task 2c ranks stall-like assertion notes ahead of the rest of the 20 kept.
 
 ---
 
@@ -348,10 +348,10 @@ Added at the owner's request on 2026-12-29, about 21:20 CT: "Record every failur
   - `scripts/_lib/review-gate.mjs`: `FAILURES_FILE`, `readFailures`, `clearFailures`, and `chainReporters`' `failuresFile`;
   - `scripts/review-gate.mjs`: `runPlan` clears and reads the second file, and the `Hold` gains two fields;
   - `scripts/_lib/gate-plan.mjs`: a `RULES` row, `api/__tests__/no-database-guard.test.ts` → `scripts/_lib/gate-time-limits-reporter.test.mjs`, for the thrower contract (below);
-  - `scripts/_lib/gate-lock.test.mjs`: `handover` throws `` `gave up after ${(FALLBACK_MS - RETRY_MS) / 1000} s waiting for a handover, on the fake clock` `` where it now calls `expect(Date.now() - started).toBeLessThan(FALLBACK_MS - RETRY_MS)`. The condition is the same; only the error changes (ruling R9). Today a stalled handover fails as an `AssertionError` (`expected 14750 to be less than 14750`), which is never a `TimeLimit`, though spec Design 6's "What counts" names exactly this kind of wait.
+  - ~~`scripts/_lib/gate-lock.test.mjs`: `handover` throws `` `gave up after ${(FALLBACK_MS - RETRY_MS) / 1000} s waiting for a handover, on the fake clock` `` where it now calls `expect(Date.now() - started).toBeLessThan(FALLBACK_MS - RETRY_MS)`.~~ **Moved to Task 2b's fix round 2 (2026-12-30, ruling R11),** with `spawnHolder`'s `holder child did not hold the lock within <N> s`, reworded to `gave up after <N> s waiting for the holder child to hold the lock: …`. The condition is the same; only the error changes. A stalled handover used to fail as an `AssertionError` (`expected 14750 to be less than 14750`), which is never a `TimeLimit`, though spec Design 6's "What counts" names exactly this kind of wait. Task 2c keeps their contract rows.
 - Test: `gate-time-limits-reporter.test.mjs` (the notes and the thrower contract), `gate-time-limits-reporter.spawn.test.mjs`, `review-gate.test.mjs`, `review-gate.plan.cli.test.mjs`, and `gate-plan.test.mjs` if a test there pins `RULES` rows.
 
-Ten files at most, one feature: the reporter's notes and the hold's read ship together. No config changes: the configs pass the JSON list through, and only the reporter entry's options grow. So Vercel skips this push (`scripts/` only), and no file is a Railway or `nightly` watch path.
+Nine files at most, one feature: the reporter's notes and the hold's read ship together. No config changes: the configs pass the JSON list through, and only the reporter entry's options grow. So Vercel skips this push (`scripts/` only), and no file is a Railway or `nightly` watch path.
 
 **The reporter keeps its name** (ruling R5). A rename would touch `GATE_LIB_PREFIXES`, `SCRIPTS_SPAWN_TEST_FILES` and `vitest.scripts.config.ts`, a root config that deploys the app, for a name. Its header comment says it records time limits, then notes every other failure.
 
@@ -396,7 +396,7 @@ Ten files at most, one feature: the reporter's notes and the hold's read ship to
     - `gitTimeoutError` (`git-run.mjs`): the `GitError` message `` `git ${…}: ${detail}` `` with the detail `` `timed out after ${…} s` ``;
     - the scratch-git runner (`scratch-git.fixtures.mjs`);
     - `soon` (`review-gate.fixtures.mjs`) and its copies in `gate-lock.test.mjs` and `gate-runner.test.mjs`, plus `gate-runner.test.mjs`'s `waitFor`, which throws the same wording;
-    - `gate-lock.test.mjs`'s `readHolderLine` and `drain`, in the `gave up after <N> s waiting for …` wording that Task 2b's fix round 1 gave them (ruling R8); its `inGrace`, `` `gave up after ${…} s waiting for ${what}, ` + 'with the clock stopped short of the grace' ``; and its `handover`, in this task's new wording;
+    - `gate-lock.test.mjs`'s `readHolderLine` and `drain`, in the `gave up after <N> s waiting for …` wording that Task 2b's fix round 1 gave them (ruling R8); its `inGrace`, `` `gave up after ${…} s waiting for ${what}, ` + 'with the clock stopped short of the grace' ``; and its `handover` and `spawnHolder`, in the wording Task 2b's fix round 2 gave them (ruling R11);
     - `until` (`sync-deps.test.mjs`);
     - `runProbe` (`api/__tests__/no-database-guard.test.ts`);
     - **Vitest's own wording**, read from the installed package, so a Vitest bump that rewords a limit fails this test (a `package-lock.json` change is `global`, so its plan runs it). Chunk file names carry a hash, so each of these rows names a folder and passes when one `.js` file in it matches:
@@ -432,7 +432,7 @@ Ten files at most, one feature: the reporter's notes and the hold's read ship to
     - a small gate that moves gives its lane hold `failures` and `failureCount` of `null`, and the main hold its own.
 - [ ] **Step 2: Run** `npx vitest run --config vitest.scripts.config.ts scripts/_lib/gate-time-limits-reporter.test.mjs scripts/_lib/review-gate.test.mjs scripts/_lib/review-gate.plan.cli.test.mjs`, then the spawn test alone. Expected: FAIL.
 - [ ] **Step 3: Implement** the notes, the bound, the helpers, `chainReporters`' option, the `runPlan` change and the contract table.
-- [ ] **Step 4: Run** the same tests. Expected: PASS. Then, one at a time, reword one thrower's message by a word and confirm its contract row fails; restore it byte for byte. Do this for a repo thrower and for `handover`; for Vitest's rows, point one row's folder at an empty temp folder and confirm it fails, since `node_modules` is not edited. Then run `gate-lock.test.mjs` alone and confirm it passes with `handover`'s new error.
+- [ ] **Step 4: Run** the same tests. Expected: PASS. Then, one at a time, reword one thrower's message by a word and confirm its contract row fails; restore it byte for byte. Do this for a repo thrower and for `handover`; for Vitest's rows, point one row's folder at an empty temp folder and confirm it fails, since `node_modules` is not edited.
 - [ ] **Step 5: Gate** (full). Expected: exit 0, and the gate's own ledger line has `failures: []` and `failureCount: 0` on its hold.
 - [ ] **Step 6: Commit** `feat(gate): Note every other chain failure in the gate-runs ledger`, then push.
 
