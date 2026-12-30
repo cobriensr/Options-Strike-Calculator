@@ -4,10 +4,10 @@
  * Real Vitest runs of the line the repo's configs read the gate's reporter list
  * in by. With the list: Vitest imports the recording reporter from the absolute
  * path chainReporters names, hands it the error objects it makes for a
- * timed-out test, a timed-out beforeAll and a plain failed assertion, and still
- * prints its own failure lines. Without it, as outside a gate: the run starts
- * and Vitest makes its own pick. The reporter's own rules are in
- * gate-time-limits-reporter.test.mjs.
+ * timed-out test, a timed-out beforeAll, a plain failed assertion and one whose
+ * value has no text, and still prints its own failure lines. Without it, as
+ * outside a gate: the run starts and Vitest makes its own pick. The reporter's
+ * own rules are in gate-time-limits-reporter.test.mjs.
  *
  * Each run is a throwaway project in a temp dir, whose config reads the
  * variable the way the repo's two configs do, so it can't import anything of
@@ -72,9 +72,18 @@ const PLAIN_FAILURE = `test('a plain failure', () => {
 });
 `;
 
+// Vitest builds no diff for this matcher, so the Error stays the assertion's
+// `actual` and arrives as a plain object whose toString is a string: String()
+// throws on it. `soft`, so the time-out joins it in the one list of errors.
+const VALUE_WITHOUT_TEXT = `test('a value with no text, then a time-out', async () => {
+  expect.soft(new Error('boom')).toBeInstanceOf(TypeError);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+}, 50);
+`;
+
 /**
- * The project, in a temp dir: one timed-out test, two timed-out hooks and one
- * plain failure.
+ * The project, in a temp dir: one timed-out test, two timed-out hooks, one
+ * plain failure, and one test that fails an assertion and then times out.
  */
 function project() {
   const dir = makeTempDir('gate-time-limits-run-');
@@ -84,6 +93,7 @@ function project() {
   writeFileSync(path.join(dir, 'module-hook.test.mjs'), MODULE_HOOK);
   writeFileSync(path.join(dir, 'suite-hook.test.mjs'), SUITE_HOOK);
   writeFileSync(path.join(dir, 'plain.test.mjs'), PLAIN_FAILURE);
+  writeFileSync(path.join(dir, 'unshown.test.mjs'), VALUE_WITHOUT_TEXT);
   return dir;
 }
 
@@ -176,6 +186,12 @@ describe('a Vitest run of the config line', () => {
         test: 'a suite whose setup outlives its limit',
         ms: 50,
       }),
+      expect.objectContaining({
+        kind: 'test',
+        file: 'unshown.test.mjs',
+        test: 'a value with no text, then a time-out',
+        ms: 50,
+      }),
     ]);
     expect(linesByFile(failuresFile), output).toEqual([
       expect.objectContaining({
@@ -187,7 +203,17 @@ describe('a Vitest run of the config line', () => {
         expected: '2',
         actual: '1',
       }),
+      expect.objectContaining({
+        where: 'test',
+        name: 'AssertionError',
+        file: 'unshown.test.mjs',
+        message: 'expected Error: boom to be an instance of TypeError',
+        // The matcher names no expected value; the actual one has no text.
+        expected: null,
+        actual: null,
+      }),
     ]);
+    expect(output).not.toContain('gate-time-limits: could not record');
   });
 
   it("runs, and prints its failures, with the variable unset: Vitest's own pick", () => {
@@ -202,7 +228,7 @@ describe('a Vitest run of the config line', () => {
 
     expect(status, output).toBe(1);
     expect(output).toContain('Test timed out in 50ms.');
-    expect(output).toContain('Test Files  4 failed (4)');
+    expect(output).toContain('Test Files  5 failed (5)');
     expect(existsSync(path.join(dir, 'limits.jsonl'))).toBe(false);
     expect(existsSync(path.join(dir, 'failures.jsonl'))).toBe(false);
     // The runner's reporter was in the pick, and the runner's summary was not

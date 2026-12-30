@@ -980,6 +980,83 @@ describe('the time-limit reporter', () => {
       expect(notes()).toEqual([expect.objectContaining({ name: null })]);
     });
 
+    // What an Error inside an error becomes on its way from a worker: its
+    // prototype's toString arrives as a string, so String() throws on it.
+    const NO_TEXT = Object.freeze({ toString: 'Function<toString>' });
+    const LATER_LIMIT = errorOf('Test timed out in 5ms.');
+
+    it.each(['expected', 'actual'])(
+      'notes an %s value that has no text as null, and goes on to a later limit',
+      (field) => {
+        const values = { expected: '1', actual: '2', [field]: NO_TEXT };
+
+        noting.onTestCaseResult(
+          testCaseOf({ errors: [assertion('m', values), LATER_LIMIT] }),
+        );
+
+        expect(notes()).toEqual([
+          expect.objectContaining({ ...values, [field]: null }),
+        ]);
+        expect(entries()).toEqual([expect.objectContaining({ kind: 'test' })]);
+        expect(stderr).not.toHaveBeenCalled();
+      },
+    );
+
+    it('notes a message that has no text as empty, and goes on to a later limit', () => {
+      noting.onTestCaseResult(
+        testCaseOf({ errors: [errorOf(NO_TEXT), LATER_LIMIT] }),
+      );
+
+      expect(notes()).toEqual([expect.objectContaining({ message: '' })]);
+      expect(entries()).toEqual([expect.objectContaining({ kind: 'test' })]);
+      expect(stderr).not.toHaveBeenCalled();
+    });
+
+    it('reads a cause whose message has no text as no limit, and goes on', () => {
+      const failed =
+        '[vitest-pool]: Failed to start forks worker for test files /repo/a.';
+      const error = errorOf(failed, { cause: errorOf(NO_TEXT) });
+
+      noting.onTestCaseResult(testCaseOf({ errors: [error, LATER_LIMIT] }));
+
+      expect(notes()).toEqual([expect.objectContaining({ message: failed })]);
+      expect(entries()).toEqual([expect.objectContaining({ kind: 'test' })]);
+      expect(stderr).not.toHaveBeenCalled();
+    });
+
+    it('files an error whose test path has no text under no module, and goes on', () => {
+      noting.onTestRunEnd(
+        [moduleOf()],
+        [
+          errorOf('boom', { VITEST_TEST_PATH: NO_TEXT }),
+          errorOf('[birpc] timeout on calling "x"'),
+        ],
+        'failed',
+      );
+
+      expect(notes()).toEqual([
+        expect.objectContaining({ file: null, project: null }),
+      ]);
+      expect(entries()).toEqual([expect.objectContaining({ kind: 'rpc' })]);
+      expect(stderr).not.toHaveBeenCalled();
+    });
+
+    it('warns, and throws nothing, when what a hook throws has no text', () => {
+      const testCase = {
+        fullName: 'x',
+        module: moduleOf(),
+        result: () => {
+          throw Object.assign(new Error('boom'), { message: NO_TEXT });
+        },
+      };
+
+      expect(() => noting.onTestCaseResult(testCase)).not.toThrow();
+
+      expect(stderr.mock.calls.map(([line]) => line)).toEqual([
+        'gate-time-limits: could not record time limits or failures: an error with no text\n',
+      ]);
+    });
+
     it('cuts a message at 200 characters', () => {
       noting.onTestCaseResult(
         testCaseOf({ errors: [errorOf('x'.repeat(300))] }),

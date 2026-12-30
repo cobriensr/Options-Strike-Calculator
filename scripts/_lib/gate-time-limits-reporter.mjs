@@ -98,20 +98,33 @@ const FIXTURE_LIMITS = [
   { pattern: /^timed out after (\d+(?:\.\d+)?) s waiting for /, unit: 1000 },
 ];
 
-/** The first line of an error's message; '' for none. */
-const firstLine = (message) => String(message ?? '').split(/\r?\n/, 1)[0];
+/**
+ * A value Vitest handed over, as text; null for one that has none. String()
+ * throws on some: an Error inside an error arrives from a worker as a plain
+ * object whose toString is the string 'Function<toString>'.
+ */
+function textOf(value) {
+  try {
+    return String(value);
+  } catch {
+    return null;
+  }
+}
 
-/** What a note keeps of an assertion's value; null for none. */
-const shownValue = (value) =>
-  value === undefined
-    ? null
-    : firstLine(String(value)).slice(0, MAX_VALUE_LENGTH);
+/** The first line of an error's message; '' for none, or one with no text. */
+const firstLine = (message) =>
+  textOf(message ?? '')?.split(/\r?\n/, 1)[0] ?? '';
+
+/** What a note keeps of an assertion's value; null for none, or no text. */
+const shownValue = (value) => {
+  const text = value === undefined ? null : textOf(value);
+  return text === null ? null : firstLine(text).slice(0, MAX_VALUE_LENGTH);
+};
 
 /** A warning: the reporter never fails a run. */
 function warn(what, error) {
-  process.stderr.write(
-    `gate-time-limits: could not record ${what}: ${String(error?.message ?? error)}\n`,
-  );
+  const why = textOf(error?.message ?? error) ?? 'an error with no text';
+  process.stderr.write(`gate-time-limits: could not record ${what}: ${why}\n`);
 }
 
 /** Whether an error is one of Vitest's limits on talking to a worker. */
@@ -147,7 +160,8 @@ function limitOf(line, cause) {
 }
 
 /** A path as two spellings of it compare: Windows ignores slashes and case. */
-const pathKey = (file) => String(file).replaceAll('\\', '/').toLowerCase();
+const pathKey = (file) =>
+  (textOf(file) ?? '').replaceAll('\\', '/').toLowerCase();
 
 /** Where a test module's failures are filed. */
 function placeOf(module) {
@@ -231,7 +245,7 @@ export default class TimeLimitsReporter {
     try {
       body();
     } catch (error) {
-      warn('time limits', error);
+      warn('time limits or failures', error);
     }
   }
 
