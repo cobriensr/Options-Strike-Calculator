@@ -156,11 +156,85 @@ describe('the time-limit reporter', () => {
     ]);
   });
 
+  /** The inner start limit of Vitest's pool runner, the cause of a failure. */
+  const NO_ANSWER =
+    '[vitest-pool-runner]: Timeout waiting for worker to respond';
+  const START_FAILED =
+    '[vitest-pool]: Failed to start forks worker for test files /repo/a.test.ts.';
+
+  it.each([
+    [
+      'a runner that never started',
+      errorOf('[vitest-pool]: Timeout starting forks runner.'),
+    ],
+    [
+      'a worker that never answered its start',
+      errorOf(START_FAILED, { cause: errorOf(NO_ANSWER) }),
+    ],
+  ])("writes Vitest's worker start limit as rpc: %s", (_what, error) => {
+    reporter.onTestRunEnd([], [error], 'failed');
+
+    expect(entries()).toEqual([
+      {
+        kind: 'rpc',
+        project: null,
+        file: null,
+        test: null,
+        ms: null,
+        message: error.message,
+        at: SEEN_AT,
+      },
+    ]);
+  });
+
+  it.each([
+    [
+      'a start that failed for another reason',
+      errorOf(START_FAILED, { cause: errorOf('spawn ENOMEM') }),
+    ],
+    ['a start that failed with no cause', errorOf(START_FAILED)],
+    [
+      'a cause that only quotes the limit',
+      errorOf(START_FAILED, { cause: errorOf(`x: ${NO_ANSWER}`) }),
+    ],
+    [
+      'the limit under another message',
+      errorOf('[vitest-pool]: Worker forks emitted error.', {
+        cause: errorOf(NO_ANSWER),
+      }),
+    ],
+    [
+      'a start failure only quoted',
+      errorOf(`x: ${START_FAILED}`, { cause: errorOf(NO_ANSWER) }),
+    ],
+    [
+      'a runner timeout only quoted',
+      errorOf('x: [vitest-pool]: Timeout starting forks runner.'),
+    ],
+    [
+      'a worker that was slow to stop',
+      errorOf('[vitest-pool]: Timeout terminating forks worker.'),
+    ],
+    ['a cause that is a string', errorOf(START_FAILED, { cause: NO_ANSWER })],
+    ['a cause that is a number', errorOf(START_FAILED, { cause: 7 })],
+    ['a cause that is null', errorOf(START_FAILED, { cause: null })],
+  ])('writes nothing, and warns of nothing, for %s', (_what, error) => {
+    reporter.onTestRunEnd([], [error], 'failed');
+
+    expect(existsSync(file)).toBe(false);
+    expect(stderr).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['child process timed out after 60 s: node chain.cjs', 60_000],
     ['git status --porcelain: timed out after 300 s', 300_000],
     ['git init -q timed out after 500 ms in /tmp/scratch', 500],
     ['gave up after 60 s waiting for the waiting line', 60_000],
+    ['gave up after 10 s waiting for the holder line', 10_000],
+    [
+      'gave up after 10 s waiting for clean-up: 2 waiter(s) still waiting',
+      10_000,
+    ],
     ['timed out after 0.5 s waiting for the file', 500],
   ])("writes the repo's own limit: %s", (message, ms) => {
     reporter.onTestCaseResult(testCaseOf({ errors: [errorOf(message)] }));
@@ -180,6 +254,16 @@ describe('the time-limit reporter', () => {
     'x: gave up after 60 s waiting for the waiting line',
     'x: timed out after 60 s waiting for the file',
   ])('writes nothing for a limit a message only quotes: %s', (message) => {
+    reporter.onTestCaseResult(testCaseOf({ errors: [errorOf(message)] }));
+
+    expect(existsSync(file)).toBe(false);
+  });
+
+  // gate-lock.test.mjs worded two of its waits this way, which no pattern takes.
+  it.each([
+    'no holder line within 10 s',
+    'clean-up gave up after 10 s with 2 waiter(s) still waiting',
+  ])('writes nothing for a wording no pattern takes: %s', (message) => {
     reporter.onTestCaseResult(testCaseOf({ errors: [errorOf(message)] }));
 
     expect(existsSync(file)).toBe(false);
@@ -399,7 +483,8 @@ describe("the Vitest configs' reporter list", () => {
   });
 
   // Empty, so Vitest makes its own pick. Never `undefined`, which stops a run
-  // at start-up (gate-time-limits-reporter.spawn.test.mjs runs both ways).
+  // at start-up. gate-time-limits-reporter.spawn.test.mjs runs a config line
+  // with the list and with the variable unset, not with `undefined`.
   it.each(CONFIGS)(
     '%s names none when the variable is unset or empty',
     async (_name, load) => {

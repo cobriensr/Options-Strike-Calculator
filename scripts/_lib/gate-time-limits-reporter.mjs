@@ -19,13 +19,14 @@ import { appendFileSync } from 'node:fs';
 /**
  * @typedef {object} TimeLimit One failure on a time limit.
  * @property {'test' | 'hook' | 'rpc' | 'fixture'} kind Vitest's test or hook
- *   limit, its worker call limit, or one of the repo's own.
+ *   limit, one of its limits on talking to a worker (a call, or a start), or
+ *   one of the repo's own.
  * @property {string | null} project The test module's project name.
  * @property {string | null} file The module, repo-relative, forward slashes.
  * @property {string | null} test The test's full name; null for a suite or
- *   module hook, and for a worker call.
- * @property {number | null} ms The limit the message names; null for a worker
- *   call, which names none.
+ *   module hook, and for 'rpc'.
+ * @property {number | null} ms The limit the message names; null for 'rpc',
+ *   whose messages name none.
  * @property {string} message The error's first line, at most 200 characters.
  * @property {string} at When the reporter saw it (ISO). An error that no test
  *   or hook holds reaches a reporter only at the run's end.
@@ -41,12 +42,24 @@ const VITEST_LIMIT = /^(Test|Hook) timed out in (\d+)ms\b/;
 const RPC_LIMIT = '[birpc] timeout on calling "';
 
 /**
+ * Vitest's two limits on starting a worker. The pool's (90 s in 4.1) names
+ * itself. The pool runner's (60 s) arrives as the cause of a start failure,
+ * which any other fault also raises, so only the cause says it was a limit.
+ */
+const RUNNER_START_LIMIT = /^\[vitest-pool\]: Timeout starting \S+ runner\./;
+const WORKER_START_FAILURE =
+  /^\[vitest-pool\]: Failed to start \S+ worker for test files /;
+const WORKER_ANSWER_LIMIT =
+  /^\[vitest-pool-runner\]: Timeout waiting for worker to respond/;
+
+/**
  * The repo's own limits: what each one's message looks like, and the ms in one
  * unit of the number it quotes. Anchored at the start, so a product message
  * that only ends in a timeout is not one of them. The throwers: spawnChild
  * (spawn-timeout.fixtures.mjs), gitTimeoutError (git-run.mjs), the git fixture
- * (scratch-git.fixtures.mjs), soon (review-gate.fixtures.mjs) and until
- * (sync-deps.test.mjs).
+ * (scratch-git.fixtures.mjs), soon (review-gate.fixtures.mjs), until
+ * (sync-deps.test.mjs) and the waits of gate-lock.test.mjs and
+ * gate-runner.test.mjs.
  */
 const FIXTURE_LIMITS = [
   { pattern: /^child process timed out after (\d+(?:\.\d+)?) s: /, unit: 1000 },
@@ -56,19 +69,32 @@ const FIXTURE_LIMITS = [
   { pattern: /^timed out after (\d+(?:\.\d+)?) s waiting for /, unit: 1000 },
 ];
 
+/** The first line of an error's message; '' for none. */
+const firstLine = (message) => String(message ?? '').split(/\r?\n/, 1)[0];
+
+/** Whether an error is one of Vitest's limits on talking to a worker. */
+function isWorkerLimit(line, cause) {
+  return (
+    line.startsWith(RPC_LIMIT) ||
+    RUNNER_START_LIMIT.test(line) ||
+    (WORKER_START_FAILURE.test(line) &&
+      WORKER_ANSWER_LIMIT.test(firstLine(cause?.message)))
+  );
+}
+
 /**
- * The kind and limit an error's first line names, or null when it is no time
- * limit.
+ * The kind and limit an error names, or null when it is no time limit.
  *
- * @param {string} line
+ * @param {string} line The first line of its message.
+ * @param {any} cause Its `cause`, whatever that is.
  * @returns {{ kind: TimeLimit['kind'], ms: number | null } | null}
  */
-function limitOf(line) {
+function limitOf(line, cause) {
   const own = VITEST_LIMIT.exec(line);
   if (own) {
     return { kind: own[1] === 'Test' ? 'test' : 'hook', ms: Number(own[2]) };
   }
-  if (line.startsWith(RPC_LIMIT)) return { kind: 'rpc', ms: null };
+  if (isWorkerLimit(line, cause)) return { kind: 'rpc', ms: null };
   for (const { pattern, unit } of FIXTURE_LIMITS) {
     const found = pattern.exec(line);
     if (found) {
@@ -162,8 +188,8 @@ export default class TimeLimitsReporter {
    */
   #add(error, { file, project }, test) {
     if (error?.name === 'AssertionError') return;
-    const [line] = String(error?.message ?? '').split(/\r?\n/, 1);
-    const limit = limitOf(line);
+    const line = firstLine(error?.message);
+    const limit = limitOf(line, error?.cause);
     if (limit === null) return;
     /** @type {TimeLimit} */
     const entry = {

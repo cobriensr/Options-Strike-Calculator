@@ -226,7 +226,11 @@ function readHolderLine(pipeName) {
     };
     const timer = realSetTimeout(
       () =>
-        finish(new Error(`no holder line within ${WAIT_DEADLINE_MS / 1000} s`)),
+        finish(
+          new Error(
+            `gave up after ${WAIT_DEADLINE_MS / 1000} s waiting for the holder line`,
+          ),
+        ),
       WAIT_DEADLINE_MS,
     );
     socket.setEncoding('utf8');
@@ -366,7 +370,7 @@ async function drain() {
     if (performance.now() - started > WAIT_DEADLINE_MS) {
       const open = tracked.filter((entry) => !entry.settled).length;
       throw new Error(
-        `clean-up gave up after ${WAIT_DEADLINE_MS / 1000} s with ${open} waiter(s) still waiting`,
+        `gave up after ${WAIT_DEADLINE_MS / 1000} s waiting for clean-up: ${open} waiter(s) still waiting`,
       );
     }
     const winner = tracked.find((entry) => entry.lock && !entry.released);
