@@ -144,8 +144,10 @@ Single asyncio process:
    the backoff only after a 60 s healthy session, re-sends every join
    after a reconnect, and re-joins any still-unacked channel every 60 s.
 
-   **Mirror sockets.** UW drops 70–120 of our sockets per weekday and
-   replays nothing after a drop, so the trades in each gap were lost. With
+   **Mirror sockets.** Our UW sockets disconnected 70–120 times a weekday,
+   summed over the six sockets of the time (1,072 drops from 10-29 to
+   11-13), and UW replays nothing after a drop, so the trades in each gap
+   were lost. With
    `WS_REDUNDANT_OPTION_TRADES` on (the default), `channel_shards` appends
    mirror shards after every other shard: every per-ticker `option_trades:`
    channel again, chunked at the same cap, with no globals. The mirrors are
@@ -371,8 +373,8 @@ Single asyncio process:
      option-trade handlers drop before their queue. It is not backpressure,
      so it never reaches `drop_count` or the drop reporter. `single_copy`
      counts trades that only one socket delivered, once the trade's 2-minute
-     window closes (so it lags by up to ~2 minutes). About half of them
-     were missed by the primary, so the mirror saved them. Both stay 0 on
+     window closes (so it lags by up to ~2 minutes). It records no socket,
+     so it can't say which socket missed the trade. Both stay 0 on
      every other handler, and on these while the kill switch is off. Each
      option-trade handler logs both, plus their change since its previous
      line, at info level about every 5 minutes (message

@@ -156,7 +156,8 @@ PER_CONN_MAX = 45
 
 # UW caps one API token at 10 websocket connections (see ws_lease.py). The
 # shard count, mirrors included, must stay at or under it: a connection past
-# the cap has its joins rejected silently and the daemon runs half-subscribed.
+# the cap has its joins refused and the daemon runs half-subscribed. UW answers
+# with an error frame rather than silence (see Router._report_error_frame).
 UW_MAX_CONNECTIONS = 10
 
 _OPTION_TRADES_PREFIX = "option_trades:"

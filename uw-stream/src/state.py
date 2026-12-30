@@ -121,9 +121,9 @@ class HandlerMetrics:
     channel joined on two sockets, each trade arrives twice:
     ``dupes_dropped`` counts the second copies the handler dropped before its
     queue (not backpressure, so never in ``drop_count``), and ``single_copy``
-    counts trades that only one socket delivered. About half of those are
-    trades the primary missed and the mirror saved. It is counted when a
-    trade's two-minute window closes, so it lags by up to ~2 minutes.
+    counts trades that only one socket delivered; which socket isn't
+    recorded. It is counted when a trade's two-minute window closes, so it
+    lags by up to ~2 minutes.
 
     ``filtered`` counts payloads a handler discarded before its queue because
     they can never become rows. Like ``dupes_dropped`` it is not backpressure,
