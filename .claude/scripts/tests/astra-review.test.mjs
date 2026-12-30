@@ -1,0 +1,1295 @@
+// Tests for .claude/scripts/astra-review.mjs, run as a child process against small git repos in a temp folder.
+// Their PATH holds only the stand-ins for `codex` and `claude` and the folder of Git (Node is started by its full
+// path), so the real programs can't be found and no test reaches OpenAI or Anthropic.
+// Run: node --test .claude/scripts/tests/astra-review.test.mjs
+import { after, describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const SCRIPT = join(here, '..', 'astra-review.mjs');
+const WIN = process.platform === 'win32';
+
+const scratch = mkdtempSync(join(tmpdir(), 'astra-test-'));
+after(() => rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }));
+
+let counter = 0;
+const fresh = (label) => {
+  const dir = join(scratch, `${label}-${(counter += 1)}`);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+};
+
+// --- the world the script runs in ------------------------------------------------------------------------------------
+
+const home = fresh('home');
+const gitConfig = join(home, 'gitconfig');
+writeFileSync(gitConfig, '');
+
+/** The folder that holds Git: its own on Windows; elsewhere a private one, as /usr/bin may hold the real programs. */
+function gitFolder() {
+  const found = process.env.PATH.split(delimiter)
+    .map((dir) => join(dir, WIN ? 'git.exe' : 'git'))
+    .find((file) => existsSync(file));
+  assert.ok(found, 'git is not on PATH');
+  if (WIN) return dirname(found);
+  const dir = fresh('git');
+  symlinkSync(found, join(dir, 'git'));
+  return dir;
+}
+const GIT_DIR = gitFolder();
+
+const envFor = (bin, temp) => ({
+  PATH: [bin, GIT_DIR].join(delimiter),
+  HOME: home,
+  USERPROFILE: home,
+  TEMP: temp,
+  TMP: temp,
+  TMPDIR: temp,
+  GIT_CONFIG_GLOBAL: gitConfig,
+  GIT_CONFIG_NOSYSTEM: '1',
+  ...(WIN && {
+    SystemRoot: process.env.SystemRoot,
+    ComSpec: process.env.ComSpec,
+    PATHEXT: '.COM;.EXE;.BAT;.CMD',
+  }),
+});
+
+function git(dir, ...args) {
+  const result = spawnSync('git', ['-C', dir, ...args], {
+    encoding: 'utf8',
+    env: envFor(GIT_DIR, scratch),
+  });
+  assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+function write(dir, files) {
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
+}
+
+function commit(dir, message, files) {
+  write(dir, files);
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', message);
+  return git(dir, 'rev-parse', 'HEAD');
+}
+
+/** A made-up repo on branch `work`, with `origin/main` at its first commit, which holds `base`. */
+function repo(base = {}) {
+  const dir = fresh('repo');
+  git(dir, 'init', '-q', '-b', 'main');
+  git(dir, 'config', 'user.name', 'Test Author');
+  git(dir, 'config', 'user.email', 'author@example.com');
+  git(dir, 'config', 'core.autocrlf', 'false');
+  commit(dir, 'chore: Start', {
+    '.gitignore': '.env.local\ndocs/tmp/\n',
+    'README.md': 'A made-up repo.\n',
+    ...base,
+  });
+  git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  git(dir, 'switch', '-q', '-c', 'work');
+  return dir;
+}
+
+/** A repo with one change on `work`, ready for a `diff` run. */
+function changedRepo(message = 'feat(a): Add the sum') {
+  const dir = repo();
+  commit(dir, message, { 'src/a.ts': 'export const sum = 1;\n' });
+  return dir;
+}
+
+// --- the stand-ins ---------------------------------------------------------------------------------------------------
+
+/** Both stand-in programs. It runs inside them, so it may use only what it requires itself. */
+function standIn(role, bin) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const args = process.argv.slice(2);
+  const plan = JSON.parse(
+    fs.readFileSync(path.join(bin, `${role}.json`), 'utf8'),
+  );
+  if (args[0] === '--version') {
+    if (plan.version) console.log(`codex-cli ${plan.version}`);
+    else {
+      process.stderr.write('cannot start');
+      process.exitCode = 1;
+    }
+    return;
+  }
+  let input = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => (input += chunk));
+  process.stdin.on('end', () => {
+    const seen = path.join(bin, `${role}-seen.json`);
+    fs.writeFileSync(
+      `${seen}.part`,
+      JSON.stringify({
+        args,
+        pid: process.pid,
+        cwd: process.cwd(),
+        entries: fs.readdirSync(process.cwd()),
+        effort: process.env.CLAUDE_CODE_EFFORT_LEVEL ?? null,
+        input,
+      }),
+    );
+    fs.renameSync(`${seen}.part`, seen);
+    const answer = () => {
+      if (role === 'codex') {
+        for (const event of plan.events)
+          process.stdout.write(`${JSON.stringify(event)}\n`);
+        const out = args[args.indexOf('--output-last-message') + 1];
+        if (plan.answer !== null) fs.writeFileSync(out, plan.answer);
+      } else process.stdout.write(plan.answer);
+      process.stderr.write(plan.stderr);
+      process.exitCode = plan.exit;
+      // A hang ends by itself, and leaves a mark that shows nothing stopped it.
+      if (plan.hang)
+        setTimeout(
+          () => fs.writeFileSync(path.join(bin, `${role}-survived`), ''),
+          30_000,
+        );
+    };
+    const until = Date.now() + 20_000;
+    const waitFor = () =>
+      plan.waitFor &&
+      !fs.existsSync(path.join(bin, plan.waitFor)) &&
+      Date.now() < until
+        ? setTimeout(waitFor, 20)
+        : answer();
+    waitFor();
+  });
+}
+
+function program(bin, script, name) {
+  write(bin, {
+    [script]: `(${standIn})(${JSON.stringify(name)}, ${JSON.stringify(bin)});\n`,
+  });
+  if (WIN) {
+    write(bin, {
+      [`${name}.cmd`]: `@"${process.execPath}" "%~dp0${script.replaceAll('/', '\\')}" %*\r\n`,
+    });
+    return;
+  }
+  write(bin, {
+    [name]: `#!/bin/sh\nexec "${process.execPath}" "${join(bin, script)}" "$@"\n`,
+  });
+  chmodSync(join(bin, name), 0o755);
+}
+
+const item = (type, more = {}, event = 'item.completed') => ({
+  type: event,
+  item: { id: `item_${(counter += 1)}`, type, ...more },
+});
+const COMPLETED = {
+  type: 'turn.completed',
+  usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 7 },
+};
+const GOOD_EVENTS = [
+  { type: 'thread.started' },
+  { type: 'turn.started' },
+  item('reasoning', { text: 'thinking' }),
+  item('agent_message', { text: 'done' }),
+  COMPLETED,
+];
+const turnFailed = (message) => [
+  { type: 'turn.started' },
+  { type: 'error', message },
+  { type: 'turn.failed', error: { message } },
+];
+const USAGE_LIMIT =
+  'You’ve hit your usage limit. Upgrade to Pro, or try again at Dec 30th, 2026 2:59 AM.';
+
+const finding = (...words) =>
+  words
+    .map(
+      (word, i) =>
+        `### Finding ${i + 1}\n\n1. ${word}.ts:1\n2. The ${word} case is wrong.\n`,
+    )
+    .join('\n');
+
+/** A stand-in bin folder. `null` leaves that program out. */
+function standins({ codex, claude } = {}) {
+  const bin = fresh('bin');
+  if (codex !== null) {
+    write(bin, {
+      'codex.json': JSON.stringify({
+        version: '0.180.0',
+        events: GOOD_EVENTS,
+        answer: finding('alpha'),
+        stderr: '',
+        exit: 0,
+        ...codex,
+      }),
+    });
+    program(bin, 'node_modules/@openai/codex/bin/codex.js', 'codex');
+  }
+  if (claude !== null) {
+    write(bin, {
+      'claude.json': JSON.stringify({
+        answer: finding('beta'),
+        stderr: '',
+        exit: 0,
+        ...claude,
+      }),
+    });
+    program(bin, 'claude.js', 'claude');
+  }
+  return bin;
+}
+
+const seen = (bin, role) => {
+  const file = join(bin, `${role}-seen.json`);
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
+};
+
+/** Run the script in `dir`. */
+function run(dir, args, { bin = standins(), env = {} } = {}) {
+  const temp = fresh('temp');
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [SCRIPT, ...args], {
+      cwd: dir,
+      env: { ...envFor(bin, temp), ...env },
+      timeout: 90_000,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (c) => (stdout += c));
+    child.stderr.setEncoding('utf8').on('data', (c) => (stderr += c));
+    child.on('error', reject);
+    child.on('close', (status) => {
+      const [id, line] = stdout.split('\n');
+      resolve({
+        status,
+        stdout,
+        stderr,
+        id,
+        line,
+        temp,
+        bin,
+        list: stdout.slice(stdout.indexOf('\n\n') + 2),
+        sent: seen(bin, 'codex')?.input,
+      });
+    });
+  });
+}
+
+const astraDir = (dir) => join(dir, 'docs', 'tmp', 'astra');
+const logOf = (dir) => {
+  const file = join(astraDir(dir), 'runs.jsonl');
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+};
+
+const expectRan = (r) => {
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.line, /^ran: /);
+};
+const expectDidNotRun = (r, reason) => {
+  assert.equal(r.status, 3, r.stdout + r.stderr);
+  assert.ok(
+    r.line.startsWith(`did-not-run: ${reason}`),
+    `${r.line} is not ${reason}`,
+  );
+};
+const nothingSent = (bin) => {
+  assert.equal(seen(bin, 'codex'), null, 'codex was sent a text');
+  assert.equal(seen(bin, 'claude'), null, 'claude was sent a text');
+};
+
+// --- reading the text that was sent ----------------------------------------------------------------------------------
+
+const HEADINGS = [
+  'Commit messages',
+  'Diff of the source files',
+  'Changed source files, after the change',
+  'Diff of the tests',
+  'Diff of the docs',
+  'Files the changed files import',
+  "The project's rules: CLAUDE.md",
+  'Files the document names',
+  'Not included',
+];
+
+/** The text under the heading `# title`, up to the next known heading; '' when there is no such part. */
+function part(text, title) {
+  const at = text.indexOf(`\n# ${title}\n`);
+  if (at === -1) return '';
+  const next = HEADINGS.map((h) => text.indexOf(`\n# ${h}\n`, at + 1)).filter(
+    (i) => i > at,
+  );
+  return text.slice(at, next.length > 0 ? Math.min(...next) : text.length);
+}
+
+const filesIn = (text) => [...text.matchAll(/^## (.+)$/gm)].map((m) => m[1]);
+const numbered = (lines, from = 1) =>
+  lines.map((line, i) => `${from + i}\t${line}`).join('\n');
+/** `count` lines of about `width` characters, each one `// <label> <n> ....`. */
+const filler = (label, count, width) =>
+  Array.from({ length: count }, (_, i) =>
+    `// ${label} ${i + 1} `.padEnd(width, '.'),
+  );
+
+describe('astra-review', { concurrency: 4 }, () => {
+  test('the test PATH cannot reach the real codex or claude', async () => {
+    const names = ['codex', 'claude'].flatMap((n) =>
+      ['', '.exe', '.cmd', '.bat', '.ps1'].map((ext) => n + ext),
+    );
+    for (const name of names)
+      assert.ok(!existsSync(join(GIT_DIR, name)), `${name} is beside git`);
+    const bin = standins({ codex: null, claude: null });
+    const r = await run(changedRepo(), ['diff'], { bin });
+    expectDidNotRun(r, 'not-installed');
+  });
+
+  test('both readers get the same text with the flags of the design, and the list is saved', async () => {
+    const dir = changedRepo();
+    const r = await run(dir, ['diff'], {
+      env: { CLAUDE_CODE_EFFORT_LEVEL: 'max' },
+    });
+    expectRan(r);
+    const codex = seen(r.bin, 'codex');
+    const claude = seen(r.bin, 'claude');
+    assert.equal(codex.input, claude.input);
+    const prompt = readFileSync(
+      join(here, '..', 'astra-review', 'diff.md'),
+      'utf8',
+    );
+    assert.ok(codex.input.startsWith(prompt.trimEnd()));
+
+    const cd = codex.args[codex.args.indexOf('--cd') + 1];
+    const out = codex.args[codex.args.indexOf('--output-last-message') + 1];
+    assert.deepEqual(codex.args, [
+      ...['exec', '--model', 'gpt-6.3-astra', '--effort', 'high'],
+      ...['--sandbox', 'read-only', '-c', 'windows.sandbox="unelevated"'],
+      ...['-c', 'approval_policy="never"'],
+      ...[
+        'shell_tool',
+        'unified_exec',
+        'apps',
+        'plugins',
+        'remote_plugin',
+        'view_image',
+        'browser_use',
+        'browser_use_external',
+        'in_app_browser',
+        'computer_use',
+        'image_generation',
+      ].flatMap((feature) => ['--disable', feature]),
+      ...['--web-search', 'disabled', '--no-subagents', '--ephemeral'],
+      ...['--ignore-user-config', '--skip-git-repo-check', '--json'],
+      ...['--cd', cd, '--output-last-message', out, '-'],
+    ]);
+    assert.deepEqual(claude.args, [
+      ...['-p', '--safe-mode', '--model', 'claude-opus-5-6'],
+      ...['--effort', 'high', '--tools', '', '--no-session-persistence'],
+    ]);
+    assert.equal(claude.effort, null);
+    assert.deepEqual(codex.entries, []);
+    assert.deepEqual(claude.entries, []);
+    assert.notEqual(codex.cwd, claude.cwd);
+    assert.deepEqual(readdirSync(r.temp), [], 'a temp folder was left behind');
+
+    assert.match(r.id, /^\d{8}-\d{6}-[0-9a-f]{4}$/);
+    assert.equal(
+      readFileSync(join(astraDir(dir), `${r.id}.md`), 'utf8'),
+      r.list,
+    );
+    assert.deepEqual(readdirSync(astraDir(dir)).sort(), [
+      `${r.id}.md`,
+      'runs.jsonl',
+    ]);
+    const [entry] = logOf(dir);
+    assert.equal(entry.kind, 'run');
+    assert.equal(entry.id, r.id);
+    assert.equal(entry.type, 'diff');
+    assert.equal(entry.target, 'work');
+    assert.equal(entry.test, false);
+    assert.equal(entry.state, 'ran');
+    assert.equal(entry.commits.head, git(dir, 'rev-parse', 'HEAD'));
+    assert.equal(entry.commits.base, git(dir, 'rev-parse', 'origin/main'));
+    assert.equal(entry.astra.state, 'ran');
+    assert.equal(entry.claude.state, 'ran');
+    assert.deepEqual(entry.astra.tokens, {
+      input: 100,
+      cached: 40,
+      output: 7,
+    });
+    assert.equal(typeof entry.seconds, 'number');
+  });
+
+  test('the printed list mixes both, does not say who wrote what, and the log does', async () => {
+    const dir = changedRepo();
+    const ten = (name) => Array.from({ length: 10 }, (_, i) => `${name}${i}`);
+    const bin = standins({
+      codex: { answer: `Here it is.\n\n${finding(...ten('alpha'))}` },
+      claude: { answer: finding(...ten('beta')) },
+    });
+    const r = await run(dir, ['diff'], { bin });
+    expectRan(r);
+    assert.match(r.line, /^ran: 20 claims\. /);
+    assert.doesNotMatch(r.list, /astra|claude|codex|gpt|opus|### Finding/i);
+    assert.doesNotMatch(r.list, /Here it is/);
+    const claims = r.list.split(/^### Claim \d+$/m).slice(1);
+    assert.equal(claims.length, 20);
+    const sources = claims.map((c) =>
+      c.includes('beta') ? 'claude' : 'astra',
+    );
+    assert.deepEqual(logOf(dir)[0].sources, sources);
+    // Mixed, not one model's block after the other's: a shuffle leaves either block in 1 of 92,000 runs.
+    const changes = sources.filter((s, i) => i > 0 && s !== sources[i - 1]);
+    assert.ok(changes.length > 1, sources.join());
+  });
+
+  test('when neither finds anything it says so, and names neither', async () => {
+    const bin = standins({
+      codex: { answer: 'NO FINDINGS' },
+      claude: { answer: 'NO FINDINGS.\n' },
+    });
+    const r = await run(changedRepo(), ['diff'], { bin });
+    expectRan(r);
+    assert.equal(r.list, 'Both found nothing.\n');
+  });
+
+  // --- did-not-run ---------------------------------------------------------------------------------------------------
+
+  test('did-not-run: a usage limit gives the reset time Codex gave', async () => {
+    const dir = changedRepo();
+    const bin = standins({
+      codex: { events: turnFailed(USAGE_LIMIT), answer: null, exit: 1 },
+    });
+    const r = await run(dir, ['diff'], { bin });
+    expectDidNotRun(r, 'usage-limit');
+    assert.match(r.line, /Dec 30th, 2026 2:59 AM/);
+    const [entry] = logOf(dir);
+    assert.equal(entry.state, 'did-not-run');
+    assert.equal(entry.reason, 'usage-limit');
+    assert.deepEqual(readdirSync(astraDir(dir)), ['runs.jsonl']);
+  });
+
+  test('did-not-run: no codex on PATH, and nothing is started', async () => {
+    const dir = changedRepo();
+    const bin = standins({ codex: null });
+    const r = await run(dir, ['diff'], { bin });
+    expectDidNotRun(r, 'not-installed');
+    nothingSent(bin);
+    assert.equal(logOf(dir)[0].reason, 'not-installed');
+  });
+
+  test('did-not-run: a Codex that is not the pinned version', async () => {
+    const dir = changedRepo();
+    const bin = standins({ codex: { version: '0.181.0' } });
+    const r = await run(dir, ['diff'], { bin });
+    expectDidNotRun(r, 'wrong-version');
+    assert.match(r.line, /0\.181\.0/);
+    assert.match(r.line, /0\.180\.0/);
+    nothingSent(bin);
+    assert.equal(logOf(dir)[0].reason, 'wrong-version');
+
+    const broken = standins({ codex: { version: null } });
+    const failed = await run(changedRepo(), ['diff'], { bin: broken });
+    expectDidNotRun(failed, 'codex-error');
+    assert.match(failed.line, /--version: cannot start/);
+    nothingSent(broken);
+  });
+
+  test('did-not-run: any other failed turn is codex-error, with its text, and the event log is kept', async () => {
+    const dir = changedRepo();
+    const bin = standins({
+      codex: {
+        events: turnFailed('Your login has lapsed.'),
+        answer: null,
+        exit: 1,
+      },
+    });
+    const r = await run(dir, ['diff'], { bin });
+    expectDidNotRun(r, 'codex-error');
+    assert.match(r.line, /Your login has lapsed\./);
+    const kept = readFileSync(
+      join(astraDir(dir), `${r.id}.codex.jsonl`),
+      'utf8',
+    );
+    assert.match(kept, /turn\.failed/);
+
+    // A failed turn counts even when the exit is 0 and an answer was written.
+    const quiet = standins({ codex: { events: turnFailed('stream lost') } });
+    const second = await run(changedRepo(), ['diff'], { bin: quiet });
+    expectDidNotRun(second, 'codex-error');
+    assert.match(second.line, /stream lost/);
+  });
+
+  test('did-not-run: a non-zero exit with only stderr is codex-error', async () => {
+    const bin = standins({
+      codex: { events: [], answer: null, stderr: 'it broke', exit: 7 },
+    });
+    const r = await run(changedRepo(), ['diff'], { bin });
+    expectDidNotRun(r, 'codex-error');
+    assert.match(r.line, /it broke/);
+  });
+
+  test('did-not-run: an answer that is empty, or neither a finding nor NO FINDINGS, is bad-output', async () => {
+    for (const answer of [null, '  \n', 'I had a look and it seems fine.']) {
+      const dir = changedRepo();
+      const bin = standins({ codex: { answer } });
+      const r = await run(dir, ['diff'], { bin });
+      expectDidNotRun(r, 'bad-output');
+      assert.ok(existsSync(join(astraDir(dir), `${r.id}.codex.jsonl`)));
+    }
+  });
+
+  test('a tool that is not on the harmless list voids the run and holds the next one until clear', async () => {
+    const dir = changedRepo();
+    const bin = standins({
+      codex: {
+        events: [
+          item('command_execution', { command: 'type notes' }),
+          ...GOOD_EVENTS,
+        ],
+      },
+    });
+    const r = await run(dir, ['diff'], { bin });
+    expectDidNotRun(r, 'tool-use');
+    assert.match(r.line, /command_execution/);
+    assert.doesNotMatch(r.stdout, /### Claim/);
+    assert.ok(existsSync(join(astraDir(dir), `${r.id}.codex.jsonl`)));
+
+    const next = standins();
+    const held = await run(dir, ['diff'], { bin: next });
+    expectDidNotRun(held, 'held');
+    assert.ok(held.line.includes(r.id), held.line);
+    assert.match(held.line, /command_execution/);
+    nothingSent(next);
+    assert.equal(logOf(dir).at(-1).reason, 'held');
+    // A run that did not happen has no claims to label.
+    assert.equal((await run(dir, ['record', r.id])).status, 2);
+
+    // Only the run that used a tool can be cleared, and only once.
+    assert.equal((await run(dir, ['clear', held.id])).status, 2);
+    assert.equal((await run(dir, ['clear', 'no-such-run'])).status, 2);
+    assert.equal((await run(dir, ['clear', r.id])).status, 0);
+    assert.equal((await run(dir, ['clear', r.id])).status, 2);
+    assert.deepEqual(logOf(dir).at(-1).kind, 'clear');
+    expectRan(await run(dir, ['diff']));
+  });
+
+  test('every other shape of tool item is tool-use too, even when the turn also failed', async () => {
+    const cases = [
+      [item('tool_call', { tool: 'exec' }, 'item.started'), /tool_call exec/],
+      [
+        item('mcp_tool_call', { server: 'codex', tool: 'list_mcp_resources' }),
+        /mcp_tool_call codex\.list_mcp_resources/,
+      ],
+      [item('something_new'), /something_new/],
+      [item('file_change'), /file_change/],
+    ];
+    for (const [event, named] of cases) {
+      const bin = standins({
+        codex: {
+          events: [event, ...turnFailed(USAGE_LIMIT)],
+          answer: null,
+          exit: 1,
+        },
+      });
+      const r = await run(changedRepo(), ['diff'], { bin });
+      expectDidNotRun(r, 'tool-use');
+      assert.match(r.line, named);
+    }
+  });
+
+  test('a harmless tool and Codex’s own notices are noted, and the run stands', async () => {
+    const dir = changedRepo();
+    const bin = standins({
+      codex: {
+        events: [
+          item('tool_call', { tool: 'clock.sleep' }),
+          item('tool_call', { tool: 'sleep' }),
+          item('tool_call', { tool: 'clock__curr_time' }),
+          item('tool_call', { tool: 'wait' }),
+          item('tool_call', { tool: 'functions.wait' }),
+          item('tool_call', { tool: 'goals__get_goal' }),
+          item('error', { message: 'a notice' }),
+          item('todo_list', { items: [] }),
+          ...GOOD_EVENTS,
+        ],
+      },
+    });
+    const r = await run(dir, ['diff'], { bin });
+    expectRan(r);
+    const notes = logOf(dir)[0].astra.notes.join(' | ');
+    for (const word of [
+      'clock.sleep',
+      'clock__curr_time',
+      'functions.wait',
+      'goals__get_goal',
+      'a notice',
+      'todo_list',
+    ])
+      assert.ok(notes.includes(word), `${word} is not noted: ${notes}`);
+  });
+
+  test('did-not-run: too-large when the parts that must be sent do not fit', async () => {
+    const dir = repo();
+    commit(dir, 'feat: Add a huge file', {
+      'src/huge.ts': `${filler('huge', 5000, 100).join('\n')}\n`,
+    });
+    const bin = standins();
+    const r = await run(dir, ['diff'], { bin });
+    expectDidNotRun(r, 'too-large');
+    nothingSent(bin);
+    assert.equal(logOf(dir)[0].reason, 'too-large');
+  });
+
+  test('a commit message with the home path stops the run before anything is sent', async () => {
+    const path = ['', 'home', userInfo().username, 'notes'].join('/');
+    const dir = changedRepo(`feat(a): Add the sum\n\nSee ${path} for why.`);
+    const bin = standins();
+    const r = await run(dir, ['diff'], { bin });
+    expectDidNotRun(r, 'private-content');
+    nothingSent(bin);
+    assert.ok(!r.stdout.includes(path), 'the path was printed unmasked');
+    assert.equal(logOf(dir)[0].reason, 'private-content');
+
+    const same = changedRepo('feat(a): Add the sum\n\nSee the notes for why.');
+    const sent = await run(same, ['diff']);
+    expectRan(sent);
+    assert.match(sent.sent, /See the notes for why\./);
+  });
+
+  // --- only committed content ----------------------------------------------------------------------------------------
+
+  test('an untracked .env.local never reaches a reader', async () => {
+    const dir = repo();
+    commit(dir, 'docs: Add a plan', {
+      'docs/plan.md': 'Read `.env.local` and `src/a.ts`.\n',
+      'src/a.ts': "import env from '../.env.local';\n",
+    });
+    write(dir, { '.env.local': 'MADE_UP_TOKEN=zzz-untracked-zzz\n' });
+    for (const args of [['diff'], ['doc', 'docs/plan.md']]) {
+      const r = await run(dir, args);
+      expectRan(r);
+      assert.doesNotMatch(r.sent, /zzz-untracked-zzz/);
+      assert.doesNotMatch(seen(r.bin, 'claude').input, /zzz-untracked-zzz/);
+    }
+  });
+
+  test('an uncommitted doc is refused; a changed tracked file refuses diff and not doc', async () => {
+    const dir = repo({ 'docs/plan.md': 'The plan.\n', 'src/b.ts': 'one\n' });
+    commit(dir, 'feat: Change b', { 'src/b.ts': 'two\n' });
+    const older = git(dir, 'rev-parse', 'HEAD');
+    commit(dir, 'feat: Change b again', { 'src/b.ts': 'three\n' });
+    write(dir, { 'docs/new.md': 'Not committed.\n' });
+    const refused = async (args) => {
+      const bin = standins();
+      const r = await run(dir, args, { bin });
+      assert.equal(r.status, 2, `${args} ${r.stdout}${r.stderr}`);
+      nothingSent(bin);
+    };
+    await refused(['doc', 'docs/new.md']);
+    write(dir, { 'docs/plan.md': 'The plan, edited.\n' });
+    await refused(['doc', 'docs/plan.md']);
+    git(dir, 'add', '--', 'docs/plan.md');
+    await refused(['doc', 'docs/plan.md']);
+    git(dir, 'add', '--', 'docs/new.md');
+    await refused(['doc', 'docs/new.md']);
+
+    git(dir, 'reset', '-q');
+    write(dir, { 'docs/plan.md': 'The plan.\n', 'src/b.ts': 'four\n' });
+    await refused(['diff']);
+    const doc = await run(dir, ['doc', 'docs/plan.md']);
+    expectRan(doc);
+    assert.doesNotMatch(doc.sent, /four/);
+
+    // A range that ends before HEAD can't miss an uncommitted change.
+    const old = await run(dir, ['diff', '--head', older]);
+    expectRan(old);
+    assert.match(old.sent, /\+two/);
+    assert.doesNotMatch(old.sent, /three|four/);
+  });
+
+  test('a usage error exits 2, sends nothing and is not logged', async () => {
+    const dir = repo({ 'docs/plan.md': 'The plan.\n' });
+    const cases = [
+      [[], /usage:/],
+      [['review'], /unknown command/],
+      [['diff'], /nothing to review/],
+      [['diff', 'extra'], /usage:/],
+      [['diff', '--base=-x'], /may not start with '-'/],
+      [['diff', '--head=--output=x'], /may not start with '-'/],
+      [['diff', '--base', 'no-such-commit'], /no-such-commit/],
+      [['diff', '--nope'], /usage:/],
+      [['doc'], /usage:/],
+      [['doc', 'docs/plan.md', 'README.md'], /usage:/],
+      [['doc', '--base', 'HEAD', 'docs/plan.md'], /usage:/],
+      [['doc', '--', '-x.md'], /may not start with '-'/],
+      [['doc', 'docs'], /docs/],
+      [['record'], /usage:/],
+      [['summary', '--test'], /usage:/],
+    ];
+    for (const [args, message] of cases) {
+      const bin = standins();
+      const r = await run(dir, args, { bin });
+      assert.equal(r.status, 2, `${args}: ${r.stdout}${r.stderr}`);
+      assert.match(r.stderr, message, String(args));
+      nothingSent(bin);
+    }
+    assert.deepEqual(logOf(dir), []);
+  });
+
+  // --- the text of a diff --------------------------------------------------------------------------------------------
+
+  test('diff: the parts in order, the commits oldest first, and --base', async () => {
+    const dir = repo({
+      'src/a.ts': 'export const one = 1;\n',
+      'src/gone.ts': 'export const gone = 1;\n',
+    });
+    const first = commit(dir, 'feat: First change\n\nThe first body.', {
+      'src/a.ts': 'export const one = 2;\n',
+      'src/__tests__/a.test.ts': 'test one\n',
+      'docs/note.md': 'A note.\n',
+    });
+    rmSync(join(dir, 'src/gone.ts'));
+    const second = commit(dir, 'fix: Second change', {
+      'src/b.ts': 'export const two = 2;\n',
+      'data/big.json': `[${'1,'.repeat(31_000)}1]\n`,
+      'data/small.json': '{"small": true}\n',
+    });
+    const r = await run(dir, ['diff']);
+    expectRan(r);
+    const text = r.sent;
+    const order = [
+      'Commit messages',
+      'Diff of the source files',
+      'Changed source files, after the change',
+      'Diff of the tests',
+      'Diff of the docs',
+      'Not included',
+    ].map((title) => text.indexOf(`\n# ${title}\n`));
+    assert.deepEqual(
+      order,
+      order.toSorted((a, b) => a - b),
+    );
+    assert.ok(order.every((at) => at > 0));
+    assert.deepEqual(filesIn(part(text, 'Commit messages')), [
+      `${first.slice(0, 7)} feat: First change`,
+      `${second.slice(0, 7)} fix: Second change`,
+    ]);
+    assert.match(part(text, 'Commit messages'), /The first body\./);
+    const sources = part(text, 'Diff of the source files');
+    assert.match(sources, /\+export const one = 2;/);
+    assert.match(sources, /-export const gone = 1;/);
+    assert.doesNotMatch(sources, /test one|A note|big\.json/);
+    const after = part(text, 'Changed source files, after the change');
+    assert.deepEqual(filesIn(after), [
+      'data/small.json',
+      'src/a.ts',
+      'src/b.ts',
+    ]);
+    assert.ok(after.includes(numbered(['export const one = 2;'])));
+    assert.match(part(text, 'Diff of the tests'), /\+test one/);
+    assert.match(part(text, 'Diff of the docs'), /\+A note\./);
+    assert.match(part(text, 'Not included'), /data\/big\.json.*60,000 bytes/);
+    assert.doesNotMatch(text, /1,1,1,1/);
+
+    const later = await run(dir, ['diff', '--base', first]);
+    expectRan(later);
+    assert.doesNotMatch(later.sent, /First change|test one/);
+    assert.match(later.sent, /Second change/);
+  });
+
+  test('diff: a renamed file is shown as a rename', async () => {
+    const lines = filler('kept', 40, 30).join('\n');
+    const dir = repo({ 'src/old.ts': `${lines}\n` });
+    git(dir, 'mv', 'src/old.ts', 'src/new.ts');
+    commit(dir, 'refactor: Rename', {});
+    const r = await run(dir, ['diff']);
+    expectRan(r);
+    assert.match(r.sent, /rename from src\/old\.ts\nrename to src\/new\.ts/);
+    assert.doesNotMatch(r.sent, /\+\/\/ kept 1 /);
+  });
+
+  test('diff: it follows each TypeScript import form, in order of first import', async () => {
+    const dir = repo(
+      Object.fromEntries(
+        [
+          'api/types.ts',
+          'lib/one.ts',
+          'api/reexport.ts',
+          'api/two.ts',
+          'api/view.tsx',
+          'api/folder/index.ts',
+          'lib/script.mjs',
+          'api/side.ts',
+          'api/commented.ts',
+          'api/unused.ts',
+        ].map((name) => [name, `// marker of ${name}\n`]),
+      ),
+    );
+    commit(dir, 'chore: Add a picture', { 'api/logo.png': 'PNG\0\x01picture' });
+    git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    commit(dir, 'feat: Add the handler', {
+      'api/handler.ts': [
+        "import type { T } from './types.js';",
+        'import {',
+        "  one, // it's the first; really",
+        "  /* and 'another' */",
+        '} from "../lib/one";',
+        "export * from './reexport.js';",
+        "export { two } from './two';",
+        "import View from './view.js';",
+        "import * as folder from './folder';",
+        "import run from '../lib/script.mjs';",
+        "import './side';",
+        "import pkg from 'some-package';",
+        "// import old from './commented';",
+        "export const from = './unused';",
+        "import { again } from './types.js';",
+        "import logo from './logo.png';",
+        '',
+      ].join('\n'),
+    });
+    const r = await run(dir, ['diff']);
+    expectRan(r);
+    assert.match(part(r.sent, 'Not included'), /api\/logo\.png \(binary\)/);
+    assert.deepEqual(filesIn(part(r.sent, 'Files the changed files import')), [
+      'api/types.ts',
+      'lib/one.ts',
+      'api/reexport.ts',
+      'api/two.ts',
+      'api/view.tsx',
+      'api/folder/index.ts',
+      'lib/script.mjs',
+    ]);
+  });
+
+  test('diff: it follows each Python import form, under the service folder and its src', async () => {
+    const names = [
+      'svc/src/alpha/beta.py',
+      'svc/src/gamma.py',
+      'svc/src/handlers/sibling.py',
+      'svc/src/handlers/__init__.py',
+      'svc/src/handlers/near.py',
+      'svc/src/handlers/far.py',
+      'svc/src/pkg/__init__.py',
+      'svc/src/pkg/mod.py',
+      'svc/src/upper.py',
+      'svc/tools.py',
+      'svc/src/unused.py',
+    ];
+    const dir = repo(
+      Object.fromEntries(names.map((n) => [n, `# marker of ${n}\n`])),
+    );
+    commit(dir, 'feat: Add the handler', {
+      'svc/src/handlers/h.py': [
+        'import os',
+        'import alpha.beta as ab',
+        'from gamma import delta',
+        'from .sibling import thing',
+        'from . import near, far',
+        'from pkg import (',
+        '    mod,  # a comment )',
+        ')',
+        'from ..upper import value',
+        '    import tools',
+        '# import unused',
+        '',
+      ].join('\n'),
+    });
+    const r = await run(dir, ['diff']);
+    expectRan(r);
+    assert.deepEqual(filesIn(part(r.sent, 'Files the changed files import')), [
+      'svc/src/alpha/beta.py',
+      'svc/src/gamma.py',
+      'svc/src/handlers/sibling.py',
+      'svc/src/handlers/__init__.py',
+      'svc/src/handlers/near.py',
+      'svc/src/handlers/far.py',
+      'svc/src/pkg/__init__.py',
+      'svc/src/pkg/mod.py',
+      'svc/src/upper.py',
+      'svc/tools.py',
+    ]);
+  });
+
+  test('diff: a changed file over 100,000 characters goes in as 150 lines each side of each change', async () => {
+    const lines = filler('line', 2000, 60);
+    const dir = repo({ 'src/long.ts': `${lines.join('\n')}\n` });
+    lines[999] = '// changed here';
+    lines.splice(1699, 1);
+    commit(dir, 'fix: Change the long file', {
+      'src/long.ts': `${lines.join('\n')}\n`,
+    });
+    const r = await run(dir, ['diff']);
+    expectRan(r);
+    const after = part(r.sent, 'Changed source files, after the change');
+    assert.deepEqual(filesIn(after), ['src/long.ts (excerpt)']);
+    assert.ok(
+      after.includes(
+        `[lines 1-849 left out]\n${numbered(lines.slice(849, 1150), 850)}\n[lines 1151-1548 left out]\n`,
+      ),
+      after.slice(0, 300),
+    );
+    // Line 1699 is where the deleted line was.
+    assert.ok(
+      after.includes(
+        `${numbered(lines.slice(1548, 1849), 1549)}\n[lines 1850-1999 left out]\n`,
+      ),
+    );
+  });
+
+  test('diff: a text that is too big loses imports before tests, and lists what it lost', async () => {
+    const imports = ['big1', 'big2', 'big3', 'big4', 'big5', 'small'];
+    const dir = repo(
+      Object.fromEntries(
+        imports.map((name) => [
+          `src/${name}.ts`,
+          `${filler(name, name === 'small' ? 2 : 900, 100).join('\n')}\n`,
+        ]),
+      ),
+    );
+    commit(dir, 'feat: Use them all', {
+      'src/use.ts': `${imports.map((n) => `import ${n} from './${n}';`).join('\n')}\n`,
+      'src/use.test.ts': `${filler('tested', 2000, 100).join('\n')}\n`,
+    });
+    const r = await run(dir, ['diff']);
+    expectRan(r);
+    assert.ok(r.sent.length <= 450_000, `${r.sent.length} characters`);
+    assert.match(part(r.sent, 'Diff of the tests'), /\+\/\/ tested 2000 /);
+    assert.deepEqual(filesIn(part(r.sent, 'Files the changed files import')), [
+      'src/big1.ts',
+      'src/big2.ts',
+      'src/small.ts',
+    ]);
+    const lost = part(r.sent, 'Not included');
+    for (const name of ['big3', 'big4', 'big5'])
+      assert.match(lost, new RegExp(`src/${name}\\.ts`));
+    assert.doesNotMatch(lost, /small|big1|use\.test/);
+  });
+
+  test('diff: an import over 100,000 characters goes on the list, and so does a test diff that does not fit', async () => {
+    const dir = repo({
+      'src/long.ts': `${filler('long', 1100, 100).join('\n')}\n`,
+    });
+    commit(dir, 'test: Add a huge test', {
+      'src/use.ts': "import long from './long';\n",
+      'src/use.test.ts': `${filler('tested', 4600, 100).join('\n')}\n`,
+      'docs/note.md': 'A note.\n',
+    });
+    const r = await run(dir, ['diff']);
+    expectRan(r);
+    const lost = part(r.sent, 'Not included');
+    assert.match(lost, /src\/use\.test\.ts/);
+    assert.match(lost, /src\/long\.ts.*100,000/);
+    assert.match(part(r.sent, 'Diff of the docs'), /A note\./);
+  });
+
+  // --- the text of a doc ---------------------------------------------------------------------------------------------
+
+  test('doc: the doc with line numbers, CLAUDE.md, then named files: source, Markdown, tests', async () => {
+    const doc = [
+      '# The plan',
+      '',
+      'Test it in `tests/z.spec.ts`, as [the notes](../notes/n.md#part) say.',
+      'Call `node lib/a.ts:12 --now`, see `CLAUDE.md`, `data/big.json`, `lib/b.ts`.',
+      '',
+      '```ts',
+      "import x from 'x'; // see `lib/fenced.ts` and [it](../lib/fenced.ts)",
+      '```',
+      'Web: [site](https://example.com/lib/c.ts). This doc: `docs/plan.md`.',
+    ];
+    const dir = repo({
+      'docs/plan.md': `${doc.join('\n')}\n`,
+      'CLAUDE.md': '# Rules\n\nNo floats.\n',
+      'notes/n.md': 'Some notes.\n',
+      'tests/z.spec.ts': 'spec\n',
+      'lib/a.ts': 'export const a = 1;\n',
+      'lib/b.ts': 'export const b = 1;\n',
+      'lib/c.ts': 'export const c = 1;\n',
+      'lib/fenced.ts': 'export const f = 1;\n',
+      'data/big.json': `[${'1,'.repeat(31_000)}1]\n`,
+    });
+    const r = await run(dir, ['doc', 'docs/plan.md']);
+    expectRan(r);
+    const text = r.sent;
+    const prompt = readFileSync(
+      join(here, '..', 'astra-review', 'doc.md'),
+      'utf8',
+    );
+    assert.ok(text.startsWith(prompt.trimEnd()));
+    assert.ok(
+      text.includes(`\n# The document: docs/plan.md\n\n${numbered(doc)}\n`),
+    );
+    assert.match(part(text, "The project's rules: CLAUDE.md"), /No floats\./);
+    assert.ok(
+      text.indexOf('# The document') < text.indexOf("# The project's rules") &&
+        text.indexOf("# The project's rules") <
+          text.indexOf('# Files the document names'),
+    );
+    assert.deepEqual(filesIn(part(text, 'Files the document names')), [
+      'lib/a.ts',
+      'lib/b.ts',
+      'notes/n.md',
+      'tests/z.spec.ts',
+    ]);
+    assert.match(part(text, 'Not included'), /data\/big\.json.*60,000 bytes/);
+    const [entry] = logOf(dir);
+    assert.equal(entry.type, 'doc');
+    assert.equal(entry.target, 'docs/plan.md');
+  });
+
+  test('doc: a bare file name that matches one file, two files and none', async () => {
+    const dir = repo({
+      'docs/plan.md': 'Use `only.ts`, `twin.ts` and `ghost.ts`.\n',
+      'src/deep/only.ts': 'only\n',
+      'src/one/twin.ts': 'twin\n',
+      'src/two/twin.ts': 'twin\n',
+      'src/not-only.ts': 'no\n',
+    });
+    const r = await run(dir, ['doc', 'docs/plan.md']);
+    expectRan(r);
+    assert.deepEqual(filesIn(part(r.sent, 'Files the document names')), [
+      'src/deep/only.ts',
+    ]);
+    const lost = part(r.sent, 'Not included');
+    assert.match(lost, /twin\.ts.*2 files/);
+    assert.doesNotMatch(lost, /ghost|only/);
+  });
+
+  test('doc: a named file over 30,000 characters is cut to 20 lines around each name', async () => {
+    const lines = filler('line', 1000, 50);
+    for (const n of [100, 600]) lines[n - 1] = `const rareName = ${n};`;
+    for (let n = 300; n < 321; n += 1) lines[n - 1] = 'common();';
+    const wide = filler('wide', 1000, 50);
+    for (let n = 25; n < 1000; n += 50) wide[n - 1] = 'spread();';
+    const dir = repo({
+      'docs/plan.md':
+        'See `src/big.ts` for `rareName()` and `common`. In `src/wide.ts` it is `spread`. ' +
+        'Nothing in `src/quiet.ts`.\n',
+      'src/big.ts': `${lines.join('\n')}\n`,
+      'src/wide.ts': `${wide.join('\n')}\n`,
+      'src/quiet.ts': `${filler('quiet', 1000, 50).join('\n')}\n`,
+    });
+    const r = await run(dir, ['doc', 'docs/plan.md']);
+    expectRan(r);
+    const named = part(r.sent, 'Files the document names');
+    assert.deepEqual(filesIn(named), [
+      'src/big.ts (excerpt)',
+      'src/wide.ts (excerpt)',
+    ]);
+    const [big, spread] = named.split(/^## .+$/m).slice(1);
+    assert.equal(
+      big.trim(),
+      [
+        '[lines 1-79 left out]',
+        numbered(lines.slice(79, 120), 80),
+        '[lines 121-579 left out]',
+        numbered(lines.slice(579, 620), 580),
+        '[lines 621-1000 left out]',
+      ].join('\n'),
+    );
+    assert.ok(spread.trim().length <= 30_000, `${spread.trim().length}`);
+    assert.ok(spread.trim().length > 29_000, `${spread.trim().length}`);
+    assert.match(spread, /\[lines \d+-1000 left out\]/);
+    assert.match(part(r.sent, 'Not included'), /src\/quiet\.ts/);
+  });
+
+  // --- the comparison read -------------------------------------------------------------------------------------------
+
+  test('a comparison read that fails leaves Astra’s findings in use', async () => {
+    const cases = [
+      [{ claude: { answer: '', stderr: 'overloaded', exit: 1 } }, 'error'],
+      [{ claude: { answer: 'Looks fine to me.' } }, 'bad-output'],
+      [{ claude: null }, 'not-installed'],
+    ];
+    for (const [plans, reason] of cases) {
+      const dir = changedRepo();
+      const r = await run(dir, ['diff'], { bin: standins(plans) });
+      expectRan(r);
+      assert.match(
+        r.line,
+        new RegExp(`^ran: 1 claim; the comparison read failed \\(${reason}\\)`),
+      );
+      assert.match(r.list, /alpha/);
+      const [entry] = logOf(dir);
+      assert.equal(entry.state, 'ran');
+      assert.equal(entry.claude.state, 'failed');
+      assert.equal(entry.claude.reason, reason);
+      assert.deepEqual(entry.sources, ['astra']);
+    }
+  });
+
+  test('when Astra fails the comparison read is stopped, and the run is did-not-run', async () => {
+    const dir = changedRepo();
+    const bin = standins({
+      codex: {
+        events: turnFailed(USAGE_LIMIT),
+        answer: null,
+        exit: 1,
+        waitFor: 'claude-seen.json',
+      },
+      claude: { hang: true },
+    });
+    const r = await run(dir, ['diff'], { bin });
+    expectDidNotRun(r, 'usage-limit');
+    assert.ok(
+      !existsSync(join(bin, 'claude-survived')),
+      'the comparison read ran on to its own end',
+    );
+    const { pid } = seen(bin, 'claude');
+    assert.throws(() => process.kill(pid, 0), /ESRCH/);
+    assert.equal(logOf(dir)[0].claude.state, 'stopped');
+  });
+
+  // --- the log -------------------------------------------------------------------------------------------------------
+
+  test('a run in a worktree logs to the main checkout', async () => {
+    const dir = changedRepo();
+    const tree = join(fresh('trees'), 'side');
+    git(dir, 'worktree', 'add', '-q', '-b', 'side', tree, 'work');
+    const r = await run(tree, ['diff']);
+    expectRan(r);
+    assert.equal(logOf(dir)[0].id, r.id);
+    assert.equal(logOf(dir)[0].target, 'side');
+    assert.ok(existsSync(join(astraDir(dir), `${r.id}.md`)));
+    assert.ok(!existsSync(astraDir(tree)));
+  });
+
+  test('record refuses a list that leaves a claim out, or a same-as that leads nowhere', async () => {
+    const dir = changedRepo();
+    const r = await run(dir, ['diff']);
+    expectRan(r);
+    const bad = [
+      [r.id, '1=real'],
+      [r.id, '1=real', '2=real', '3=minor'],
+      [r.id, '1=real', '2=fine'],
+      [r.id, '1=real', '1=minor', '2=real'],
+      [r.id, '1=same-as-1', '2=real'],
+      [r.id, '1=same-as-2', '2=same-as-1'],
+      [r.id, '1=same-as-3', '2=real'],
+      [r.id, '1=real', 'two=real'],
+      ['20000101-000000-0000', '1=real', '2=real'],
+    ];
+    for (const args of bad) {
+      const refused = await run(dir, ['record', ...args]);
+      assert.equal(refused.status, 2, `${args}: ${refused.stdout}`);
+    }
+    assert.equal(logOf(dir).length, 1);
+
+    const sources = logOf(dir)[0].sources;
+    const good = await run(dir, ['record', r.id, '2=same-as-1', '1=real']);
+    assert.equal(good.status, 0, good.stderr);
+    const name = { astra: 'Astra', claude: 'Claude' };
+    assert.ok(
+      good.stdout.includes(`claim 1 (${name[sources[0]]}): real`),
+      good.stdout,
+    );
+    assert.ok(
+      good.stdout.includes(`claim 2 (${name[sources[1]]}): same-as-1`),
+      good.stdout,
+    );
+    assert.match(good.stdout, /Astra alone 0, Claude alone 0, both 1/);
+    assert.deepEqual(logOf(dir).at(-1).labels, {
+      1: 'real',
+      2: 'same-as-1',
+    });
+  });
+
+  test('summary counts a claim both made as neither’s alone, keeps --test apart and lists the unlabelled', async () => {
+    const dir = repo({ 'docs/plan.md': 'The plan.\n' });
+    commit(dir, 'feat: Change', { 'src/a.ts': 'one\n' });
+    const ran = async (args, plans) => {
+      const r = await run(dir, args, { bin: standins(plans) });
+      expectRan(r);
+      return r.id;
+    };
+    const record = async (id, ...labels) => {
+      const r = await run(dir, ['record', id, ...labels]);
+      assert.equal(r.status, 0, r.stderr);
+    };
+    /** Labels by who made the claim, since the list is shuffled. */
+    const by = (id, astra, claude) =>
+      logOf(dir)
+        .find((e) => e.id === id)
+        .sources.map(
+          (source, i) => `${i + 1}=${source === 'astra' ? astra : claude}`,
+        );
+
+    const both = await ran(['diff']);
+    await record(both, '1=real', '2=same-as-1');
+    const apart = await ran(['diff']);
+    await record(apart, '1=minor', '2=minor');
+    await record(apart, ...by(apart, 'real', 'elsewhere')); // the later line wins
+    const onlyAstra = await ran(['diff']);
+    await record(onlyAstra, ...by(onlyAstra, 'real', 'wrong'));
+    const failed = await ran(['diff'], { claude: null });
+    await record(failed, '1=real');
+    const quiet = await ran(['diff'], {
+      codex: { answer: 'NO FINDINGS' },
+      claude: { answer: 'NO FINDINGS' },
+    });
+    const unlabelled = await ran(['doc', 'docs/plan.md']);
+    const trial = await ran(['doc', 'docs/plan.md', '--test']);
+    await record(trial, ...by(trial, 'minor', 'real'));
+    await run(dir, ['diff', '--test'], {
+      bin: standins({
+        codex: { events: turnFailed(USAGE_LIMIT), answer: null, exit: 1 },
+      }),
+    });
+    await run(dir, ['diff'], { bin: standins({ codex: null }) });
+
+    const r = await run(dir, ['summary']);
+    assert.equal(r.status, 0, r.stderr);
+    const block = (title) => {
+      const lines = r.stdout.split('\n');
+      const at = lines.indexOf(title);
+      assert.ok(at >= 0, `no ${title} in ${r.stdout}`);
+      return lines.slice(at + 1, at + 5).map((line) => line.trim());
+    };
+    assert.deepEqual(block('doc'), [
+      'ran: 1',
+      'did-not-run: 0',
+      'items that count: 0',
+      'real or elsewhere: Astra alone 0, Claude alone 0, both 0',
+    ]);
+    assert.deepEqual(block('diff'), [
+      'ran: 5',
+      'did-not-run: 1 (not-installed 1)',
+      'items that count: 4',
+      'real or elsewhere: Astra alone 2, Claude alone 1, both 1',
+    ]);
+    assert.deepEqual(block('doc, --test runs'), [
+      'ran: 1',
+      'did-not-run: 0',
+      'items that count: 1',
+      'real or elsewhere: Astra alone 0, Claude alone 1, both 0',
+    ]);
+    assert.deepEqual(block('diff, --test runs'), [
+      'ran: 0',
+      'did-not-run: 1 (usage-limit 1)',
+      'items that count: 0',
+      'real or elsewhere: Astra alone 0, Claude alone 0, both 0',
+    ]);
+    assert.ok(r.stdout.includes(`no labels yet: ${unlabelled}\n`), r.stdout);
+    assert.ok(!r.stdout.includes(quiet));
+    assert.doesNotMatch(r.stdout, /keep|drop/i);
+  });
+});
