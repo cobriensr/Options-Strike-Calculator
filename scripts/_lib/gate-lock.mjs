@@ -21,7 +21,10 @@
  * moment the holding process exits, however it exits, so no stale lock file
  * or heartbeat exists to go wrong. A gate that finds the main lock or the lane
  * taken connects to the holder, reads one JSON line saying who it is, and
- * waits for the holder's socket to close (acquireGateLock).
+ * waits for the holder's socket to close (acquireGateLock). One that would
+ * rather go elsewhere than wait tries once, reads that line and hangs up
+ * (tryGateLock; spec: docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md,
+ * Design 2).
  *
  * The holder also keeps the line of waiting gates, oldest first: a gate that
  * sends it a ticket (when it queued, its pid) is told its place, and told
@@ -101,6 +104,13 @@ export const HOLD_CAP_MS = 75 * 60_000;
  * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 5.
  */
 export const SMALL_HOLD_CAP_MS = 5 * 60_000;
+
+/**
+ * The same for an `app` gate in the small lane, whose tests take minutes on the
+ * lane's one worker. Spec:
+ * docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md, Design 8.
+ */
+export const APP_LANE_HOLD_CAP_MS = 8 * 60_000;
 
 /**
  * The version of the line protocol, written as the holder line's `queue` field,
@@ -251,10 +261,13 @@ function warn(message) {
  * of waiting gates: its line's `queue` is this protocol's QUEUE_VERSION.
  * `holdCapMin` is the hold cap the holder runs under, when its line gives one
  * as a whole number of minutes above 0, and null otherwise: older code wrote
- * none. It stays out of `holder`, so what `onWait` gets keeps its shape.
+ * none. `full` is whether the holder's plan is full, when its line says so
+ * with a boolean, and null otherwise: older code and sync-deps write none.
+ * Both stay out of `holder`, so what `onWait` gets keeps its shape.
  *
  * @param {string} text
- * @returns {{ holder: GateHolder, queue: boolean, holdCapMin: number | null } | null}
+ * @returns {{ holder: GateHolder, queue: boolean, holdCapMin: number | null,
+ *   full: boolean | null } | null}
  */
 function parseHolder(text) {
   let data;
@@ -264,7 +277,7 @@ function parseHolder(text) {
     return null;
   }
   if (data === null || typeof data !== 'object') return null;
-  const { pid, worktree, startedAt, holdCapMin } = data;
+  const { pid, worktree, startedAt, holdCapMin, full } = data;
   if (!Number.isInteger(pid)) return null;
   if (typeof worktree !== 'string') return null;
   if (!Number.isFinite(startedAt)) return null;
@@ -273,6 +286,7 @@ function parseHolder(text) {
     queue: data.queue === QUEUE_VERSION,
     holdCapMin:
       Number.isInteger(holdCapMin) && holdCapMin > 0 ? holdCapMin : null,
+    full: typeof full === 'boolean' ? full : null,
   };
 }
 
@@ -351,6 +365,93 @@ function samePlace(a, b) {
 }
 
 /**
+ * One `listen` on the pipe: `onListening` gets the server once this process
+ * holds the name, with `onError` taken off it; `onError` gets any listen error,
+ * EADDRINUSE among them.
+ *
+ * @param {string} pipeName
+ * @param {(err: NodeJS.ErrnoException) => void} onError
+ * @param {(server: import('node:net').Server) => void} onListening
+ */
+function listenOnce(pipeName, onError, onListening) {
+  const server = net.createServer();
+  server.once('error', onError);
+  server.listen(pipeName, () => {
+    server.removeListener('error', onError);
+    onListening(server);
+  });
+}
+
+/**
+ * @typedef {(
+ *   | { kind: 'line', parsed: ReturnType<typeof parseHolder> }
+ *   | { kind: 'silent' }
+ *   | { kind: 'hung-up' }
+ *   | { kind: 'refused', code: 'ENOENT' | 'ECONNREFUSED' }
+ *   | { kind: 'error', err: NodeJS.ErrnoException }
+ * )} FirstLine
+ *   What one connect to a holder found: its first line (`parsed` is null for a
+ *   line that is not a holder's, or for text longer than MAX_LINE_LENGTH); no
+ *   line within HANDSHAKE_MS; a connection that ended before the line; a
+ *   connect that found nobody there; or any other error before the connection
+ *   opened.
+ */
+
+/**
+ * Connect to the holder of `pipeName`, read its first line (utf8, joined until
+ * `\n`) and hang up, sending nothing. `done` is called once. A connection that
+ * opens and then fails before the line (an ECONNRESET, say) is a hang-up, not
+ * a connect error.
+ *
+ * @param {string} pipeName
+ * @param {(found: FirstLine) => void} done
+ */
+function readFirstLine(pipeName, done) {
+  let connected = false;
+  let finished = false;
+  let text = '';
+  const socket = net.connect(pipeName);
+  socket.setEncoding('utf8');
+  /** Settle this connection once: stop it, then tell `done`. */
+  const finish = (found) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(handshakeTimer);
+    socket.destroy();
+    done(found);
+  };
+  // From the connect, as acquireGateLock counts it: a connect that hangs is
+  // bounded too.
+  const handshakeTimer = setTimeout(
+    () => finish({ kind: 'silent' }),
+    HANDSHAKE_MS,
+  );
+  socket.once('connect', () => {
+    connected = true;
+  });
+  socket.on('data', (chunk) => {
+    text += chunk;
+    const end = text.indexOf('\n');
+    if (end === -1 && text.length <= MAX_LINE_LENGTH) return;
+    // A line, or text longer than any line of ours: not ours.
+    const parsed = end === -1 ? null : parseHolder(text.slice(0, end));
+    finish({ kind: 'line', parsed });
+  });
+  socket.on('error', (err) => {
+    // Connected, then failed: a hang-up, which the close below settles.
+    if (connected) return;
+    const code = codeOf(err);
+    if (code === 'ENOENT' || code === 'ECONNREFUSED') {
+      finish({ kind: 'refused', code });
+    } else {
+      finish({ kind: 'error', err });
+    }
+  });
+  // Gone before its line: the holder hung up.
+  socket.on('close', () => finish({ kind: 'hung-up' }));
+}
+
+/**
  * Take the lock, waiting for it if another gate holds it, in the order the
  * gates queued. It serves the main lock and the small lane alike: the pipe
  * name says which.
@@ -375,10 +476,10 @@ function samePlace(a, b) {
  * Design 2, 4, 5 and 9):
  *
  * - The ticket. A holder whose line has `queue` keeps a line of waiting gates.
- *   The waiter sends it one ticket per connection: when this call was made
- *   (the same for every holder it meets) and its pid. The holder tells it its
- *   place, and tells it again whenever the line moves. A holder without
- *   `queue` cannot read a ticket and is sent none.
+ *   The waiter sends it one ticket per connection: when this gate queued
+ *   (`queuedAt`, the same for every holder it meets) and its pid. The holder
+ *   tells it its place, and tells it again whenever the line moves. A holder
+ *   without `queue` cannot read a ticket and is sent none.
  * - The waiting line. A connection's first one waits for the place, or for
  *   HANDSHAKE_MS, whichever comes first (a holder without `queue` is shown at
  *   once), and a place that moves prints again. A line that would say just
@@ -421,24 +522,32 @@ function samePlace(a, b) {
  *
  * @param {{
  *   pipeName: string,
- *   holder: { worktree: string, holdCapMin?: number },
+ *   holder: { worktree: string, holdCapMin?: number, full?: boolean },
  *   onWait: (wait: GateWait) => void,
  *   label?: string,
+ *   queuedAt?: number,
  * }} options `onWait` is called when the holder is first known (or found to be
  *   unknown) and every PROGRESS_MS after, and again when this gate's place
  *   moves or a different gate takes over. `holder` is what this process tells
- *   its own waiters once it holds: its worktree, and the hold cap its chain
- *   runs under, in minutes, when it gives one. `label` names the lock in the
- *   waiting line and the give-up message, `the gate (small lane)`; with none,
- *   it is `the gate`.
+ *   its own waiters once it holds: its worktree, the hold cap its chain runs
+ *   under, in minutes, when it gives one, and whether its plan is full, when
+ *   it says. `label` names the lock in the waiting line and the give-up
+ *   message, `the gate (small lane)`; with none, it is `the gate`. `queuedAt`
+ *   is when this gate first queued, in epoch ms, for a gate that has queued
+ *   before and keeps its arrival time; with none, it is now. It is the
+ *   ticket's, so it must be a number.
  * @returns {Promise<{ release: () => Promise<void> }>}
  */
-export function acquireGateLock({ pipeName, holder, onWait, label = '' }) {
+export function acquireGateLock({
+  pipeName,
+  holder,
+  onWait,
+  label = '',
+  queuedAt = Date.now(),
+}) {
   /** The lock as the waiting line and the give-up message name it. */
   const gate = label === '' ? 'the gate' : `the gate (${label})`;
   return new Promise((resolve, reject) => {
-    /** When this gate queued: its ticket, the same for every holder. */
-    const queuedAt = Date.now();
     /** 'idle' | 'trying' | 'connecting' */
     let phase = 'idle';
     let done = false;
@@ -618,7 +727,6 @@ export function acquireGateLock({ pipeName, holder, onWait, label = '' }) {
         return;
       }
       phase = 'trying';
-      const server = net.createServer();
       const onError = (err) => {
         if (done) return;
         if (err?.code === 'EADDRINUSE') {
@@ -638,9 +746,7 @@ export function acquireGateLock({ pipeName, holder, onWait, label = '' }) {
         phase = 'idle';
         refusals = 0;
       };
-      server.once('error', onError);
-      server.listen(pipeName, () => {
-        server.removeListener('error', onError);
+      listenOnce(pipeName, onError, (server) => {
         if (done) {
           // The cap fired while this listen was in flight. The caller has
           // been told "no", so nobody would ever release this lock.
@@ -923,63 +1029,141 @@ export function takeWorktreeLock({ pipeName, holder }) {
     }
 
     function tryListen() {
-      const server = net.createServer();
-      const onError = (err) => {
-        if (err?.code === 'EADDRINUSE') readHolder();
-        else cannot(err);
-      };
-      server.once('error', onError);
-      server.listen(pipeName, () => {
-        server.removeListener('error', onError);
-        resolve(hold(server, pipeName, holder));
-      });
+      listenOnce(
+        pipeName,
+        (err) => {
+          if (err?.code === 'EADDRINUSE') readHolder();
+          else cannot(err);
+        },
+        (server) => resolve(hold(server, pipeName, holder)),
+      );
     }
 
     /** Connect to the holder and settle on what it says, or a blip. */
     function readHolder() {
-      let connected = false;
-      let finished = false;
-      let text = '';
-      const socket = net.connect(pipeName);
-      socket.setEncoding('utf8');
-      /** Settle this connection once: stop it, then do `then`. */
-      const finish = (then) => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(handshakeTimer);
-        socket.destroy();
-        then();
-      };
-      // From the connect, as acquireGateLock counts it: a connect that hangs
-      // is bounded too.
-      const handshakeTimer = setTimeout(
-        () => finish(() => refuse(worktreeBusy(null))),
-        HANDSHAKE_MS,
-      );
-      socket.once('connect', () => {
-        connected = true;
+      readFirstLine(pipeName, (found) => {
+        if (found.kind === 'line') {
+          refuse(worktreeBusy(found.parsed?.holder ?? null));
+        } else if (found.kind === 'silent') {
+          refuse(worktreeBusy(null));
+        } else if (found.kind === 'error') {
+          cannot(found.err);
+        } else {
+          blip();
+        }
       });
-      socket.on('data', (chunk) => {
-        text += chunk;
-        const end = text.indexOf('\n');
-        if (end === -1 && text.length <= MAX_LINE_LENGTH) return;
-        // A line, or text longer than any line of ours: not ours.
-        const parsed = end === -1 ? null : parseHolder(text.slice(0, end));
-        finish(() => refuse(worktreeBusy(parsed?.holder ?? null)));
-      });
-      socket.on('error', (err) => {
-        // Connected, then failed: a hang-up, which the close below settles.
-        if (connected) return;
-        const code = codeOf(err);
-        if (code === 'ENOENT' || code === 'ECONNREFUSED') finish(blip);
-        else finish(() => cannot(err));
-      });
-      // Gone before its line: the holder hung up.
-      socket.on('close', () => finish(blip));
     }
 
     tryListen();
   });
+}
+
+/**
+ * Try the lock named `pipeName` once, without waiting for it: a gate that would
+ * rather go elsewhere than wait asks who holds it. It serves the main lock and
+ * the small lane alike, as acquireGateLock does.
+ *
+ * Resolves to one of:
+ *
+ * - `{ lock }`, the same `{ release }` acquireGateLock gives, serving the same
+ *   line of waiting gates, when the `listen` succeeds.
+ * - `{ holder }` when the name is held. This process connects, reads the
+ *   holder's line and hangs up without a ticket, so it takes no place in the
+ *   holder's line.
+ *   - `{ pid, worktree, startedAt }`, with `full` when the line says whether
+ *     the holder's plan is full.
+ *   - `'unknown'`: the holder doesn't say what it is (no line within
+ *     HANDSHAKE_MS, or a line that isn't a holder's).
+ *   - `'gone'`: the holder is leaving, so the name is about to be free. It hung
+ *     up before its line, or the last of the refused connects found no pipe.
+ *
+ * A refused connect (ENOENT, ECONNREFUSED) after EADDRINUSE is the blip of a
+ * handover, as in takeWorktreeLock: the `listen` is tried again after
+ * RETRY_MS, and the REFUSALS_BEFORE_ANNOUNCING-th refusal in a row settles.
+ * That last one's code decides: ENOENT is `'gone'`, ECONNREFUSED is a name
+ * that is taken but answers nobody, so `'unknown'`.
+ *
+ * The lock rules (R6): a lock it takes is the OS's, tied to this process, with
+ * no renew and no TTL. It never waits: the longest it takes is the two
+ * RETRY_MS pauses plus a HANDSHAKE_MS per connect, a few seconds at most. It
+ * fails closed: `{ lock }` comes only from a `listen` that succeeded, and a
+ * listen error other than EADDRINUSE (`cannot take the gate lock <name>:
+ * <code>`) or a connect error other than a refusal (`cannot reach the gate
+ * lock <name>: <code>`) rejects.
+ *
+ * @param {{
+ *   pipeName: string,
+ *   holder: { worktree: string, holdCapMin?: number, full?: boolean },
+ * }} options `holder` is what this process tells its waiters if the lock is
+ *   free and it takes it, as acquireGateLock's.
+ * @returns {Promise<
+ *   | { lock: { release: () => Promise<void> } }
+ *   | { holder: (GateHolder & { full?: boolean }) | 'unknown' | 'gone' }
+ * >}
+ */
+export function tryGateLock({ pipeName, holder }) {
+  return new Promise((resolve, reject) => {
+    /** Refused connects in a row; any other outcome settles the call. */
+    let refusals = 0;
+
+    const cannot = (what, err) =>
+      reject(
+        new Error(
+          `review-gate: cannot ${what} the gate lock ${shown(pipeName)}: ${codeOf(err)}`,
+        ),
+      );
+
+    function tryListen() {
+      listenOnce(
+        pipeName,
+        (err) => {
+          if (err?.code === 'EADDRINUSE') askHolder();
+          else cannot('take', err);
+        },
+        (server) => resolve({ lock: hold(server, pipeName, holder) }),
+      );
+    }
+
+    function askHolder() {
+      readFirstLine(pipeName, (found) => {
+        if (found.kind === 'line') {
+          resolve({ holder: toldBy(found.parsed) });
+        } else if (found.kind === 'silent') {
+          resolve({ holder: 'unknown' });
+        } else if (found.kind === 'hung-up') {
+          resolve({ holder: 'gone' });
+        } else if (found.kind === 'refused') {
+          refused(found.code);
+        } else {
+          cannot('reach', found.err);
+        }
+      });
+    }
+
+    function refused(code) {
+      refusals += 1;
+      if (refusals < REFUSALS_BEFORE_ANNOUNCING) {
+        setTimeout(tryListen, RETRY_MS);
+      } else {
+        resolve({ holder: code === 'ENOENT' ? 'gone' : 'unknown' });
+      }
+    }
+
+    tryListen();
+  });
+}
+
+/**
+ * What a holder's line says of it, as tryGateLock gives it: the holder, with
+ * `full` when the line said, or `'unknown'` for a line that isn't a holder's.
+ *
+ * @param {ReturnType<typeof parseHolder>} parsed
+ * @returns {(GateHolder & { full?: boolean }) | 'unknown'}
+ */
+function toldBy(parsed) {
+  if (parsed === null) return 'unknown';
+  const { holder, full } = parsed;
+  return full === null ? holder : { ...holder, full };
 }
 
 /**
@@ -1028,11 +1212,13 @@ function parseTicket(text) {
  * ignored, and the lock goes on.
  *
  * The holder line carries `holdCapMin` only when `holder` gives one, so a
- * waiter's give-up message can quote the cap this holder's chain runs under.
+ * waiter's give-up message can quote the cap this holder's chain runs under,
+ * and `full` only when `holder` says, so a gate that tries the lock
+ * (tryGateLock) knows what it would wait behind.
  *
  * @param {import('node:net').Server} server
  * @param {string} pipeName
- * @param {{ worktree: string, holdCapMin?: number }} holder
+ * @param {{ worktree: string, holdCapMin?: number, full?: boolean }} holder
  * @returns {{ release: () => Promise<void> }}
  */
 function hold(server, pipeName, holder) {
@@ -1042,6 +1228,7 @@ function hold(server, pipeName, holder) {
     startedAt: Date.now(),
     queue: QUEUE_VERSION,
     ...(holder.holdCapMin == null ? {} : { holdCapMin: holder.holdCapMin }),
+    ...(holder.full == null ? {} : { full: holder.full }),
   })}\n`;
   const sockets = new Set();
   /**

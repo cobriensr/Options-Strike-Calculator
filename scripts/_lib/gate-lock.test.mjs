@@ -7,11 +7,14 @@
  * waiting gates in the order they queued. And for the pipes beside it: the
  * small lane, which one small gate (or sync-deps) holds at a time and whose
  * waiters name it and the holder's own hold cap, and the worktree lock, a
- * pipe per worktree that a second gate there is refused on at once.
+ * pipe per worktree that a second gate there is refused on at once. And for
+ * tryGateLock, one try at a lock that says who holds it instead of joining its
+ * line.
  * Specs: docs/superpowers/specs/gate-lock-2026-11-21.md,
- * docs/superpowers/specs/2026-12-23-gate-first-come-design.md and
+ * docs/superpowers/specs/2026-12-23-gate-first-come-design.md,
  * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md (Design 2, 5
- * and 6).
+ * and 6) and docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md
+ * (Design 2's try and Design 7's arrival time).
  *
  * Every lock test takes its own pipe name (a fresh scratch directory), so the
  * tests never meet and never touch the real gate's pipe. Real pipes and real
@@ -47,6 +50,7 @@ import {
   gatePipeName,
   lanePipeName,
   takeWorktreeLock,
+  tryGateLock,
   worktreePipeName,
 } from './gate-lock.mjs';
 import { holderArgv } from './gate-lock.fixtures.mjs';
@@ -261,16 +265,18 @@ const tracked = [];
 const settled = new WeakSet();
 
 /**
- * acquireGateLock, remembered so afterEach can release or drain it. `label`
- * and `holdCapMin` go to it as given, and are left out when not.
+ * acquireGateLock, remembered so afterEach can release or drain it. `label`,
+ * `holdCapMin`, `full` and `queuedAt` go to it as given, and are left out when
+ * not.
  */
 function acquire(pipeName, worktree, onWait = () => {}, options = {}) {
   const entry = { lock: null, released: false, settled: false };
   entry.promise = acquireGateLock({
     pipeName,
-    holder: { worktree, holdCapMin: options.holdCapMin },
+    holder: { worktree, holdCapMin: options.holdCapMin, full: options.full },
     onWait,
     label: options.label,
+    queuedAt: options.queuedAt,
   });
   entry.promise.then(
     (lock) => {
@@ -1047,7 +1053,25 @@ describe('the small lane', { timeout: TEST_TIMEOUT }, () => {
       queue: 1,
     });
     expect(line).not.toHaveProperty('holdCapMin');
+    expect(line).not.toHaveProperty('full');
   });
+
+  it.each([true, false])(
+    'writes full: %s in the holder line when the holder says so',
+    async (full) => {
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A', undefined, { full, holdCapMin: 75 });
+
+      expect(await readHolderLine(pipe)).toEqual({
+        pid: process.pid,
+        worktree: 'wt-A',
+        startedAt: T0,
+        queue: 1,
+        holdCapMin: 75,
+        full,
+      });
+    },
+  );
 
   describe("the waiting line and the give-up message: the lane, and the holder's own hold cap", () => {
     /**
@@ -1757,6 +1781,24 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
         { k: 2, n: 3 },
         { k: 1, n: 2 },
       ]);
+    });
+
+    it('ranks a gate by the queuedAt it is given, ahead of one that queued before it in wall time', async () => {
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A');
+      const b = recorder();
+      const c = recorder();
+      queueAt(T0 + MINUTE, pipe, 'wt-B', b);
+      await b.reach(1);
+      expect(b.calls[0].place).toEqual({ k: 1, n: 1 });
+
+      // C joins after B, carrying a time from before B queued.
+      vi.setSystemTime(T0 + 2 * MINUTE);
+      acquire(pipe, 'wt-C', c.onWait, { queuedAt: T0 });
+      await Promise.all([c.reach(1), b.reach(2)]);
+
+      expect(c.calls[0].place).toEqual({ k: 1, n: 2 });
+      expect(b.calls[1].place).toEqual({ k: 2, n: 2 });
     });
 
     it('holds back at a release when an older ticket has moved it down the line', async () => {
@@ -3313,6 +3355,318 @@ describe('takeWorktreeLock', { timeout: TEST_TIMEOUT }, () => {
       `review-gate: cannot take the worktree lock ${pipe.replaceAll('\0', '@')}: EACCES`,
     );
     expect(squatter.connections.count).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('tryGateLock', { timeout: TEST_TIMEOUT }, () => {
+  /**
+   * tryGateLock for `worktree` on `pipeName`, as a gate that is not full, with
+   * a lock it takes released after the test, and the promise marked for
+   * isSettled.
+   */
+  function tryLock(pipeName, worktree = 'wt-try') {
+    let lock = null;
+    const trying = tryGateLock({
+      pipeName,
+      holder: { worktree, full: false },
+    });
+    trying.then(
+      (result) => {
+        lock = result.lock ?? null;
+        settled.add(trying);
+      },
+      () => settled.add(trying),
+    );
+    cleanups.push(async () => {
+      if (lock !== null) await release(lock);
+    });
+    return trying;
+  }
+
+  /** What `trying` resolves with; fails, naming it, if it never does. */
+  const outcome = (trying) => soon(trying, 'the try at the gate lock');
+
+  /** The message `trying` rejects with; fails if it resolves or never does. */
+  async function rejection(trying) {
+    const error = await outcome(
+      trying.then(
+        () => null,
+        (caught) => caught,
+      ),
+    );
+    expect(error).toBeInstanceOf(Error);
+    return error.message;
+  }
+
+  /**
+   * Make the lock's next connects fail, one with each code of `codes` in turn,
+   * as a connect to a name that answers nobody does; later ones go through.
+   * `closes.reach(n)` resolves once the nth failed socket has closed, so the
+   * lock has seen it.
+   */
+  function failConnects(...codes) {
+    const realConnect = net.connect;
+    const closes = counter('a failed connect to close');
+    vi.spyOn(net, 'connect').mockImplementation((...args) => {
+      const code = codes.shift();
+      if (code === undefined) return realConnect(...args);
+      const socket = new net.Socket();
+      socket.once('close', () => closes.hit());
+      process.nextTick(() =>
+        socket.destroy(codeError(`connect ${code}`, code)),
+      );
+      return socket;
+    });
+    return closes;
+  }
+
+  it('takes a free name, serves the holder line and ranks a gate that comes after', async () => {
+    const pipe = uniquePipe();
+
+    const result = await outcome(tryLock(pipe, 'wt-A'));
+
+    expect(result).toEqual({ lock: { release: expect.any(Function) } });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await readHolderLine(pipe)).toEqual({
+      pid: process.pid,
+      worktree: 'wt-A',
+      startedAt: T0,
+      queue: 1,
+      full: false,
+    });
+    const wait = recorder();
+    const waiter = acquire(pipe, 'wt-B', wait.onWait);
+    await wait.reach(1);
+    expect(wait.calls[0].place).toEqual({ k: 1, n: 1 });
+    // onWait's holder keeps its three fields: `full` is not one of them.
+    expect(wait.calls[0].holder).toEqual({
+      pid: process.pid,
+      worktree: 'wt-A',
+      startedAt: T0,
+    });
+    await release(result.lock);
+    await handover(waiter);
+  });
+
+  it('gives what the holder line of a held name says, full included, and takes no place in its line', async () => {
+    const pipe = uniquePipe();
+    await acquire(pipe, 'wt-A', undefined, { full: true, holdCapMin: 75 });
+
+    const result = await outcome(tryLock(pipe));
+
+    expect(result).toEqual({
+      holder: {
+        pid: process.pid,
+        worktree: 'wt-A',
+        startedAt: T0,
+        full: true,
+      },
+    });
+    const wait = recorder();
+    acquire(pipe, 'wt-B', wait.onWait);
+    await wait.reach(1);
+    expect(wait.calls[0].place).toEqual({ k: 1, n: 1 });
+  });
+
+  it('sends a holder that keeps a line no ticket, and hangs up', async () => {
+    const pipe = uniquePipe();
+    let received;
+    let hungUp;
+    await fakeHolder(pipe, (socket) => {
+      received = linesFrom(socket, 'a ticket to the stand-in holder');
+      hungUp = closed(socket);
+      socket.write(holderLine({ queue: 1, full: true }));
+    });
+
+    const result = await outcome(tryLock(pipe));
+
+    expect(result.holder).toMatchObject({ worktree: 'fake-wt', full: true });
+    await hungUp;
+    expect(received.lines).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ['no full field', {}],
+    ['a full that is a string', { full: 'true' }],
+    ['a full that is a number', { full: 1 }],
+    ['a full that is null', { full: null }],
+  ])('leaves full out for a holder line with %s', async (_what, extra) => {
+    const pipe = uniquePipe();
+    await fakeHolder(pipe, (socket) => socket.write(holderLine(extra)));
+
+    expect(await outcome(tryLock(pipe))).toEqual({
+      holder: { pid: 4321, worktree: 'fake-wt', startedAt: T0 },
+    });
+  });
+
+  it('gives an unknown holder when no line comes within HANDSHAKE_MS', async () => {
+    const pipe = uniquePipe();
+    const squatter = await fakeHolder(pipe);
+    const trying = tryLock(pipe);
+    await squatter.connections.reach(1);
+
+    vi.advanceTimersByTime(HANDSHAKE_MS - 1);
+    await realSleep(100);
+    expect(isSettled(trying)).toBe(false);
+    vi.advanceTimersByTime(1);
+
+    expect(await outcome(trying)).toEqual({ holder: 'unknown' });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    ['is not JSON', 'hello\n'],
+    ['has the wrong fields', '{"pid":"x"}\n'],
+    ['runs past MAX_LINE_LENGTH', 'x'.repeat(MAX_LINE_LENGTH + 1)],
+  ])(
+    'gives an unknown holder, at once, for a line that %s',
+    async (_what, payload) => {
+      const pipe = uniquePipe();
+      await fakeHolder(pipe, (socket) => socket.write(payload));
+
+      // The clock never moves, so the handshake wait cannot be what ends it.
+      expect(await outcome(tryLock(pipe))).toEqual({ holder: 'unknown' });
+    },
+  );
+
+  it('reads a holder line that arrives in two writes', async () => {
+    const pipe = uniquePipe();
+    const line = holderLine({ full: true });
+    const cut = line.indexOf('"worktree"');
+    await fakeHolder(pipe, (socket) => {
+      socket.write(line.slice(0, cut));
+      realSetTimeout(() => socket.write(line.slice(cut)), 50);
+    });
+
+    expect(await outcome(tryLock(pipe))).toMatchObject({
+      holder: { worktree: 'fake-wt', full: true },
+    });
+  });
+
+  it('gives a holder that is gone when it hangs up before its line', async () => {
+    const pipe = uniquePipe();
+    await fakeHolder(pipe, (socket) => socket.end());
+
+    expect(await outcome(tryLock(pipe))).toEqual({ holder: 'gone' });
+    // At once: nothing is left to fire.
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('gives a holder that is gone when the connection opens and then fails before the line', async () => {
+    const pipe = uniquePipe();
+    await fakeHolder(pipe);
+    const realConnect = net.connect;
+    vi.spyOn(net, 'connect').mockImplementationOnce((...args) => {
+      const socket = realConnect(...args);
+      socket.prependListener('connect', () =>
+        socket.destroy(codeError('read ECONNRESET', 'ECONNRESET')),
+      );
+      return socket;
+    });
+
+    expect(await outcome(tryLock(pipe))).toEqual({ holder: 'gone' });
+  });
+
+  it('tries again RETRY_MS after a refused connect, listening first, and reads the holder that answers then', async () => {
+    const pipe = uniquePipe();
+    await fakeHolder(pipe, (socket) =>
+      socket.write(holderLine({ full: true })),
+    );
+    const closes = failConnects('ECONNREFUSED');
+    const listens = spyOnListens();
+
+    const trying = tryLock(pipe);
+    await closes.reach(1);
+    vi.advanceTimersByTime(RETRY_MS - 1);
+    await realSleep(100);
+    expect(isSettled(trying)).toBe(false);
+    expect(listens).toEqual([T0]);
+    vi.advanceTimersByTime(1);
+
+    expect(await outcome(trying)).toMatchObject({
+      holder: { worktree: 'fake-wt', full: true },
+    });
+    expect(listens).toEqual([T0, T0 + RETRY_MS]);
+  });
+
+  it('takes the name when the listen after a refused connect succeeds', async () => {
+    const pipe = uniquePipe();
+    // The name is listed as taken once, but nothing is there to answer.
+    vi.spyOn(net.Server.prototype, 'listen').mockImplementationOnce(inUse);
+    const closes = failConnects('ECONNREFUSED');
+
+    const trying = tryLock(pipe, 'wt-A');
+    await closes.reach(1);
+    vi.advanceTimersByTime(RETRY_MS);
+
+    expect(await outcome(trying)).toEqual({
+      lock: { release: expect.any(Function) },
+    });
+    expect(await readHolderLine(pipe)).toMatchObject({ worktree: 'wt-A' });
+  });
+
+  it.each([
+    [['ECONNREFUSED', 'ECONNREFUSED', 'ECONNREFUSED'], 'unknown'],
+    [['ENOENT', 'ENOENT', 'ENOENT'], 'gone'],
+    [['ECONNREFUSED', 'ECONNREFUSED', 'ENOENT'], 'gone'],
+    [['ENOENT', 'ENOENT', 'ECONNREFUSED'], 'unknown'],
+  ])(
+    'gives, after connects that fail with %j, the holder %s, decided by the last',
+    async (codes, holder) => {
+      const pipe = uniquePipe();
+      // Every listen finds the name taken, and every connect finds nothing.
+      const listen = vi
+        .spyOn(net.Server.prototype, 'listen')
+        .mockImplementation(inUse);
+      const closes = failConnects(...codes);
+
+      const trying = tryLock(pipe);
+      for (let n = 1; n < REFUSALS_BEFORE_ANNOUNCING; n += 1) {
+        await closes.reach(n);
+        expect(isSettled(trying)).toBe(false);
+        vi.advanceTimersByTime(RETRY_MS);
+      }
+
+      expect(await outcome(trying)).toEqual({ holder });
+      // One listen a try, and no try after the last.
+      vi.advanceTimersByTime(10 * RETRY_MS);
+      await turn();
+      expect(listen).toHaveBeenCalledTimes(REFUSALS_BEFORE_ANNOUNCING);
+    },
+  );
+
+  it('rejects on a listen error other than EADDRINUSE, and connects to nothing', async () => {
+    const connects = spyOnConnect();
+    vi.spyOn(net.Server.prototype, 'listen').mockImplementationOnce(
+      function () {
+        process.nextTick(() =>
+          this.emit('error', codeError('listen EACCES', 'EACCES')),
+        );
+        return this;
+      },
+    );
+    const pipe = uniquePipe();
+
+    expect(await rejection(tryLock(pipe))).toBe(
+      `review-gate: cannot take the gate lock ${pipe.replaceAll('\0', '@')}: EACCES`,
+    );
+    await turn();
+    expect(connects.sockets).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('rejects on a connect error that is no refusal, without trying again', async () => {
+    const pipe = uniquePipe();
+    await fakeHolder(pipe);
+    failConnects('EACCES');
+    const listens = spyOnListens();
+
+    expect(await rejection(tryLock(pipe))).toBe(
+      `review-gate: cannot reach the gate lock ${pipe.replaceAll('\0', '@')}: EACCES`,
+    );
+    expect(listens).toHaveLength(1);
     expect(vi.getTimerCount()).toBe(0);
   });
 });
