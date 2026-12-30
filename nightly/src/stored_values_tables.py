@@ -543,10 +543,10 @@ _ENTRIES: tuple[Table, ...] = (
         group=("direction",),
     ),
     Table("economic_events", "events", day="date", ts="event_time", checks_day=True),
+    # Read by CME's own `trade_date`: `executed_at` can be NULL, and a `cme` cut reads by it.
     Table(
         "futures_blocks",
         "events",
-        cut="cme",
         day="trade_date",
         ts="executed_at",
         group=("sec_type",),
@@ -604,6 +604,9 @@ _ENTRIES: tuple[Table, ...] = (
         group=("CASE WHEN entry_time = 'pre-market' THEN 'pre-market' ELSE 'session' END",),
         lag=1,
         silent=False,
+        # A replay of a past date stores rows made today under that date: each would read as
+        # a wrong day.
+        where="is_backtest IS NOT TRUE",
         ignore={
             "is_backtest": "save-mode flag",
             "is_early_close": "calendar flag, true few days a year",

@@ -41,7 +41,26 @@ def test_every_exception_has_a_reason():
 
 
 def test_the_row_filter_is_only_where_it_was_decided():
-    assert [t.name for t in tables.TABLES.values() if t.where is not None] == ["strike_exposures"]
+    assert [t.name for t in tables.TABLES.values() if t.where is not None] == [
+        "strike_exposures",
+        "market_snapshots",
+    ]
+    # `IS NOT TRUE` keeps a row whose flag is NULL.
+    assert tables.TABLES["market_snapshots"].where == "is_backtest IS NOT TRUE"
+
+
+def test_block_trades_are_cut_by_their_trade_date():
+    """`executed_at` can be NULL, and a `cme` cut reads by `ts`: those rows were in no session."""
+    table = tables.TABLES["futures_blocks"]
+
+    assert (table.cut, table.day) == ("cash", "trade_date")
+
+
+def test_every_walked_column_is_part_of_the_label():
+    """Otherwise two tickers' minutes would add up under one label."""
+    assert [
+        t.name for t in tables.TABLES.values() if t.by_ticker and t.by_ticker not in t.group
+    ] == []
 
 
 def test_only_a_trimmed_table_can_be_on_trial():
