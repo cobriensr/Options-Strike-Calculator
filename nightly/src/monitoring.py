@@ -173,7 +173,10 @@ def report_step(outcome: StepOutcome) -> None:
     raised: run_steps already sent that exception.
 
     The title names the status only, one of a closed set; the step and status are
-    tags, and `counts` (names and ints) and `detail` (a fixed phrase) go in extra.
+    tags, `counts` (names and ints) go in the `step_counts` context and `detail` (a
+    fixed phrase) in extra. The SDK trims a dict in `extra` to its first 10 keys
+    (MAX_DATABAG_BREADTH), which would drop 5 of lottery-refit's 15 counts, and it
+    does not trim a context.
     The fingerprint is the step, status and detail, so a step that repeats the same
     reason night after night stays one issue, and a new reason opens its own. One
     issue still mails every night: the project auto-resolves an issue after 12 quiet
@@ -185,7 +188,8 @@ def report_step(outcome: StepOutcome) -> None:
         f"nightly step {outcome.status}",
         level="warning" if outcome.status == "partial" else "error",
         tags={"step": outcome.name, "status": outcome.status},
-        extras={"counts": dict(outcome.counts), "detail": outcome.detail},
+        contexts={"step_counts": dict(outcome.counts)},
+        extras={"detail": outcome.detail},
         fingerprint=["nightly-step", outcome.name, outcome.status, outcome.detail],
     )
 
@@ -200,7 +204,9 @@ def report_refit(
     """One Sentry message for a refit event the owner must see: a promotion, a pass while
     promotion is disabled, a rejection (after its shadow, or at creation), fires left on a
     version other than the active one (`off_version`, which names the ACTIVE version), or a
-    promotion deferred three nights running (`deferred`, which names the shadow).
+    promotion deferred three nights running (`deferred`, which names the shadow). One
+    rejection never comes here: a shadow that only loses to live by a near-tie
+    (`refit_step`).
 
     The title is one of six fixed phrases and names neither the version nor a reason.
     Alert rule 6262727 mails a new issue at any level, so the fingerprint decides which
@@ -213,8 +219,10 @@ def report_refit(
 
     `extras` are aggregates only: counts, rho values, share ratios, feed cutoffs and the
     labels of flipped signs. Never a ticker-level row, a weight or a fire. `reasons` is
-    added to them under its own key and wins over a caller's key of that name. A NaN or
-    infinite number goes out as text (the SDK's serializer does that).
+    added to them under its own key and wins over a caller's key of that name. All of
+    them go in the `refit` context, not in `extra`, which the SDK trims to its first 10
+    keys (MAX_DATABAG_BREADTH). A NaN or infinite number goes out as text (the SDK's
+    serializer does that).
     """
     title, level = _REFIT_NOTICES[kind]
     if kind == "candidate_rejected":
@@ -229,7 +237,7 @@ def report_refit(
         # `service` is also set globally by init_sentry; naming it here keeps the notice
         # routable (rule 6262727) whatever scope it is captured under.
         tags={"service": "nightly", "step": REFIT_STEP_NAME, "refit": kind, "version": version},
-        extras={**extras, "reasons": list(reasons)},
+        contexts={"refit": {**extras, "reasons": list(reasons)}},
         fingerprint=fingerprint,
     )
 

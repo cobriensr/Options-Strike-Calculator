@@ -965,7 +965,8 @@ def test_report_step_sends_one_event_for_a_step_that_did_not_finish_clean(
     assert message == title
     assert kwargs["level"] == level
     assert kwargs["tags"] == {"step": "enrich-outcomes", "status": status}
-    assert kwargs["extras"] == {"counts": {"days_left": 3}, "detail": "work left"}
+    assert kwargs["contexts"] == {"step_counts": {"days_left": 3}}
+    assert kwargs["extras"] == {"detail": "work left"}
     assert kwargs["fingerprint"] == ["nightly-step", "enrich-outcomes", status, "work left"]
 
 
@@ -1021,7 +1022,8 @@ def test_report_step_through_the_sdk(sdk_transport: _MemoryTransport) -> None:
     assert event["level"] == "warning"
     assert event["tags"]["step"] == "enrich-outcomes"
     assert event["tags"]["status"] == "partial"
-    assert event["extra"] == {"counts": {"days_left": 3}, "detail": "work left"}
+    assert event["contexts"]["step_counts"] == {"days_left": 3}
+    assert event["extra"] == {"detail": "work left"}
     assert event["fingerprint"] == ["nightly-step", "enrich-outcomes", "partial", "work left"]
     assert event["server_name"] == "nightly"
 
@@ -1029,14 +1031,28 @@ def test_report_step_through_the_sdk(sdk_transport: _MemoryTransport) -> None:
 def test_a_deferred_refit_step_alert_keeps_its_deferral_count(
     sdk_transport: _MemoryTransport,
 ) -> None:
-    # The SDK keeps the first 10 keys of a dict in `extra`, so a count's place in
-    # COUNT_NAMES decides whether it reaches the alert.
+    # The count that says why the step is `partial`. It rides in a context: in `extra`
+    # the SDK would keep only the first 10 keys of the counts.
     counts = dict.fromkeys(REFIT_COUNT_NAMES, 0) | {"promotion_deferred": 1}
     report_step(_step_outcome("partial", name=REFIT_STEP_NAME, counts=counts))
     sentry_sdk.get_client().flush(timeout=5)
 
     (event,) = [e for e in map(json.loads, sdk_transport.payloads) if "level" in e]
-    assert event["extra"]["counts"]["promotion_deferred"] == 1
+    assert event["contexts"]["step_counts"]["promotion_deferred"] == 1
+
+
+def test_a_step_alert_keeps_every_count_of_the_longest_list(
+    sdk_transport: _MemoryTransport,
+) -> None:
+    # 15 names, past the SDK's cut of 10 keys in `extra` (MAX_DATABAG_BREADTH). A distinct
+    # number each, so a count under the wrong name would show.
+    counts = {name: n for n, name in enumerate(REFIT_COUNT_NAMES, start=1)}
+    assert len(counts) == 15
+    report_step(_step_outcome("partial", name=REFIT_STEP_NAME, counts=counts))
+    sentry_sdk.get_client().flush(timeout=5)
+
+    (event,) = [e for e in map(json.loads, sdk_transport.payloads) if "level" in e]
+    assert event["contexts"]["step_counts"] == counts
 
 
 def test_a_step_that_raises_sends_a_tagged_event_without_the_database_host(
@@ -1162,8 +1178,9 @@ def test_report_refit_levels_titles_fingerprints(
         "refit": kind,
         "version": REFIT_VERSION,
     }
-    # The reasons ride along in the verdict's own order; the caller's extras are kept.
-    assert kwargs["extras"] == {**REFIT_EXTRAS, "reasons": list(reasons)}
+    # The reasons ride along in the verdict's own order; the caller's numbers are kept.
+    assert kwargs["contexts"] == {"refit": {**REFIT_EXTRAS, "reasons": list(reasons)}}
+    assert "extras" not in kwargs
 
 
 def test_report_refit_tags_service_nightly(sdk_transport: _MemoryTransport) -> None:
@@ -1181,9 +1198,37 @@ def test_report_refit_tags_service_nightly(sdk_transport: _MemoryTransport) -> N
         assert event["tags"]["service"] == "nightly"
         assert event["tags"]["step"] == REFIT_STEP_NAME
         assert event["server_name"] == "nightly"
-        assert event["extra"]["eval_rows"] == 9_000
-        assert event["extra"]["flipped_signs"] == ["C/P"]
-        assert event["extra"]["reasons"] == ["too_few_train_rows"]
+        assert event["contexts"]["refit"]["eval_rows"] == 9_000
+        assert event["contexts"]["refit"]["flipped_signs"] == ["C/P"]
+        assert event["contexts"]["refit"]["reasons"] == ["too_few_train_rows"]
+
+
+def test_a_refit_alert_keeps_every_field_it_sends(sdk_transport: _MemoryTransport) -> None:
+    # What a promotion sends: 15 fields and `reasons`, past the SDK's cut of 10 keys in
+    # `extra`, which lost `reasons` and `flipped_signs` among others on 2026-12-29.
+    fields: dict[str, int | float | str | list[str]] = {
+        "sessions": 10,
+        "eval_rows": 23_452,
+        "rho_candidate": -0.137,
+        "rho_active": -0.135,
+        "tier1_ratio": 1.1,
+        "tier12_ratio": 0.9,
+        "tier1_share": 0.05,
+        "feed_tier1_before": 12,
+        "feed_tier2_before": 8,
+        "feed_tier1_after": 13,
+        "feed_tier2_after": 9,
+        "ticker_weights_changed": 2,
+        "flipped_signs": ["C/P", "DTE0"],
+        "rows_rescored": 640,
+        "scores_changed": 600,
+    }
+    assert len(fields) == 15
+    report_refit("promoted", version=REFIT_VERSION, reasons=(), extras=fields)
+    sentry_sdk.get_client().flush(timeout=5)
+
+    (event,) = [e for e in map(json.loads, sdk_transport.payloads) if "level" in e]
+    assert event["contexts"]["refit"] == {**fields, "reasons": []}
 
 
 def test_report_refit_sends_a_nan_extra_as_text_not_a_dropped_event(
@@ -1200,8 +1245,8 @@ def test_report_refit_sends_a_nan_extra_as_text_not_a_dropped_event(
     sentry_sdk.get_client().flush(timeout=5)
 
     (event,) = [e for e in map(json.loads, sdk_transport.payloads) if "level" in e]
-    assert event["extra"]["rho_candidate"] == "nan"
-    assert event["extra"]["tier1_ratio"] == "inf"
+    assert event["contexts"]["refit"]["rho_candidate"] == "nan"
+    assert event["contexts"]["refit"]["tier1_ratio"] == "inf"
 
 
 def test_report_refit_fingerprints_group_by_what_should_email(capture_message) -> None:
@@ -1250,8 +1295,7 @@ def test_report_refit_extras_do_not_override_or_mutate(capture_message) -> None:
     extras: dict[str, int | float | str | list[str]] = {"reasons": "caller text", "n": 1}
     report_refit("rejected", version=REFIT_VERSION, reasons=("rho_below_active",), extras=extras)
 
-    assert capture_message.call_args.kwargs["extras"] == {
-        "reasons": ["rho_below_active"],
-        "n": 1,
+    assert capture_message.call_args.kwargs["contexts"] == {
+        "refit": {"reasons": ["rho_below_active"], "n": 1}
     }
     assert extras == {"reasons": "caller text", "n": 1}

@@ -21,8 +21,10 @@ A night does exactly one of two things, decided by whether a shadow exists:
   evaluated, rejects a starved shadow at 20 elapsed sessions, and otherwise passes or
   rejects on exactly the first 10. A pass promotes only when `PROMOTION_ENABLED`; with it
   off (it ships off) the shadow is marked `passed`. The owner gets a notice for every
-  promotion, pass and rejection (`monitoring.report_refit`, plan D9); a young, complete
-  window is not a rejection and sends none.
+  promotion, pass and rejection (`monitoring.report_refit`, plan D9) but one: a shadow
+  whose only reason is `rho_below_active`, by at most 0.01, is recorded as `rejected`
+  like any other and sends none (a near-tie, owner, 2026-12-29). A young, complete window
+  is not a rejection and sends none either.
 
 Evaluation lags one session (D6): session s is judged on the run after session s+1 lands,
 so a fire whose net flow arrived late has had its tape inversion filled by then. The
@@ -57,10 +59,10 @@ Failure rules (the step runner reports a raised exception to Sentry and fails th
   `decide` answering False shows only as the logged decision "already decided".
 
 Every value handed to the store or to Sentry is a Python int, float, str or list: no numpy
-scalar, which `json.dumps` refuses. Logs carry the version, the decision and the counts,
-never a weight or a ticker, and the notices carry aggregates only. Nothing here writes a
-pointer: only the promotion transaction in `rescore_all` moves `active`, and nothing moves
-the Take-It pointer.
+scalar, which `json.dumps` refuses. Logs carry the version, the decision, the counts and,
+for a quiet near-tie, the two rhos, never a weight or a ticker, and the notices carry
+aggregates only. Nothing here writes a pointer: only the promotion transaction in
+`rescore_all` moves `active`, and nothing moves the Take-It pointer.
 
 This module imports `ml/src` and `scripts/` modules at the top (`lottery_scoring`,
 `lottery_refit_gates`, `lottery_weights`, `backfill_lottery_scores`), so an `ImportError`
@@ -428,10 +430,25 @@ def _reject(
     extras: dict[str, Any],
     counts: dict[str, int],
 ) -> tuple[str, str]:
+    """Record the rejection, and tell the owner unless the candidate only loses to live by a
+    near-tie (owner, 2026-12-29): `rho_below_active` is its one reason and its rho is at most
+    0.01 under the active's. The row, its verdict and the count are written either way."""
     if not decide(conn, shadow.version, "rejected", summary):
         return shadow.version, "already decided"
     counts["rejected"] += 1
-    report_refit("rejected", version=shadow.version, reasons=verdict.reasons, extras=extras)
+    if (
+        tuple(verdict.reasons) == ("rho_below_active",)
+        and verdict.rho_active - verdict.rho_candidate <= 0.01
+    ):
+        log.info(
+            "%s %s: a near-tie, no Sentry event (rho candidate %.5f, active %.5f)",
+            REFIT_STEP_NAME,
+            shadow.version,
+            verdict.rho_candidate,
+            verdict.rho_active,
+        )
+    else:
+        report_refit("rejected", version=shadow.version, reasons=verdict.reasons, extras=extras)
     return shadow.version, "rejected"
 
 

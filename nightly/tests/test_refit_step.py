@@ -531,14 +531,16 @@ def verdict(
     reasons: Sequence[str] = (),
     *,
     sessions: Sequence[date] = (),
+    rho_candidate: float = 0.06,
+    rho_active: float = 0.05,
 ) -> ShadowVerdict:
     return ShadowVerdict(
         decision=decision,  # type: ignore[arg-type]
         reasons=tuple(reasons),
         sessions=tuple(sessions),
         eval_rows=6_000,
-        rho_candidate=0.06,
-        rho_active=0.05,
+        rho_candidate=rho_candidate,
+        rho_active=rho_active,
         tier1_ratio=1.1,
         tier12_ratio=0.9,
         tier1_share=0.05,
@@ -640,8 +642,8 @@ def test_thin_window_rejects_at_creation_with_one_notice(
     assert kwargs["level"] == "error"
     assert kwargs["fingerprint"] == ["nightly-refit", "candidate_rejected", "too_few_train_rows"]
     assert kwargs["tags"]["version"] == version
-    assert kwargs["extras"]["reasons"] == reasons  # the verdict's order, as given
-    extras = kwargs["extras"]
+    extras = kwargs["contexts"]["refit"]
+    assert extras["reasons"] == reasons  # the verdict's order, as given
     assert extras["train_rows"] == 20 * 60
     assert extras["train_sessions"] == 20
     assert extras["insample_rho"] == row["gate_report"]["creation"]["insample_rho"]
@@ -1029,7 +1031,7 @@ def assert_rejected_as_today(w: World, result: StepResult, trained_through: date
     assert result.counts["skipped_young_window"] == 0
     reasons = row["gate_report"]["creation"]["verdict"]["reasons"]
     assert w.titles() == ["nightly refit candidate rejected"]
-    assert w.notices.call_args.kwargs["extras"]["reasons"] == reasons
+    assert w.notices.call_args.kwargs["contexts"]["refit"]["reasons"] == reasons
     return reasons
 
 
@@ -1208,7 +1210,7 @@ def test_fires_on_another_version_send_one_notice_and_change_nothing_else(
     assert kwargs["fingerprint"] == ["nightly-refit", "off_version", PROMOTED_EARLIER]
     assert kwargs["tags"]["version"] == PROMOTED_EARLIER
     # The count and nothing else: no tag, no fire, no ticker.
-    assert kwargs["extras"] == {"fires_off_version": 5, "reasons": []}
+    assert kwargs["contexts"] == {"refit": {"fires_off_version": 5, "reasons": []}}
 
 
 @pytest.mark.parametrize(
@@ -1453,11 +1455,10 @@ def test_a_real_pass_with_promotion_disabled_marks_passed_and_warns(world: World
     assert kwargs["level"] == "warning"
     assert kwargs["fingerprint"] == ["nightly-refit", "passed", s.version]
     # A candidate scoring like the active moved no ticker weight and flipped no sign.
-    assert kwargs["extras"]["ticker_weights_changed"] == 0
-    assert kwargs["extras"]["flipped_signs"] == []
-    assert (
-        kwargs["extras"]["rho_candidate"] == kwargs["extras"]["rho_active"] == judged["rho_active"]
-    )
+    extras = kwargs["contexts"]["refit"]
+    assert extras["ticker_weights_changed"] == 0
+    assert extras["flipped_signs"] == []
+    assert extras["rho_candidate"] == extras["rho_active"] == judged["rho_active"]
 
 
 def test_pass_with_promotion_disabled_marks_passed_and_warns(
@@ -1484,7 +1485,7 @@ def test_pass_with_promotion_disabled_marks_passed_and_warns(
         "refit": "passed",
         "version": s.version,
     }
-    extras = kwargs["extras"]
+    extras = kwargs["contexts"]["refit"]
     assert extras["reasons"] == []
     assert extras["sessions"] == 10
     assert extras["eval_rows"] == 6_000
@@ -1541,9 +1542,10 @@ def test_pass_promotes_in_one_call_and_warns(world: World, monkeypatch: pytest.M
     kwargs = world.notices.call_args.kwargs
     assert kwargs["level"] == "warning"
     assert kwargs["fingerprint"] == ["nightly-refit", "promoted", s.version]
-    assert kwargs["extras"]["rows_rescored"] == RESCORED.changed
-    assert kwargs["extras"]["scores_changed"] == RESCORED.score_changed
-    assert_plain(kwargs["extras"])
+    extras = kwargs["contexts"]["refit"]
+    assert extras["rows_rescored"] == RESCORED.changed
+    assert extras["scores_changed"] == RESCORED.score_changed
+    assert_plain(extras)
 
 
 def at(hour: int, minute: int = 0, second: int = 0) -> datetime:
@@ -1754,7 +1756,7 @@ def test_the_third_deferred_night_sends_one_error_notice(
     assert kwargs["level"] == "error"
     assert kwargs["fingerprint"] == ["nightly-refit", "deferred", s.version]
     assert kwargs["tags"]["version"] == s.version
-    assert kwargs["extras"] == {"deferred_nights": 3, "reasons": []}
+    assert kwargs["contexts"] == {"refit": {"deferred_nights": 3, "reasons": []}}
     assert world.store.rows[s.version]["status"] == "shadow"
     # The fourth night adds no event: the fingerprint is the version, so it would only
     # repeat the third's issue.
@@ -1787,8 +1789,16 @@ def test_a_promotion_or_a_rejection_ends_the_count(
     for day in (12, 13):
         defer_a_night(world, s, day)
     if ending == "rejected":
+        # A clear loss: a near-tie would be rejected without a notice.
         patch_verdict(
-            monkeypatch, verdict("reject", ("rho_below_active",), sessions=s.elapsed[:10])
+            monkeypatch,
+            verdict(
+                "reject",
+                ("rho_below_active",),
+                sessions=s.elapsed[:10],
+                rho_candidate=-0.30,
+                rho_active=-0.10,
+            ),
         )
     world.wall = at(8, 0)  # an hour of window and more: the rescore runs
 
@@ -1856,8 +1866,8 @@ def test_a_lost_commit_acknowledgement_that_took_effect_is_a_promotion(
     assert world.titles() == ["nightly refit promoted"]
     kwargs = world.notices.call_args.kwargs
     assert kwargs["fingerprint"] == ["nightly-refit", "promoted", s.version]
-    assert kwargs["extras"]["commit_ack"] == "lost"
-    assert "rows_rescored" not in kwargs["extras"]
+    assert kwargs["contexts"]["refit"]["commit_ack"] == "lost"
+    assert "rows_rescored" not in kwargs["contexts"]["refit"]
     assert world.rescore.call_count == 1  # never retried
 
 
@@ -1970,21 +1980,131 @@ def test_reject_after_shadow_errors_with_version_fingerprint(
     assert kwargs["level"] == "error"
     assert kwargs["fingerprint"] == ["nightly-refit", "rejected", s.version]
     assert kwargs["tags"]["version"] == s.version
-    assert kwargs["extras"]["reasons"] == list(reasons)
-    assert_plain(kwargs["extras"])
+    assert kwargs["contexts"]["refit"]["reasons"] == list(reasons)
+    assert_plain(kwargs["contexts"]["refit"])
 
 
 def test_a_decision_another_run_already_made_sends_nothing(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     s = shadow_scenario(world, n_elapsed=11, per_session=40)
-    patch_verdict(monkeypatch, verdict("reject", ("rho_below_active",), sessions=s.elapsed[:10]))
+    # A clear loss, so that only the refused decision keeps this quiet.
+    patch_verdict(
+        monkeypatch,
+        verdict(
+            "reject",
+            ("rho_below_active",),
+            sessions=s.elapsed[:10],
+            rho_candidate=-0.30,
+            rho_active=-0.10,
+        ),
+    )
     monkeypatch.setattr(refit_step, "decide", lambda *a, **k: False)
 
     result = run_night(world, s.last_session)
 
     assert result.counts["rejected"] == 0
     world.notices.assert_not_called()
+
+
+# --- a shadow that only loses to live by a near-tie ------------------------------
+# The verdicts are patched: the synthetic frames cannot give a chosen rho gap.
+
+
+def judge_a_rejection(
+    w: World,
+    monkeypatch: pytest.MonkeyPatch,
+    reasons: Sequence[str],
+    *,
+    rho_candidate: float,
+    rho_active: float,
+) -> tuple[Scenario, StepResult]:
+    """One night on which `decide_shadow` rejects with these reasons and rhos."""
+    s = shadow_scenario(w, n_elapsed=11, per_session=40)
+    patch_verdict(
+        monkeypatch,
+        verdict(
+            "reject",
+            reasons,
+            sessions=s.elapsed[:10],
+            rho_candidate=rho_candidate,
+            rho_active=rho_active,
+        ),
+    )
+    return s, run_night(w, s.last_session)
+
+
+def assert_recorded_quietly(
+    w: World, s: Scenario, result: StepResult, *, rho_candidate: float, rho_active: float
+) -> None:
+    """Rejected and counted like any other rejection, with no Sentry event."""
+    row = w.store.rows[s.version]
+    assert row["status"] == "rejected"
+    stored = row["gate_report"]["verdict"]
+    assert stored["reasons"] == ["rho_below_active"]
+    assert (stored["rho_candidate"], stored["rho_active"]) == (rho_candidate, rho_active)
+    assert result.counts["rejected"] == 1
+    assert result.status == "ok"
+    w.notices.assert_not_called()
+
+
+def test_a_near_tie_loss_is_recorded_as_rejected_without_a_notice(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO, logger="refit_step"):
+        s, result = judge_a_rejection(
+            world, monkeypatch, ("rho_below_active",), rho_candidate=-0.137, rho_active=-0.135
+        )
+
+    assert_recorded_quietly(world, s, result, rho_candidate=-0.137, rho_active=-0.135)
+    # The step's log is where a quiet rejection shows, with the two rhos it was quiet on.
+    (line,) = [r.getMessage() for r in caplog.records if "near-tie" in r.getMessage()]
+    assert s.version in line
+    assert "-0.13700" in line and "-0.13500" in line
+
+
+def test_a_loss_of_exactly_a_hundredth_is_still_a_near_tie(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Most pairs that read as 0.01 apart differ by an ulp from it; this one does not.
+    assert 0.0 - (-0.01) == 0.01
+
+    s, result = judge_a_rejection(
+        world, monkeypatch, ("rho_below_active",), rho_candidate=-0.01, rho_active=0.0
+    )
+
+    assert_recorded_quietly(world, s, result, rho_candidate=-0.01, rho_active=0.0)
+
+
+@pytest.mark.parametrize(
+    ("reasons", "rho_candidate", "rho_active"),
+    [
+        pytest.param(("rho_below_active",), -0.30, -0.10, id="a-clear-loss"),
+        pytest.param(("rho_below_active",), -0.0101, 0.0, id="just-over-a-hundredth"),
+        pytest.param(
+            ("rho_below_active", "tier1_ratio_out_of_band"),
+            -0.137,
+            -0.135,
+            id="a-second-reason-beside-the-near-tie",
+        ),
+        pytest.param(("too_few_eval_rows",), 0.06, 0.05, id="another-reason-alone"),
+    ],
+)
+def test_any_other_rejection_is_still_announced(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    reasons: tuple[str, ...],
+    rho_candidate: float,
+    rho_active: float,
+) -> None:
+    s, result = judge_a_rejection(
+        world, monkeypatch, reasons, rho_candidate=rho_candidate, rho_active=rho_active
+    )
+
+    assert world.store.rows[s.version]["status"] == "rejected"
+    assert result.counts["rejected"] == 1
+    assert world.titles() == ["nightly refit rejected"]
+    assert world.notices.call_args.kwargs["contexts"]["refit"]["reasons"] == list(reasons)
 
 
 def test_a_session_recorded_by_another_run_counts_nothing(
