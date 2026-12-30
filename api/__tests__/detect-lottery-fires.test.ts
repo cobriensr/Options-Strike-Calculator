@@ -171,6 +171,12 @@ const { mockCronGuard, mockFetchStockCandles1m, mockUwFetch } = vi.hoisted(
 
 vi.mock('../_lib/api-helpers.js', () => ({
   cronGuard: mockCronGuard,
+}));
+
+// The candle client imports uwFetch straight from here. The rest of the module
+// stays real: the cron takes withRetry and parseUwHttpStatus from it.
+vi.mock('../_lib/uw-fetch.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../_lib/uw-fetch.js')>()),
   uwFetch: mockUwFetch,
 }));
 
@@ -337,7 +343,7 @@ import { readWinRateCache } from '../_lib/takeit-winrate-cache.js';
 import { BundleSchemaError } from '../_lib/takeit-score.js';
 
 // The real candle client. Its `uwFetch` import still resolves to the
-// mocked api-helpers above, so routing mockFetchStockCandles1m through
+// mocked uw-fetch above, so routing mockFetchStockCandles1m through
 // it exercises the real payload checks against a mocked UW boundary.
 const { fetchStockCandles1m: realFetchStockCandles1m } = await vi.importActual<
   typeof import('../_lib/uw-stock-candles.js')

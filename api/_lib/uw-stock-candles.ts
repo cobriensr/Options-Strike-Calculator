@@ -11,7 +11,7 @@
  * UW endpoint: GET /stock/{ticker}/ohlc/1m?date=YYYY-MM-DD
  */
 
-import { uwFetch } from './api-helpers.js';
+import { uwFetch } from './uw-fetch.js';
 
 export interface UWStockCandle {
   /** ISO timestamp at the start of the 1-min bucket. */
