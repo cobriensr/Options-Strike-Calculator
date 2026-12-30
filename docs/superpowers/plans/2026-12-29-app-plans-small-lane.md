@@ -17,6 +17,8 @@
 
 **Tech Stack:** Node ESM (`.mjs`) gate scripts, Vitest 4 (scripts config), Windows named pipes (`node:net`), Git.
 
+**Status:** APPROVED by the owner on 2026-12-29, in the evening ("Approve, start Task 1"), after one adversarial review (verdict revise; all author findings settled; owner kept decision 5).
+
 **Spec:** `docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md`. It was APPROVED on 2026-12-29 with its three defaults. Read it with this plan: its Facts section cites the code this plan changes.
 
 ## Global Constraints
