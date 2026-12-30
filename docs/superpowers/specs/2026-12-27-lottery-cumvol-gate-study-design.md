@@ -9,6 +9,8 @@ date: 2026-12-27
 
 Measure, on past Full Tape sessions, what the Lottery Finder would have fired, and how those fires would have paid, if its "volume since the open ≥ 10% of open interest" gate counted the day's volume instead of the last 7 minutes. The owner decides from the numbers whether live changes.
 
+> **Result and owner decision, 2026-12-29.** Report run `20261230T015459509Z-fdc37c80`, 77 of 77 sessions 2026-09-08 → 2026-12-24, fidelity passed (contract-day Jaccard 0.9993). Known-at, day-paired, 98.33%, M = 1 point: `uw-volume` no worse, −0.04 (−0.22 to +0.13); `day-sum` no worse, −0.04 (−0.21 to +0.14), the same fires as `uw-volume`; `streaming` better, +0.34 (+0.02 to +0.64), smallest detectable 0.42. **The owner chose `streaming` for live (2026-12-29 ~20:30 CT).** Building it needs its own spec.
+
 ## Why
 
 - **What the code says:** `LOTTERY_SPEC_V4.volToOiCumMin` (0.10, `api/_lib/lottery-finder.ts`) is commented "Cumulative-since-open vol/OI floor — chain context".
