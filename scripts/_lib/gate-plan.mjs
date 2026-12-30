@@ -126,10 +126,12 @@ const TESTED_AREAS = Object.freeze(['scripts', 'guarded', 'app']);
  * both gate-plan and review-summary import (`gate-stages`), the reporter a
  * chain's Vitest runs load (`gate-time-limits`: were it `scripts`, an edit to
  * it alone would never run the app's Vitest, and one that throws there would
- * pass its own gate), the test of scripts/sync-deps.mjs (`sync-deps`) and the
+ * pass its own gate), the test of scripts/sync-deps.mjs (`sync-deps`), the
  * two modules of scripts/check-tooling-syntax.mjs (`chain-shell`,
- * `tooling-syntax`). gate-plan.test.mjs reads those scripts' imports and
- * fails when one isn't
+ * `tooling-syntax`) and the two walks that say which tests a change reaches
+ * (`spawn-reach`, and `import-closure`, which it follows imports with: a wrong
+ * walk selects too few tests, so an edit to one runs them all).
+ * gate-plan.test.mjs reads those scripts' imports and fails when one isn't
  * global, so the list can't drift.
  */
 const GATE_LIB_PREFIXES = [
@@ -151,6 +153,8 @@ const GATE_LIB_PREFIXES = [
   'npm-sweep',
   'chain-shell',
   'tooling-syntax',
+  'spawn-reach',
+  'import-closure',
 ];
 
 /**
@@ -624,6 +628,9 @@ export const READS_ONLY_TEMP = Object.freeze([
   'scripts/_lib/iv-single-reading-pglite.test.ts',
   // A made-up home folder under a temp dir, with `fs` mocked over the real one.
   'scripts/_lib/private-content.test.mjs',
+  // Made-up trees in temp dirs. The heuristic matched `import.meta.url` in a
+  // source line a case quotes.
+  'scripts/_lib/spawn-reach.test.mjs',
 ]);
 
 /**

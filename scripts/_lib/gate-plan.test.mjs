@@ -268,6 +268,8 @@ describe('classifyPath', () => {
     ['scripts/_lib/review-summary.mjs', 'global'],
     ['scripts/_lib/gate-plan.mjs', 'global'],
     ['scripts/_lib/gate-select.mjs', 'global'],
+    ['scripts/_lib/spawn-reach.mjs', 'global'],
+    ['scripts/_lib/import-closure.mjs', 'global'],
     ['scripts/_lib/coverage-floor.test.mjs', 'global'],
     ['scripts/_lib/build-output.mjs', 'global'],
     ['scripts/_lib/tooling-syntax.mjs', 'global'],

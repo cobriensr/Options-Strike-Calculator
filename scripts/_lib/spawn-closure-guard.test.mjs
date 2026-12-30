@@ -9,6 +9,11 @@
  * it follows imports with. Spec: docs/superpowers/specs/2026-12-04-gate-tiers-design.md,
  * Design 3, "Guard test".
  *
+ * spawn-reach.mjs selects a spawn test by the scripts it runs, so this file
+ * also fails on a scripts spawn test that shows none and gives no reason, and
+ * holds that module's cases over the real repo (its cases over made-up trees
+ * are in spawn-reach.test.mjs).
+ *
  * It is its own file, apart from gate-plan.test.mjs, because it reads app
  * files: every `src/` or `api/` source file has a RULES row that selects it, so
  * an app-only change that adds an import inside a spawned script's closure
@@ -17,10 +22,8 @@
  */
 
 import {
-  existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -38,6 +41,13 @@ import {
   walkImports,
   withoutCommentLines,
 } from './import-closure.mjs';
+import {
+  DECLARED_SPAWNS,
+  fixtureModulesOf,
+  scriptFilesOf,
+  spawnTestsReaching,
+  spawnedScriptsOf,
+} from './spawn-reach.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const GREEK_NOPE_TEST = 'scripts/_lib/greek-nope-backfill.cli.test.mjs';
@@ -292,14 +302,6 @@ describe('importChain', () => {
 // only add a failure (a test file holds fixture sources with imports of its
 // own, which name no file).
 
-/** A script a child can run, and one `walkImports` can read for imports. */
-const SCRIPT_NAME = /\.(?:mjs|cjs|js|mts|ts|tsx)$/;
-/** A test file by its name. */
-const TEST_FILE = /\.(?:test|spec)\.\w+$/;
-/** A quoted string: single, double or backtick, ending on its own line. */
-const QUOTED_STRING = /'([^'\r\n]*)'|"([^"\r\n]*)"|`([^`\r\n]*)`/g;
-/** Where a word ends inside a quoted string: a command line, a flag, a path list. */
-const WORD_BREAK = /[\s:,()=;|&<>]+/;
 /** A file of the app: under `src/` or `api/`. */
 const APP_FILE = /^(?:src|api)\//;
 
@@ -310,68 +312,6 @@ function statExists(file) {
   } catch {
     return false;
   }
-}
-
-/**
- * The script files of a tree: every file under scripts/ and .githooks/ with a
- * script extension, repo-relative, sorted. A test file is not one: a test that
- * names another test file passes it to a nested Vitest run or quotes it in a
- * message, and the fixture sources a test holds read as imports that name no
- * file.
- *
- * @param {string} root
- * @returns {string[]}
- */
-function scriptFilesOf(root) {
-  return ['scripts', '.githooks']
-    .filter((dir) => existsSync(path.join(root, dir)))
-    .flatMap((dir) =>
-      readdirSync(path.join(root, dir), { recursive: true }).map(
-        (entry) => `${dir}/${entry.replaceAll('\\', '/')}`,
-      ),
-    )
-    .filter(
-      (file) =>
-        SCRIPT_NAME.test(file) &&
-        !TEST_FILE.test(file) &&
-        !file.includes('/node_modules/'),
-    )
-    .sort();
-}
-
-/**
- * The script files a test's source names in a quoted string: a word of the
- * string that ends in a script extension, and is, or ends with, the end of a
- * script's path (`'run.mjs'`, `'../run.mjs'`, `'scripts\\run.mjs'`,
- * `node scripts/run.mjs`, `${ROOT}/scripts/run.mjs`). Comment lines are
- * skipped. Sorted, each once.
- *
- * @param {string} source
- * @param {string[]} scriptFiles
- * @returns {string[]}
- */
-function spawnedScriptsOf(source, scriptFiles) {
-  const named = new Set();
-  for (const match of withoutCommentLines(source).matchAll(QUOTED_STRING)) {
-    const text = (match[1] ?? match[2] ?? match[3] ?? '').replaceAll(
-      /\\+/g,
-      '/',
-    );
-    for (const word of text.split(WORD_BREAK)) {
-      if (!SCRIPT_NAME.test(word)) continue;
-      const tail = word.replace(/^(?:\.{1,2}\/)+/, '');
-      for (const file of scriptFiles) {
-        if (
-          file === tail ||
-          file.endsWith(`/${tail}`) ||
-          word.endsWith(`/${file}`)
-        ) {
-          named.add(file);
-        }
-      }
-    }
-  }
-  return [...named].sort();
 }
 
 /**
@@ -430,131 +370,6 @@ function describeGap({ test, script, file, chain }) {
     `${file} that names ${test}`
   );
 }
-
-describe('spawnedScriptsOf', () => {
-  const SCRIPTS = [
-    '.githooks/hook-demo.mjs',
-    'scripts/_lib/mid-demo.mjs',
-    'scripts/run-demo.mjs',
-    'scripts/run-demo.ts',
-  ];
-
-  it.each([
-    ['a bare name', "const RUN = 'run-demo.mjs';", ['scripts/run-demo.mjs']],
-    [
-      'a path up from the test folder',
-      "new URL('../run-demo.mjs', import.meta.url)",
-      ['scripts/run-demo.mjs'],
-    ],
-    [
-      'a path in the same folder',
-      "import './mid-demo.mjs';",
-      ['scripts/_lib/mid-demo.mjs'],
-    ],
-    [
-      'a path from the repo root',
-      "path.join(ROOT, 'scripts/run-demo.mjs')",
-      ['scripts/run-demo.mjs'],
-    ],
-    [
-      'a word in a command line',
-      'const cmd = "node scripts/run-demo.mjs --flag";',
-      ['scripts/run-demo.mjs'],
-    ],
-    [
-      'a name after a flag and a colon',
-      "'usage: node --import=x scripts/run-demo.mjs'",
-      ['scripts/run-demo.mjs'],
-    ],
-    [
-      'a Windows path, whose backslashes are doubled in source',
-      "'scripts\\\\run-demo.mjs'",
-      ['scripts/run-demo.mjs'],
-    ],
-    [
-      'a template literal path with a variable before the folder',
-      '`${base}/scripts/run-demo.mjs`',
-      ['scripts/run-demo.mjs'],
-    ],
-    [
-      'a hook script under .githooks',
-      "path.join('.githooks', 'hook-demo.mjs')",
-      ['.githooks/hook-demo.mjs'],
-    ],
-    [
-      'a name with the other extension',
-      "'run-demo.ts'",
-      ['scripts/run-demo.ts'],
-    ],
-    [
-      'two names in one string, and one name twice',
-      "['run-demo.mjs mid-demo.mjs', 'run-demo.mjs']",
-      ['scripts/_lib/mid-demo.mjs', 'scripts/run-demo.mjs'],
-    ],
-  ])('finds %s', (_what, source, expected) => {
-    expect(spawnedScriptsOf(source, SCRIPTS)).toEqual(expected);
-  });
-
-  it.each([
-    ['a name no script has', "'other-demo.mjs'"],
-    ['a name that only ends like a script', "'xrun-demo.mjs'"],
-    ['a script name in a comment line', "// 'run-demo.mjs' is the entry"],
-    ['a script name in a block comment line', " * spawns 'run-demo.mjs'"],
-    ['a bare extension', "'.mjs'"],
-    ['a glob', "'*.test.mjs'"],
-    ['a name that is not in a quoted string', 'spawn(run-demo.mjs)'],
-    // the known limit: a name built at run time is not a quoted script name
-    [
-      'a name built at run time (a known limit, not a pass)',
-      "const name = ['run', 'demo'].join('-') + '.mjs';",
-    ],
-    ['a name built from a template variable', '`${name}.mjs`'],
-  ])('finds nothing in %s', (_what, source) => {
-    expect(spawnedScriptsOf(source, SCRIPTS)).toEqual([]);
-  });
-
-  it('matches a bare name to every script of that name, and a longer path to one', () => {
-    const twins = ['scripts/_lib/twin-demo.mjs', 'scripts/twin-demo.mjs'];
-    expect(spawnedScriptsOf("'twin-demo.mjs'", twins)).toEqual(twins);
-    expect(spawnedScriptsOf("'./twin-demo.mjs'", twins)).toEqual(twins);
-    expect(spawnedScriptsOf("'scripts/twin-demo.mjs'", twins)).toEqual([
-      'scripts/twin-demo.mjs',
-    ]);
-    expect(spawnedScriptsOf("'_lib/twin-demo.mjs'", twins)).toEqual([
-      'scripts/_lib/twin-demo.mjs',
-    ]);
-  });
-});
-
-describe('scriptFilesOf', () => {
-  it('lists the scripts under scripts/ and .githooks/, sorted, and leaves out tests, node_modules and other files', () => {
-    const root = treeOf({
-      'scripts/z-demo.mjs': '',
-      'scripts/_lib/a-demo.cjs': '',
-      'scripts/_lib/typed-demo.ts': '',
-      'scripts/_lib/a-demo.test.mjs': '',
-      'scripts/_lib/b-demo.spec.ts': '',
-      'scripts/notes-demo.md': '',
-      'scripts/job-demo.py': '',
-      'scripts/node_modules/dep-demo/index.mjs': '',
-      '.githooks/hook-demo.mjs': '',
-      '.githooks/pre-demo': '',
-      'api/other-demo.mjs': '',
-    });
-    expect(scriptFilesOf(root)).toEqual([
-      '.githooks/hook-demo.mjs',
-      'scripts/_lib/a-demo.cjs',
-      'scripts/_lib/typed-demo.ts',
-      'scripts/z-demo.mjs',
-    ]);
-  });
-
-  it('takes a tree with no .githooks folder', () => {
-    expect(scriptFilesOf(treeOf({ 'scripts/only-demo.mjs': '' }))).toEqual([
-      'scripts/only-demo.mjs',
-    ]);
-  });
-});
 
 describe('spawnGapsOf, on a made-up tree', () => {
   const TEST = 'scripts/_lib/demo.cli.test.mjs';
@@ -758,5 +573,256 @@ describe('the scripts a spawn test runs', () => {
         'does not import, and no RULES row names the test for it: a change ' +
         'to the file would pass the app tier unrun',
     ).toEqual([]);
+  });
+});
+
+// ── The guard: every spawn test shows what it runs ──────────────────────────
+//
+// spawn-reach.mjs selects a spawn test for a changed script by the names in the
+// test's text and its fixture modules', and by DECLARED_SPAWNS. A test that
+// runs a script neither shows is selected by no change to it. So every scripts
+// spawn test names a script, declares one, or is listed here with why it runs
+// none; and one that mentions .githooks declares the hook, or says why not. A
+// RULES row does not count: a row for one file a test reads says nothing about
+// the script it runs.
+
+/** A test that names no script outright, and why it has none to name. */
+const STARTS_NO_SCRIPT = Object.freeze({
+  'scripts/_lib/backup-dir-from-git.test.mjs':
+    'calls the module itself; only git runs as a child',
+  'scripts/_lib/deps-sync.test.mjs':
+    'calls the module itself; only git runs as a child, and sync-deps.mjs is ' +
+    'named inside a message it expects',
+  'scripts/_lib/deps-sync-global-setup.test.mjs':
+    'starts nothing: it mocks the module that would',
+  'scripts/_lib/gate-changes.git.test.mjs':
+    'calls the module itself; only git runs as a child',
+  'scripts/_lib/gate-runner.test.mjs':
+    'its real children are shell built-ins, inline `node -e`, a file it ' +
+    'writes to a temp dir and the system process listing',
+  'scripts/_lib/git-run.test.mjs':
+    'only git runs as a child, and the `node -e` of a git alias',
+  'scripts/_lib/ignored-adds.test.mjs':
+    'calls the module itself; only git runs as a child',
+  'scripts/_lib/ignored-adds.cleanup.test.mjs':
+    'calls the module itself; only git runs as a child',
+  'scripts/_lib/prune-worktrees.ledger.test.mjs':
+    'calls the module itself; only git runs as a child',
+  'scripts/_lib/prune-worktrees.races.test.mjs':
+    'calls the module itself; only git runs as a child',
+  'scripts/_lib/scratch-git.test.mjs':
+    'only git runs as a child, and the `node -e` of a git alias',
+  'scripts/_lib/spawn-timeout.test.mjs':
+    'its children are inline `node -e` and a command that does not exist',
+  'scripts/_lib/uw-stream-push-window.test.mjs':
+    "calls the guard's `main` itself; only git runs as a child",
+});
+
+/** A test whose text mentions .githooks and that runs no hook, and why. */
+const MENTIONS_NO_HOOK = Object.freeze({
+  'scripts/_lib/sync-deps.test.mjs':
+    'imports only the two preload helpers from review-gate.fixtures.mjs, ' +
+    'which holds the hooks path',
+  'scripts/_lib/uw-stream-push-window.test.mjs':
+    "calls the guard's `main` itself and imports only the commit helpers from " +
+    'push-repo.fixtures.mjs, not `hookedPush`',
+});
+
+/** A module the test loads, which is no child: `from`, `import` and `require`. */
+const IMPORT_SPECIFIER =
+  /\b(?:from\s*|import\s*(?:\(\s*)?|require\s*\(\s*)(['"`])[^'"`\r\n]*\1/g;
+/** A module a `vi` call replaces or loads, which is no child either. */
+const MOCK_SPECIFIER =
+  /\bvi\.(?:mock|doMock|unmock|doUnmock|importActual|importMock)(?:<[^(]*>)?\(\s*(['"`])[^'"`\r\n]*\1/g;
+/** A shared test module or a fixture folder: not a script a test runs. */
+const FIXTURE_PATH = /fixtures[./]/;
+/** A quoted string, as spawn-reach.mjs reads one: it ends on its own line. */
+const QUOTED_STRING = /'([^'\r\n]*)'|"([^"\r\n]*)"|`([^`\r\n]*)`/g;
+
+/**
+ * The scripts a source names outright, which is stricter than spawnedScriptsOf:
+ * an import or a mocked module is dropped, a quoted string counts only when all
+ * of it, less a leading `${…}/`, `./` or `../`, is a script's path or the end of
+ * one, and a fixture file never counts.
+ *
+ * @param {string} source
+ * @param {string[]} scriptFiles
+ * @returns {string[]}
+ */
+function scriptsNamedOutright(source, scriptFiles) {
+  const code = withoutCommentLines(source)
+    .replaceAll(IMPORT_SPECIFIER, '')
+    .replaceAll(MOCK_SPECIFIER, '');
+  const runnable = scriptFiles.filter((file) => !FIXTURE_PATH.test(file));
+  const named = new Set();
+  for (const match of code.matchAll(QUOTED_STRING)) {
+    const tail = (match[1] ?? match[2] ?? match[3] ?? '')
+      .replaceAll(/\\+/g, '/')
+      .replace(/^(?:\$\{[^}]*\}\/|\.{1,2}\/)+/, '');
+    for (const file of runnable) {
+      if (file === tail || file.endsWith(`/${tail}`)) named.add(file);
+    }
+  }
+  return [...named].sort();
+}
+
+/** A test's own source and its fixture modules'. */
+function textsOf(root, test) {
+  return [test, ...fixtureModulesOf(root, test)].map((file) =>
+    readFileSync(path.join(root, file), 'utf8'),
+  );
+}
+
+/** The tests that name no script outright, declare none and give no reason. */
+function showingNoScript(root, tests) {
+  const scripts = scriptFilesOf(root);
+  return tests.filter(
+    (test) =>
+      !Object.hasOwn(DECLARED_SPAWNS, test) &&
+      !Object.hasOwn(STARTS_NO_SCRIPT, test) &&
+      textsOf(root, test).every(
+        (text) => scriptsNamedOutright(text, scripts).length === 0,
+      ),
+  );
+}
+
+/** The tests that mention .githooks, declare no hook and give no reason. */
+function showingNoHook(root, tests) {
+  return tests.filter(
+    (test) =>
+      !DECLARED_SPAWNS[test]?.some((file) => file.startsWith('.githooks/')) &&
+      !Object.hasOwn(MENTIONS_NO_HOOK, test) &&
+      textsOf(root, test).some((text) =>
+        withoutCommentLines(text).includes('.githooks'),
+      ),
+  );
+}
+
+describe('what a spawn test shows it runs', () => {
+  const SCRIPTS = [
+    'scripts/_lib/demo.fixtures.mjs',
+    'scripts/_lib/demo-fixtures/child.mjs',
+    'scripts/run-demo.mjs',
+  ];
+
+  it.each([
+    ['a file name', "const RUN = 'run-demo.mjs';", ['scripts/run-demo.mjs']],
+    [
+      'a path from a variable',
+      '`${ROOT}/scripts/run-demo.mjs`',
+      ['scripts/run-demo.mjs'],
+    ],
+    [
+      'a path up from the folder',
+      "'../run-demo.mjs'",
+      ['scripts/run-demo.mjs'],
+    ],
+    ['an import', "import { a } from './run-demo.mjs';", []],
+    ['a side-effect import', "import './run-demo.mjs';", []],
+    ['a dynamic import', "await import('./run-demo.mjs');", []],
+    ['a require', "require('./run-demo.mjs');", []],
+    ['a mocked module', "vi.mock('./run-demo.mjs', () => ({}));", []],
+    [
+      'the real module behind a mock',
+      "await vi.importActual('./run-demo.mjs');",
+      [],
+    ],
+    [
+      'the real module behind a typed mock',
+      "await vi.importActual<typeof import('./run-demo.mjs')>('./run-demo.mjs');",
+      [],
+    ],
+    ['a name inside a longer string', "'node.exe run-demo.mjs'", []],
+    ['a fixture module', "'demo.fixtures.mjs'", []],
+    ['a file in a fixture folder', "'child.mjs'", []],
+    ['a name in a comment line', "// 'run-demo.mjs'", []],
+  ])('counts %s as the plan says', (_what, source, expected) => {
+    expect(scriptsNamedOutright(source, SCRIPTS)).toEqual(expected);
+  });
+
+  const TEST = 'scripts/_lib/demo.test.mjs';
+
+  it('reports a test that only imports a helper, whatever the helper names', () => {
+    const root = treeOf({
+      [TEST]: "import { go } from './demo-helper.mjs';\n",
+      'scripts/_lib/demo-helper.mjs': "export const RUN = 'run-demo.mjs';\n",
+      'scripts/run-demo.mjs': '',
+    });
+    expect(showingNoScript(root, [TEST])).toEqual([TEST]);
+  });
+
+  it('takes a script its fixture module names', () => {
+    const root = treeOf({
+      [TEST]: "import { go } from './demo.fixtures.mjs';\n",
+      'scripts/_lib/demo.fixtures.mjs': "export const RUN = 'run-demo.mjs';\n",
+      'scripts/run-demo.mjs': '',
+    });
+    expect(showingNoScript(root, [TEST])).toEqual([]);
+  });
+
+  it('reports a test that reaches .githooks only through a fixture module', () => {
+    const root = treeOf({
+      [TEST]: "import { go } from './demo.fixtures.mjs';\n",
+      'scripts/_lib/demo.fixtures.mjs':
+        "export const HOOKS = path.join(ROOT, '.githooks');\n",
+    });
+    expect(showingNoHook(root, [TEST])).toEqual([TEST]);
+  });
+
+  it('takes a .githooks that only a comment holds', () => {
+    const root = treeOf({ [TEST]: '// .githooks/pre-commit runs this\n' });
+    expect(showingNoHook(root, [TEST])).toEqual([]);
+  });
+
+  it('every spawn test names a script, declares one, or says why not', () => {
+    expect(
+      showingNoScript(REPO_ROOT, SCRIPTS_SPAWN_TEST_FILES),
+      'these spawn tests show no script they run, so a change to one would ' +
+        'not select them: add each to DECLARED_SPAWNS (spawn-reach.mjs), or ' +
+        'to STARTS_NO_SCRIPT in this file with why it runs none',
+    ).toEqual([]);
+  });
+
+  it('every spawn test that mentions .githooks declares a hook or says why not', () => {
+    expect(
+      showingNoHook(REPO_ROOT, SCRIPTS_SPAWN_TEST_FILES),
+      'these spawn tests mention .githooks and declare no hook, so a change ' +
+        'to a hook or a script it runs would not select them: add each to ' +
+        'DECLARED_SPAWNS (spawn-reach.mjs), or to MENTIONS_NO_HOOK in this ' +
+        'file with why it runs none',
+    ).toEqual([]);
+  });
+
+  it('lists only scripts spawn tests, and declares only files that are there', () => {
+    const listed = [
+      ...Object.keys(STARTS_NO_SCRIPT),
+      ...Object.keys(MENTIONS_NO_HOOK),
+      ...Object.keys(DECLARED_SPAWNS),
+    ];
+    expect(
+      listed.filter((test) => !SCRIPTS_SPAWN_TEST_FILES.includes(test)),
+    ).toEqual([]);
+    expect(
+      Object.values(DECLARED_SPAWNS)
+        .flat()
+        .filter((file) => !statExists(file)),
+    ).toEqual([]);
+  });
+
+  it("follows a declared hook: the hook file, the script it runs and that script's imports", () => {
+    const pushTests = [
+      'scripts/_lib/nightly-push-window.test.mjs',
+      'scripts/_lib/pre-push.test.mjs',
+    ];
+    for (const changed of [
+      '.githooks/pre-push',
+      'scripts/pre-push.mjs',
+      'scripts/_lib/pre-push.mjs',
+    ]) {
+      expect(
+        spawnTestsReaching(REPO_ROOT, SCRIPTS_SPAWN_TEST_FILES, [changed]),
+        changed,
+      ).toEqual(expect.arrayContaining(pushTests));
+    }
   });
 });
