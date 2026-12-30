@@ -65,7 +65,7 @@ Everything else at module level passes:
 - class bodies;
 - module-level `importlib.import_module(name)` with a variable.
 
-The rule is blunt by the owner's choice: a standard-library or installed-package import inside a function is refused too, although such imports are never compared with the commit. Five of the 17 registered studies have function-level imports today, 13 sites in all. Each moves them to the top before its first lock:
+The rule is blunt by the owner's choice: a standard-library or installed-package import inside a function is refused too, although such imports are never compared with the commit. Five of the 17 registered studies have function-level imports today, 17 sites in all. Each moves them to the top before its first lock:
 
 | File                            | Sites |
 | ------------------------------- | ----- |
@@ -88,6 +88,11 @@ The rule is blunt by the owner's choice: a standard-library or installed-package
 - **When git fails** to give a blob, the command exits 1, naming git, as the other git failures in `lock` do.
 
 **The scan as a function.** A pure function in `cli.py` takes `{repo path: bytes}` and returns the problem lines. `lock` gives it the blobs at `sha`. A pytest, `ml/tests/test_research_ledger_plan_imports.py`, runs it over every non-template plan under `ml/plans/*/`, on the plan's `code` files and the study's entry files as they are on disk. So a violation fails CI before the push, not at the owner's `lock`. Today it finds no plans, and its self-tests use made-up files.
+
+As built, two limits:
+
+- The test runs only when CI's ml job does (`ml/**`, `scripts/**` and a few named files). So a `.py` in a `code` path elsewhere is caught only by `lock`.
+- It reads locked and superseded plans too. A later function-level import in their files turns CI red, although the locked commit is unaffected.
 
 **Where.** In `_lock`, right after `_check_commit`, before `store.open_store`. The README's numbered lock checks get it as a new item, and the items after it are renumbered.
 
