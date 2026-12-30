@@ -966,7 +966,7 @@ def _ts_const(source: str, name: str) -> int:
 
 
 def test_walk_constants_are_lives():
-    source = (REPO_ROOT / 'api' / 'cron' / 'detect-lottery-fires.ts').read_text(encoding='utf-8')
+    source = (REPO_ROOT / 'api' / '_lib' / 'lottery-tick-scan.ts').read_text(encoding='utf-8')
     assert WINDOWED == ('window7', 'uw-volume', 'day-sum')
     assert PER_CHAIN_MIN_PRINTS == _ts_const(source, 'PER_CHAIN_MIN_PRINTS') == 5
     assert PRIOR_FIRE_LOOKBACK_MS == _ts_const(source, 'PRIOR_FIRE_LOOKBACK_MIN') * 60_000 == 600_000

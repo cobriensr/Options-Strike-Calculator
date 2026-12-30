@@ -33,7 +33,11 @@ import {
   enrichFires,
   type LotteryFireRecord,
 } from '../_lib/lottery-finder.js';
-import { scanLotteryTicks } from '../_lib/lottery-tick-scan.js';
+import {
+  PER_CHAIN_MIN_PRINTS,
+  PRIOR_FIRE_LOOKBACK_MIN,
+  scanLotteryTicks,
+} from '../_lib/lottery-tick-scan.js';
 import {
   isAlignedFire,
   scoreLotteryV2,
@@ -113,18 +117,6 @@ const CANDLE_FETCH_DEADLINE_MS = 5_000;
 // 60 s for the remaining INSERTs, which are never skipped. Stops candle
 // lookups only; the flow series have their own 30 s mark.
 const CANDLE_RUN_CUTOFF_MS = 45_000;
-
-// Per-chain print floor — matches the Python p14.py MIN_PRINTS / 14
-// scaling for a 7-min slice. The detector also gates on cntWindowMin
-// (≥5 in the rolling window) but we filter at the SQL level too so the
-// per-chain group-by stays cheap.
-const PER_CHAIN_MIN_PRINTS = 5;
-
-// Prior-fires lookback for the cooldown seed. The detector cooldown is
-// 5 minutes; we look back 10 to absorb clock skew and any retried cron
-// run. Anything older than 10 min can't gate the current window so
-// pulling it would just be wasted bytes.
-const PRIOR_FIRE_LOOKBACK_MIN = 10;
 
 // Cluster bonus constants — V2.2 Phase C.4
 // (spec: docs/tmp/v22-co-fire-analysis-2026-05-22.md).

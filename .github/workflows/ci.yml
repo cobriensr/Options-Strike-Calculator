@@ -186,6 +186,8 @@ jobs:
               - 'api/_lib/regime-0dte.ts'
               # scripts/test_lottery_exit_study.py reads MIN_ALERT_ENTRY_PRICE here.
               - 'api/_lib/constants.ts'
+              # scripts/test_cumvol_engine.py reads the cron's walk constants out of this file.
+              - 'api/_lib/lottery-tick-scan.ts'
               - '.github/workflows/ci.yml'
             sidecar:
               - 'sidecar/**'
