@@ -104,7 +104,11 @@ with three values (owner decision 2026-12-29, "Shadow first"):
 Reason for the knob (R7): the mirror is promoted, or undone, by setting a Railway variable with no
 code change, if UW handles a channel joined on two sockets differently for `net_flow` than for
 `option_trades`. A change restarts uw-stream, so it is made in a uw-stream window. It goes in the
-README's variable table. "Switch on" below means `shadow` or `live`.
+README's variable table. "Switch on" below means `shadow` or `live`. The value is read
+case-insensitively; any value but the three reads as `off`, and `main._run` files one error event
+(`uw-stream WS_REDUNDANT_NET_FLOW not understood`, tags `component=stuck_sockets`,
+`alert=net_flow_mirror_bad_setting`) after `init_sentry`, because a typo must not stop the feeds
+from booting.
 
 ### 3. Dropping the second copy (`NetFlowHandler.enqueue`)
 
@@ -131,21 +135,41 @@ out, have no second copy, and keying them would count every tick as a single.
 tick or only some, the differing copies both pass the key and both land under different `ts`, so
 `spy_flow` and `qqq_flow` drift up, up to double for the session. Every differing copy counts as
 two singles, so the alarm reads `single_copy`. At each dedupe log interval (300 s) the handler
-checks:
+judges the interval only if all of these hold:
 
-- the mirrored tickers sent 20 or more ticks in the interval;
-- every shard holding a mirrored channel (today `conn5` and `conn8`) stayed connected through the
-  interval and the 120 s before it: connected now in `state.connections`, and no shard's
-  `socket_stats` `session_started_at` in that span. The 120 s is there because a single is counted
-  when its key leaves the second generation, 60–120 s after the tick;
-- and the interval's `single_copy` is 1% or more of its mirrored ticks.
+- it lies inside the regular session (`market_calendar.session_bounds`, the bounds
+  `stuck_sockets` uses): overnight ticks are sparse, and `flow_data` is built from regular hours;
+- the keys retired in it number 20 or more;
+- every shard holding a mirrored channel (today `conn5` and `conn8`) stayed connected from the
+  start of the oldest key generation retired in the interval to its end: connected now in
+  `state.connections`, and no shard's `socket_stats` `session_started_at` in that span. Rotation
+  is lazy, so a key can retire well over 120 s after it was seen; the span is read from the
+  generations, not assumed;
+- no frame was dropped for load in it: neither the comparison's queue (shadow) nor the shared
+  receive queue (`state.receive_queue_drops`) moved. A primary copy evicted from the receive
+  queue would otherwise read as a mismatch.
+
+A judged interval whose singles are 1% or more of its retired keys fires the alarm.
 
 Then it files one event through `sentry_setup.capture_message("uw-stream net_flow copies do not
 match", level="error", tags={"component": "stuck_sockets", "alert": "net_flow_mirror_mismatch"})`
-with the interval's tick, duplicate and single counts. Alert 6345235 emails it. Nothing more is
-filed until an interval that meets the first two conditions passes the third. The all-or-nothing
+with the interval's tick, duplicate and single counts, and in `shadow` the split into `conn5`-only
+and `conn8`-only. Alert 6345235 emails it. Nothing more is
+filed until a judged interval is under 1%. The all-or-nothing
 case (no copy ever matches, or UW delivers to only one socket) is 100% singles, so it is caught too.
-_My call:_ 20 ticks and 1%; in a span with both sockets up, singles should be about 0.
+It can also fire when the copies are fine. A socket that stays connected but goes quiet for a few
+seconds (1% of an interval is about 3 s of one socket's ticks) leaves one-sided singles, and they
+retire before `stuck_sockets` judges the socket silent at 360 s. In `live` those singles are the
+ticks the mirror saved. In `shadow` the split tells the cases apart: copies that differ raise
+`conn5`-only and `conn8`-only about equally, while a delivery gap raises one side. In `live` there
+is no split, so the README's triage says to look for a `socket silent` event or a reconnect near
+the alarm before setting `off`; a repeat with neither means the copies differ. _My call:_ the sum
+rule stays in both modes. A false alarm costs a look; a missed double count costs rows that can't
+be cleaned up.
+
+_My call:_ 20 keys and 1%. Evidence: on 2026-12-29 the trade mirror's dedupe logged 0 singles
+against 2.6M duplicates across the session with both its sockets up, and the receive queue dropped
+nothing in any session 12-15 to 12-29 (`receive_queue_dropped` on the pipeline minute line).
 
 **Shadow, then live.** No probe can settle this before shipping. The 10th socket under
 `UW_MAX_CONNECTIONS` is free, but UW drops connections when one token connects from two machines,
@@ -157,16 +181,25 @@ repair rewrites only short minutes. So the mirror ships in `shadow` (owner decis
   `["net_flow:<T>"` for a mirrored `T`, spotted the way `socket_stats.on_frame` spots trade frames)
   to the net-flow handler's comparison, never to the receive queue. Nothing `conn8` receives for
   them is written. The receive loop stays a `put_nowait` with no parsing; the comparison parses
-  off it. A join ack or error frame among them still reaches the router as today, so the join
-  report and the `subscribed` flags behave as they do now.
+  off it. Their join acks and error frames don't reach the router either. In `shadow` the
+  mirror connector leaves the four out of the `subscribed` flags: its joins don't reset them, and
+  its re-join pass and join report skip them. The comparison counts their acks and logs their
+  error frames, and anything it can't parse, rate-limited. So `conn5`'s flags, re-joins and join
+  report behave exactly as today. Without this, an ack from `conn8` could mark a join `conn5` lost
+  as done (the flag is per channel name), and since `conn8`'s copies aren't written in `shadow`,
+  that ticker's rows would stop until `conn5`'s next reconnect. A join `conn8` loses in `shadow` is
+  not re-sent; that ticker then shows only `conn5` copies, which the alarm reports.
 - The comparison keys `conn5`'s copies (written as today) and `conn8`'s copies with the same key
   and window as the dedupe. It counts copies seen from both sockets, from `conn5` only and from
   `conn8` only, and logs them every 300 s as "net_flow mirror shadow".
 - The copy-mismatch alarm runs on these counts: the share is `conn5`-only plus `conn8`-only over
-  the interval's mirrored ticks, with the same three conditions and the same event, its message
-  ending "(shadow)".
-- A **clean shadow session**: in regular hours, every interval that meets the alarm's first two
-  conditions is under 1%, and at least one copy matched. _My call:_ after 3 clean shadow
+  the interval's retired keys, judged the same way, with the same event, its message ending
+  "(shadow)". A frame the comparison's queue had no room for is dropped and counted. The
+  "net_flow mirror shadow" line carries the interval's shadow drops, receive-queue drops and
+  whether the interval was judged.
+- A **clean shadow session**: at least 50 judged intervals in regular hours (25 on a half day),
+  every one under 1%, and copies matched in each. Fewer judged intervals means the session
+  proves nothing either way: it is neither clean nor a failure. _My call:_ after 3 clean shadow
   sessions, the owner is asked (AskUserQuestion) whether to set `live`. That change is made in a
   uw-stream window.
 - In `shadow`, `conn8` never stamps the four channels (its frames for them don't reach the
@@ -217,9 +250,11 @@ Phase 3 item 4 (`docs/superpowers/specs/2026-12-24-uw-stream-tier2b-design.md`).
 - "Mirror sockets": a paragraph on `net_flow`, shadow and live, the copy-mismatch alarm and the
   variable.
 - Variable table: `WS_REDUNDANT_NET_FLOW`.
-- Known limits: the `subscribed` flag is per channel name (`Connector._report_join`), so `conn8`'s
-  ack hides a lost join of one of the four on `conn5`, as it does for the trade mirror today; the
-  subscription watchdog then can't see it.
+- Known limits: the `subscribed` flag is per channel name (`Connector._report_join`), so in `live`
+  `conn8`'s ack hides a lost join of one of the four on `conn5`, as it does for the trade mirror
+  today, where the mirror's copies are written; the subscription watchdog then can't see it. In
+  `shadow` the mirror leaves the four's flags alone (§3), so that can't happen, but a join `conn8`
+  loses isn't re-sent. The alarm triage (§3) goes beside the copy-mismatch alarm.
 
 ## Phases
 
@@ -233,17 +268,22 @@ their own.
   the README's silent-socket section, the Tier 2b spec's invariant line.
 - **C1. The layout.** `uw-stream/src/config.py` (constant, switch, `channel_shards`,
   `net_flow_mirror_tickers`), `uw-stream/src/main.py` (the skipped alert),
-  `uw-stream/tests/test_channel_shards.py`, `uw-stream/tests/test_main.py`. With the switch at
-  `shadow` by default, every test that counts boot events or pins an exact layout turns it `off`, as it does for
-  the trade mirror: the `_settings` helper in `test_channel_shards.py` (so today's exact-layout tests
-  and the IV branch's `TestIvChannelFold` keep passing), and the `test_main.py` boot tests that
-  unpack exactly one `capture_message` event, such as
-  `test_run_reports_a_periscope_channel_on_a_shared_shard_at_boot`. New tests turn it on.
+  `uw-stream/tests/test_channel_shards.py`, `uw-stream/tests/test_main.py`, and the README's
+  variable-table row (R7: a new variable is documented in the commit that reads it). The default
+  stays `off` here and becomes `shadow` in C2, with the frame routing, so no commit ever writes
+  the mirror's copies unchecked. The `_settings` helper in `test_channel_shards.py` sets it `off`
+  unless a test asks, so today's exact-layout tests and the IV branch's `TestIvChannelFold` keep
+  passing. The `test_main.py` boot tests join no `net_flow:` channel, so the skipped alert stays
+  quiet for them.
 - **C2. Shadow and live.** `uw-stream/src/handlers/net_flow.py` (dedupe, shadow comparison,
   copy-mismatch alarm), `uw-stream/src/connector.py` (sending the mirror shard's mirrored frames to
-  the comparison in `shadow`), `uw-stream/src/state.py` (the `HandlerMetrics` docstring), the
-  net-flow handler and connector tests.
-- **D. README.** `uw-stream/README.md`: shard table, Mirror sockets, variable table, known limits.
+  the comparison in `shadow`, and leaving their `subscribed` flags alone), `uw-stream/src/main.py`
+  (the shadow wiring), `uw-stream/src/state.py` (the `HandlerMetrics` docstring), the net-flow
+  handler, connector and `main` tests. The default
+  becomes `shadow` here, in the commit that adds the frame routing, and the README's variable row
+  with it.
+- **D. README.** `uw-stream/README.md`: shard table, Mirror sockets, known limits, "Who gets the
+  email".
 
 Order and window:
 
