@@ -531,6 +531,18 @@ describe('gate-select, through drive.mjs', () => {
     expect(result.output).not.toContain('coverage floor:');
   });
 
+  // The run-all reasons are the scripts stage's: the app stage keeps to its
+  // graph and its rules, whatever has gone from scripts/.
+  it('(ac) keeps the app stage to its selection when a scripts path is gone', () => {
+    const copy = copyProject();
+    const result = drive(copy, { changed: ['src/a.mjs', 'scripts/gone.mjs'] });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain(
+      'gate-select: 1 of 4 test files selected (1 by import graph, 0 by rule); coverage on 1 changed files',
+    );
+  });
+
   it('(i) runs a test that only a rule names, besides the ones the import graph reaches', () => {
     const copy = copyProject();
     const result = drive(copy, {
@@ -670,7 +682,7 @@ describe('gate-select, through drive.mjs', () => {
 });
 
 // The scripts stage beyond the import graph: the spawn tests whose named
-// scripts reach a change, and the two cases that run every test. The fixture's
+// scripts reach a change, and the cases that run every test. The fixture's
 // spawn test, scripts/s.fixture-test.mjs, names run-s.mjs, which imports
 // deep-s.mjs.
 describe('gate-select, the scripts stage, through drive.mjs', () => {
@@ -752,15 +764,30 @@ describe('gate-select, the scripts stage, through drive.mjs', () => {
     expect(result.output).not.toContain('scripts/f.fixture-test.mjs');
   });
 
-  it('runs every test, and says why, when a changed scripts path is gone', () => {
+  it.each([
+    [
+      'a changed scripts path is gone',
+      'scripts/gone.mjs',
+      'scripts/gone.mjs is gone',
+      {},
+    ],
+    [
+      'no rule names a changed data file',
+      'scripts/_lib/demo-table.json',
+      'no rule names scripts/_lib/demo-table.json',
+      { 'scripts/_lib/demo-table.json': '{}\n' },
+    ],
+  ])('runs every test, and says why, when %s', (_what, file, reason, added) => {
     const copy = copyProject();
-    const result = scriptsStage(copy, {
-      changed: ['scripts/gone.mjs', 'src/a.mjs'],
-    });
+    for (const [name, text] of Object.entries(added)) {
+      mkdirSync(path.join(copy, path.dirname(name)), { recursive: true });
+      put(copy, name, text);
+    }
+    const result = scriptsStage(copy, { changed: [file, 'src/a.mjs'] });
 
     expect(result.status, result.output).toBe(0);
     expect(result.output).toContain(
-      'gate-select: 3 of 3 test files selected (scripts/gone.mjs is gone, so all of them); no coverage',
+      `gate-select: 3 of 3 test files selected (${reason}, so all of them); no coverage`,
     );
     expect(result.output).toMatch(/Test Files\s+3 passed \(3\)/);
   });

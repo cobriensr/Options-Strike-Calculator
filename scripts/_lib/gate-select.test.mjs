@@ -281,7 +281,14 @@ describe('decideSelection', () => {
 });
 
 describe('scriptsRunAllReason', () => {
-  const root = makeProject({ 'scripts/here.mjs': 'export const v = 1;\n' });
+  const root = makeProject({
+    'scripts/here.mjs': 'export const v = 1;\n',
+    'scripts/_lib/demo-table.json': '{}\n',
+    'scripts/_lib/demo.py': 'x = 1\n',
+    'scripts/_lib/unchecked-writers-waivers.json': '{}\n',
+    '.githooks/commit-msg': '#!/bin/sh\n',
+    'scripts/demo.py': 'x = 1\n',
+  });
 
   it.each([
     ['a script that is there', ['scripts/here.mjs'], null],
@@ -294,6 +301,33 @@ describe('scriptsRunAllReason', () => {
       'the scripts config ahead of a path that is gone',
       ['scripts/gone.mjs', 'vitest.scripts.config.ts'],
       'vitest.scripts.config.ts changed',
+    ],
+    [
+      'the scripts config ahead of a data file no row names',
+      ['scripts/_lib/demo-table.json', 'vitest.scripts.config.ts'],
+      'vitest.scripts.config.ts changed',
+    ],
+    [
+      'a data file no row names',
+      ['scripts/_lib/demo-table.json'],
+      'no rule names scripts/_lib/demo-table.json',
+    ],
+    [
+      'a Python file under scripts/_lib that no row names',
+      ['scripts/_lib/demo.py'],
+      'no rule names scripts/_lib/demo.py',
+    ],
+    [
+      'a data file a row names',
+      ['scripts/_lib/unchecked-writers-waivers.json'],
+      null,
+    ],
+    ['a hook the hooks row names', ['.githooks/commit-msg'], null],
+    ['a Python file directly under scripts/', ['scripts/demo.py'], null],
+    [
+      'a gone path ahead of a data file no row names',
+      ['scripts/_lib/demo-table.json', 'scripts/gone.mjs'],
+      'scripts/gone.mjs is gone',
     ],
     [
       'a script that is gone, beside one that is there',
@@ -324,10 +358,10 @@ describe('matchExtraTests', () => {
     'src/hooks/__tests__/d.test.ts',
   ];
 
-  it('matches a folder entry to every candidate under it', () => {
+  it('reports a folder entry as unmatched: an entry names one file', () => {
     expect(matchExtraTests(candidates, ['api/__tests__/'])).toEqual({
-      matched: ['api/__tests__/a.test.ts', 'api/__tests__/b.test.ts'],
-      unmatched: [],
+      matched: [],
+      unmatched: ['api/__tests__/'],
     });
   });
 
@@ -350,7 +384,7 @@ describe('matchExtraTests', () => {
       matchExtraTests(candidates, [
         'api\\__tests__\\a.test.ts',
         './src/__tests__/c.test.ts',
-        'src\\hooks\\',
+        'src\\hooks\\__tests__\\d.test.ts',
       ]),
     ).toEqual({
       matched: [
@@ -388,26 +422,15 @@ describe('matchExtraTests', () => {
     });
   });
 
-  it('reports a folder with no candidate as unmatched', () => {
-    expect(matchExtraTests(candidates, ['e2e/'])).toEqual({
-      matched: [],
-      unmatched: ['e2e/'],
-    });
-  });
-
-  it('lists a candidate once when a folder and a file both name it, in sorted order', () => {
+  it('lists a candidate once when two entries name it, in sorted order', () => {
     expect(
       matchExtraTests(candidates, [
-        'src/',
-        'api/__tests__/b.test.ts',
         'src/__tests__/c.test.ts',
+        'api/__tests__/b.test.ts',
+        './src/__tests__/c.test.ts',
       ]),
     ).toEqual({
-      matched: [
-        'api/__tests__/b.test.ts',
-        'src/__tests__/c.test.ts',
-        'src/hooks/__tests__/d.test.ts',
-      ],
+      matched: ['api/__tests__/b.test.ts', 'src/__tests__/c.test.ts'],
       unmatched: [],
     });
   });
@@ -421,11 +444,7 @@ describe('matchExtraTests', () => {
 });
 
 describe('testsForStage', () => {
-  const entries = [
-    'api/__tests__/a.test.ts',
-    'scripts/_lib/b.test.mjs',
-    'scripts/_lib/',
-  ];
+  const entries = ['api/__tests__/a.test.ts', 'scripts/_lib/b.test.mjs'];
 
   it('gives the app run the tests under src/ and api/', () => {
     expect(testsForStage(entries, 'vitest')).toEqual([
@@ -436,7 +455,6 @@ describe('testsForStage', () => {
   it('gives the scripts run the tests under scripts/', () => {
     expect(testsForStage(entries, 'scripts-vitest')).toEqual([
       'scripts/_lib/b.test.mjs',
-      'scripts/_lib/',
     ]);
   });
 

@@ -3023,15 +3023,17 @@ const CWD_WORD = /\bcwd\b/;
  * `scripts/<file>` from `process.cwd()` and run it). Such a test is not a
  * reader, and an edit to the script it spawns is safe: the script is in the
  * `scripts` area, whose selection follows the scripts each spawn test names
- * (spawn-reach.mjs). The `src/` or `api/` file the
- * script imports is not: no graph links it to the test, so a change to it
- * selects nothing (greek-nope-backfill.cli.test.mjs and `api/_lib/bulk-upsert.ts`
- * were the first such case). spawn-closure-guard.test.mjs catches it: every
- * `src/` or `api/` file a spawned script reaches must be in the test's own
- * import closure or in a RULES row that names the test. What it still can't see
- * is a script whose name the test builds at run time (a join or a template with
- * a variable), since it reads names from quoted strings; a spawn test that
- * builds its script names needs its RULES rows by hand.
+ * (spawn-reach.mjs). The `src/` or `api/` file the script imports is followed
+ * the same way for a scripts spawn test (greek-nope-backfill.cli.test.mjs and
+ * `api/_lib/bulk-upsert.ts` were the first such case), and not at all for a
+ * spawn test of the app config, which no walk reaches: a change to the file
+ * selects that one only by a RULES row. spawn-closure-guard.test.mjs holds
+ * this: every `src/` or `api/` file a spawned script reaches must be in the
+ * test's own import closure, selected for it by the walk, or in a RULES row
+ * that names the test. What it still can't see is a script whose name the test
+ * builds at run time (a join or a template with a variable), since it reads
+ * names from quoted strings; a spawn test that builds its script names needs
+ * its RULES rows by hand.
  *
  * @param {string} source
  * @returns {boolean}

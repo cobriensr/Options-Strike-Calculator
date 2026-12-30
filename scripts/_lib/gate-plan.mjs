@@ -305,10 +305,12 @@ const API_SRC_SCOPE_TEST = 'scripts/_lib/eslint-api-src-scope.test.mjs';
  * it.
  *
  * A second guard, spawn-closure-guard.test.mjs, follows the scripts each spawn
- * test runs, and fails on an `app` file such a script imports that the test
- * does not import itself: that file gets a row naming the test. It reads app
- * files, so it has rows of its own below (any source file under `src/` or
- * `api/`), not a READS_ONLY_COVERED entry.
+ * test runs, and looks for an `app` file such a script imports that the test
+ * does not import itself. The spawned-script walk (spawn-reach.mjs) selects a
+ * scripts spawn test for that file, so only a test of the app config's spawn
+ * list, which has no walk, needs a row for it; the guard fails on one with
+ * neither. It reads app files, so it has rows of its own below (any source
+ * file under `src/` or `api/`), not a READS_ONLY_COVERED entry.
  *
  * This file has no node_modules, so it can't import `TEST_INCLUDE` or
  * `coverage.include` from vite.config.ts, or `API_COMPILED_SRC` from
@@ -477,7 +479,7 @@ export const RULES = Object.freeze(
     {
       pattern: '.githooks/**',
       tests: [SPAWN_CLOSURE_TEST],
-      why: 'spawn-closure-guard.test.mjs reads each hook a spawn test declares, for the scripts the hook runs',
+      why: 'spawn-closure-guard.test.mjs reads each hook a spawn test declares, for the scripts the hook runs, and lists the folder, so a hook that no test declares fails it',
     },
     ...[
       'scripts/_lib/spawn-timeout.fixtures.mjs',
@@ -572,8 +574,10 @@ export const RULES = Object.freeze(
     },
     // A spawn test whose spawned scripts import an `src/` or `api/` file that
     // the test does not import itself: no graph links the file to the test.
-    // spawn-closure-guard.test.mjs fails on a file like that with no row here,
-    // so each such file gets one.
+    // The spawned-script walk now selects a scripts spawn test for such a
+    // file, so this row is a second cover. It stays because it names a spawn
+    // test in the plan before Vitest starts, which the paused app-lane work
+    // reads (SPAWN_RULE_TESTS).
     {
       pattern: 'api/_lib/bulk-upsert.ts',
       tests: ['scripts/_lib/greek-nope-backfill.cli.test.mjs'],
@@ -626,7 +630,7 @@ export const RULES = Object.freeze(
     ...['src/**/*.{ts,tsx,mjs}', 'api/**/*.{ts,tsx,mjs}'].map((pattern) => ({
       pattern,
       tests: [SPAWN_CLOSURE_TEST],
-      why: 'spawn-closure-guard.test.mjs follows the imports of every script a spawn test runs into src/ and api/, and fails on a file the spawn test does not import itself and no row names the test for; an import added to a file under src/ or api/ can put one there, and the app tier would otherwise run no scripts test',
+      why: 'spawn-closure-guard.test.mjs follows the imports of every script a spawn test runs into src/ and api/, and fails on a file the spawn test does not import itself and that neither a row nor the spawned-script walk selects it for; an import added to a file under src/ or api/ can put one there, and an app plan would not otherwise run the guard',
     })),
     // coverage-thresholds lists the files coverage.include matches. The Facts
     // row says "adding, removing or renaming a covered file", which a path alone

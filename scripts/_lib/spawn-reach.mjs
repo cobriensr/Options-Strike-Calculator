@@ -12,8 +12,11 @@
  * Limits: a script name built at run time is not found; a script that a run
  * script itself starts, rather than imports, is not followed; out of a hook,
  * only a `.mjs` script it runs from beside its own folder
- * (`$(dirname "$0")/../`) is followed; and a test file a child runs is not
- * followed (spawn-closure-guard.test.mjs lists the limits of the text scan).
+ * (`$(dirname "$0")/../`) is followed; a test file a child runs is not
+ * followed (spawn-closure-guard.test.mjs lists the limits of the text scan);
+ * and a data file that a run script reads is not followed. A RULES row names
+ * the tests for one, and `scriptsRunAllReason` (gate-select.mjs) runs
+ * everything for one in the `scripts` area that no row names.
  *
  * Node builtins and import-closure.mjs only, and nothing that starts a process,
  * so the test selection can load it.
@@ -24,7 +27,7 @@ import path from 'node:path';
 import { walkImports, withoutCommentLines } from './import-closure.mjs';
 
 /** A script a child can run, and one `walkImports` can read for imports. */
-const SCRIPT_NAME = /\.(?:mjs|cjs|js|mts|ts|tsx)$/;
+export const SCRIPT_NAME = /\.(?:mjs|cjs|js|mts|ts|tsx)$/;
 /** A test file by its name. */
 const TEST_FILE = /\.(?:test|spec)\.\w+$/;
 /** A quoted string: single, double or backtick, ending on its own line. */

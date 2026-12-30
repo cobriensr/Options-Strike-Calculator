@@ -2,17 +2,20 @@
 
 /**
  * The spawned-script guard of the tiered gate. A spawn test runs a repo script
- * as a child process, and Vitest's import graph stops at the spawn, so a
- * `src/` or `api/` file the script imports selects nothing for the test. This
- * file finds those files and fails on one that no RULES row (gate-plan.mjs)
- * names the test for. It also holds the tests of import-closure.mjs, the walk
- * it follows imports with. Spec: docs/superpowers/specs/2026-12-04-gate-tiers-design.md,
- * Design 3, "Guard test".
+ * as a child process, and Vitest's import graph stops at the spawn, so the
+ * graph selects no test for a `src/` or `api/` file the script imports.
+ * spawn-reach.mjs's walk over spawned scripts selects a scripts spawn test for
+ * such a file, and the app config's spawn tests have no walk. This file finds
+ * those files and fails on one that neither the walk nor a RULES row
+ * (gate-plan.mjs) selects the test for. It also holds the tests of
+ * import-closure.mjs, the walk it follows imports with. Spec:
+ * docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design 3, "Guard
+ * test".
  *
  * spawn-reach.mjs selects a spawn test by the scripts it runs, so this file
- * also fails on a scripts spawn test that shows none and gives no reason, and
- * holds that module's cases over the real repo (its cases over made-up trees
- * are in spawn-reach.test.mjs).
+ * also fails on a scripts spawn test that shows none and gives no reason, on a
+ * hook in .githooks/ that no test declares, and holds that module's cases over
+ * the real repo (its cases over made-up trees are in spawn-reach.test.mjs).
  *
  * It is its own file, apart from gate-plan.test.mjs, because it reads app
  * files: every `src/` or `api/` source file has a RULES row that selects it, so
@@ -24,6 +27,7 @@
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -269,16 +273,19 @@ describe('importChain', () => {
 //
 // A spawn test runs a repo script as a child process, and Vitest's graph stops
 // at the spawn: the `src/` and `api/` files that script imports are not in the
-// test's graph, so a change to one selects nothing. A change to the script
-// itself is safe: a `scripts` plan also selects the spawn tests whose scripts
-// reach a changed file (spawn-reach.mjs). This guard finds the scripts each
-// spawn test names, follows their static imports, and fails on a `src/` or
-// `api/` file that is neither in the test's own import closure nor named by a
-// RULES row for the test.
+// test's graph. For a scripts spawn test the spawned-script walk
+// (spawn-reach.mjs) adds that link: the scripts stage, in `scripts` and `app`
+// plans, selects the spawn tests whose scripts are or import a changed file.
+// The app config's spawn tests (SPAWN_TEST_FILES) have no walk, so a change to
+// such a file selects them only by a RULES row. This guard finds the scripts
+// each spawn test names, follows their static imports, and fails on a `src/` or
+// `api/` file that is neither in the test's own import closure, nor selected
+// for the test by the walk, nor named for it by a RULES row.
 //
 // The guard reads app files, so a RULES row selects it for any `.ts`, `.tsx` or
 // `.mjs` file under `src/` or `api/` (an import added to a file a spawned
-// script reaches is an app-only change, and the scripts tests would not run).
+// script reaches is an app-only change, and the guard would not run without
+// that row).
 //
 // Limits, each of which leaves a hole it can't see:
 //   - A script name built at run time (`['run', 'x'].join('-') + '.mjs'`, or a
@@ -372,6 +379,72 @@ function describeGap({ test, script, file, chain }) {
     `${file} that names ${test}`
   );
 }
+
+/**
+ * The gaps nothing covers. A RULES row for the file that names the test covers
+ * one. So does the spawned-script walk for a scripts spawn test: the scripts
+ * stage runs it over every changed path, app files included, in `app` plans
+ * too. The app config's spawn tests (SPAWN_TEST_FILES) have no walk, so theirs
+ * need a row. It calls the walk itself, so a walk that stops reaching a file
+ * leaves the gap uncovered.
+ *
+ * @param {string} root
+ * @param {Array<{ test: string, script: string, file: string, chain: string[] }>} gaps
+ * @returns {Array<{ test: string, script: string, file: string, chain: string[] }>}
+ */
+function uncoveredGaps(root, gaps) {
+  return gaps.filter(
+    ({ test, file }) =>
+      !rulesFor([file]).includes(test) &&
+      !(
+        SCRIPTS_SPAWN_TEST_FILES.includes(test) &&
+        spawnTestsReaching(root, [test], [file]).includes(test)
+      ),
+  );
+}
+
+describe('uncoveredGaps', () => {
+  // Real test names, so each is in the list of its config, over made-up files.
+  const SCRIPTS_TEST = GREEK_NOPE_TEST;
+  const APP_TEST = 'api/__tests__/vercel-ignore-command.test.ts';
+  const tree = () =>
+    treeOf({
+      [SCRIPTS_TEST]: "const RUN = 'run-demo.mjs';",
+      [APP_TEST]: "const RUN = 'run-demo.mjs';",
+      'scripts/run-demo.mjs': "import '../api/_lib/walked.ts';",
+      'api/_lib/walked.ts': '',
+    });
+
+  it.each([
+    [
+      'a scripts spawn test the walk selects',
+      SCRIPTS_TEST,
+      'api/_lib/walked.ts',
+      false,
+    ],
+    [
+      'an app spawn test, which no walk selects',
+      APP_TEST,
+      'api/_lib/walked.ts',
+      true,
+    ],
+    [
+      'a scripts spawn test the walk does not reach',
+      SCRIPTS_TEST,
+      'api/_lib/unwalked.ts',
+      true,
+    ],
+    [
+      'an app spawn test with a row for the file',
+      APP_TEST,
+      'vercel.json',
+      false,
+    ],
+  ])('reads %s', (_what, test, file, uncovered) => {
+    const gap = { test, script: 'scripts/run-demo.mjs', file, chain: [] };
+    expect(uncoveredGaps(tree(), [gap])).toEqual(uncovered ? [gap] : []);
+  });
+});
 
 describe('spawnGapsOf, on a made-up tree', () => {
   const TEST = 'scripts/_lib/demo.cli.test.mjs';
@@ -565,15 +638,13 @@ describe('the scripts a spawn test runs', () => {
     ).toEqual([]);
   });
 
-  it('covers every src/ or api/ file a spawned script reaches, by the test importing it or a RULES row', () => {
-    const uncovered = scan.gaps.filter(
-      ({ test, file }) => !rulesFor([file]).includes(test),
-    );
+  it('covers every src/ or api/ file a spawned script reaches, by the test importing it, the spawned-script walk or a RULES row', () => {
     expect(
-      uncovered.map(describeGap),
+      uncoveredGaps(REPO_ROOT, scan.gaps).map(describeGap),
       'these tests run a script that reaches a src/ or api/ file the test ' +
-        'does not import, and no RULES row names the test for it: a change ' +
-        'to the file would pass the app tier unrun',
+        'does not import, and neither a RULES row nor the spawned-script walk ' +
+        'selects the test for it: a change to the file would pass the app ' +
+        'tier unrun',
     ).toEqual([]);
   });
 });
@@ -700,6 +771,53 @@ function showingNoHook(root, tests) {
       ),
   );
 }
+
+/**
+ * Every file in a tree's .githooks/, at any depth, that no DECLARED_SPAWNS entry
+ * names. Sorted, repo-relative. Several tests point core.hooksPath at the real
+ * folder, so git runs a new hook in their commits, while nothing selects them
+ * for a change to it.
+ */
+function undeclaredHooks(root) {
+  const declared = new Set(Object.values(DECLARED_SPAWNS).flat());
+  return readdirSync(path.join(root, '.githooks'), {
+    recursive: true,
+    withFileTypes: true,
+  })
+    .filter((entry) => entry.isFile())
+    .map((entry) =>
+      path
+        .relative(root, path.join(entry.parentPath, entry.name))
+        .replaceAll('\\', '/'),
+    )
+    .filter((file) => !declared.has(file))
+    .sort();
+}
+
+describe('undeclaredHooks', () => {
+  it('reports each hook no test declares, at any depth, and no declared one', () => {
+    const root = treeOf({
+      '.githooks/pre-push': '',
+      '.githooks/commit-msg': '',
+      '.githooks/lib/shared.sh': '',
+    });
+    expect(undeclaredHooks(root)).toEqual([
+      '.githooks/commit-msg',
+      '.githooks/lib/shared.sh',
+    ]);
+  });
+
+  it("finds every file in this repo's .githooks/ declared by some test", () => {
+    expect(
+      undeclaredHooks(REPO_ROOT),
+      'no test declares these hooks, yet git runs one in every commit or push ' +
+        'of the tests that point core.hooksPath at .githooks, and a change to ' +
+        'it would select none of them: declare the hook in DECLARED_SPAWNS ' +
+        '(spawn-reach.mjs) for every test that commits or pushes through the ' +
+        'folder',
+    ).toEqual([]);
+  });
+});
 
 describe('what a spawn test shows it runs', () => {
   const SCRIPTS = [

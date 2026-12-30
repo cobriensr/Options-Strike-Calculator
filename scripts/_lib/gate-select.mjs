@@ -11,8 +11,9 @@
  * read, not imported (`matchExtraTests`); and, for the scripts stage alone,
  * the tests that spawn a script which is, or imports, a changed file
  * (`spawnTestsReaching`). That stage runs every test instead when its config
- * changed or a path of the `scripts` area is gone (`scriptsRunAllReason`). No
- * file list goes through argv, which has a 32,767-character limit on Windows.
+ * changed, a path of the `scripts` area is gone, or a data file there changed
+ * that no rule names (`scriptsRunAllReason`). No file list goes through argv,
+ * which has a 32,767-character limit on Windows.
  *
  * Coverage (the app stage only) is collected for the changed files that
  * `coverage.include` matches and `coverage.exclude` does not (`coverageSet`),
@@ -39,8 +40,13 @@ import {
   formatViolation,
   parseLcov,
 } from './coverage-floor.mjs';
-import { classifyPath, normalizePath, vitestStageOf } from './gate-plan.mjs';
-import { spawnTestsReaching } from './spawn-reach.mjs';
+import {
+  classifyPath,
+  normalizePath,
+  rulesFor,
+  vitestStageOf,
+} from './gate-plan.mjs';
+import { SCRIPT_NAME, spawnTestsReaching } from './spawn-reach.mjs';
 
 // picomatch and tinyglobby load through Vitest's own dependency tree, as
 // coverage-thresholds.test.mjs does: the copies its coverage provider matches
@@ -206,11 +212,13 @@ export function decideSelection({
 
 /**
  * Why the scripts stage runs every one of its tests, or null when the selection
- * stands. Two changes get past the selection: the scripts config, which says
- * what the tests are and how they run, and a file of the `scripts` area that is
+ * stands. Three changes get past the selection: the scripts config, which says
+ * what the tests are and how they run; a file of the `scripts` area that is
  * gone, which neither the import graph nor the walk over spawned scripts
- * reaches. `spawnTestsReaching` may even throw on a gone file, so ask this
- * first and skip that call when there is a reason.
+ * reaches; and a data file there (no script extension) that no rule names,
+ * since neither of those sees a file read with `fs`. `spawnTestsReaching` may
+ * even throw on a gone file, so ask this first and skip that call when there is
+ * a reason.
  *
  * @param {string[]} changed Repo-relative POSIX paths.
  * @param {string} root
@@ -218,21 +226,22 @@ export function decideSelection({
  */
 export function scriptsRunAllReason(changed, root) {
   if (changed.includes(SCRIPTS_CONFIG)) return `${SCRIPTS_CONFIG} changed`;
-  const gone = changed.find(
-    (file) =>
-      classifyPath(file) === 'scripts' && !existsSync(path.join(root, file)),
+  const inArea = changed.filter((file) => classifyPath(file) === 'scripts');
+  const gone = inArea.find((file) => !existsSync(path.join(root, file)));
+  if (gone !== undefined) return `${gone} is gone`;
+  const unnamed = inArea.find(
+    (file) => !SCRIPT_NAME.test(file) && rulesFor([file]).length === 0,
   );
-  return gone === undefined ? null : `${gone} is gone`;
+  return unnamed === undefined ? null : `no rule names ${unnamed}`;
 }
 
 /**
  * The test files that a plan's rules name, among the test files of a config.
- * An entry ending in `/` names every candidate under that folder, and any
- * other entry names the one candidate that equals it. Backslashes and a
- * leading `./` are read as the slashes they stand for. An entry that names no
- * candidate (a missing file, an empty folder, an absolute path) comes back in
- * `unmatched`, so it can fail loudly: a rule that matched nothing would
- * otherwise leave out a test the plan counts on.
+ * An entry names the one candidate that equals it. Backslashes and a leading
+ * `./` are read as the slashes they stand for. An entry that names no candidate
+ * (a missing file, a folder, an absolute path) comes back in `unmatched`, so it
+ * can fail loudly: a rule that matched nothing would otherwise leave out a test
+ * the plan counts on.
  *
  * The match is on these paths, never on the string `getModuleSpecifications`
  * takes: on Windows that compares exact strings, and a path with backslashes
@@ -248,11 +257,8 @@ export function matchExtraTests(candidates, extraTests) {
   const unmatched = [];
   for (const entry of extraTests) {
     const wanted = normalizePath(entry);
-    const hits = wanted.endsWith('/')
-      ? candidates.filter((candidate) => candidate.startsWith(wanted))
-      : candidates.filter((candidate) => candidate === wanted);
-    if (hits.length === 0) unmatched.push(entry);
-    for (const hit of hits) matched.add(hit);
+    if (candidates.includes(wanted)) matched.add(wanted);
+    else unmatched.push(entry);
   }
   return { matched: [...matched].sort(), unmatched };
 }
@@ -260,9 +266,10 @@ export function matchExtraTests(candidates, extraTests) {
 /**
  * The entries of a plan's `extraTests` that one Vitest stage runs. Each stage
  * has its own config, so an entry the other config would never collect
- * (`scripts/_lib/` in the app config) must not reach `matchExtraTests`, where
- * it would be `unmatched` and fail every `app` gate. Throws, as `vitestStageOf`
- * does, for an entry under none of `src/`, `api/` and `scripts/`.
+ * (`scripts/_lib/gate-plan.test.mjs` in the app run) must not reach
+ * `matchExtraTests`, where it would be `unmatched` and fail every `app` gate.
+ * Throws, as `vitestStageOf` does, for an entry under none of `src/`, `api/`
+ * and `scripts/`.
  *
  * @param {string[]} extraTests
  * @param {'vitest' | 'scripts-vitest'} stage
