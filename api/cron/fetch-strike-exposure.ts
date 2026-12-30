@@ -12,7 +12,7 @@
  *     kept for the pin research (ml/src/pin_analysis.py,
  *     load_strike_data('1dte')). Nothing in api/ reads them today: the 0DTE
  *     readers filter on expiry = date or the all-expiry sentinel, the
- *     greek-heatmap archive reads 'SPXW' rows, and detect-lottery-fires'
+ *     greek-heatmap archive reads 'SPXW' rows, and fetchMacroSnapshot's
  *     strike lookup, which has no expiry filter, never gets an 'SPX' fire.
  *   - SPY/QQQ: today (0DTE). Both have daily expirations.
  *

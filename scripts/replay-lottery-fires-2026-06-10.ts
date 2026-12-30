@@ -250,7 +250,7 @@ async function fetchMacroSnapshot(
     mkt_tide_diff: tide ? tide.ncp - tide.npp : null,
     // For source='market_tide_otm', the OTM data lives in the regular
     // ncp/npp columns — otm_ncp/otm_npp are vestigial and NULL for that
-    // source. Matches the corrected read in api/cron/detect-lottery-fires.ts.
+    // source. Matches the corrected read in api/_lib/lottery-macro-snapshot.ts.
     mkt_tide_otm_diff: otm ? otm.ncp - otm.npp : null,
     spx_flow_diff: spxF ? spxF.ncp - spxF.npp : null,
     spy_etf_diff: spyE ? spyE.ncp - spyE.npp : null,

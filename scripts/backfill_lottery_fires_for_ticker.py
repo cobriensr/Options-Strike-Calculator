@@ -301,7 +301,7 @@ def fetch_macro(
         'mkt_tide_diff': (tide['ncp'] - tide['npp']) if tide else None,
         # For source='market_tide_otm', OTM data lives in the regular
         # ncp/npp columns — otm_ncp/otm_npp are vestigial NULLs for that
-        # source. Mirrors api/cron/detect-lottery-fires.ts.
+        # source. Mirrors api/_lib/lottery-macro-snapshot.ts.
         'mkt_tide_otm_diff': (otm['ncp'] - otm['npp']) if otm else None,
         'spx_flow_diff': (spx_f['ncp'] - spx_f['npp']) if spx_f else None,
         'spy_etf_diff': (spy_e['ncp'] - spy_e['npp']) if spy_e else None,

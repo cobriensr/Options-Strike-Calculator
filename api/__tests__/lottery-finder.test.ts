@@ -170,7 +170,7 @@ describe('classifyMode', () => {
 });
 
 // ============================================================
-// What keeps detect-lottery-fires' strike lookup safe
+// What keeps fetchMacroSnapshot's strike lookup safe
 // ============================================================
 
 describe('classifyMode — the tickers that get a strike lookup', () => {

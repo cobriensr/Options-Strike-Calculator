@@ -956,8 +956,9 @@ export default withCronInstrumentation(
           );
           // Surface to Sentry — prior to 2026-05-19 this was logger-only,
           // so a sustained macro-fetch outage silently degraded every
-          // fire on that day to EMPTY_MACRO (no VIX, no futures regime,
-          // no GEX state). Score quality regressions were invisible.
+          // fire on that day to EMPTY_MACRO (no tide or flow diffs, no SPX
+          // spot exposures, no strike GEX). Score quality regressions were
+          // invisible.
           Sentry.captureException(macroErr, {
             level: 'warning',
             tags: {
