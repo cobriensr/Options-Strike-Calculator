@@ -235,6 +235,11 @@ describe('the time-limit reporter', () => {
       'gave up after 10 s waiting for clean-up: 2 waiter(s) still waiting',
       10_000,
     ],
+    [
+      'gave up after 60 s waiting for the holder child to hold the lock: ',
+      60_000,
+    ],
+    ['gave up after 14.75 s waiting for a handover, on the fake clock', 14_750],
     ['timed out after 0.5 s waiting for the file', 500],
   ])("writes the repo's own limit: %s", (message, ms) => {
     reporter.onTestCaseResult(testCaseOf({ errors: [errorOf(message)] }));
@@ -259,10 +264,12 @@ describe('the time-limit reporter', () => {
     expect(existsSync(file)).toBe(false);
   });
 
-  // gate-lock.test.mjs worded two of its waits this way, which no pattern takes.
+  // gate-lock.test.mjs worded three of its waits this way, which no pattern
+  // takes.
   it.each([
     'no holder line within 10 s',
     'clean-up gave up after 10 s with 2 waiter(s) still waiting',
+    'holder child did not hold the lock within 60 s: ',
   ])('writes nothing for a wording no pattern takes: %s', (message) => {
     reporter.onTestCaseResult(testCaseOf({ errors: [errorOf(message)] }));
 

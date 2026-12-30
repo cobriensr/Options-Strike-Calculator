@@ -398,10 +398,16 @@ export const FAST_CAP_MS = 5_000;
  * cap, say). The first `skip` setTimeout calls of that length keep it, and
  * each later one is cut: each acquire of a lock arms one wait cap timer, so
  * `skip` 1 leaves a gate's first wait (the lane's) at 120 min and cuts the
- * next. It changes nothing else, and only setTimeout calls of exactly that
- * length. Returns its path.
+ * next. `toMs` is what a cut cap becomes, for a test whose child has to get
+ * through more than FAST_CAP_MS allows before the cap fires. It changes
+ * nothing else, and only setTimeout calls of exactly that length. Returns its
+ * path.
  */
-export function fastCapPreload(capMs = WAIT_CAP_MS, skip = 0) {
+export function fastCapPreload(
+  capMs = WAIT_CAP_MS,
+  skip = 0,
+  toMs = FAST_CAP_MS,
+) {
   const preload = path.join(
     makeTempDir('review-gate-fast-cap-'),
     'fast-cap.cjs',
@@ -415,7 +421,7 @@ export function fastCapPreload(capMs = WAIT_CAP_MS, skip = 0) {
       'globalThis.setTimeout = (fn, ms, ...rest) =>',
       '  realSetTimeout(',
       '    fn,',
-      `    ms === ${capMs} && seen++ >= ${skip} ? ${FAST_CAP_MS} : ms,`,
+      `    ms === ${capMs} && seen++ >= ${skip} ? ${toMs} : ms,`,
       '    ...rest,',
       '  );',
     ].join('\n'),

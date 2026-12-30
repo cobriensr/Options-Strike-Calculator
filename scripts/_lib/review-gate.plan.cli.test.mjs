@@ -975,11 +975,12 @@ describe('review-gate run', () => {
       const { env, hold } = partialChain(repo);
       write(repo, ...SMALL_CHANGE);
 
-      // The lane's cap (SMALL_HOLD_CAP_MS) is FAST_CAP_MS in the gate, and
-      // the stand-in records one time-limit failure and then holds the chain
-      // past it.
+      // The lane's cap (SMALL_HOLD_CAP_MS) is 20 s in the gate, and the
+      // stand-in records one time-limit failure and then holds the chain past
+      // it. Before that the chain starts a shell, `clear` and the stand-in,
+      // which a loaded box can stretch past FAST_CAP_MS.
       const gateRun = spawnCollected(
-        ['--require', fastCapPreload(SMALL_HOLD_CAP_MS), CLI, 'run'],
+        ['--require', fastCapPreload(SMALL_HOLD_CAP_MS, 0, 20_000), CLI, 'run'],
         repo,
         { ...env, STANDIN_APPEND: '1', STANDIN_HOLD: hold },
       );
@@ -1327,6 +1328,11 @@ describe('fastCapPreload', () => {
       'leaves the first `skip` timers of that cap alone, and cuts the rest',
       [WAIT_CAP_MS, 1],
       [1000, WAIT_CAP_MS, SMALL_HOLD_CAP_MS, FAST_CAP_MS],
+    ],
+    [
+      'cuts the cap to the delay it is given',
+      [SMALL_HOLD_CAP_MS, 0, 20_000],
+      [1000, WAIT_CAP_MS, 20_000, WAIT_CAP_MS],
     ],
   ])('%s', (_what, args, delays) => {
     expect(delaysUnder(fastCapPreload(...args))).toEqual(delays);

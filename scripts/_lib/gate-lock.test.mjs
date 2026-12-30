@@ -306,7 +306,9 @@ const realSleep = (ms) => new Promise((resolve) => realSetTimeout(resolve, ms));
  * takes the lock at its RETRY_MS retry. So the fake clock moves here in
  * retry-sized steps, each after a real tenth of a second for the sockets, and
  * never as far as the fallback tick: a handover that needs that is a missed
- * close event, and fails (after about six seconds of real time).
+ * close event, and fails (after about six seconds of real time). It fails with
+ * the "gave up after" wording of a time limit, which the gate's reporter
+ * counts, since a loaded box can bring it about too.
  */
 async function handover(promise) {
   const started = Date.now();
@@ -319,7 +321,11 @@ async function handover(promise) {
     await Promise.race([promise.catch(() => {}), realSleep(100)]);
     if (done) break;
     vi.advanceTimersByTime(RETRY_MS);
-    expect(Date.now() - started).toBeLessThan(FALLBACK_MS - RETRY_MS);
+    if (Date.now() - started >= FALLBACK_MS - RETRY_MS) {
+      throw new Error(
+        `gave up after ${(FALLBACK_MS - RETRY_MS) / 1000} s waiting for a handover, on the fake clock`,
+      );
+    }
   }
   return promise;
 }
@@ -544,7 +550,7 @@ async function spawnHolder(pipeName, worktree) {
       () =>
         reject(
           new Error(
-            `holder child did not hold the lock within ${CHILD_TIMEOUT / 1000} s: ${stderr}`,
+            `gave up after ${CHILD_TIMEOUT / 1000} s waiting for the holder child to hold the lock: ${stderr}`,
           ),
         ),
       CHILD_TIMEOUT,
