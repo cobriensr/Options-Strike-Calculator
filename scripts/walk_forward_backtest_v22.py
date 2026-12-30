@@ -696,7 +696,8 @@ def build_report(args: ReportArgs) -> str:
     h("- Cutoffs t1=95th pct, t2=85th pct derived from training window score distribution")
     h(f"- Composite bonuses: top-{TOP_COMPOSITES} winning + {TOP_COMPOSITES} losing combos "
       f"mined from training window ({a.n_composites_mined} total)")
-    h("- Cluster bonus: computed from test-window temporal proximity (±5 min), tier1-gated")
+    h("- Cluster bonus: computed from test-window temporal proximity "
+      "(±1 five-minute bucket, up to ~10 min), tier1-gated")
     h("- Context features: 7 macro features (charm/vanna/gamma OI, mkt tide variants), "
       "boundaries from training window")
     h("- Direction gate: calls gated when mkt_tide_otm_diff signals counter-trend; "
