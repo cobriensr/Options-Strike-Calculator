@@ -175,10 +175,14 @@ That rule says to show the time saved, from existing numbers, before building.
    - `'app'` when all of these hold:
      - the plan has an `app` area;
      - it is not full (no `global` or `unknown` path);
-     - every `extraTests` entry is a file, not a folder filter;
-     - none is in `SPAWN_RULE_TESTS`, except `BUILD_FILE_SET_TEST` (owner decision 1).
+     - it has no `scripts` area;
+     - none of its `extraTests` is in `SPAWN_RULE_TESTS`, except `BUILD_FILE_SET_TEST` (owner decision 1).
 
-     An `app` plan that also has the `scripts` area carries the `scripts/_lib/` folder filter, so it is `'main'`.
+     **Amended 2026-12-30, after gate-reach Part 1** (`2026-12-30-gate-reach-and-branch-gates-design.md`, on main at 739de0501). The outcome is unchanged; only its wording follows the code. Changes:
+     - **Before:** the list required every `extraTests` entry to be a file, not a folder filter. An `app` plus `scripts` plan was `'main'` because it carried the `scripts/_lib/` folder filter.
+     - **What Part 1 changed:** it removed that filter. A `scripts` path now runs only the scripts tests it reaches, and no RULES test is a folder.
+     - **The new wording:** an `app` plus `scripts` plan stays `'main'` by naming the area.
+     - **Part 2's branch plans:** a branch plan (`branch: true`) is not full. Once Part 2 exists, it also goes to main, by that field.
    - `'main'` otherwise.
 
    `isSmallPlan` keeps its meaning, a few tests only. A plan with `app` plus `tooling` is `'app'` when it meets the same conditions.
@@ -367,12 +371,13 @@ That rule says to show the time saved, from existing numbers, before building.
   - `app`;
   - `app` with the build-file-set test;
   - `app` with another spawn test;
-  - `app` with a folder filter;
   - `app` plus `scripts`;
   - `app` with `tooling`;
   - `tooling` alone;
   - small;
   - `scripts`.
+
+  (Amended 2026-12-30: the "`app` with a folder filter" row is gone, since no plan can have one after gate-reach Part 1.)
 - **`laneOf(pipe, kind)`:** the small and app kinds give their caps, `env`, labels and hints; main gives no `env`.
 - **The stamp and `cachesWarm`:**
   - a passing chain with the tool stages writes the stamp; a failing one, or one without those stages, doesn't;
@@ -389,6 +394,7 @@ That rule says to show the time saved, from existing numbers, before building.
 - **`acquireGateLock` with `queuedAt`:** an older ticket ranks ahead of a waiter that queued earlier in wall time.
 - **gate-select with `lane: 'app'`:**
   - each of these writes the marker and exits 1 without running Vitest: a whole-suite decision, a spawn-project file other than the build-file-set test, an over-cap count;
+  - a whole-suite decision includes the scripts stage's own (`scriptsRunAllReason`, gate-reach Part 1), and a spawn-project file includes one that only the spawned-script walk selected (amended 2026-12-30);
   - a small selection with the build-file-set test runs;
   - with no `lane`, nothing changes.
 - **`runGate`:**
@@ -405,7 +411,7 @@ That rule says to show the time saved, from existing numbers, before building.
   - a stale marker before a chain is deleted;
   - a marker after a main chain is ignored;
   - a small-lane cap still exits 1 with today's hint.
-- **review-summary:** a log with a capped lane run, the move line and a passing main run reads as passing, with the main run's plan and stages.
+- **review-summary:** a log with a capped lane run, the move line and a passing main run reads as passing, with the main run's plan and stages. So does one whose lane run ended on gate-select's leave line (amended 2026-12-30).
 
 ## Data dependencies
 
@@ -427,6 +433,9 @@ The lane kind travels in the plan record, and the leave request is a file in the
 ## Found along the way
 
 - **The full gate's long pole is the scripts Vitest stage.** It is 64% of a full gate at about 4 effective Vitest workers of 15. Speeding it up would shorten every wait behind a full gate, app or not. Per the owner rule of 2026-12-27, that needs its own time-saved check first. Not in scope here.
+- **The reason Design 1 first gave for keeping `app` plus `scripts` out of the lane is gone** (2026-12-30). Since gate-reach Part 1, such a gate runs only the scripts tests its change reaches, not the whole scripts suite. It stays out by area name, as approved.
+  - If it were let in, Design 5's checks would still apply to its scripts stage.
+  - Whether to let it in is a question for after the first week's numbers, not this build.
 - **Two `research-ledger` gates on 12-25/26 waited 19–27 min in the main lock with plans that look small** (`guarded+docs+python`). The same worktree used the lane on 12-26 at 12:32. The likely cause is that the worktree's branch predated the lane commit, since each worktree runs its own `review-gate.mjs`. Unverified.
 
 ## Not in scope

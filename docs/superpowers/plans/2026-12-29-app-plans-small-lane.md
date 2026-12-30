@@ -21,6 +21,13 @@
 
 **Status:** APPROVED by the owner on 2026-12-29, in the evening ("Approve, start Task 1"), after one adversarial review (verdict revise; all author findings settled; owner kept decision 5).
 
+**Amended 2026-12-30, after gate-reach Part 1** (`docs/superpowers/specs/2026-12-30-gate-reach-and-branch-gates-design.md`, on main at 739de0501). Part 1 changed the selection and planning that Tasks 4–6 build on. The amendment changes no owner decision and no outcome the spec approved:
+- Task 4's leave check becomes a pure function, and it also sees a spawn test that only the new spawned-script walk selects.
+- Task 5 also pins a lane run that gate-select asked to leave.
+- Task 6's `laneKind` keeps an `app` plus `scripts` plan out by naming the area, since the folder filter it relied on is gone.
+
+Task 3 is unchanged: Part 1 touched none of its files.
+
 **Spec:** `docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md`. It was APPROVED on 2026-12-29 with its three defaults. Read it with this plan: its Facts section cites the code this plan changes.
 
 ## Global Constraints
@@ -76,6 +83,8 @@
 - **A failure that is a time limit** goes in `timeLimits` only, never also in `failures`, so no count doubles. Task 2c pins it.
 - **A run where most tests fail** writes at most 200 notes per Vitest process and keeps 20 per hold, so neither the run's writes nor the ledger line grow without bound. Task 2c pins the 200.
 - **A thrower whose wording changes** would stop its failures being counted, with no test failing. Task 2c's contract test ties each pattern to its thrower's source, the installed Vitest's included, and builds each sample from that source.
+- **A spawn test that only the spawned-script walk selects** (gate-reach Part 1, `spawnTestsReaching`) is named by no RULES row, so `laneKind` lets the gate into the lane. The gate then has to leave in the scripts stage, after its tools and app Vitest ran, rather than run that spawn test on one worker beside a full gate. Task 4 pins the leave through Part 1's own fixture; Task 8 counts such leaves.
+- **A lane run that gate-select asked to leave** prints `gate-select: leaving the small lane: <reason>`, which review-summary's `GATE_SELECT_FAILURE` reads as a failure that ends the run. The move line after it must reset the scan, so the summary reports the main run and passes. Task 5 pins it.
 - **A wait that fails a stall through an assertion,** such as `gate-lock.test.mjs`'s `handover`, is never a `TimeLimit`. Task 2b's fix round 2 rewords it to the `gave up after <N> s waiting for …` shape, Task 2c's contract pins that, and Task 2c ranks stall-like assertion notes ahead of the rest of the 20 kept.
 
 ---
@@ -486,7 +495,7 @@ Ten files at most, one feature: the reporter's notes and the hold's read ship to
 
 **Files:**
 - Modify:
-  - `scripts/_lib/gate-plan.mjs` (export `BUILD_FILE_SET_TEST`; add `APP_LANE_MAX_FILES`);
+  - `scripts/_lib/gate-plan.mjs` (export `BUILD_FILE_SET_TEST`; add `APP_LANE_MAX_FILES`; reword one comment, below);
   - `scripts/_lib/review-gate.mjs` (the record's `lane`, the leave request);
   - `scripts/gate-select.mjs`;
   - `scripts/_lib/gate-select.mjs`.
@@ -494,8 +503,18 @@ Ten files at most, one feature: the reporter's notes and the hold's read ship to
 
 That is seven files where the spec counted six. The difference is `gate-plan.mjs`, which gains the two exports.
 
+**What gate-reach Part 1 changed here** (on main at 739de0501; read in `scripts/_lib/gate-select.mjs`, `selectAndRun`):
+- **The spawned-script walk.** The scripts stage also selects each `scripts-spawn` test whose spawned scripts are, or import, a changed path (`spawnTestsReaching`, `scripts/_lib/spawn-reach.mjs`). It does this in `app` plans too.
+  - No RULES row names such a test, so `laneKind` (Task 6) can't see it before the gate takes the lane. Only this check can.
+- **Running every test.** `decideSelection` takes `coverage` and gives `'run-all'` in the app stage only.
+  - The scripts stage runs every test when `scriptsRunAllReason` gives a reason. `selected` is then every test file, and `decideSelection` says `'run'`.
+- **The count line.** In the scripts stage it now has three parts: `(N by import graph, N by spawned script, N by rule); no coverage`.
+- **Where `runGateSelect` is tested.** `gate-select.test.mjs` tests pure functions only. `runGateSelect` runs in `gate-select.cli.test.mjs`, through `drive.mjs` (`describe('gate-select, the scripts stage, through drive.mjs')`).
+
 **Interfaces:**
 - `APP_LANE_MAX_FILES = Object.freeze({ vitest: 60, 'scripts-vitest': 30 })` in `gate-plan.mjs`.
+- **The comment above the `api/_lib/bulk-upsert.ts` RULES row.** It says the row stays because "the paused app-lane work reads" it. Reword that clause to a lasting reason: the row puts that spawn test in the plan before Vitest starts, where a check of `SPAWN_RULE_TESTS` sees it, and the spawned-script walk runs only inside the chain.
+  - The gate-reach session asked for this. It left the comment alone because changing it costs a full gate.
 - `writePlanRecord({ plan, lane })`:
   - It writes `lane` only when it is `'app'`.
   - `readPlanRecord()` returns `{ plan, lane: 'app' | null }`.
@@ -505,30 +524,52 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
   - `readLeaveRequest(): { stage, reason } | 'unreadable' | null`;
   - `clearLeaveRequest()`.
 - In `scripts/_lib/gate-select.mjs`, the decision:
-  - `runGateSelect` takes `lane` from its caller.
-  - With `lane === 'app'`, once `selected` and `all` are known and before any Vitest run, it asks to leave when:
-    - `decideSelection(...) === 'run-all'`;
-    - a selected spec's `spec.project.name` is `spawn` or `scripts-spawn` and its repo path isn't `BUILD_FILE_SET_TEST`. `TestSpecification.project` is a `TestProject` with `name` (checked in `node_modules/vitest/dist/chunks/reporters.d.*.d.ts`);
-    - `selected.length > APP_LANE_MAX_FILES[stage]`.
-  - Asking to leave means it resolves `{ leave: { stage, reason } }` instead of an exit code, and runs no Vitest.
+  - **A new pure function** decides: `appLaneLeaveReason({ stage, decision, runAllReason, selected }): string | null`.
+    - `selected` is `{ id, project }[]`: each selected file's repo path and its `spec.project.name`. `TestSpecification.project` is a `TestProject` with `name` (checked in `node_modules/vitest/dist/chunks/reporters.d.*.d.ts`).
+    - It returns the first of these that holds, in this order, else null:
+      1. **The stage would run every test file:** `` `the whole ${stage} suite would run (${why})` ``.
+         - `why` is `more than half the test files are selected` when `decision === 'run-all'` (the app stage);
+         - it is the `runAllReason` when that isn't null (the scripts stage, from `scriptsRunAllReason`).
+      2. **The selection holds a spawn test:** a file whose `project` is `spawn` or `scripts-spawn` and whose `id` isn't `BUILD_FILE_SET_TEST`. The reason is `` `the selection holds the spawn test ${id}` ``, naming the first such `id` in sorted order.
+      3. **Too many files:** `selected.length > APP_LANE_MAX_FILES[stage]`. The reason is `` `${selected.length} test files selected, more than ${max}` ``.
+    - The reasons are fixed text because Task 6 puts them in the ledger's `moved.reason`, and Task 8 counts moves by reason.
+    - **The `runAllReason` row can't come from `runPlan`.** Every path `scriptsRunAllReason` reads is in the `scripts` area, `vitest.scripts.config.ts` included (`classifyPath` gives `scripts`), and `laneKind` keeps that area out of the lane.
+      - It is checked anyway: gate-select takes the record as it finds it.
+      - Without it, only the file count would catch it. That works for the real 175 scripts test files, but not in a fixture with a handful.
+  - **The wiring:** `runGateSelect` takes `lane` and `stage` from its caller. With `lane === 'app'`, `selectAndRun` calls `appLaneLeaveReason` once `decision` is known.
+    - That is after the count line, so the log shows what was selected, and before the `unreached` branch.
+    - On a reason it resolves `{ leave: { stage, reason } }` instead of an exit code, and runs no Vitest.
   - **The exit timer:** `runGateSelect`'s `finally` arms `setTimeout(() => process.exit(code), teardownMs)` for a Vitest that keeps the process alive. For a leave, that `code` must be 1, never the `{ leave }` object: `process.exit` with an object throws a TypeError, with a stack trace in the gate log. Keep the number apart from the resolved value.
   - It writes no file. The module's header requires that it reach nothing importing `node:child_process`, so `gate-select.test.mjs` stays in `scripts-main`, and `scripts/_lib/review-gate.mjs` reaches it through `git-run.mjs`.
 - In the CLI `scripts/gate-select.mjs`, which already reads the plan record:
-  - it passes `record.lane` to `runGateSelect`;
+  - it passes `record.lane` and the stage to `runGateSelect`;
   - on `{ leave }` it calls `writeLeaveRequest(leave)`, prints `gate-select: leaving the small lane: <reason>` and returns 1.
 - With no `lane` on record, nothing changes.
 
 - [ ] **Step 1: Write the failing tests:**
   - the record round-trips `lane: 'app'` and reads `lane: null` when absent;
   - the leave request round-trips, reads `'unreadable'` for a torn file, and is gone after `clearLeaveRequest`.
-  - `runGateSelect` with `lane: 'app'` (`gate-select.test.mjs`): each of the three triggers resolves `{ leave }` with its stage and reason, and runs no test.
-  - The CLI with `lane: 'app'` (`gate-select.cli.test.mjs`):
+  - **`appLaneLeaveReason`, a table** in `gate-select.test.mjs`:
+    - each of the three triggers, with its exact reason;
+    - both whole-suite forms, for `'run-all'` and for a `runAllReason`;
+    - the order when several hold: the whole suite first, then a spawn test;
+    - a `spawn` file and a `scripts-spawn` file;
+    - `BUILD_FILE_SET_TEST` alone in `scripts-spawn` gives null;
+    - exactly `APP_LANE_MAX_FILES[stage]` files gives null, and one more gives the count reason, for each stage;
+    - with no trigger, null.
+  - **`runGateSelect` with `lane: 'app'`,** in `gate-select.cli.test.mjs` through `drive.mjs`, on the scripts stage:
+    - a change to `scripts/deep-s.mjs` selects `scripts/s.fixture-test.mjs` by spawned script only;
+    - the run resolves `{ leave }` naming that test, and runs no test.
+
+    This is Part 1's own fixture (`s.fixture-test.mjs` names `run-s.mjs`, which imports `deep-s.mjs`): the case no RULES row names.
+  - **The CLI with `lane: 'app'`,** in `gate-select.cli.test.mjs` through the CLI:
     - a trigger writes the request file and exits 1;
     - a small selection holding only the build-file-set test runs;
     - with no `lane`, the run is unchanged.
   - **The CLI fixture:**
-    - it needs `spawn` and `scripts-spawn` projects, and a file at `scripts/_lib/vercel-build-file-set.test.mjs`;
-    - write that file into the test's temp copy at run time. It can't sit in `gate-select-fixtures/`, because the real scripts config collects `scripts/_lib/**/*.test.mjs`.
+    - **The projects:** the fixture's app config (`vitest.config.mjs`) has no projects, so the temp copy's gains a `spawn` project. The scripts config already has `scripts-spawn` (`scripts/s.fixture-test.mjs`), added by Part 1.
+    - **The build-file-set file:** write `scripts/_lib/vercel-build-file-set.test.mjs` into the test's temp copy at run time, and add it to the copy's `scripts-spawn` include.
+      - It can't sit in `gate-select-fixtures/`, because the real scripts config collects `scripts/_lib/**/*.test.mjs`.
 - [ ] **Step 2: Run** the three test files. Expected: FAIL.
 - [ ] **Step 3: Implement** it.
 - [ ] **Step 4: Run** them. Expected: PASS.
@@ -539,7 +580,9 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
 
 **Files:**
 - Modify: `scripts/_lib/review-summary.mjs`
-- Create: `scripts/_lib/review-summary-fixtures/pass-moved-to-main.txt` (made up)
+- Create, both made up:
+  - `scripts/_lib/review-summary-fixtures/pass-moved-to-main.txt`;
+  - `scripts/_lib/review-summary-fixtures/pass-left-lane.txt` (amended 2026-12-30).
 - Test: `scripts/_lib/review-summary.test.mjs`
 
 **Interfaces:**
@@ -554,6 +597,19 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
   - a passing run.
 
   `summarizeReviewLog` reads it as passing, with the main run's plan and stages, and no hold-cap detail.
+
+  And a second test, on `pass-left-lane.txt` (amended 2026-12-30), for a lane run that gate-select asked to leave. It holds:
+  - a lane plan line;
+  - the app stage's count line and a passing run;
+  - the scripts stage's count line in Part 1's form: `(N by import graph, N by spawned script, N by rule); no coverage`;
+  - `gate-select: leaving the small lane: the selection holds the spawn test <a scripts/_lib test path>`;
+  - the move line;
+  - a main plan line;
+  - a passing run.
+
+  `summarizeReviewLog` reads it as passing, with the main run's plan and stages, and no failure from the leave line.
+  - **Why it needs its own test:** `GATE_SELECT_FAILURE` in `review-summary.mjs` reads every `gate-select:` line but the count and run-all lines as a failure that ends the run. So without the reset at the move line, the summary would fail.
+  - **The count lines:** copy their shape from the current code, `selectAndRun` in `scripts/_lib/gate-select.mjs`, not from older fixtures.
 - [ ] **Step 2: Run** `npx vitest run --config vitest.scripts.config.ts scripts/_lib/review-summary.test.mjs`. Expected: FAIL.
 - [ ] **Step 3: Implement** it.
 - [ ] **Step 4: Run** it. Expected: PASS.
@@ -576,7 +632,16 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
   That makes about eleven files, on purpose: this is the commit that switches the change on.
 
 **Interfaces:**
-- `laneKind(plan): 'small' | 'app' | 'main'`, as spec Design 1 defines it.
+- `laneKind(plan): 'small' | 'app' | 'main'`, as spec Design 1 defines it (amended 2026-12-30):
+  - `'small'` when `isSmallPlan(plan)`;
+  - `'app'` when the plan has the `app` area, is not full, has no `scripts` area, and names no test in `SPAWN_RULE_TESTS` but `BUILD_FILE_SET_TEST`;
+  - `'main'` otherwise.
+  - **The `scripts` check is by area name.** Gate-reach Part 1 dropped the `scripts/_lib/` folder filter that used to keep an `app` plus `scripts` plan out of the lane.
+    - No RULES test is a folder any more: checked with a node probe over the exported `RULES` at 739de0501.
+    - So the spec's old condition, that every `extraTests` entry be a file, is gone, not kept as a branch nothing reaches.
+  - **A gate-reach Part 2 branch plan** (`branch: true`, not built yet) is not full, so `laneKind` must send it to main by that field (gate-reach spec, "Related work in flight").
+    - Whichever lands second adds that check. If Part 2 is on main when this task starts, its brief adds `plan.branch === true` → `'main'` and a table row.
+    - Otherwise, when Task 6 is pushed, the controller tells the gate-reach session, so Part 2's plan adds them.
 - `appRoute(result): 'hold' | 'lane' | 'queue'`, pure, in `gate-plan.mjs`. It maps what `tryGateLock` gave an app gate with warm caches:
   - `{ lock }` → `'hold'`;
   - a holder with `full === true`, a holder whose line has no `full`, or `'unknown'` → `'lane'` (owner decision 5);
@@ -626,7 +691,10 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
     - `mainHolder`: what `tryGateLock` gave an app gate, as `'free'`, `'full'`, `'not-full'`, `'no-full-field'`, `'unknown'`, `'gone'` or `'error'`; `null` for any other gate or a cold one. It lets Task 8 measure the app gates that waited in main's line.
 
 - [ ] **Step 1: Write the failing tests:**
-  - a `laneKind` table with the spec's ten rows (spec "Tests", `laneKind`);
+  - a `laneKind` table with the spec's rows (spec "Tests", `laneKind`, as amended 2026-12-30). Build each plan with `buildPlan` from real paths, so the rows follow `RULES`:
+    - `api/_lib/bulk-upsert.ts`, whose row names `greek-nope-backfill.cli.test.mjs`, gives `'main'`;
+    - a `src/` file, which brings `BUILD_FILE_SET_TEST`, gives `'app'`.
+    - The removed row is "`app` with a folder filter", which no plan can have any more.
   - an `appRoute` table with every input above, `{ error }` included;
   - `laneOf(pipe, kind)` for small, app and main, plus a throw on a bad kind;
   - the `describeHoldCap` wording.
