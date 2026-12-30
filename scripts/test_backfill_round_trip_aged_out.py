@@ -1,0 +1,1190 @@
+"""Tests for scripts/backfill_round_trip_aged_out.py.
+
+Spec: docs/superpowers/specs/2026-12-30-round-trip-aged-out-backfill.md
+
+Run:
+
+    ml/.venv/Scripts/python -m pytest scripts/test_backfill_round_trip_aged_out.py -q
+
+Every chain, id, size and time here is made up. No test reaches a database or
+R2: `psycopg2.connect` is replaced by `FakeDb`, and the tape route reads a
+small local Parquet through a local DuckDB connection, with
+`fulltape_connection` and the R2 URL replaced at the boundary of ml/src's
+anchor_backfill_extract.
+
+`FakeDb` reads the SQL it is given: it applies the `IS NULL` guard only when the
+UPDATE carries it and returns rows only when it says RETURNING, so dropping
+either shows up as wrong data.
+"""
+
+from __future__ import annotations
+
+import csv
+import gzip
+import importlib.util
+import json
+import os
+import sys
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import duckdb
+import polars as pl
+import psycopg2
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import backfill_round_trip_aged_out as script  # noqa: E402
+
+CT = ZoneInfo('America/Chicago')
+DAY = date(2031, 3, 12)
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+HOUR = timedelta(minutes=60)
+MS = timedelta(milliseconds=1)
+US = timedelta(microseconds=1)
+CHAIN = 'ZZA310312C00100000'
+OTHER_CHAIN = 'ZZB310312P00050000'
+BOOKEND_CHAIN = 'ZZZ310312C00001000'
+DB_URL = 'postgresql://made-up-user:made-up-password@made-up-host.invalid/db'
+R2_ENV = {
+    'R2_ENDPOINT_URL': 'https://made-up-endpoint.invalid',
+    'R2_ACCESS_KEY_ID': 'made-up-key-id',
+    'R2_SECRET_ACCESS_KEY': 'made-up-secret-value',
+    'R2_BUCKET_FULLTAPE': 'made-up-bucket',
+}
+
+
+def ct(hour: int, minute: int, second: int = 0) -> datetime:
+    return datetime(2031, 3, 12, hour, minute, second, tzinfo=CT)
+
+
+def ms(moment: datetime) -> int:
+    return (moment - EPOCH) // MS
+
+
+# The trigger most fires here share.
+T0 = ct(8, 40)
+
+
+# ── fixtures: fires, the two sources, the database ──────────────────────────
+
+
+def fire(
+    id: int = 1,
+    chain: str = CHAIN,
+    trigger: datetime = T0,
+    entry: datetime | None = None,
+    dte: int = 0,
+    net: str | None = None,
+    deduct: int = 0,
+    score: int = 10,
+    day: date = DAY,
+) -> dict:
+    """A lottery_finder_fires row. `net` None is a fire the cron never evaluated."""
+    return {
+        'id': id,
+        'date': day,
+        'option_chain_id': chain,
+        'trigger_time_ct': trigger,
+        'entry_time_ct': entry or trigger,
+        'dte': dte,
+        'round_trip_net_pct': None if net is None else Decimal(net),
+        'round_trip_score_deduct': deduct,
+        'score': score,
+        'combined_score': max(0, score + deduct),
+    }
+
+
+def as_fire(row: dict) -> script.Fire:
+    return script.Fire(
+        row['id'],
+        row['option_chain_id'],
+        row['trigger_time_ct'],
+        row['entry_time_ct'],
+        row['dte'],
+        row['round_trip_net_pct'],
+        row['round_trip_score_deduct'],
+        row['combined_score'],
+    )
+
+
+# A print is (chain, time, size, side).
+BOOKENDS = [
+    (BOOKEND_CHAIN, ct(8, 30), 1, 'mid'),
+    (BOOKEND_CHAIN, ct(15, 0), 1, 'mid'),
+]
+
+
+def write_export(path: Path, prints: list[tuple], *, bookends: bool = True) -> Path:
+    """The saved export: one 14-slot JSON array a line. The bookends are prints of a
+    chain no fire uses, which give the file a range from 08:30 to 15:00 CT."""
+    rows = [*prints, *(BOOKENDS if bookends else [])]
+    with gzip.open(path, 'wt', encoding='utf-8') as out:
+        for chain, at, size, side in rows:
+            line = [chain[:3], chain, chain[9], 100.0, '2031-03-12', ms(at)]
+            line += [1.25, size, 100.5, side, 0.4, 0.5, 0.01, 1000]
+            out.write(json.dumps(line) + '\n')
+    return path
+
+
+def tape_schema() -> dict:
+    """The layout nightly writes to R2 (nightly/src/tape_convert.py: CORE_SCHEMA,
+    with `canceled` as Boolean), loaded from the source so the fixture follows it."""
+    nightly_src = Path(__file__).resolve().parent.parent / 'nightly' / 'src'
+    borrowed = [n for n in ('constants', 'calendar_nyse') if n not in sys.modules]
+    name = 'tape_convert_for_round_trip_test'
+    spec = importlib.util.spec_from_file_location(name, nightly_src / 'tape_convert.py')
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(nightly_src))
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(nightly_src))
+        for extra in [name, *borrowed]:
+            sys.modules.pop(extra, None)
+    return dict(module._OUTPUT_SCHEMA)
+
+
+def tape_print(
+    at: datetime,
+    size: int | None = 10,
+    tags: str | None = '{ask_side,bullish}',
+    *,
+    chain: str = CHAIN,
+    price: float | None = 1.25,
+    canceled: bool = False,
+) -> dict:
+    return {
+        'executed_at': at.astimezone(UTC),
+        'option_chain_id': chain,
+        'size': size,
+        'price': price,
+        'tags': tags,
+        'canceled': canceled,
+    }
+
+
+def write_tape(path: Path, prints: list[dict], *, bookends: bool = True) -> Path:
+    rows = list(prints)
+    if bookends:
+        rows += [tape_print(at, 1, None, chain=c) for c, at, _, _ in BOOKENDS]
+    schema = tape_schema()
+    columns = {name: [row.get(name) for row in rows] for name in schema}
+    pl.DataFrame(columns, schema=schema).write_parquet(path)
+    return path
+
+
+class FakeCursor:
+    def __init__(self, conn: FakeConn) -> None:
+        self._conn = conn
+        self._result: list[tuple] | None = None
+
+    def __enter__(self) -> FakeCursor:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        return None
+
+    def execute(self, sql: str, params: tuple) -> None:
+        db = self._conn.db
+        text = ' '.join(sql.split())
+        db.statements.append(text)
+        if text.startswith('SELECT '):
+            columns = text[len('SELECT ') : text.index(' FROM ')].split(', ')
+            rows = sorted(
+                (r for r in db.rows.values() if r['date'] == params[0]),
+                key=lambda r: r['id'],
+            )
+            self._result = [tuple(r[c] for c in columns) for r in rows]
+            return
+        assert text.startswith('UPDATE lottery_finder_fires'), text
+        assert not self._conn.readonly, 'an UPDATE on a read-only session'
+        ids, nets, deducts = params
+        db.update_sizes.append(len(ids))
+        if db.before_update is not None:
+            db.before_update(db)
+        if db.fail_update == len(db.update_sizes):
+            raise psycopg2.errors.CheckViolation('made-up constraint violation')
+        returned = []
+        for row_id, net, deduct in zip(ids, nets, deducts, strict=True):
+            row = self._conn.pending.get(row_id, db.rows[row_id])
+            guarded = 'round_trip_net_pct IS NULL' in text
+            if guarded and row['round_trip_net_pct'] is not None:
+                continue
+            new = dict(row)
+            new['round_trip_net_pct'] = Decimal(repr(net))
+            new['round_trip_score_deduct'] = deduct
+            new['combined_score'] = max(0, new['score'] + deduct)
+            self._conn.pending[row_id] = new
+            returned.append(new)
+        self._result = None
+        if ' RETURNING ' in text:
+            names = text.split(' RETURNING ')[1].split(', ')
+            self._result = [tuple(r[n.split('.')[-1]] for n in names) for r in returned]
+
+    def fetchall(self) -> list[tuple]:
+        if self._result is None:
+            raise psycopg2.ProgrammingError('no results to fetch')
+        return self._result
+
+
+class FakeConn:
+    def __init__(self, db: FakeDb) -> None:
+        self.db = db
+        self.pending: dict[int, dict] = {}
+        self.readonly = False
+        self.closed = False
+
+    def set_session(self, readonly: bool = False, autocommit: bool = False) -> None:
+        self.readonly = readonly
+
+    def cursor(self) -> FakeCursor:
+        return FakeCursor(self)
+
+    def commit(self) -> None:
+        if self.db.before_commit is not None:
+            self.db.before_commit(self.db)
+        if self.db.fail_commit:
+            raise psycopg2.OperationalError('made-up: the connection dropped')
+        self.db.rows.update(self.pending)
+        self.pending = {}
+        self.db.commits += 1
+
+    def rollback(self) -> None:
+        self.pending = {}
+        self.db.rollbacks += 1
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeDb:
+    def __init__(self, fires: list[dict]) -> None:
+        self.rows = {f['id']: dict(f) for f in fires}
+        self.connections: list[FakeConn] = []
+        self.statements: list[str] = []
+        self.update_sizes: list[int] = []
+        self.commits = 0
+        self.rollbacks = 0
+        self.fail_update: int | None = None
+        self.fail_commit = False
+        self.before_update = None
+        self.before_commit = None
+
+    def connect(self, dsn: str, **kwargs) -> FakeConn:
+        assert dsn == DB_URL
+        conn = FakeConn(self)
+        self.connections.append(conn)
+        return conn
+
+    def updates(self) -> list[str]:
+        return [s for s in self.statements if s.startswith('UPDATE ')]
+
+
+class Harness:
+    """`script.main` on a made-up env file, a fake database and local sources."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.tmp = tmp_path
+        self.monkeypatch = monkeypatch
+        self.out = tmp_path / 'out'
+        self.env = tmp_path / 'env.local'
+        lines = [f'DATABASE_URL={DB_URL}', *(f'{k}={v}' for k, v in R2_ENV.items())]
+        self.env.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        # The script puts the R2 names into os.environ; this makes them go away again.
+        for name in R2_ENV:
+            monkeypatch.setenv(name, 'placeholder')
+            monkeypatch.delenv(name)
+
+    def db(self, fires: list[dict]) -> FakeDb:
+        db = FakeDb(fires)
+        self.monkeypatch.setattr(script.psycopg2, 'connect', db.connect)
+        return db
+
+    def export(self, prints: list[tuple], **kwargs) -> Path:
+        return write_export(self.tmp / 'export.jsonl.gz', prints, **kwargs)
+
+    def tape(self, prints: list[dict], **kwargs) -> SimpleNamespace:
+        """Point the tape route at a local Parquet; returns what it was asked for."""
+        path = write_tape(self.tmp / 'tape.parquet', prints, **kwargs)
+        return self.tape_at(path)
+
+    def tape_at(self, path: Path) -> SimpleNamespace:
+        asked = SimpleNamespace(threads=[], days=[])
+
+        def connect(threads=None, memory_limit=None):
+            asked.threads.append(threads)
+            con = duckdb.connect()
+            # A session zone far from UTC: an epoch comparison must not care.
+            con.execute("SET TimeZone='Pacific/Auckland'")
+            return con
+
+        def url(day: str) -> str:
+            asked.days.append(day)
+            return str(path)
+
+        self.monkeypatch.setattr(script.anchor, 'fulltape_connection', connect)
+        self.monkeypatch.setattr(script.anchor, 'tape_url', url)
+        return asked
+
+    def run(self, *args: str, day: date = DAY) -> int:
+        common = ['--date', day.isoformat(), '--env-file', str(self.env)]
+        return script.main([*common, '--out', str(self.out), *args])
+
+    def export_run(self, path: Path, *args: str) -> int:
+        return self.run('--source', 'export', '--export-path', str(path), *args)
+
+
+@pytest.fixture
+def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Harness:
+    return Harness(tmp_path, monkeypatch)
+
+
+def read_csv(path: Path) -> list[dict]:
+    with path.open(newline='', encoding='utf-8') as handle:
+        return list(csv.DictReader(handle))
+
+
+def outcome_of(tmp_path: Path, row: dict, prints: list[tuple], **kwargs):
+    path = write_export(tmp_path / 'one.jsonl.gz', prints, **kwargs)
+    source = script.load_export(path, {row['option_chain_id']})
+    return script.evaluate(as_fire(row), source)
+
+
+# The trigger's own print: every covered fire has one, and it is outside its window.
+TRIGGER_PRINT = (CHAIN, T0, 100, 'ask')
+
+
+# ── the window and the sums (spec rules 1-6) ────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ('after', 'total', 'why'),
+    [
+        (timedelta(0), 0, 'a trade at exactly trigger_time_ct is excluded'),
+        (MS, 7, 'the first millisecond after the trigger is in'),
+        (HOUR, 7, 'a trade at exactly +60 min is included'),
+        (HOUR + MS, 0, 'a millisecond past +60 min is out'),
+        (-MS, 0, 'a trade before the trigger is out'),
+    ],
+)
+def test_window_edges(tmp_path, after, total, why):
+    prints = [TRIGGER_PRINT, (CHAIN, T0 + after, 7, 'bid')]
+    outcome = outcome_of(tmp_path, fire(), prints)
+    assert outcome.skip is None, why
+    assert outcome.total == total, why
+    assert (outcome.net, outcome.deduct) == ((-1.0, -3) if total else (0.0, 0)), why
+
+
+def test_mid_and_no_side_count_in_the_total_only(tmp_path):
+    later = [(10, 'ask'), (40, 'bid'), (30, 'mid'), (20, 'no_side')]
+    prints = [TRIGGER_PRINT, *((CHAIN, T0 + MS, size, side) for size, side in later)]
+    outcome = outcome_of(tmp_path, fire(), prints)
+    assert (outcome.ask, outcome.bid, outcome.total) == (10, 40, 100)
+    assert outcome.net == -0.3
+
+
+def test_no_trades_in_the_window_is_net_0_and_deduct_0(tmp_path):
+    outcome = outcome_of(tmp_path, fire(), [TRIGGER_PRINT])
+    assert outcome.skip is None
+    assert (outcome.total, outcome.net, outcome.deduct) == (0, 0.0, 0)
+
+
+def test_only_the_fires_own_chain_counts(tmp_path):
+    prints = [TRIGGER_PRINT, (OTHER_CHAIN, T0 + MS, 500, 'bid')]
+    prints.append((CHAIN, T0 + MS, 4, 'ask'))
+    outcome = outcome_of(tmp_path, fire(), prints)
+    assert (outcome.total, outcome.net) == (4, 1.0)
+
+
+def test_the_export_keeps_only_the_asked_chains_but_reads_every_time(tmp_path):
+    """A day's export is far too big to hold: other chains only set its range."""
+    prints = [TRIGGER_PRINT, (OTHER_CHAIN, T0 + MS, 5, 'bid')]
+    path = write_export(tmp_path / 'one.jsonl.gz', prints)
+    source = script.load_export(path, {CHAIN})
+    assert set(source.chains) == {CHAIN}
+    assert (source.first_ms, source.last_ms) == (ms(ct(8, 30)), ms(ct(15, 0)))
+
+
+@pytest.mark.parametrize(('dte', 'deduct'), [(0, -3), (7, -3), (8, 0), (30, 0)])
+def test_the_deduct_stops_above_7_dte_but_the_net_is_still_computed(
+    tmp_path, dte, deduct
+):
+    prints = [TRIGGER_PRINT, (CHAIN, T0 + MS, 5, 'bid')]
+    outcome = outcome_of(tmp_path, fire(dte=dte), prints)
+    assert (outcome.net, outcome.deduct) == (-1.0, deduct)
+
+
+@pytest.mark.parametrize(
+    ('bid', 'deduct'),
+    [(51, -3), (50, -2), (31, -2), (30, -1), (11, -1), (10, 0), (0, 0)],
+)
+def test_each_bracket_edge(tmp_path, bid, deduct):
+    """`bid` of 100 contracts, the rest mid: the net is -bid/100."""
+    prints = [TRIGGER_PRINT, (CHAIN, T0 + MS, 100 - bid, 'mid')]
+    if bid:
+        prints.append((CHAIN, T0 + MS, bid, 'bid'))
+    outcome = outcome_of(tmp_path, fire(), prints)
+    assert (outcome.net, outcome.deduct) == (-bid / 100, deduct)
+
+
+# ── which fires a source covers ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(('short_by', 'skip'), [(timedelta(0), False), (MS, True)])
+def test_a_window_past_the_sources_last_print_is_skipped(tmp_path, short_by, skip):
+    last = (BOOKEND_CHAIN, T0 + HOUR - short_by, 1, 'mid')
+    prints = [TRIGGER_PRINT, (CHAIN, T0 + MS, 5, 'bid'), last]
+    outcome = outcome_of(tmp_path, fire(), prints, bookends=False)
+    assert outcome.skip == (script.SKIP_OUTSIDE if skip else None)
+
+
+@pytest.mark.parametrize(
+    'prints',
+    [
+        [(OTHER_CHAIN, T0, 100, 'ask')],
+        [(CHAIN, T0 - MS, 100, 'ask'), (CHAIN, T0 + MS, 100, 'bid')],
+    ],
+    ids=['the chain is absent', 'no print at exactly the trigger'],
+)
+def test_a_fire_whose_trigger_print_is_missing_is_skipped(tmp_path, prints):
+    assert outcome_of(tmp_path, fire(), prints).skip == script.SKIP_NO_TRIGGER
+
+
+def test_a_later_entry_with_no_trades_in_the_window_is_skipped(tmp_path):
+    row = fire(entry=T0 + MS)
+    assert outcome_of(tmp_path, row, [TRIGGER_PRINT]).skip == script.SKIP_NO_ENTRY
+    prints = [TRIGGER_PRINT, (CHAIN, T0 + MS, 3, 'mid')]
+    covered = outcome_of(tmp_path, row, prints)
+    assert (covered.skip, covered.total, covered.net) == (None, 3, 0.0)
+
+
+# ── the source's own date ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    'stray',
+    [
+        datetime(2031, 3, 11, 23, 59, tzinfo=ZoneInfo('America/New_York')),
+        datetime(2031, 3, 13, 0, 0, tzinfo=ZoneInfo('America/New_York')),
+    ],
+    ids=['first print on the day before', 'last print on the day after'],
+)
+def test_an_export_from_another_date_is_refused(harness, capsys, stray):
+    db = harness.db([fire(net='1', deduct=0), fire(id=2)])
+    path = harness.export([TRIGGER_PRINT, (BOOKEND_CHAIN, stray, 1, 'mid')])
+    assert harness.export_run(path, '--apply') == 1
+    assert 'wrong file' in capsys.readouterr().err
+    assert db.updates() == []
+    assert not harness.out.exists()
+
+
+def test_the_date_is_new_yorks_not_utcs(harness):
+    # 23:30 ET on the day is already the next day in UTC.
+    late = datetime(2031, 3, 12, 23, 30, tzinfo=ZoneInfo('America/New_York'))
+    harness.db([fire()])
+    path = harness.export([TRIGGER_PRINT, (BOOKEND_CHAIN, late, 1, 'mid')])
+    assert harness.export_run(path) == 0
+
+
+@pytest.mark.parametrize('kind', ['export', 'fulltape'])
+def test_a_date_with_no_fires_is_reported_as_none(harness, capsys, kind):
+    harness.db([fire(day=DAY - timedelta(days=1))])
+    if kind == 'export':
+        assert harness.export_run(harness.export([TRIGGER_PRINT])) == 0
+    else:
+        harness.tape([tape_print(T0)])
+        assert harness.run('--source', 'fulltape') == 0
+    assert 'target fires 0, covered 0, skipped 0' in capsys.readouterr().out
+
+
+def test_a_tape_from_another_date_is_refused(harness, capsys):
+    db = harness.db([fire()])
+    harness.tape([tape_print(T0 - timedelta(days=1))])
+    assert harness.run('--source', 'fulltape') == 1
+    assert 'wrong file' in capsys.readouterr().err
+    assert db.updates() == []
+
+
+def test_a_source_with_no_prints_is_refused(harness, capsys):
+    harness.db([fire()])
+    path = harness.export([], bookends=False)
+    assert harness.export_run(path) == 1
+    assert 'no prints' in capsys.readouterr().err
+
+
+# ── the tape route's DuckDB query ───────────────────────────────────────────
+
+
+def tape_outcome(harness: Harness, row: dict, prints: list[dict]):
+    asked = harness.tape(prints)
+    source = script.load_tape(DAY, [as_fire(row)])
+    return script.evaluate(as_fire(row), source), asked
+
+
+def test_the_tape_query_keeps_canceled_prints_and_reads_the_side_from_the_tags(harness):
+    later = T0 + timedelta(seconds=1)
+    prints = [
+        tape_print(T0),
+        tape_print(later, 1, '{ask_side,bullish,etf}'),
+        tape_print(later, 2, '{bearish,bid_side}', canceled=True),
+        tape_print(later, 4, '{mid_side}'),
+        tape_print(later, 8, '{}'),
+        tape_print(later, 16, None),
+        tape_print(later, 500, '{bid_side}', chain=OTHER_CHAIN),
+    ]
+    outcome, asked = tape_outcome(harness, fire(), prints)
+    assert (outcome.ask, outcome.bid, outcome.total) == (1, 2, 31)
+    assert asked.threads == [2]
+    assert asked.days == [DAY.isoformat()]
+
+
+@pytest.mark.parametrize(
+    'dropped',
+    [
+        {'price': 0.0},
+        {'price': -1.0},
+        {'price': None},
+        {'size': 0},
+        {'size': -5},
+        {'size': None},
+    ],
+    ids=str,
+)
+def test_the_tape_query_drops_prints_ingest_would_have_dropped(harness, dropped):
+    later = T0 + timedelta(seconds=1)
+    prints = [tape_print(T0), tape_print(later, 6)]
+    prints.append({**tape_print(later, 9, '{bid_side}'), **dropped})
+    outcome, _ = tape_outcome(harness, fire(), prints)
+    assert (outcome.ask, outcome.bid, outcome.total) == (6, 0, 6)
+
+
+def test_a_tape_time_a_hair_after_the_trigger_is_truncated_and_excluded(harness):
+    # The trigger print as the tape holds it, with its microseconds. Cut to the
+    # millisecond it is the trigger, so it covers the fire and is not in its window.
+    outcome, _ = tape_outcome(harness, fire(), [tape_print(T0 + 400 * US, 100)])
+    assert outcome.skip is None
+    assert outcome.total == 0
+
+
+@pytest.mark.parametrize(
+    ('after', 'total'),
+    [(MS - US, 0), (MS, 7), (HOUR + MS - US, 7), (HOUR + MS, 0)],
+    ids=['+999us', '+1ms', '+60min+999us', '+60min+1ms'],
+)
+def test_the_tape_window_compares_whole_milliseconds(harness, after, total):
+    prints = [tape_print(T0), tape_print(T0 + after, 7)]
+    outcome, _ = tape_outcome(harness, fire(), prints)
+    assert outcome.total == total
+
+
+def test_two_fires_on_one_chain_count_a_shared_print_once_each(harness):
+    second = T0 + timedelta(minutes=10)
+    shared = tape_print(T0 + timedelta(minutes=20), 5, '{bid_side}')
+    harness.tape([tape_print(T0, 1), tape_print(second, 1), shared])
+    fires = [as_fire(fire()), as_fire(fire(id=2, trigger=second))]
+    source = script.load_tape(DAY, fires)
+    assert [script.evaluate(f, source).total for f in fires] == [6, 5]
+
+
+# ── the dry run ─────────────────────────────────────────────────────────────
+
+
+def dry_run_fixture(harness: Harness) -> tuple[FakeDb, Path]:
+    """Four targets: docked -3, no flow, missing from the source, and 8 DTE."""
+    no_flow, missing = 'ZZC310312C00010000', 'ZZD310312C00010000'
+    db = harness.db(
+        [
+            fire(id=1),
+            fire(id=2, chain=no_flow),
+            fire(id=3, chain=missing),
+            fire(id=4, dte=8),
+            fire(id=5, net='-1', deduct=-3),
+            fire(id=6, day=DAY - timedelta(days=1)),
+        ]
+    )
+    prints = [TRIGGER_PRINT, (CHAIN, T0 + MS, 5, 'bid'), (no_flow, T0, 1, 'ask')]
+    return db, harness.export(prints)
+
+
+def test_the_dry_run_reports_and_writes_nothing(harness, capsys):
+    db, path = dry_run_fixture(harness)
+    before = dict(db.rows)
+    assert harness.export_run(path) == 0
+    out = capsys.readouterr().out
+    assert 'target fires 4, covered 3, skipped 1' in out
+    assert f'{script.SKIP_NO_TRIGGER}: 1' in out
+    assert 'no-flow 1' in out
+    assert 'deducts: -3: 1, -2: 0, -1: 0, 0: 2' in out
+    assert 'non-zero deducts 1' in out
+    assert f'id 1 {CHAIN}' in out  # a row to re-derive by hand
+    assert f'(epoch ms {ms(T0)})' in out  # the unit the export's lines carry
+    assert 'ask=0 bid=5 total=5' in out
+    assert 'nothing written' in out
+    assert db.rows == before
+    assert db.updates() == []
+    assert [c.readonly for c in db.connections] == [True]
+    assert all(c.closed for c in db.connections)
+    assert not harness.out.exists()
+    assert DB_URL not in out
+
+
+# ── --validate ──────────────────────────────────────────────────────────────
+
+
+def valued_day(stored: list[tuple[str, int]]) -> tuple[list, list]:
+    """One valued fire per (net, deduct), each on its own chain whose window holds
+    10 contracts at the bid: the recomputation is net -1, deduct -3."""
+    fires, prints = [], []
+    for index, (net, deduct) in enumerate(stored):
+        chain = f'ZZV310312C{index:08d}'
+        # Ids well clear of the targets', which count up from 1.
+        fires.append(fire(id=90_000 + index, chain=chain, net=net, deduct=deduct))
+        prints += [(chain, T0, 1, 'ask'), (chain, T0 + MS, 10, 'bid')]
+    return fires, prints
+
+
+AGREES = ('-1', -3)
+
+
+def test_validate_reports_a_pass_and_never_writes(harness, capsys):
+    fires, prints = valued_day([AGREES] * 3)
+    db = harness.db([*fires, fire(id=1)])
+    path = harness.export([*prints, TRIGGER_PRINT])
+    assert harness.export_run(path, '--validate') == 0
+    out = capsys.readouterr().out
+    assert 'V1' in out
+    assert 'valued fires 3, covered 3, skipped 0' in out
+    assert 'PASS' in out
+    # The bar line carries the rates it judged.
+    assert 'deducts 3/3 (100.00%), nets 3/3 (100.00%)' in out
+    assert db.updates() == []
+    assert not harness.out.exists()
+
+
+def test_validate_reports_a_missed_bar_without_failing_the_run(harness, capsys):
+    fires, prints = valued_day([('0.5', 0)] * 3)
+    harness.db(fires)
+    assert harness.export_run(harness.export(prints), '--validate') == 0
+    out = capsys.readouterr().out
+    assert 'FAIL' in out
+    assert 'PASS' not in out
+    # The confusion table: the cron said 0, the recomputation says -3.
+    assert 'cron 0 -> -3: 3' in out
+
+
+def test_validate_counts_skipped_valued_fires(harness, capsys):
+    fires, prints = valued_day([AGREES])
+    harness.db([*fires, fire(id=7, chain=OTHER_CHAIN, net='0')])
+    assert harness.export_run(harness.export(prints), '--validate') == 0
+    out = capsys.readouterr().out
+    assert 'valued fires 2, covered 1, skipped 1' in out
+    assert f'{script.SKIP_NO_TRIGGER}: 1' in out
+
+
+# ── --apply: what it writes ─────────────────────────────────────────────────
+
+
+def apply_fixture(harness: Harness, targets: list[dict], valued: int = 1):
+    """`valued` agreeing fires, so the check passes, plus the targets, each of which
+    reads net -1 from the export (or net 0 where its chain has no later print)."""
+    fires, prints = valued_day([AGREES] * valued)
+    db = harness.db([*fires, *targets])
+    prints += [TRIGGER_PRINT, (CHAIN, T0 + MS, 5, 'bid')]
+    return db, harness.export(prints)
+
+
+def test_apply_writes_the_targets_and_both_backup_files(harness, capsys):
+    targets = [fire(id=1, score=10), fire(id=2, dte=8, score=4)]
+    db, path = apply_fixture(harness, targets)
+    assert harness.export_run(path, '--apply') == 0
+    assert db.rows[1]['round_trip_net_pct'] == Decimal('-1.0')
+    assert db.rows[1]['round_trip_score_deduct'] == -3
+    assert db.rows[2]['round_trip_score_deduct'] == 0
+    assert db.commits == 1
+    before = read_csv(harness.out / '2031-03-12-before.csv')
+    assert before == [
+        {
+            'id': str(row_id),
+            'date': '2031-03-12',
+            'trigger_time_ct': T0.isoformat(),
+            'option_chain_id': CHAIN,
+            'round_trip_net_pct': '',
+            'round_trip_score_deduct': '0',
+            'combined_score': score,
+        }
+        for row_id, score in ((1, '10'), (2, '4'))
+    ]
+    after = read_csv(harness.out / '2031-03-12-after.csv')
+    assert after == [
+        {
+            'id': '1',
+            'round_trip_net_pct': '-1.0',
+            'round_trip_score_deduct': '-3',
+            'combined_score': '7',
+        },
+        {
+            'id': '2',
+            'round_trip_net_pct': '-1.0',
+            'round_trip_score_deduct': '0',
+            'combined_score': '4',
+        },
+    ]
+    out = capsys.readouterr().out
+    assert 'wrote 2 rows; combined_score changed on 1' in out
+
+
+def test_the_update_is_guarded_batched_and_returning(harness):
+    targets = [fire(id=i) for i in range(1, 1202)]
+    db, path = apply_fixture(harness, targets)
+    assert harness.export_run(path, '--apply') == 0
+    assert db.update_sizes == [500, 500, 201]
+    for statement in db.updates():
+        assert 'l.round_trip_net_pct IS NULL' in statement
+        assert 'RETURNING l.id' in statement
+        assert 'unnest(' in statement
+    assert db.commits == 1  # one transaction for the date
+    assert len(read_csv(harness.out / '2031-03-12-after.csv')) == 1201
+
+
+def test_a_row_written_by_someone_else_is_left_alone_and_not_listed(harness):
+    db, path = apply_fixture(harness, [fire(id=1), fire(id=2)])
+
+    def someone_else(state: FakeDb) -> None:
+        state.rows[2] = {**state.rows[2], 'round_trip_net_pct': Decimal('0.25')}
+
+    db.before_update = someone_else
+    assert harness.export_run(path, '--apply') == 0
+    assert db.rows[2]['round_trip_net_pct'] == Decimal('0.25')
+    assert [r['id'] for r in read_csv(harness.out / '2031-03-12-after.csv')] == ['1']
+
+
+def test_apply_with_no_targets_left_writes_nothing(harness, capsys):
+    db, path = apply_fixture(harness, [])
+    assert harness.export_run(path, '--apply') == 0
+    assert db.updates() == []
+    assert not harness.out.exists()
+    assert 'no target rows' in capsys.readouterr().out
+
+
+# ── --apply: every refusal ──────────────────────────────────────────────────
+
+
+def assert_wrote_nothing(harness: Harness, db: FakeDb) -> None:
+    assert db.updates() == []
+    assert db.commits == 0
+    assert not harness.out.exists()
+
+
+def test_a_database_rejection_rolls_the_whole_date_back(harness, capsys):
+    targets = [fire(id=i) for i in range(1, 601)]
+    db, path = apply_fixture(harness, targets)
+    db.fail_update = 2
+    assert harness.export_run(path, '--apply') == 1
+    err = capsys.readouterr().err
+    assert 'made-up constraint violation' in err
+    # The backup files stay, and they would stop a rerun: the message says so.
+    assert 'move them aside' in err
+    assert str(harness.out) in err
+    assert db.update_sizes == [500, 100]
+    assert (db.commits, db.rollbacks) == (0, 2)  # the read's and the write's
+    assert all(db.rows[i]['round_trip_net_pct'] is None for i in range(1, 601))
+
+
+def test_a_failed_commit_says_the_table_must_be_checked(harness, capsys):
+    db, path = apply_fixture(harness, [fire(id=1)])
+    db.fail_commit = True
+    assert harness.export_run(path, '--apply') == 1
+    assert 'commit failed' in capsys.readouterr().err
+    # The undo record was on disk before the COMMIT, so no written row can lack it.
+    assert [r['id'] for r in read_csv(harness.out / '2031-03-12-after.csv')] == ['1']
+
+
+def test_each_backup_is_on_disk_before_the_step_it_undoes(harness):
+    """before.csv is synced before the UPDATE, after.csv before the COMMIT. Each is
+    read back through a second handle, so text still in a buffer would not show."""
+    db, path = apply_fixture(harness, [fire(id=1)])
+    events = []
+    real_fsync = os.fsync
+
+    def fsync(fileno: int) -> None:
+        events.append('fsync')
+        real_fsync(fileno)
+
+    def recorded(when: str) -> list[str]:
+        return [r['id'] for r in read_csv(harness.out / f'2031-03-12-{when}.csv')]
+
+    harness.monkeypatch.setattr(script.os, 'fsync', fsync)
+    db.before_update = lambda _: events.append(('update', recorded('before')))
+    db.before_commit = lambda _: events.append(('commit', recorded('after')))
+    assert harness.export_run(path, '--apply') == 0
+    assert events == ['fsync', ('update', ['1']), 'fsync', ('commit', ['1'])]
+
+
+def test_a_connection_that_fails_at_write_time_leaves_no_backup_files(harness, capsys):
+    """Files left by a run that wrote nothing would stop the rerun."""
+    db, path = apply_fixture(harness, [fire(id=1)])
+    connect = db.connect
+
+    def only_the_read(dsn, **kwargs):
+        if db.connections:
+            raise psycopg2.OperationalError('made-up: the database is away')
+        return connect(dsn)
+
+    harness.monkeypatch.setattr(script.psycopg2, 'connect', only_the_read)
+    assert harness.export_run(path, '--apply') == 1
+    assert 'cannot connect' in capsys.readouterr().err
+    assert not harness.out.exists()
+
+
+@pytest.mark.parametrize('when', ['before', 'after'])
+def test_an_existing_backup_file_stops_the_run_and_is_left_alone(harness, capsys, when):
+    db, path = apply_fixture(harness, [fire(id=1)])
+    harness.out.mkdir()
+    existing = harness.out / f'2031-03-12-{when}.csv'
+    existing.write_text('the only undo record\n', encoding='utf-8')
+    assert harness.export_run(path, '--apply') == 1
+    assert 'already exists' in capsys.readouterr().err
+    assert existing.read_text(encoding='utf-8') == 'the only undo record\n'
+    assert db.connections == []
+    assert sorted(p.name for p in harness.out.iterdir()) == [existing.name]
+
+
+@pytest.mark.parametrize('when', ['before', 'after'])
+def test_a_backup_file_is_opened_exclusively(harness, when):
+    """A file that appears after the early check must still not be overwritten."""
+    db, path = apply_fixture(harness, [fire(id=1)])
+    existing = harness.out / f'2031-03-12-{when}.csv'
+    real = script.load_export
+
+    def appears_meanwhile(*args, **kwargs):
+        harness.out.mkdir()
+        existing.write_text('someone else\n', encoding='utf-8')
+        return real(*args, **kwargs)
+
+    harness.monkeypatch.setattr(script, 'load_export', appears_meanwhile)
+    assert harness.export_run(path, '--apply') == 1
+    assert existing.read_text(encoding='utf-8') == 'someone else\n'
+    assert db.updates() == []
+
+
+def test_apply_refuses_when_a_target_is_not_covered(harness, capsys):
+    db, path = apply_fixture(harness, [fire(id=1), fire(id=2, chain=OTHER_CHAIN)])
+    assert harness.export_run(path, '--apply') == 1
+    captured = capsys.readouterr()
+    assert '1 target fires are not covered' in captured.err
+    assert f'{script.SKIP_NO_TRIGGER}: 1' in captured.out
+    assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize(
+    ('others', 'passes'),
+    [
+        # Exactly 99 of 100 deducts equal: the bar is met.
+        ([('-1', -2)], True),
+        ([('-1', -2)] * 2, False),
+        # The nets: 0.01 away still counts, more does not. The deducts all agree.
+        ([('-0.99', -3)] * 2, True),
+        ([('-0.989', -3)] * 2, False),
+    ],
+    ids=['deduct 99%', 'deduct 98%', 'net off 0.01', 'net off 0.011'],
+)
+def test_apply_holds_the_export_route_to_v1(harness, capsys, others, passes):
+    stored = [*others, *[AGREES] * (100 - len(others))]
+    fires, prints = valued_day(stored)
+    db = harness.db([*fires, fire(id=1)])
+    path = harness.export([*prints, TRIGGER_PRINT])
+    assert harness.export_run(path, '--apply') == (0 if passes else 1)
+    if passes:
+        assert db.commits == 1
+    else:
+        assert 'misses its bar' in capsys.readouterr().err
+        assert_wrote_nothing(harness, db)
+
+
+def test_apply_refuses_when_no_valued_fire_is_covered(harness):
+    db, path = apply_fixture(harness, [fire(id=1)], valued=0)
+    assert harness.export_run(path, '--apply') == 1
+    assert_wrote_nothing(harness, db)
+
+
+# ── V2: the tape route's bar, the 08:00 CT hour ─────────────────────────────
+
+
+def tape_day(stored: list[tuple[str, int]], at: datetime = T0, first_id: int = 100):
+    """Like valued_day, on the tape: the recomputation is net -1, deduct -3 where
+    `stored` says so, and net 1, deduct 0 for a stored deduct of 0 or a 'flip'."""
+    fires, prints = [], []
+    for index, (net, deduct, tape_tags) in enumerate(stored):
+        row_id = first_id + index
+        chain = f'ZZT310312C{row_id:08d}'
+        fires.append(fire(id=row_id, chain=chain, trigger=at, net=net, deduct=deduct))
+        prints.append(tape_print(at, 1, chain=chain))
+        prints.append(tape_print(at + MS, 10, tape_tags, chain=chain))
+    return fires, prints
+
+
+DOCKED_SAME = ('-1', -3, '{bid_side}')
+CLEAN_SAME = ('1', 0, '{ask_side}')
+DOCKED_MISSED = ('-1', -3, '{ask_side}')  # the tape reads 0 where the cron docked
+CLEAN_DOCKED = ('1', 0, '{bid_side}')  # the tape docks where the cron did not
+
+
+@pytest.mark.parametrize(
+    ('stored', 'passes'),
+    [
+        # (a) the deducts agree on at least 95% of the hour's valued fires.
+        ([CLEAN_DOCKED] * 5 + [CLEAN_SAME] * 85 + [DOCKED_SAME] * 10, True),
+        ([CLEAN_DOCKED] * 6 + [CLEAN_SAME] * 84 + [DOCKED_SAME] * 10, False),
+        # (b) at least 90% of the docked fires are reproduced.
+        ([DOCKED_MISSED] + [DOCKED_SAME] * 9 + [CLEAN_SAME] * 90, True),
+        ([DOCKED_MISSED] * 2 + [DOCKED_SAME] * 8 + [CLEAN_SAME] * 90, False),
+        # Nothing docked: (b) cannot be shown.
+        ([CLEAN_SAME] * 20, False),
+    ],
+    ids=['a=95%', 'a=94%', 'b=90%', 'b=80%', 'none docked'],
+)
+def test_apply_holds_the_tape_route_to_v2(harness, stored, passes):
+    fires, prints = tape_day(stored)
+    target = fire(id=1)
+    db = harness.db([*fires, target])
+    harness.tape([*prints, tape_print(T0), tape_print(T0 + MS, 5, '{bid_side}')])
+    assert harness.run('--source', 'fulltape', '--apply') == (0 if passes else 1)
+    if passes:
+        assert db.rows[1]['round_trip_score_deduct'] == -3
+    else:
+        assert_wrote_nothing(harness, db)
+
+
+def test_v2_is_judged_on_the_0800_ct_hour_alone(harness, capsys):
+    good, good_prints = tape_day([DOCKED_SAME] * 10, at=ct(8, 59))
+    bad, bad_prints = tape_day([CLEAN_DOCKED] * 30, at=ct(9, 0), first_id=500)
+    harness.db([*good, *bad])
+    harness.tape([*good_prints, *bad_prints])
+    assert harness.run('--source', 'fulltape', '--validate') == 0
+    out = capsys.readouterr().out
+    assert 'V2' in out
+    assert 'PASS' in out
+    assert 'deducts 10/10 (100.00%), docked reproduced 10/10 (100.00%)' in out
+    assert '09:00 CT' in out
+    assert 'tape total size against the cron' in out  # says why it cannot
+
+
+# ── V3: the tape route against the export ───────────────────────────────────
+
+
+def test_v3_compares_the_two_routes_on_valued_and_target_fires(harness, capsys):
+    fires, export_prints = valued_day([AGREES])
+    chain = fires[0]['option_chain_id']
+    target = fire(id=1)
+    harness.db([*fires, target, fire(id=2, chain=OTHER_CHAIN)])
+    export = harness.export([*export_prints, TRIGGER_PRINT, (CHAIN, T0 + MS, 5, 'bid')])
+    # The tape holds one more print on the target's chain, and lacks OTHER_CHAIN.
+    harness.tape(
+        [
+            tape_print(T0, chain=chain),
+            tape_print(T0 + MS, 10, '{bid_side}', chain=chain),
+            tape_print(T0),
+            tape_print(T0 + MS, 5, '{bid_side}'),
+            tape_print(T0 + MS, 20, '{ask_side}'),
+        ]
+    )
+    args = ('--source', 'fulltape', '--validate', '--export-path', str(export))
+    assert harness.run(*args) == 0
+    v3 = capsys.readouterr().out.split('V3')[1]
+    assert 'compared 2, covered by the export only 0, by the tape only 0' in v3
+    assert 'covered by neither 1' in v3
+    assert 'export -3 -> 0: 1' in v3
+    assert 'tape had more total size on 1/2' in v3
+    assert 'targets' in v3
+
+
+def test_without_an_export_path_the_tape_validation_has_no_v3(harness, capsys):
+    fires, prints = tape_day([DOCKED_SAME])
+    harness.db(fires)
+    harness.tape(prints)
+    assert harness.run('--source', 'fulltape', '--validate') == 0
+    assert 'V3' not in capsys.readouterr().out
+
+
+# ── sources that cannot be read ─────────────────────────────────────────────
+
+
+def test_a_missing_export_file_is_refused(harness, capsys):
+    db = harness.db([fire()])
+    assert harness.export_run(harness.tmp / 'no-such-file.jsonl.gz', '--apply') == 1
+    assert 'not found' in capsys.readouterr().err
+    assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize(
+    'content',
+    [
+        b'not gzip at all',
+        gzip.compress(b'{"not": "an array"}\n'),
+        gzip.compress(b'["too", "short"]\n'),
+        gzip.compress(b'[1,2\n'),
+        gzip.compress(b'[1,"a"]\n' * 50)[:20],
+        # Unpacks into 14 names, like a line would.
+        gzip.compress(json.dumps({f'k{i}': i for i in range(14)}).encode() + b'\n'),
+    ],
+    ids=[
+        'not gzip',
+        'not an array',
+        'wrong slots',
+        'bad json',
+        'truncated',
+        'an object with 14 keys',
+    ],
+)
+def test_an_unreadable_export_is_refused(harness, capsys, content):
+    db = harness.db([fire()])
+    path = harness.tmp / 'broken.jsonl.gz'
+    path.write_bytes(content)
+    assert harness.export_run(path, '--apply') == 1
+    assert 'cannot read' in capsys.readouterr().err
+    assert_wrote_nothing(harness, db)
+
+
+def test_a_tape_that_is_not_in_r2_is_refused(harness, capsys):
+    db = harness.db([fire()])
+    harness.tape_at(harness.tmp / 'no-such-tape.parquet')
+    assert harness.run('--source', 'fulltape', '--apply') == 1
+    assert 'R2 read failed' in capsys.readouterr().err
+    assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize(
+    'quoted',
+    [
+        R2_ENV['R2_SECRET_ACCESS_KEY'],
+        # fulltape_connection hands DuckDB the endpoint without its scheme.
+        R2_ENV['R2_ENDPOINT_URL'].removeprefix('https://'),
+    ],
+    ids=['a key', 'the endpoint host alone'],
+)
+def test_a_failed_r2_read_shows_no_credential(harness, capsys, quoted):
+    harness.db([fire()])
+    harness.tape_at(harness.tmp / 'unused.parquet')
+
+    def refused(threads=None, memory_limit=None):
+        raise duckdb.IOException(f'HTTP 403 for {quoted}')
+
+    harness.monkeypatch.setattr(script.anchor, 'fulltape_connection', refused)
+    assert harness.run('--source', 'fulltape') == 1
+    err = capsys.readouterr().err
+    assert 'HTTP 403' in err
+    assert quoted not in err
+
+
+def test_the_tape_route_takes_the_r2_names_from_the_env_file(harness):
+    harness.db([fire()])
+    harness.tape([tape_print(T0)])
+    seen = {}
+    local = script.anchor.fulltape_connection
+
+    def connect(threads=None, memory_limit=None):
+        seen.update({k: script.os.environ.get(k) for k in [*R2_ENV, 'DATABASE_URL']})
+        return local(threads=threads)
+
+    harness.monkeypatch.setattr(script.anchor, 'fulltape_connection', connect)
+    assert harness.run('--source', 'fulltape') == 0
+    assert seen == {**R2_ENV, 'DATABASE_URL': None}
+
+
+# ── the database connection and the env file ────────────────────────────────
+
+
+def test_a_failed_connection_never_shows_the_url(harness, capsys):
+    def refuse(dsn, **kwargs):
+        raise psycopg2.OperationalError(f'could not connect to {dsn}')
+
+    harness.monkeypatch.setattr(script.psycopg2, 'connect', refuse)
+    assert harness.export_run(harness.export([TRIGGER_PRINT])) == 1
+    captured = capsys.readouterr()
+    assert 'cannot connect' in captured.err
+    assert 'made-up-password' not in captured.err + captured.out
+
+
+def test_a_rejected_read_is_refused(harness, capsys):
+    db = harness.db([fire()])
+
+    def rejected(self, sql, params):
+        raise psycopg2.errors.UndefinedColumn('made-up: no such column')
+
+    harness.monkeypatch.setattr(FakeCursor, 'execute', rejected)
+    assert harness.export_run(harness.export([TRIGGER_PRINT])) == 1
+    assert 'no such column' in capsys.readouterr().err
+    assert all(c.closed for c in db.connections)
+
+
+def test_an_env_file_without_a_database_url_is_refused(harness, capsys):
+    harness.env.write_text('SOMETHING_ELSE=1\n', encoding='utf-8')
+    assert harness.export_run(harness.export([TRIGGER_PRINT])) == 1
+    assert 'DATABASE_URL' in capsys.readouterr().err
+
+
+def test_no_env_file_anywhere_is_refused(harness, capsys):
+    harness.monkeypatch.setattr(script.anchor, 'resolve_env_file', lambda _: None)
+    path = harness.export([TRIGGER_PRINT])
+    assert harness.export_run(path) == 1
+    assert '.env.local' in capsys.readouterr().err
+
+
+# ── the command line ────────────────────────────────────────────────────────
+
+
+def test_help_shows_every_flag(capsys):
+    with pytest.raises(SystemExit) as exit_:
+        script.main(['--help'])
+    assert exit_.value.code == 0
+    out = capsys.readouterr().out
+    flags = ['--date', '--source', '--export-path', '--validate', '--apply']
+    for flag in [*flags, '--out', '--env-file']:
+        assert flag in out
+
+
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['--source', 'export'],
+        ['--date', '2031-03-12'],
+        ['--date', '12 March', '--source', 'fulltape'],
+        ['--date', '2031-03-12', '--source', 'neon'],
+        ['--date', '2031-03-12', '--source', 'export'],
+        ['--date', '2031-03-12', '--source', 'fulltape', '--export-path', 'x'],
+        ['--date', '2031-03-12', '--source', 'fulltape', '--apply', '--validate'],
+    ],
+)
+def test_bad_arguments_exit_2(args):
+    with pytest.raises(SystemExit) as exit_:
+        script.main(args)
+    assert exit_.value.code == 2
+
+
+def test_the_default_out_folder_is_in_the_main_checkout(monkeypatch, tmp_path):
+    asked = {}
+
+    def run(command, **kwargs):
+        asked['command'] = command
+        return SimpleNamespace(stdout=f'{tmp_path / "main" / ".git"}\n')
+
+    monkeypatch.setattr(script.subprocess, 'run', run)
+    assert script.default_out() == (
+        tmp_path / 'main' / 'docs' / 'tmp' / 'round-trip-backfill-2026-12-30'
+    )
+    assert '--git-common-dir' in asked['command']
+
+
+def test_a_main_checkout_git_cannot_find_is_refused(monkeypatch):
+    def run(command, **kwargs):
+        raise OSError('made-up: git is missing')
+
+    monkeypatch.setattr(script.subprocess, 'run', run)
+    with pytest.raises(script.Refusal, match='--out'):
+        script.default_out()
