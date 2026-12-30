@@ -1,6 +1,6 @@
 # Daily stored-values check (design)
 
-**Date:** 2026-12-29. **Status:** draft for the owner to read. Nothing gets built before they approve it. It had two adversarial reviews and every finding is settled here. The second round's fixes weren't reviewed again, because two rounds is the limit; the new rule for what counts as normal (section 3) was tried on made-up data instead.
+**Date:** 2026-12-29. **Status:** approved by the owner on 2026-12-29. The build plan is written, and no code before they approve that too. It had two adversarial reviews and every finding is settled here. The second round's fixes weren't reviewed again, because two rounds is the limit; the new rule for what counts as normal (section 3) was tried on made-up data instead.
 
 ## Goal
 
@@ -22,6 +22,7 @@ P1.1 had a second use: a script to run before and after every backfill. `stored_
 
 - 2026-12-29: "Yes, write the design". A document only.
 - 2026-12-29: it runs as **a step in the nightly job**, picked over a new after-close cron and over checks inside each writer.
+- 2026-12-29: "Approve, write the plan", after reading this design with the four calls at the end.
 
 ## Approaches considered
 
@@ -75,8 +76,8 @@ P1.1 had a second use: a script to run before and after every backfill. `stored_
 | --------- | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `feed`    | Rows all through every session                   | `spot_exposures`, `strike_exposures`, `gex_strike_0dte`, `flow_data`, `index_candles_1m`, `etf_candles_1m`, `market_internals`, `futures_bars`, `futures_snapshots`, `gexbot_snapshots`, `periscope_snapshots`, `strike_iv_snapshots`, `nope_ticks`, `vega_flow_etf`, `zero_gamma_levels`, `ws_net_flow_per_ticker`, `dark_pool_prints` |
 | `daily`   | One batch of rows a session                      | `outcomes`, `training_features`, `vol_realized`, `vol_term_structure`, `oi_changes`, `greek_exposure_strike`, `net_flow_per_ticker_history`, `futures_session_stats`, `day_embeddings`                                                                                                                                                  |
-| `events`  | Rows when something happens, so the count varies | `lottery_finder_fires`, `silent_boom_alerts`, `interval_ba_alerts`, `vega_spike_events`, `market_alerts`, `periscope_lottery_fires`, `market_snapshots`                                                                                                                                                                                 |
-| `skipped` | Not checked, with the reason written beside it   | `panel_prefs` (user action), `day_labels` (filled only when the owner writes a review), `schema_migrations`, `ml_findings` (its pipeline has been switched off since April)                                                                                                                                                             |
+| `events`  | Rows when something happens, so the count varies | `lottery_finder_fires`, `silent_boom_alerts`, `interval_ba_alerts`, `vega_spike_events`, `market_alerts`, `market_snapshots`                                                                                                                                                                                                            |
+| `skipped` | Not checked, with the reason written beside it   | `panel_prefs` (user action), `day_labels` (filled only when the owner writes a review), `schema_migrations`, `ml_findings` (its pipeline has been switched off since April), `periscope_lottery_fires` (its detectors are paused on GEXBot data)                                                                                        |
 
 Each checked entry holds:
 
@@ -159,7 +160,7 @@ I tried this rule and the earlier draft's rule (no wait) on made-up data on 2026
 **Which rules run where:**
 
 - **Groups with fewer than 10 rows a session** (`training_features`, `outcomes`, `futures_session_stats` by product) are noisy one value at a time. There, `copied` needs every row to repeat, `zero` needs three sessions in a row, and `size` uses only the five-session shift. The design review worked out that the one-night `size` rule alone would raise about one false finding a night on `training_features`.
-- **Tables with 10 or more tickers** (`ws_net_flow_per_ticker`, `net_flow_per_ticker_history`) raise `size` and `few rows` only when at least half the tickers shift the same way. One company's earnings day can pass 3×, but a unit or source change hits them all.
+- **Tables with 10 or more tickers** (`ws_net_flow_per_ticker`, `net_flow_per_ticker_history`) raise `size` and `few rows` only when at least half the tickers shift the same way. One company's earnings day can pass 3×, but a unit or source change hits them all. A group that must be there, such as SPX, is still judged on its own.
 - **`events` tables** get `silent`, `empty`, `zero`, `wrong day` and `dead column`. `silent` is off for tables that fill only while the owner uses the app (`market_snapshots`).
 - **Early closes** use that day's close for the row count and the last-row time, and skip `size`. Futures skip the count and time rules on those days.
 
@@ -226,7 +227,7 @@ From the bug list, with the days each one lived. "Rule" is my mapping, and Phase
 | Flow ratio stored pre-open rows from the prior close        | 219  | outside its window                      |
 | ETF tide stored as zeros                                    | 218  | zero                                    |
 | All-zero strike ladders stored as data                      | 213  | zero (whole moments)                    |
-| SPXW stored as SPX (open)                                   | 212  | no rows (a group that must be there)    |
+| SPXW stored as SPX (readers fixed 2026-12-13)               | 212  | no rows (a group that must be there)    |
 | `iv_monitor` had no writer                                  | 211  | no rows                                 |
 | Futures snapshots held stale values                         | 208  | frozen                                  |
 | TICK had no negative values                                 | 206  | never negative                          |
@@ -296,6 +297,29 @@ Each phase ships on its own, with its tests.
 ## Open questions
 
 None that block the build.
+
+## Changes made while planning (2026-12-29)
+
+The build plan is `docs/superpowers/plans/2026-12-29-stored-values-check.md`. Reading every table's writer changed or added these. None changes an owner decision.
+
+1. **`periscope_lottery_fires` is skipped, not an `events` table.** Its detectors stop early on GEXBot data, so it gets no rows.
+2. **`market_snapshots` is judged a session late** (`lag` 1), against `created_at`. A save made the next day under the day before doesn't exist yet when the nightly job runs.
+3. **`day_rule` is a yes or no.** Every writer that can be checked stamps the ET date.
+4. **Fires are grouped by index root** (SPXW, NDXP, RUTW, the rest), so an empty SPXW column can't hide among 80 other tickers.
+5. **A true/false column in a group under 10 rows a session is left out of `dead column`.** Flags such as `is_fomc` are the same for weeks.
+6. **With 10 or more groups, `started late` and `stopped early` also need half of them to shift.** A thinly traded ticker's first print wanders. `gone` is off for sampled tables, where a quiet ticker can miss all four minutes.
+7. **One table gets at most 120 s a session**, then it is `not checked`. Without that, one slow table would go first every night and hold up the rest.
+8. **A sixth module, `stored_values_run.py`,** holds what the CLI and the nightly step share. The accepted file also lists known-broken sessions, which never count as healthy.
+9. **The built SQL is run on pglite with made-up rows**, so a wrong query shows in a test and not first in production.
+10. **In a table with 10 or more groups, one that must be there is judged on its own.** Otherwise SPX could go to 6× its size among 87 tickers and raise nothing. The half counts only the groups with rows that day.
+11. **`strike_exposures` is read for SPX, SPY, QQQ and SPXW only, and its two sources are judged apart.** One is the live feed, the other an evening copy of `ws_gex_strike_expiry`, which is checked itself. If the copy goes wrong for one of the other tickers, this check won't see it; the copy job reports its own failures.
+12. **`ws_gex_strike_expiry` must have `SPX`, not `SPXW`.** That is the label UW sends, and since 2026-12-13 every reader maps it.
+13. **`keeps` holds the time of day the cleanup runs**, so a check by hand after it doesn't call trimmed rows missing.
+14. **The command stops at 18:00 CT, can carry on another day, and never judges today.** A long sweep doesn't fit one afternoon, and today's evening fills land after it. It saves every session's figures, so a threshold can be tuned without reading production again.
+15. **A restart can take several nights**, so a slow table can't be stuck on one.
+16. **Four tables start on trial.** `ws_option_trades`, `ws_gex_strike_expiry`, `gexbot_snapshots` and `gexbot_api_capture` keep only a session or two, so Phase 1 can't tune the rules that need several sessions on them. Until those rules have had five quiet nights there, their findings stay in the report, and the weekly email only counts them. The rules that judge one session on its own email from the start.
+17. **A dropped database connection is opened again once.** If it drops twice, the run stops as if it were out of time, so one bad connection can't become a dozen false findings.
+18. **One made-up 20-line email goes to the owner before the real ones start**, because nobody has checked that Sentry's email shows the whole message.
 
 ## Later, not part of this
 
