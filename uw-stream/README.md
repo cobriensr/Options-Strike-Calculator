@@ -188,7 +188,8 @@ Single asyncio process:
    socket.
    `OptionTradesHandler.enqueue` drops the second copy by (trade `id`,
    `canceled` flag) before the queue: two generations of keys rotate every
-   60 s on a monotonic clock, so a key is remembered for 60–120 s (about
+   60 s on a monotonic clock, so a key is remembered for 60–120 s under
+   steady traffic, and up to just under 180 s when frames are sparse (about
    160k keys at the open). A payload with no usable `id` passes through to
    `_transform` unchanged. The three Interval B/A handlers inherit
    `enqueue`, so a duplicate frame cannot double-count their premium.

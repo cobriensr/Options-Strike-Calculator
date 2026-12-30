@@ -153,11 +153,11 @@ class OptionTradesHandler(Handler):
         """Queue a payload unless it is the second copy of one already queued.
 
         The key is (``payload["id"]``, canceled flag), seen within the last
-        60-120 s. Two copies of a trade are identical frames; keying on the
-        canceled flag keeps a cancel sent under the same id visible, as it is
-        without mirror sockets (the DB ignores it on ``ON CONFLICT
-        (ws_trade_id)``). A payload without a usable id passes through
-        unchanged, so ``_transform`` rejects and logs it as before.
+        60-120 s under steady traffic. Two copies of a trade are identical
+        frames; keying on the canceled flag keeps a cancel sent under the same
+        id visible, as it is without mirror sockets (the DB ignores it on
+        ``ON CONFLICT (ws_trade_id)``). A payload without a usable id passes
+        through unchanged, so ``_transform`` rejects and logs it as before.
 
         Known edge, not fixed: when the queue is full and the backpressure
         policy evicts the first copy after its key was recorded, the second

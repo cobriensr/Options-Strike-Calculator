@@ -16,8 +16,9 @@ from time import monotonic
 from logger_setup import log
 from state import state
 
-# A key is remembered for at least this many seconds and at most about twice
-# that.
+# A key is remembered for at least this many seconds: at most about twice that
+# under steady calls, and just under three times when sparse calls run a
+# rotation late.
 DEDUPE_ROTATE_S = 60.0
 # How often the counters go to the log (checked at each rotation, so the real
 # cadence is 5-6 minutes under traffic and nothing is logged in a quiet market).
@@ -74,8 +75,8 @@ class MirrorDedupe:
 
         Keys seen once in a retired generation add to ``single_copy``: one
         socket missed that message. A rotation due for a whole period or more
-        (no calls for a while) retires the current generation too, so a key
-        older than the guaranteed 60 s is never matched against.
+        (no calls for a while) retires the current generation too, so nothing
+        from before such a gap is matched against.
         """
         stale = now - self._rotate_at >= DEDUPE_ROTATE_S
         singles = _count_singles(self.previous)
