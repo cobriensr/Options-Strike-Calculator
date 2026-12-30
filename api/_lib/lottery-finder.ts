@@ -444,55 +444,75 @@ export function isCheapCallPm(
 // ============================================================
 
 /**
- * Run the v4 detector on a single chain's per-tick stream for one day.
- *
- * Returns all qualifying fires (cooldown-filtered). Caller is responsible
- * for filtering canceled trades and price>0 before passing in.
- *
- * NOTE on tick ordering: ticks must be sorted by executedAt ascending.
- * The function does not re-sort because the cron passes pre-sorted rows
- * straight from a Postgres ORDER BY.
- *
- * `priorLastFireMs` (required; `null` when the chain has no earlier fire)
- * seeds the cooldown gate from a fire that landed before the current tick
- * window — used by the cron handler to persist the 5-min cooldown across
- * invocations. Without a seed, a 1-min cron with a 7-min scan window
- * re-qualifies the next available tick each run and emits a duplicate fire
- * with a slightly later timestamp, so a caller that omits it doesn't compile.
+ * How a chain's detector is set up. `slice` takes a batch scan's ticks: the OI
+ * is fixed, the volume count starts at the first pushed tick, and that tick's
+ * spot is `spotAtFirst`. `streaming`, for a live feed, isn't built yet.
  */
-export function detectChainFires(
-  ticks: OptionTradeTick[],
-  oi: number,
-  dte: number,
-  priorLastFireMs: number | null,
-): LotteryFire[] {
-  if (dte > LOTTERY_SPEC_V4.dteMax || oi <= 0) return [];
-  if (ticks.length < LOTTERY_SPEC_V4.cntWindowMin) return [];
+export type ChainDetectorConfig =
+  | { mode: 'slice'; dte: number; oi: number; priorLastFireMs: number | null }
+  | {
+      mode: 'streaming';
+      dte: number;
+      scanEndsMs: readonly number[];
+      /** Whether a trigger at `triggerMs` may fire. Default: always. */
+      canFire?: (triggerMs: number) => boolean;
+    };
 
-  const n = ticks.length;
+export type ChainDetectorEvent =
+  | { kind: 'fire'; fire: LotteryFire; entryProvisional: boolean }
+  /** An emitted fire, re-made with a later entry print. */
+  | { kind: 'entry'; fire: LotteryFire };
+
+export interface ChainDetector {
+  /** Take the chain's next print, in `executedAt` order. */
+  push(tick: OptionTradeTick): ChainDetectorEvent[];
+  /** Tell the detector the time. Returns [] in `slice`: it has no wall clock. */
+  expire(nowMs: number): ChainDetectorEvent[];
+  /** No more prints: a waiting fire takes its trigger print as its entry. */
+  finish(): ChainDetectorEvent[];
+}
+
+/** The print's underlying spot, or null when it is missing or `<= 0`. */
+function usableSpot(tick: OptionTradeTick): number | null {
+  const spot = tick.underlyingPrice;
+  return spot == null || spot <= 0 ? null : spot;
+}
+
+/**
+ * The v4 detector as a stepper over one chain's prints for one day. A print
+ * that passes every gate triggers a fire, which comes out once its entry is
+ * known: the next print pushed, or at `finish()` the trigger print itself.
+ *
+ * Fires carry `alertSeq` 0 and `minutesSincePrevFire` 0: numbering the run is
+ * the caller's job.
+ */
+export function createChainDetector(
+  config: ChainDetectorConfig,
+): ChainDetector {
+  if (config.mode === 'streaming') {
+    throw new Error("createChainDetector: streaming mode isn't built yet");
+  }
+  const { dte, oi, priorLastFireMs } = config;
+
   const windowMs = LOTTERY_WINDOW_MIN * 60 * 1000;
   const cooldownMs = LOTTERY_SPEC_V4.cooldownMin * 60 * 1000;
 
-  // Cumulative size (for cum vol/OI).
-  let cumVol = 0;
-  // First-tick underlying spot — matches Python p14 `iloc[0]` exactly so
-  // the TS detector can't silently emit fires on a stream Python would
-  // skip (per feedback_no_silent_methodology_changes).
-  const firstTick = ticks[0]!;
-  if (firstTick.underlyingPrice == null || firstTick.underlyingPrice <= 0) {
-    return [];
-  }
-  const spotAtFirst = firstTick.underlyingPrice;
-
-  const fires: LotteryFire[] = [];
+  // First-tick underlying spot: undefined until a print arrives, null when the
+  // first one has none. Matches Python p14 `iloc[0]` exactly so the TS
+  // detector can't silently emit fires on a stream Python would skip (per
+  // feedback_no_silent_methodology_changes).
+  let spotAtFirst: number | null | undefined;
   // Seed from caller so the cooldown gate honors fires emitted in
   // prior cron invocations on the same chain.
   let lastFireTs: number | null = priorLastFireMs;
+  // The triggered fire whose entry isn't known yet; its trigger print stands
+  // in for the entry until the next print arrives.
+  let waiting: LotteryFire | null = null;
 
-  // Two-pointer rolling window: windowStart slides right as ticks fall
-  // out of the 5-min trailing window. Each iteration advances cumVol by
-  // the current tick's size (so the trigger check uses the fresh sum).
-  let windowStart = 0;
+  // The prints of the trailing 5-min window, oldest first, and their sums.
+  const inWindow: OptionTradeTick[] = [];
+  // Cumulative size (for cum vol/OI).
+  let cumVol = 0;
   let askSum = 0;
   let abSum = 0;
   let ivSum = 0;
@@ -523,63 +543,63 @@ export function detectChainFires(
     printCount += sign;
   };
 
-  for (let i = 0; i < n; i++) {
-    const cur = ticks[i]!;
+  /** Count the print in, and drop what has now left the window. */
+  const advance = (cur: OptionTradeTick): void => {
     applyTick(cur, 1);
     cumVol += cur.size;
+    inWindow.push(cur);
     const tsMs = cur.executedAt.getTime();
 
-    // Slide windowStart forward until every tick in [windowStart, i] is
-    // strictly within the trailing 5-min window. Pandas `rolling('5min')`
-    // is closed='right' = (t-5min, t], so a tick at exactly t-5min is
-    // EXCLUDED. Hence `>=`, not `>`.
-    while (
-      windowStart < i &&
-      tsMs - ticks[windowStart]!.executedAt.getTime() >= windowMs
-    ) {
-      applyTick(ticks[windowStart]!, -1);
-      windowStart += 1;
+    // Pandas `rolling('5min')` is closed='right' = (t-5min, t], so a tick at
+    // exactly t-5min is EXCLUDED. Hence `>=`, not `>`. The loop stops at the
+    // print just added, at the latest: it is never 5 min older than itself.
+    while (tsMs - inWindow[0]!.executedAt.getTime() >= windowMs) {
+      applyTick(inWindow.shift()!, -1);
     }
+  };
 
-    if (printCount < LOTTERY_SPEC_V4.cntWindowMin) continue;
+  /**
+   * The fire this print triggers, with the print standing in as its own entry,
+   * or null when a gate stops it.
+   */
+  const triggerAt = (cur: OptionTradeTick): LotteryFire | null => {
+    if (dte > LOTTERY_SPEC_V4.dteMax || oi <= 0) return null;
+    if (spotAtFirst == null) return null;
+    if (printCount < LOTTERY_SPEC_V4.cntWindowMin) return null;
 
     const volToOiWindow = sizeSum / oi;
-    if (volToOiWindow < LOTTERY_SPEC_V4.volToOiWindowMin) continue;
+    if (volToOiWindow < LOTTERY_SPEC_V4.volToOiWindowMin) return null;
 
     const volToOiCum = cumVol / oi;
-    if (volToOiCum < LOTTERY_SPEC_V4.volToOiCumMin) continue;
+    if (volToOiCum < LOTTERY_SPEC_V4.volToOiCumMin) return null;
 
-    if (ivCount === 0) continue;
+    if (ivCount === 0) return null;
     const ivMean = ivSum / ivCount;
-    if (ivMean < LOTTERY_SPEC_V4.ivMin) continue;
+    if (ivMean < LOTTERY_SPEC_V4.ivMin) return null;
 
-    if (deltaCount === 0) continue;
+    if (deltaCount === 0) return null;
     const deltaMean = deltaSum / deltaCount;
-    if (Math.abs(deltaMean) < LOTTERY_SPEC_V4.absDeltaMin) continue;
+    if (Math.abs(deltaMean) < LOTTERY_SPEC_V4.absDeltaMin) return null;
 
-    if (abSum === 0) continue;
+    if (abSum === 0) return null;
     const askPct = askSum / abSum;
-    if (askPct < LOTTERY_SPEC_V4.askPctMin) continue;
+    if (askPct < LOTTERY_SPEC_V4.askPctMin) return null;
 
     // Cooldown gate.
-    if (lastFireTs != null && tsMs - lastFireTs < cooldownMs) continue;
-
-    // Entry = next print (or current if last in series).
-    const entryIdx = Math.min(i + 1, n - 1);
-    const entry = ticks[entryIdx]!;
-    if (entry.price <= 0) continue;
+    const tsMs = cur.executedAt.getTime();
+    if (lastFireTs != null && tsMs - lastFireTs < cooldownMs) return null;
 
     // Per-fire spot — captured from the trigger tick so successive
     // fires on the same chain carry their own underlying anchor for
-    // cross-fire Δ computations. Mirrors the firstTick null-guard
-    // (line 481) so a tick without a spot can't emit a fire.
-    if (cur.underlyingPrice == null || cur.underlyingPrice <= 0) continue;
-    const spotAtTrigger = cur.underlyingPrice;
+    // cross-fire Δ computations. Same rule as for the first tick, so a
+    // tick without a spot can't emit a fire.
+    const spotAtTrigger = usableSpot(cur);
+    if (spotAtTrigger == null) return null;
 
-    fires.push({
+    return {
       triggerTimeCt: cur.executedAt,
-      entryTimeCt: entry.executedAt,
-      entryPrice: entry.price,
+      entryTimeCt: cur.executedAt,
+      entryPrice: cur.price,
       triggerVolToOiWindow: volToOiWindow,
       triggerVolToOiCum: volToOiCum,
       triggerIv: ivMean,
@@ -595,11 +615,83 @@ export function detectChainFires(
       openInterest: oi,
       spotAtFirst,
       spotAtTrigger,
-      alertSeq: 0, // tagged below
+      alertSeq: 0,
       minutesSincePrevFire: 0,
-    });
-    lastFireTs = tsMs;
-  }
+    };
+  };
+
+  /**
+   * Give the waiting fire its entry: `next`, the print after its trigger, or
+   * without one the trigger print. A fire whose entry has no positive price
+   * never happened, so it starts no cooldown.
+   */
+  const settle = (next?: OptionTradeTick): ChainDetectorEvent[] => {
+    if (waiting == null) return [];
+    const fire: LotteryFire =
+      next == null
+        ? waiting
+        : { ...waiting, entryTimeCt: next.executedAt, entryPrice: next.price };
+    waiting = null;
+    if (fire.entryPrice <= 0) return [];
+    lastFireTs = fire.triggerTimeCt.getTime();
+    return [{ kind: 'fire', fire, entryProvisional: false }];
+  };
+
+  return {
+    push(tick) {
+      // Resolve before evaluating: this print is the waiting fire's entry, and
+      // whether that fire stands decides this print's cooldown.
+      const events = settle(tick);
+      if (spotAtFirst === undefined) spotAtFirst = usableSpot(tick);
+      advance(tick);
+      waiting = triggerAt(tick);
+      return events;
+    },
+    expire: () => [],
+    finish: () => settle(),
+  };
+}
+
+/**
+ * Run the v4 detector on a single chain's per-tick stream for one day.
+ *
+ * Returns all qualifying fires (cooldown-filtered). Caller is responsible
+ * for filtering canceled trades and price>0 before passing in.
+ *
+ * NOTE on tick ordering: ticks must be sorted by executedAt ascending.
+ * The function does not re-sort because the cron passes pre-sorted rows
+ * straight from a Postgres ORDER BY.
+ *
+ * `priorLastFireMs` (required; `null` when the chain has no earlier fire)
+ * seeds the cooldown gate from a fire that landed before the current tick
+ * window — used by the cron handler to persist the 5-min cooldown across
+ * invocations. Without a seed, a 1-min cron with a 7-min scan window
+ * re-qualifies the next available tick each run and emits a duplicate fire
+ * with a slightly later timestamp, so a caller that omits it doesn't compile.
+ */
+export function detectChainFires(
+  ticks: OptionTradeTick[],
+  oi: number,
+  dte: number,
+  priorLastFireMs: number | null,
+): LotteryFire[] {
+  // Early returns for chains that can't fire; the stepper applies the same
+  // DTE, OI and first-spot rules.
+  if (dte > LOTTERY_SPEC_V4.dteMax || oi <= 0) return [];
+  if (ticks.length < LOTTERY_SPEC_V4.cntWindowMin) return [];
+  if (usableSpot(ticks[0]!) == null) return [];
+
+  const detector = createChainDetector({
+    mode: 'slice',
+    dte,
+    oi,
+    priorLastFireMs,
+  });
+  const events = ticks.flatMap((tick) => detector.push(tick));
+  events.push(...detector.finish());
+  const fires = events
+    .filter((event) => event.kind === 'fire')
+    .map((event) => event.fire);
 
   // Tag alert_seq + minutes_since_prev_fire.
   for (let k = 0; k < fires.length; k++) {

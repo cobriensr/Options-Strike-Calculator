@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildFlowQuad,
   classifyMode,
+  createChainDetector,
   detectChainFires,
   enrichFires,
   getDominantSide,
@@ -11,9 +12,11 @@ import {
   isCheapCallPm,
   isReload,
   LOTTERY_SPEC_V4,
+  type LotteryFire,
   type OptionTradeTick,
 } from '../_lib/lottery-finder.js';
 import { TICKERS_WITH_GEX_STRIKE } from '../_lib/lottery-macro-snapshot.js';
+import { detectChainFiresOracle } from './fixtures/detect-chain-fires-oracle.js';
 
 // ============================================================
 // Helpers — build a minimal tick stream that satisfies all V4 gates.
@@ -426,6 +429,16 @@ describe('detectChainFires', () => {
     expect(detectChainFires(ticks, 1000, 0, null)).toEqual([]);
   });
 
+  it('reports a null triggerGamma when no print in the window carries gamma', () => {
+    // Gamma is no gate, so the fire still comes out: older payloads have none.
+    const ticks = fireableStream().map((t) => ({ ...t, gamma: null }));
+
+    const fires = detectChainFires(ticks, 1000, 0, null);
+
+    expect(fires).toHaveLength(1);
+    expect(fires[0]!.triggerGamma).toBeNull();
+  });
+
   it('emits no fire when the entry print has a non-positive price', () => {
     const ticks = fireableStream();
     // The trigger at index 4 takes index 5 as its entry; the trigger at
@@ -566,6 +579,182 @@ describe('detectChainFires — priorLastFireMs seed', () => {
     const fires = detectChainFires(fireableStream(), 1000, 0, priorMs);
     expect(fires).toHaveLength(1);
     expect(fires[0]!.triggerTimeCt.getTime()).toBe(nextTickMs);
+  });
+});
+
+// ============================================================
+// The stepper — detectChainFires pushes a chain's ticks through it one at a
+// time, so a fire comes out on the print after its trigger, its entry.
+// ============================================================
+
+describe('createChainDetector', () => {
+  /** A `slice` detector on OI 1000 and 0DTE, as the batch scan sets it up. */
+  const sliceDetector = (priorLastFireMs: number | null = null) =>
+    createChainDetector({
+      mode: 'slice',
+      dte: 0,
+      oi: 1000,
+      priorLastFireMs,
+    });
+
+  /** Push every tick, then finish: the fires of one whole slice. */
+  const runSlice = (
+    ticks: OptionTradeTick[],
+    priorLastFireMs: number | null = null,
+  ): LotteryFire[] => {
+    const detector = sliceDetector(priorLastFireMs);
+    const events = ticks.flatMap((tick) => detector.push(tick));
+    events.push(...detector.finish());
+    return events.map((event) => event.fire);
+  };
+
+  it('createChainDetector slice: emits the fire on the tick after the trigger, not before', () => {
+    const detector = sliceDetector();
+    const ticks = fireableStream();
+    // The entry print has its own price, so the trigger can't pass for it.
+    const entry = { ...ticks[5]!, price: 0.55 };
+    // The fifth print triggers. Nothing comes out up to and including it.
+    for (const tick of ticks.slice(0, 5)) {
+      expect(detector.push(tick)).toEqual([]);
+    }
+    // A slice has no wall clock: the fire waits for its next print.
+    expect(detector.expire(Number.MAX_SAFE_INTEGER)).toEqual([]);
+
+    const events = detector.push(entry);
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      kind: 'fire',
+      entryProvisional: false,
+      fire: {
+        triggerTimeCt: ticks[4]!.executedAt,
+        entryTimeCt: entry.executedAt,
+        entryPrice: 0.55,
+        openInterest: 1000,
+        spotAtFirst: 1170,
+      },
+    });
+    expect(detector.finish()).toEqual([]);
+  });
+
+  it('slice: a trigger on the last tick resolves at finish() with the trigger print as entry', () => {
+    const detector = sliceDetector();
+    const ticks = fireableStream().slice(0, 5);
+    expect(ticks.flatMap((tick) => detector.push(tick))).toEqual([]);
+
+    const events = detector.finish();
+
+    expect(events).toMatchObject([
+      {
+        kind: 'fire',
+        entryProvisional: false,
+        fire: {
+          triggerTimeCt: ticks[4]!.executedAt,
+          entryTimeCt: ticks[4]!.executedAt,
+          entryPrice: 0.5,
+        },
+      },
+    ]);
+    // The wait is over: a second finish() has nothing left to emit.
+    expect(detector.finish()).toEqual([]);
+  });
+
+  it('slice: a tick exactly 300_000 ms after a fire fires; one at 299_999 does not', () => {
+    // The first burst fires on its fifth print, at 4 s. The prints from 250 s
+    // keep the window full and are inside the cooldown.
+    const burst = [0, 1, 2, 3, 4].map((sec) => makeTick(sec, { size: 30 }));
+    const filler = [250, 260, 270, 280].map((sec) =>
+      makeTick(sec, { size: 20 }),
+    );
+    const firstMs = burst[4]!.executedAt.getTime();
+    const triggerGaps = (gapMs: number): number[] => {
+      const late = makeTick(0, {
+        size: 20,
+        executedAt: new Date(firstMs + gapMs),
+      });
+      return runSlice([...burst, ...filler, late]).map(
+        (fire) => fire.triggerTimeCt.getTime() - firstMs,
+      );
+    };
+
+    expect(triggerGaps(300_000)).toEqual([0, 300_000]);
+    expect(triggerGaps(299_999)).toEqual([0]);
+  });
+
+  it('slice: three ticks with one executedAt evict and count as detectChainFires does', () => {
+    // Three prints at 0 s leave the window together at 300 s, exactly 5 min
+    // on. Three more share 300 s, and each counts from when it is added: the
+    // first one triggers on a window that holds neither of the other two.
+    const ticks = [
+      ...[0, 0, 0].map((sec) => makeTick(sec, { size: 40 })),
+      ...[60, 120, 180, 240].map((sec) => makeTick(sec, { size: 20 })),
+      ...[300, 300, 300].map((sec) => makeTick(sec, { size: 20 })),
+    ];
+    // A prior fire at 0 s holds every print before 300 s.
+    const priorMs = baseDate.getTime();
+
+    const fires = runSlice(ticks, priorMs);
+
+    expect(fires).toMatchObject([
+      {
+        triggerTimeCt: ticks[7]!.executedAt,
+        triggerWindowPrints: 5,
+        triggerWindowSize: 100,
+        triggerVolToOiWindow: 0.1,
+        triggerVolToOiCum: 0.22,
+      },
+    ]);
+    // The frozen batch loop gives the same fire. It also numbers the run,
+    // which the stepper leaves to detectChainFires.
+    expect(fires).toStrictEqual(
+      detectChainFiresOracle(ticks, 1000, 0, priorMs).map((fire) => ({
+        ...fire,
+        alertSeq: 0,
+      })),
+    );
+  });
+
+  it('slice: an entry tick with price 0 cancels the waiting fire and restores the cooldown', () => {
+    const ticks = fireableStream();
+    // The fifth print's entry is unusable, so that fire never happened: the
+    // sixth may trigger 30 s later, with the seventh as its entry.
+    ticks[5] = { ...ticks[5]!, price: 0 };
+    ticks.push(makeTick(180, { price: 0.6 }));
+
+    const fires = runSlice(ticks);
+
+    expect(fires).toMatchObject([
+      {
+        triggerTimeCt: ticks[5]!.executedAt,
+        entryTimeCt: ticks[6]!.executedAt,
+        entryPrice: 0.6,
+      },
+    ]);
+  });
+
+  it.each([
+    ['a DTE past 7', 8, 1000, 1170],
+    ['an OI of 0', 0, 0, 1170],
+    ['a first print with no spot', 0, 1000, null],
+  ])('slice: %s never fires', (_label, dte, oi, firstSpot) => {
+    const detector = createChainDetector({
+      mode: 'slice',
+      dte,
+      oi,
+      priorLastFireMs: null,
+    });
+    const ticks = fireableStream();
+    ticks[0] = { ...ticks[0]!, underlyingPrice: firstSpot };
+
+    const events = ticks.flatMap((tick) => detector.push(tick));
+
+    expect([...events, ...detector.finish()]).toEqual([]);
+  });
+
+  it('throws on a streaming config, as that mode is not built yet', () => {
+    expect(() =>
+      createChainDetector({ mode: 'streaming', dte: 0, scanEndsMs: [] }),
+    ).toThrow("streaming mode isn't built yet");
   });
 });
 
