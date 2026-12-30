@@ -667,6 +667,50 @@ ON CONFLICT …`: the same text for every batch size, so asyncpg caches it, and 
   `_SESSION_START_CT` and `_SESSION_END_CT` in `off_lit_trades.py`, so it writes nothing in the evening.) A statement that fails on every row is not an outage, so the hold does not keep the batch: the
   split loses it row by row. The plan gives the revert to use if the first flushes fail.
 
+**P4: step 3 probe (2026-12-30, plan Task 1).** Every check passed on both servers. No table moves to
+`VALUES` beyond the two the design names.
+
+- **The tables, read from Neon** (read-only, about 05:15 CT): PostgreSQL 17.12, `jit` on, `work_mem` 4MB.
+  All nine are plain tables. Every column of the seven unnest tables is a `pg_catalog` base type. The array
+  columns are `interval_ba_alerts.confluence_tickers` and `interval_ba_live_settings.tickers` and
+  `multi_leg_codes`, so those two tables keep `VALUES`. None of the seven has a `varchar(n)` column; the
+  bounded text columns are the two `character(1)` `option_type` columns (`ws_flow_alerts`,
+  `ws_option_trades`), whose cast type reads `bpchar`.
+- **Servers.** PGlite 0.6.4 with pglite-socket 0.3.5, as planned. It turned out to be PostgreSQL 19.0, not
+  Neon's 17, so the same probe also ran against `postgres:17.12` in Docker on loopback. Both gave the same
+  results. Against pglite-socket, asyncpg's `close()` hangs, because the server never answers the Terminate
+  message. The probe used `terminate()`; Task 3's probe will need the same for its pool.
+- **Batches.** Each handler's own `_transform` and `_flush` ran over the frames in its test file, under the
+  clock pins those tests use, with `db._insert_chunks_with_retry` replaced by a recorder of the table,
+  columns, rows and suffix. Each batch then got at least one NULL in a nullable column and, in each jsonb
+  column, a dict, a list and a string (and a NULL where nullable). Copy A took today's `VALUES`
+  statement; copy B took the hand-built unnest statement.
+- **(a)** `EXCEPT ALL` both ways over the written columns is empty for all seven tables, jsonb included,
+  and the row counts match. **(b)** A second write returns the same `INSERT 0 N` from both: 0 for the five
+  `DO NOTHING` tables, 4 for the two upserts. Changing `call_gamma_oi` (gex) and `qty` (futures_blocks)
+  applies alike in both, and the copies still match. **(c)** The unnest texts run from 530 to 3,254
+  characters (gex is the longest), under the 15,360 limit, and the text is the same for 1 row and for 500.
+  **(d)** `XX` in each `character(1)` column fails with 22001 in both forms, so the cast to `bpchar` does not
+  cut it short. An overflow of one `numeric(p,s)` column per table fails with 22003 in both. **(f)** Task
+  2's catalog SQL reports `is_array` for the three array columns above and `builtin_base` for every
+  column of the seven.
+- **(e) Timing on loopback.** There are no Neon round trips here, so this compares only the server's work.
+  The connection had already looked up the array types.
+
+  | Batch                                                     | `VALUES`, chunked, one transaction | unnest, one bare statement |
+  | --------------------------------------------------------- | ---------------------------------- | -------------------------- |
+  | 30,000 `futures_bars` rows, PostgreSQL 17.12              | 12 statements, 1.11 s              | 0.73 s                     |
+  | the same, PGlite                                          | 12 statements, 0.96 s              | 0.53 s                     |
+  | 5,000 `ws_option_trades` rows, ~1 KB `raw_payload`, 17.12 | 3 statements, 1.01 s               | 0.87 s                     |
+  | the same, PGlite                                          | 3 statements, 0.49 s               | 0.73 s (slower)            |
+
+  The wide batch was slower as unnest only on PGlite, which runs as WebAssembly; on 17.12 it was faster.
+  `ORDER BY u.uw_unnest_ord` adds no sort. `EXPLAIN ANALYZE` of the 5,000-row statement shows Insert, then
+  Subquery Scan, then Function Scan, with no Sort node on either server, so the planner already knows a
+  `WITH ORDINALITY` scan comes out in that order. The sort cannot spill past `work_mem`, and the rows still
+  go in in input order. On Neon the unnest form also sends one statement where `VALUES` sends 12 (or 3)
+  inside `BEGIN` and `COMMIT`.
+
 ### P4: owner read
 
 Yes. Ruled 2026-12-23: `db.py` writes `ws_option_trades`, which feeds Take-It, so a change to how it
