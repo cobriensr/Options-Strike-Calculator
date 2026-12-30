@@ -30,7 +30,6 @@ from __future__ import annotations
 
 from functools import partial
 from operator import itemgetter
-from time import monotonic
 from typing import Any
 from uuid import UUID
 
@@ -38,7 +37,8 @@ import db
 import memory_stats
 from config import settings
 from handlers.base import Handler
-from logger_setup import log, rate_limited_log
+from logger_setup import rate_limited_log
+from mirror_dedupe import MirrorDedupe
 from state import state
 from utils import numbers, occ_parser, timestamps, unusable
 
@@ -91,16 +91,9 @@ _TAG_TO_SIDE: dict[str, str] = {
 
 # Redundant-socket dedupe (WS_REDUNDANT_OPTION_TRADES). Every per-ticker
 # channel is joined on two sockets, so each trade arrives as two identical
-# frames. ``enqueue`` keeps the (trade id, canceled flag) keys it has seen in
-# two generations of dicts and rotates them lazily, on the first frame after
-# the period is up: no timer task. A key is remembered for at least this many
-# seconds and at most about twice that. At the open (~1,300 trades/s) the two
-# generations hold ~160k keys.
-_DEDUPE_ROTATE_S = 60.0
-# How often the counters go to the log (checked at each rotation, so the real
-# cadence is 5-6 minutes under traffic and nothing is logged in a quiet market).
-_DEDUPE_LOG_INTERVAL_S = 300.0
-
+# frames. ``enqueue`` keys each by (trade id, canceled flag) and drops the
+# second copy through ``mirror_dedupe.MirrorDedupe``. At the open (~1,300
+# trades/s) its two generations hold ~160k keys.
 _TradeKey = tuple[str, bool]
 
 
@@ -149,25 +142,12 @@ class OptionTradesHandler(Handler):
         # Read once, like the base class's tuning: with the switch off no
         # second copy ever arrives, so nothing is keyed, counted or logged.
         self._dedupe = settings.ws_redundant_option_trades
-        # Keys seen in the current / previous generation, each mapped to the
-        # number of copies seen so far (1 = one socket delivered it so far).
-        self._seen: dict[_TradeKey, int] = {}
-        self._seen_prev: dict[_TradeKey, int] = {}
-        now = monotonic()
-        self._rotate_at = now + _DEDUPE_ROTATE_S
-        self._log_at = now + _DEDUPE_LOG_INTERVAL_S
-        # What the last log line already reported, for its interval figures.
-        self._logged_dupes = 0
-        self._logged_singles = 0
+        self._mirror = MirrorDedupe(self.name, "option_trades redundant-socket dedupe")
         # Size of the two generations, for the memory line and /metrics. Under the
         # handler's own name, so each Interval B/A subclass reports its own copy;
         # registering a name again replaces the callback. Not called here or per
         # frame: memory_stats reads it once a minute.
-        memory_stats.register_gauge(f"{self.name}.dedupe_keys", self._dedupe_key_count)
-
-    def _dedupe_key_count(self) -> int:
-        """Keys held across both generations: what the dedupe costs in memory right now."""
-        return len(self._seen) + len(self._seen_prev)
+        memory_stats.register_gauge(f"{self.name}.dedupe_keys", self._mirror.key_count)
 
     async def enqueue(self, payload: dict) -> None:
         """Queue a payload unless it is the second copy of one already queued.
@@ -184,67 +164,13 @@ class OptionTradesHandler(Handler):
         copy is dropped as a duplicate and the trade is lost. That needs the
         overload the drop counters already report to Sentry.
         """
-        if self._dedupe and self._is_duplicate(payload):
-            return
+        if self._dedupe:
+            trade_id = payload.get("id")
+            if trade_id and isinstance(trade_id, str):
+                key: _TradeKey = (trade_id, _canceled_flag(payload.get("canceled")))
+                if self._mirror.is_duplicate(key):
+                    return
         await super().enqueue(payload)
-
-    def _is_duplicate(self, payload: dict) -> bool:
-        """Record the payload's key; True if this is the second copy of it."""
-        trade_id = payload.get("id")
-        if not trade_id or not isinstance(trade_id, str):
-            return False
-        now = monotonic()
-        if now >= self._rotate_at:
-            self._rotate(now)
-        key = (trade_id, _canceled_flag(payload.get("canceled")))
-
-        copies = self._seen.get(key)
-        if copies is not None:
-            self._seen[key] = copies + 1
-        else:
-            copies = self._seen_prev.get(key)
-            if copies is None:
-                self._seen[key] = 1
-                return False
-            # The mirror can lag the first copy across a rotation. Count the
-            # copy where the key lives so it is not retired as a single.
-            self._seen_prev[key] = copies + 1
-        state.handler(self.name).dupes_dropped += 1
-        return True
-
-    def _rotate(self, now: float) -> None:
-        """Retire the older generation; the current one becomes the older one.
-
-        Keys seen once in a retired generation add to ``single_copy``: one
-        socket missed that trade. A rotation due for a whole period or more
-        (no frames for a while) retires the current generation too, so a key
-        older than the guaranteed 60 s is never matched against.
-        """
-        stale = now - self._rotate_at >= _DEDUPE_ROTATE_S
-        singles = _count_singles(self._seen_prev)
-        if stale:
-            singles += _count_singles(self._seen)
-            self._seen_prev = {}
-        else:
-            self._seen_prev = self._seen
-        self._seen = {}
-        self._rotate_at = now + _DEDUPE_ROTATE_S
-        metrics = state.handler(self.name)
-        metrics.single_copy += singles
-        if now >= self._log_at:
-            log.info(
-                "option_trades redundant-socket dedupe",
-                extra={
-                    "handler": self.name,
-                    "dupes_dropped": metrics.dupes_dropped,
-                    "dupes_dropped_interval": metrics.dupes_dropped - self._logged_dupes,
-                    "single_copy": metrics.single_copy,
-                    "single_copy_interval": metrics.single_copy - self._logged_singles,
-                },
-            )
-            self._logged_dupes = metrics.dupes_dropped
-            self._logged_singles = metrics.single_copy
-            self._log_at = now + _DEDUPE_LOG_INTERVAL_S
 
     def _transform(self, payload: dict) -> tuple | None:
         symbol = _first(payload, "option_chain", "option_chain_id", "option_symbol")
@@ -431,11 +357,6 @@ def _canceled_flag(raw: Any) -> bool:
     if raw is None or raw is False:
         return False
     return _to_bool(raw) or False
-
-
-def _count_singles(generation: dict[_TradeKey, int]) -> int:
-    """Keys of a retired generation that only one socket delivered."""
-    return sum(1 for copies in generation.values() if copies == 1)
 
 
 def _derive_side(tags: Any) -> str:

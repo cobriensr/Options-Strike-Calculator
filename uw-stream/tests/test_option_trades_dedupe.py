@@ -6,8 +6,8 @@ identical frame. ``enqueue`` drops the second copy by (id, canceled flag)
 before it reaches the queue. Spec:
 docs/superpowers/specs/uw-stream-redundant-trade-sockets-2026-11-13.md.
 
-The clock is faked at the module boundary (``handlers.option_trades.monotonic``),
-not ``time.monotonic``, which asyncio's loop also reads.
+The clock is faked at the module boundary (``mirror_dedupe.monotonic``), not
+``time.monotonic``, which asyncio's loop also reads.
 """
 
 from __future__ import annotations
@@ -21,8 +21,8 @@ from uuid import uuid4
 import pytest
 
 import memory_stats
+import mirror_dedupe
 from config import settings
-from handlers import option_trades as option_trades_mod
 from handlers import recent_fires
 from handlers.interval_ba import (
     QQQIntervalBAHandler,
@@ -60,7 +60,7 @@ class _Clock:
 @pytest.fixture
 def clock(monkeypatch) -> _Clock:
     fake = _Clock()
-    monkeypatch.setattr(option_trades_mod, "monotonic", fake)
+    monkeypatch.setattr(mirror_dedupe, "monotonic", fake)
     return fake
 
 
@@ -77,7 +77,7 @@ def handler(clock) -> OptionTradesHandler:
 
 @pytest.fixture
 def info_logs(monkeypatch) -> list[tuple[str, dict]]:
-    """Capture ``log.info`` calls made by the handler module.
+    """Capture ``log.info`` calls made by the dedupe module.
 
     The project logger sets ``propagate=False``, so ``caplog`` never sees it
     (same note as tests/test_handlers.py::_record_warnings).
@@ -87,7 +87,7 @@ def info_logs(monkeypatch) -> list[tuple[str, dict]]:
     def _info(msg, *args, **kwargs):
         captured.append((msg, kwargs.get("extra", {})))
 
-    monkeypatch.setattr(option_trades_mod.log, "info", _info)
+    monkeypatch.setattr(mirror_dedupe.log, "info", _info)
     return captured
 
 
@@ -241,7 +241,7 @@ class TestEnqueueDedupe:
 
         assert off.queue.qsize() == 2
         assert _metrics(off).dupes_dropped == 0
-        assert off._seen == {}
+        assert off._mirror.current == {}
 
 
 class TestRotation:
@@ -302,8 +302,8 @@ class TestRotation:
         clock.now += 3_600
         await handler.enqueue(_fresh(payload))  # rotation: nothing old may survive
 
-        assert len(handler._seen) == 1
-        assert handler._seen_prev == {}
+        assert len(handler._mirror.current) == 1
+        assert handler._mirror.previous == {}
 
     async def test_a_dupe_in_the_older_generation_is_dropped(self, handler, clock, payload):
         # The mirror can lag the first copy across a rotation boundary.
@@ -322,7 +322,7 @@ class TestRotation:
                 await handler.enqueue(_fresh(payload))
             clock.now += 61
 
-        assert len(handler._seen) + len(handler._seen_prev) <= 100
+        assert len(handler._mirror.current) + len(handler._mirror.previous) <= 100
 
 
 class TestCounters:
@@ -463,7 +463,7 @@ class TestDedupeKeysGauge:
         clock.now += 61
         await handler.enqueue(_fresh(payload))  # rotation: the three become the older generation
 
-        assert (len(handler._seen), len(handler._seen_prev)) == (1, 3)
+        assert (len(handler._mirror.current), len(handler._mirror.previous)) == (1, 3)
         assert self._keys(handler) == 4
 
     async def test_after_the_second_rotation_the_oldest_generation_is_gone(
