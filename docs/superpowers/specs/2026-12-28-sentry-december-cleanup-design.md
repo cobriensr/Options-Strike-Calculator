@@ -605,6 +605,9 @@ owner picked the recommended option for each.
   its other two clauses. Those floors are inline literals in `_health_phrase`, so the 5 is
   written the same way. The alert also names the differing rows (ids) and fields, so the next
   one can be checked without a tape replay.
+  - **As built (2026-12-29):** the row id is `(option_chain, bucket_start)`, the key the replay
+    day file and the live table's `ON CONFLICT` share, not `interval_ba_alerts.id`, which would
+    find only the live side.
   - **Where the rows come from:** `_plan_day` (`nightly/src/interval_ba_replay.py`) sums the
     mismatches and throws the rows away. `DayPlan` carries only the count.
     - The new field must stay out of `to_json`, `from_json`, the plan's sha and equality.

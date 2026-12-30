@@ -476,6 +476,8 @@ It never deletes or re-inserts a live row. It leaves `interval_ba_tape_days` alo
   | `"live missed alerts"` | `live_missed ≥ 5` and `live_missed > 10%` of `tape_alerts` |
   | `"live and tape rows disagree"` | either of these holds: matched keys ≥ 20 and `value_mismatched > 5%` of them; or `live_only ≥ 5` and `> 10%` of `live_rows`. This is the alert for a rule change hidden from the settings record. |
 
+  Superseded by docs/superpowers/specs/2026-12-28-sentry-december-cleanup-design.md, 7c: the value alert also needs at least 5 differing rows.
+
   The counts go in the extras. The thresholds are my call: live missed 2 keys in 13 sessions since 10-29, and 34 of 108 on 05-20.
 - **Budget.** `INTERVAL_BA_DAY_BUDGET_SECONDS = 900`, the same as the other two per-day tape steps.
   - The reserve goes from 7,500 to 8,400 s, and the tape window from 6,900 to 6,000 s.
@@ -713,6 +715,8 @@ This checks the detector against live where live ran today's rule. May to Oct li
 | Parity limits before 11-13 | ≤ 5% of matched rows differ in value, ≤ 2 keys differ, per session |
 | Run folders | `docs/tmp/interval-ba-rebuild/<UTC stamp>-<mode>/` (gitignored) |
 | R2 keys | `backups/interval-ba-alerts/<UTC stamp>.jsonl`; `research/interval-ba/replay-<D>.parquet` |
+
+Superseded by docs/superpowers/specs/2026-12-28-sentry-december-cleanup-design.md, 7c: the value alert also needs at least 5 differing rows.
 
 ## 10. Questions for the owner (defaults marked)
 
