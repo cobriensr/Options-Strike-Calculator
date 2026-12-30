@@ -225,19 +225,23 @@ function sealWithoutChain({ plan, line }) {
  * Queue for the lock named `pipeName`, the small lane or the gate lock, as
  * that lock's lane says (laneOf): its name in the waiting lines and the
  * give-up message, and the hold cap this gate tells its own waiters once it
- * holds the lock.
+ * holds the lock. It tells them too whether its plan is `full`, and takes its
+ * place in the line by `queuedAt`.
  *
  * @param {string} pipeName
  * @param {string} worktree
+ * @param {{ full: boolean, queuedAt: number }} ticket `queuedAt` is when the
+ *   gate first queued, in epoch ms.
  * @returns {Promise<{ release: () => Promise<void> }>}
  */
-function queueFor(pipeName, worktree) {
+function queueFor(pipeName, worktree, { full, queuedAt }) {
   const { label, holdCapMs } = laneOf(pipeName);
   return acquireGateLock({
     pipeName,
-    holder: { worktree, holdCapMin: holdCapMs / 60_000 },
+    holder: { worktree, holdCapMin: holdCapMs / 60_000, full },
     onWait: ({ line }) => console.error(line),
     label,
+    queuedAt,
   });
 }
 
@@ -249,10 +253,11 @@ function queueFor(pipeName, worktree) {
  * @param {string} pipeName
  * @param {string} worktree
  * @param {Hold[]} holds
+ * @param {{ full: boolean, queuedAt: number }} ticket As `queueFor` takes it.
  * @returns {Promise<{ hold: Hold, release: () => Promise<void> }>}
  */
-async function queueAndRecordHold(pipeName, worktree, holds) {
-  const lock = await queueFor(pipeName, worktree);
+async function queueAndRecordHold(pipeName, worktree, holds, ticket) {
+  const lock = await queueFor(pipeName, worktree, ticket);
   const kind = laneOf(pipeName).lane;
   const hold = {
     pipe: kind === 'small' ? 'lane' : 'main',
@@ -397,7 +402,9 @@ function recordGateRun(commonDir, run) {
  *   mainPipe: string,
  *   lanePipe: string,
  *   record: { holds: Hold[], plan: Plan },
- * }} run `record.plan` comes in as the early plan.
+ *   queuedAt: number,
+ * }} run `record.plan` comes in as the early plan. `queuedAt` is when this gate
+ *   first queued, in epoch ms: both queues take their place by it.
  * @returns {Promise<number>}
  */
 async function runQueued({
@@ -407,10 +414,14 @@ async function runQueued({
   mainPipe,
   lanePipe,
   record,
+  queuedAt,
 }) {
   let pipe = isSmallPlan(record.plan) ? lanePipe : mainPipe;
   /** The lock held; null between the lane's release and the gate lock. */
-  let lock = await queueAndRecordHold(pipe, worktree, record.holds);
+  let lock = await queueAndRecordHold(pipe, worktree, record.holds, {
+    full: record.plan.full,
+    queuedAt,
+  });
   let handedOver = false;
   try {
     let planned = currentPlan(flags);
@@ -420,7 +431,10 @@ async function runQueued({
       await releaseLock(lock);
       lock = null;
       pipe = mainPipe;
-      lock = await queueAndRecordHold(pipe, worktree, record.holds);
+      lock = await queueAndRecordHold(pipe, worktree, record.holds, {
+        full: planned.plan.full,
+        queuedAt,
+      });
       planned = currentPlan(flags);
       if (isNothingToCheck(planned.plan)) return sealWithoutChain(planned);
     }
@@ -501,7 +515,12 @@ async function runQueued({
  *    stays there, whatever its plan becomes. The second wait has its own
  *    120 min cap. Before it, the lane wait is usually seconds; at worst one
  *    `npm ci` (up to its 75 min hold cap) plus up to 5 min for each small
- *    gate queued ahead.
+ *    gate queued ahead. The gate keeps its arrival time: it joins the gate
+ *    lock's line by when it first queued (spec:
+ *    2026-12-28-app-plans-small-lane-design.md, owner decision 4). The `full`
+ *    it tells its own waiters is that of the last plan made before each queue,
+ *    so a gate whose plan becomes full while it waits for the gate lock runs
+ *    its chain announcing `full: false`. That costs an overlap, never safety.
  * 4. Under the lock, the plan line prints, once a run, and for the lane the
  *    lane's line after it: the lane is the lock held (laneOf), never the plan.
  *    Then the chain is built (a bad `review:steps` fails before anything is
@@ -553,7 +572,8 @@ async function runPlan(flags) {
     // with nothing but the worktree pipe held.
     const mainPipe = gatePipeName(commonDir, process.cwd());
     const lanePipe = lanePipeName(commonDir, process.cwd());
-    const queuedAt = new Date().toISOString();
+    // Epoch ms, the form a waiting gate's ticket takes.
+    const queuedAt = Date.now();
     const record = { holds: [], plan: early.plan };
     // What the ledger says of a run that throws: the CLI exits 1.
     let code = 1;
@@ -565,13 +585,14 @@ async function runPlan(flags) {
         mainPipe,
         lanePipe,
         record,
+        queuedAt,
       });
       return code;
     } finally {
       recordGateRun(commonDir, {
         v: 1,
         worktree,
-        queuedAt,
+        queuedAt: new Date(queuedAt).toISOString(),
         holds: record.holds,
         end: new Date().toISOString(),
         full: record.plan.full,

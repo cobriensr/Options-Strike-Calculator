@@ -1,19 +1,27 @@
 /**
  * What the tests that run a holder of the gate lock in a child process share:
- * gate-lock.test.mjs (the holder that is killed hard) and
- * review-gate.cli.test.mjs (a holder for the CLI to queue behind). Not itself
- * a test file; vitest only collects *.test.mjs.
+ * gate-lock.test.mjs (the holder that is killed hard),
+ * review-gate.cli.test.mjs (a holder for the CLI to queue behind) and
+ * review-gate.plan.cli.test.mjs (that, and a gate in line behind it). Not
+ * itself a test file; vitest only collects *.test.mjs.
  */
 
 /**
  * What a holder child runs: take the lock, say so, and stay alive holding it.
- * It is given the lock name URI-encoded (see holderArgv).
+ * It is given the lock name URI-encoded (see holderArgv). On a lock another
+ * process holds it waits like any gate, printing its waiting lines to stderr,
+ * so a test can tell when it is in the holder's line. `held` goes to stdout,
+ * apart from those lines, which can read "held by an unknown holder".
  */
 export const HOLDER_SCRIPT = `
 const [, encodedPipe, worktree, moduleUrl] = process.argv;
 const pipeName = decodeURIComponent(encodedPipe);
 const { acquireGateLock } = await import(moduleUrl);
-await acquireGateLock({ pipeName, holder: { worktree }, onWait: () => {} });
+await acquireGateLock({
+  pipeName,
+  holder: { worktree },
+  onWait: ({ line }) => console.error(line),
+});
 console.log('held');
 `;
 

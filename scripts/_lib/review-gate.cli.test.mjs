@@ -811,7 +811,8 @@ describe('review-gate run', () => {
     );
 
     // Who a waiter would be told: this process, in this worktree, and on the
-    // gate lock the hold cap its chain runs under.
+    // gate lock the hold cap its chain runs under and whether its plan is
+    // full (here it is: with no origin/main to compare, everything runs).
     const thisGate = {
       pid: gateRun.child.pid,
       worktree: git(repo, 'rev-parse', '--show-toplevel'),
@@ -820,7 +821,7 @@ describe('review-gate run', () => {
     };
     expect(
       await soon(readHolderLine(gatePipeName('.git', repo)), 'the line'),
-    ).toEqual({ ...thisGate, holdCapMin: HOLD_CAP_MS / 60_000 });
+    ).toEqual({ ...thisGate, holdCapMin: HOLD_CAP_MS / 60_000, full: true });
     // And who a second gate in this worktree would be refused for: the same
     // process, which took the worktree pipe first and keeps it as long. That
     // pipe names no cap: nobody waits on it.

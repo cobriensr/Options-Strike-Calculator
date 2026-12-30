@@ -52,6 +52,7 @@ import {
   setupGateChildren,
   soon,
   spawnCollected,
+  spawnLockChild,
   startHolder,
   write,
   writeChain,
@@ -1073,6 +1074,7 @@ describe('review-gate run', () => {
           startedAt: expect.any(Number),
           queue: QUEUE_VERSION,
           holdCapMin: SMALL_HOLD_CAP_MS / 60_000,
+          full: false,
         },
       );
       expect(
@@ -1192,11 +1194,18 @@ describe('review-gate run', () => {
      * (SPAWN_CHANGE) while it waits, and then the lane's holder goes.
      * Resolves once the gate waits for the gate lock, with the gate, the
      * gate lock's holder and what partialChain gave. `nodeArgs` go on the
-     * gate's own command line, before the CLI.
+     * gate's own command line, before the CLI; `whileInLane` runs once the
+     * gate waits for the lane, before its plan grows.
      *
      * @param {string[]} [nodeArgs]
+     * @param {Record<string, string>} [extraEnv]
+     * @param {() => unknown} [whileInLane]
      */
-    async function startMove(nodeArgs = [], extraEnv = {}) {
+    async function startMove(
+      nodeArgs = [],
+      extraEnv = {},
+      whileInLane = () => {},
+    ) {
       const chain = partialChain(repo);
       write(repo, ...SMALL_CHANGE);
       const laneHolder = await startHolder(repo, 'holder-lane', lanePipe());
@@ -1213,6 +1222,7 @@ describe('review-gate run', () => {
         ),
         'the lane waiting line',
       );
+      await whileInLane();
       write(repo, ...SPAWN_CHANGE);
       laneHolder.child.kill();
       await soon(
@@ -1261,6 +1271,56 @@ describe('review-gate run', () => {
         end,
       ];
       expect(times).toEqual(times.toSorted());
+    });
+
+    it('keeps its arrival time when it moves: it is ahead of a gate that queued for the gate lock after it first queued', async () => {
+      const { gateRun, mainHolder } = await startMove([], {}, async () => {
+        const later = spawnLockChild(repo, 'waiter-later');
+        await soon(
+          later.reaches('stderr', /in holder-main .*; place 1 of 1 in line/),
+          'the later gate to be in line',
+        );
+      });
+      const told = await soon(
+        gateRun.reaches(
+          'stderr',
+          /waiting for the gate in holder-main [^\n]*; (place \d+ of \d+) in line/,
+        ),
+        'the moved gate to be told its place',
+      );
+
+      expect(told[1]).toBe('place 1 of 2');
+      mainHolder.child.kill();
+      const { code } = await soon(gateRun.exited, 'the run to end');
+      expect(code).toBe(0);
+    });
+
+    it('announces on the gate lock what its new plan is: a lane gate whose plan became full says so', async () => {
+      const go = path.join(makeTempDir('review-gate-go-'), 'go');
+      const letGo = () => writeFileSync(go, 'go');
+      cleanups.push(letGo);
+      // A global file lands while it waits for the lane: the plan it moves
+      // with is the full one, whose chain the stand-in vitest holds.
+      const { gateRun, mainHolder } = await startMove(
+        [],
+        { STANDIN_HOLD: go },
+        () => write(repo, 'vite.config.ts', 'export {};\n'),
+      );
+      mainHolder.child.kill();
+      await soon(
+        gateRun.reaches('stdout', /stand-in vitest is holding/),
+        'the chain to reach Vitest',
+      );
+
+      expect(
+        await soon(
+          readHolderLine(gatePipeName('.git', repo)),
+          "the gate lock's line",
+        ),
+      ).toMatchObject({ pid: gateRun.child.pid, full: true });
+      letGo();
+      const { code } = await soon(gateRun.exited, 'the run to end');
+      expect(code).toBe(0);
     });
 
     it('moves a lane gate whose plan grew while it waited to the gate lock, prints one plan line, and leaves the lane free while it waits there', async () => {
