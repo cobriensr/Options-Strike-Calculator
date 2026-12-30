@@ -129,12 +129,15 @@ export function clearCaches(worktreeRoot) {
  * @property {string} worktree
  * @property {string} queuedAt When the gate first queued (ISO).
  * @property {Hold[]} holds One for each lock it held, in order: none for a
- *   gate that gave up waiting, two for one that moved from the lane.
+ *   gate that gave up on its first lock, the lane's only for a moved gate
+ *   that gave up on the gate lock, two for one that moved and got it.
  * @property {string} end When the line was made (ISO).
  * @property {boolean} full Of the plan of the last chain it ran, or of the
  *   early plan when it ran none.
  * @property {string[]} areas The same plan's.
  * @property {number} code The gate's exit code.
+ * @property {'none' | 'confirmed' | 'unconfirmed'} cap What runGate said of
+ *   the hold cap; 'none' too when no chain ran.
  */
 
 /** The gate-runs ledger's name in the git common dir: one JSON line a gate. */

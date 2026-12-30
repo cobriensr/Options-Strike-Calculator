@@ -290,7 +290,8 @@ function recordGateRun(commonDir, run) {
 /**
  * Steps 2 to 4 of `runPlan`, from the first queue on: take the lock, plan
  * again, move when the plan grew, and run the chain. Adds to `record` each
- * lock held, and the plan of the chain it ran.
+ * lock held, the plan of the chain it ran and what runGate said of the hold
+ * cap.
  *
  * @param {{
  *   flags: string[],
@@ -298,8 +299,8 @@ function recordGateRun(commonDir, run) {
  *   worktree: string,
  *   mainPipe: string,
  *   lanePipe: string,
- *   record: { holds: Hold[], plan: Plan },
- * }} run `record.plan` comes in as the early plan.
+ *   record: { holds: Hold[], plan: Plan, cap: GateRun['cap'] },
+ * }} run `record.plan` comes in as the early plan, `record.cap` as 'none'.
  * @returns {Promise<number>}
  */
 async function runQueued({
@@ -335,7 +336,7 @@ async function runQueued({
     rmSync(path.join(worktree, 'coverage'), { recursive: true, force: true });
     writePlanRecord({ plan });
     handedOver = true;
-    const code = await runGate({
+    const { code, cap } = await runGate({
       stepsCmd,
       shell: process.env.npm_config_script_shell || true,
       lock,
@@ -344,6 +345,7 @@ async function runQueued({
       capHint: lane.capHint,
     });
     record.plan = plan;
+    record.cap = cap;
     // Only a full or an `app` chain type-checks src and api.
     if (code === 0 && (plan.full || plan.areas.includes('app'))) {
       stampWarm(worktree);
@@ -398,9 +400,10 @@ async function runQueued({
  * 5. Two records (spec: 2026-12-28-app-plans-small-lane-design.md, Design 2
  *    and 6). A chain that passes under a full or `app` plan leaves the warm
  *    stamp. A gate that queued for a lock adds one line to the gate-runs
- *    ledger as it ends, however it ends, with each lock it held; a gate
- *    refused its worktree, or sealed with nothing to check before it queued,
- *    adds none. Neither record can change the exit code.
+ *    ledger as its run returns or throws, with each lock it held. A gate
+ *    killed first (Ctrl+C while queued, or a closed terminal) adds none, nor
+ *    does one refused its worktree, or sealed with nothing to check before it
+ *    queued. Neither record can change the exit code.
  *
  * The lock rules (R6): each lock is the OS's, tied to this process, so it is
  * freed however the process ends. Even so, a lock is given back as soon as the
@@ -436,7 +439,7 @@ async function runPlan(flags) {
     const mainPipe = gatePipeName(commonDir, process.cwd());
     const lanePipe = lanePipeName(commonDir, process.cwd());
     const queuedAt = new Date().toISOString();
-    const record = { holds: [], plan: early.plan };
+    const record = { holds: [], plan: early.plan, cap: 'none' };
     // What the ledger says of a run that throws: the CLI exits 1.
     let code = 1;
     try {
@@ -459,6 +462,7 @@ async function runPlan(flags) {
         full: record.plan.full,
         areas: record.plan.areas,
         code,
+        cap: record.cap,
       });
     }
   } finally {

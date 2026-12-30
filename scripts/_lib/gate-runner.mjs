@@ -2,11 +2,14 @@
  * The gate runner: runs the review chain (the `review:steps` script, or the
  * chain a plan builds) while holding a gate lock from gate-lock.mjs, and gives
  * the lock back however the chain ends. Each caller gives the hold cap its lock
- * runs under and any environment its chain needs on top of the runner's own.
+ * runs under and any environment its chain needs on top of the runner's own,
+ * and hears whether the cap was hit and the kill confirmed.
  * Spec: docs/superpowers/specs/gate-lock-2026-11-21.md, Design 1, 6 and 7; the
  * Windows kill: docs/superpowers/specs/gate-kill-pid-reuse-2026-12-03.md; the
  * cap and environment per call, and `jointLock`:
- * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 3 to 5.
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 3 to 5;
+ * the confirmed kill:
+ * docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md, Design 8.
  *
  * Node builtins only: .githooks/pre-commit loads scripts/review-gate.mjs in
  * worktrees that have no node_modules.
@@ -29,7 +32,9 @@ export const KILL_WAIT_MS = 10_000;
 /**
  * How long reading the process list may take. The list feeds the cap line and,
  * on Windows, decides which processes the kill stops: past this limit the
- * runner stops only the chain's shell and says its children may survive.
+ * runner stops only the chain's shell and says its children may survive. After
+ * the kill a second list says whether any of the chain is left: one past the
+ * limit leaves the kill unconfirmed.
  */
 const LIST_TIMEOUT_MS = 10_000;
 
@@ -129,6 +134,58 @@ export function chainProcesses(rootPid, processes, { checkCreation }) {
 }
 
 /**
+ * The pids of a killed chain that are still there. `first` is the chain as the
+ * list at the kill had it: the shell it was started as and everything under it
+ * (`chainProcesses`' `descendants` leaves the shell out, so the caller adds
+ * it). `second` is a list taken after the chain's exit.
+ *
+ * A pid in `second` survives when it is a `first` process that is still alive
+ * (the same pid and, with `checkCreation`, the same start time) or descends
+ * from one by parent pids, each child started no earlier than its parent, as
+ * `chainProcesses` checks. A parent counts whether it is alive or gone, so an
+ * orphan, and what the shell started after the first list, are found.
+ *
+ * Unlike that walk, a missing start time rules nothing out here: a process that
+ * cannot be shown to be somebody else's counts as the chain's. So does what a
+ * later owner of a dead process's pid has started. Both err towards "still
+ * there".
+ *
+ * @param {Array<{ pid: number, created: number | null }>} first
+ * @param {Array<{ pid: number, ppid: number, created: number | null }>} second
+ * @param {{ checkCreation: boolean }} options
+ * @returns {number[]}
+ */
+export function survivorsOf(first, second, { checkCreation }) {
+  const childrenOf = new Map();
+  for (const proc of second) {
+    const siblings = childrenOf.get(proc.ppid) ?? [];
+    siblings.push(proc);
+    childrenOf.set(proc.ppid, siblings);
+  }
+  const startedAs = new Map(first.map(({ pid, created }) => [pid, created]));
+  const stillAlive = second.filter(
+    ({ pid, created }) =>
+      startedAs.has(pid) &&
+      (!checkCreation || created === null || created === startedAs.get(pid)),
+  );
+  const survivors = new Set(stillAlive.map(({ pid }) => pid));
+  const queue = [...first];
+  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+    for (const child of childrenOf.get(next.pid) ?? []) {
+      if (survivors.has(child.pid)) continue;
+      const older =
+        child.created !== null &&
+        next.created !== null &&
+        child.created < next.created;
+      if (checkCreation && older) continue;
+      survivors.add(child.pid);
+      queue.push(child);
+    }
+  }
+  return [...survivors];
+}
+
+/**
  * The command line of the deepest of the chain's `descendants` (from
  * `chainProcesses`): what the chain was doing when it was stopped. The deepest
  * one, because the chain's own shell and the shells and wrappers between it
@@ -223,17 +280,19 @@ function listProcesses(platform) {
 }
 
 /**
- * The chain's processes at the moment the cap fires: `{ listed, walk }`.
+ * The chain's processes at the moment the cap fires: `{ listed, root, walk }`.
  * `listed` is false when the process list could not be read at all (`walk` is
  * then null); otherwise `walk` is `chainProcesses` over that one listing, which
  * the cap line and the Windows kill both read, so what is named is what is
- * killed. Only Windows checks start times.
+ * killed. `root` is the shell's own entry in the list, undefined when it has
+ * none (which Linux's walk does not notice). Only Windows checks start times.
  */
 async function readChain(pid, platform) {
   try {
     const processes = await listProcesses(platform);
     return {
       listed: true,
+      root: processes.find((proc) => proc.pid === pid),
       walk: chainProcesses(pid, processes, {
         checkCreation: platform === 'win32',
       }),
@@ -254,6 +313,38 @@ const SHELL_ONLY =
  */
 const hasCheckedSet = (stage) =>
   stage.listed && stage.walk.rootProblem === null;
+
+/**
+ * Whether a capped chain is certainly gone, asked once its exit has been seen.
+ * `stage` is what `readChain` gave at the cap. It is 'unconfirmed', with no
+ * second list, when that one left something unchecked: it could not be read, it
+ * had no shell in it (or none with a start time, so only the shell was
+ * stopped), or a process under the shell was left running for want of a start
+ * time. Otherwise a second list is taken, and the answer is 'confirmed' only
+ * when it holds nothing of the chain (survivorsOf). A list that cannot be read
+ * is not an empty one: 'unconfirmed'.
+ *
+ * @returns {Promise<'confirmed' | 'unconfirmed'>}
+ */
+async function confirmKill(stage, platform) {
+  if (
+    !hasCheckedSet(stage) ||
+    stage.root === undefined ||
+    stage.walk.noStartTime > 0
+  ) {
+    return 'unconfirmed';
+  }
+  let second;
+  try {
+    second = await listProcesses(platform);
+  } catch {
+    return 'unconfirmed';
+  }
+  const left = survivorsOf([stage.root, ...stage.walk.descendants], second, {
+    checkCreation: platform === 'win32',
+  });
+  return left.length === 0 ? 'confirmed' : 'unconfirmed';
+}
 
 /**
  * The cap line: the cap that was hit (`holdCapMs`), what was running, and what
@@ -379,9 +470,10 @@ export function jointLock(locks) {
 
 /**
  * Spawn the chain, with the runner's environment plus `env`, and resolve with
- * its exit code. The hold cap (`holdCapMs`) stops a hung chain: the runner
- * names what was running, kills the chain's own processes (killChain) and
- * resolves 1. Rejects when the chain cannot be spawned.
+ * `{ code, cap }` (see runGate). The hold cap (`holdCapMs`) stops a hung chain:
+ * the runner names what was running, kills the chain's own processes
+ * (killChain), looks whether any is left (confirmKill) and resolves code 1.
+ * Rejects when the chain cannot be spawned.
  */
 function runChain({
   stepsCmd,
@@ -414,17 +506,20 @@ function runChain({
     onSpawn(child);
     let exited = false;
     let capped = false;
+    let gaveUp = false;
+    /** What the process list showed when the cap fired. */
+    let stage;
     let giveUpTimer;
     let capTimer;
 
-    const finish = (code) => {
+    const finish = (code, cap) => {
       clearTimeout(capTimer);
       clearTimeout(giveUpTimer);
-      resolve(code);
+      resolve({ code, cap });
     };
 
     const onCap = async () => {
-      const stage = await readChain(child.pid, platform);
+      stage = await readChain(child.pid, platform);
       // The chain may have finished while the process list was being read.
       // The kill below runs in this same turn, so the shell that was seen
       // running here is still the process that has its pid: Node holds its
@@ -433,7 +528,10 @@ function runChain({
       capped = true;
       // Armed before the kill, not after it: a chain that does not report its
       // exit must not keep the runner waiting.
-      giveUpTimer = setTimeout(() => finish(1), KILL_WAIT_MS);
+      giveUpTimer = setTimeout(() => {
+        gaveUp = true;
+        finish(1, 'unconfirmed');
+      }, KILL_WAIT_MS);
       console.error(capMessage(stage, platform, holdCapMs, capHint));
       killChain(child, platform, stage);
     };
@@ -458,17 +556,30 @@ function runChain({
     });
     child.once('exit', (code) => {
       exited = true;
-      // A death by signal has no code. After the cap the answer is 1 whatever
-      // the killed chain reports.
-      finish(capped ? 1 : (code ?? 1));
+      // The run is over: the give-up wait answered for this chain.
+      if (gaveUp) return;
+      if (!capped) {
+        // A death by signal has no code.
+        finish(code ?? 1, 'none');
+        return;
+      }
+      // The exit was seen in time, so the give-up wait is over: the second
+      // process list is bounded by its own timeout. After the cap the code is
+      // 1 whatever the killed chain reports.
+      clearTimeout(giveUpTimer);
+      confirmKill(stage, platform).then((cap) => finish(1, cap), reject);
     });
   });
 }
 
 /**
  * Run the review chain `stepsCmd` under `shell` while holding a gate lock, and
- * resolve with the chain's exit code (1 when it died of a signal, or was
- * killed at the hold cap). The chain inherits stdio and the runner's
+ * resolve with `{ code, cap }`. `code` is the chain's exit code (1 when it died
+ * of a signal, or was killed at the hold cap). `cap` is 'none' when the chain
+ * ended by itself, 'confirmed' when it was killed at the hold cap and is
+ * certainly gone (its exit seen after the kill, and confirmKill), and
+ * 'unconfirmed' for every other capped end, one whose exit was not seen within
+ * KILL_WAIT_MS of the kill included. The chain inherits stdio and the runner's
  * environment, so `npm_lifecycle_event` stays `review` and `seal` keeps
  * working; `env` is added on top of it (the small lane's `VITEST_MAX_WORKERS`),
  * for the chain only.
@@ -487,14 +598,15 @@ function runChain({
  * from holding every other session's gate for ever, so anything but a
  * positive finite number of ms rejects, and so does one past the longest
  * timer Node keeps (2 ** 31 - 1 ms), which would fire at once. The worst case
- * of one hold is the cap plus about 20 s: up to 10 s to read the process list
+ * of one hold is the cap plus about 30 s: up to 10 s to read the process list
  * (which feeds the cap message and, on Windows, the kill), then the kill,
  * which takes no time worth counting (each process is stopped by a direct
- * call), and the wait for the chain's exit, up to 10 s (KILL_WAIT_MS). Even
- * at the main lock's 75 min that is well under the wait cap (120 min) a
- * queued gate gives up at. A chain that outlives the runner (a hard kill of
- * the runner) is not stopped: that is the known gap in the spec. `capHint` is
- * what the cap line ends with, when the caller has something to add to it.
+ * call), the wait for the chain's exit, up to 10 s (KILL_WAIT_MS), and up to
+ * 10 s for the second list that confirms the kill. Even at the main lock's
+ * 75 min that is well under the wait cap (120 min) a queued gate gives up at.
+ * A chain that outlives the runner (a hard kill of the runner) is not stopped:
+ * that is the known gap in the spec. `capHint` is what the cap line ends with,
+ * when the caller has something to add to it.
  *
  * While the chain runs, SIGINT and SIGTERM do not end the runner. On Linux the
  * chain is a process group of its own, so the signal is forwarded to the group;
@@ -510,7 +622,7 @@ function runChain({
  *   env?: Record<string, string>,
  *   capHint?: string,
  * }} options
- * @returns {Promise<number>}
+ * @returns {Promise<{ code: number, cap: 'none' | 'confirmed' | 'unconfirmed' }>}
  */
 export async function runGate({
   stepsCmd,

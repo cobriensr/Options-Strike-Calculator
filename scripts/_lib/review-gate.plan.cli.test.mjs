@@ -607,6 +607,7 @@ describe('review-gate run', () => {
           full: true,
           areas: ['global'],
           code: 0,
+          cap: 'none',
         },
       ]);
       const [{ queuedAt, holds, end }] = ledger(repo);
@@ -653,6 +654,29 @@ describe('review-gate run', () => {
 
       expect(result.status).toBe(3);
       expect(ledger(repo)).toEqual([expect.objectContaining({ code: 3 })]);
+    });
+
+    it('records no cap for a chain that could not be started', () => {
+      writePackage(repo, 'node chain.cjs');
+
+      const missing = path.join(repo, 'no-such-shell');
+
+      // Both spellings: a vitest worker on Windows sees npm's own one
+      // upper-cased, and that copy would shadow the lower-case one.
+      const result = runCli(repo, {
+        npm_config_script_shell: missing,
+        NPM_CONFIG_SCRIPT_SHELL: missing,
+      });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toMatch(/^review-gate run failed: .*ENOENT/m);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [held('main', 'main')],
+          code: 1,
+          cap: 'none',
+        }),
+      ]);
     });
 
     it.each([0, 3])(
@@ -798,6 +822,15 @@ describe('review-gate run', () => {
         /^review-gate: the chain hit the 5 min hold cap and is being killed\. /,
       );
       expect(capLine?.endsWith(` ${laneOf(lanePipe()).capHint}`)).toBe(true);
+      // The ledger says the cap was hit. Whether the kill was confirmed
+      // depends on where the cap caught the chain (gate-runner.test.mjs holds
+      // that still); either way it is not 'none'.
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          code: 1,
+          cap: expect.stringMatching(/^(?:un)?confirmed$/),
+        }),
+      ]);
     });
 
     it('sends a guarded plan that names a spawn test to the gate lock, with the lane free', async () => {
@@ -976,6 +1009,14 @@ describe('review-gate run', () => {
       expect(gateRun.out.stdout).not.toContain('review-gate: plan ');
       expect(calls()).toEqual([]);
       expect(mainHolder.child.exitCode).toBeNull();
+      // One line, with the lane's hold only: the one hold it had.
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [held('lane', 'small')],
+          code: 1,
+          cap: 'none',
+        }),
+      ]);
     });
 
     it('gives up on the lane at the wait cap, exits 1, runs no chain, records no hold, and frees its worktree', async () => {

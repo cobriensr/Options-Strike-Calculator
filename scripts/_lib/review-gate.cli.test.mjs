@@ -41,7 +41,7 @@ import {
 } from './gate-lock.mjs';
 import { NOTHING_TO_CHECK, buildPlan } from './gate-plan.mjs';
 import { STAGES } from './gate-stages.mjs';
-import { WARM_STAMP } from './review-gate.mjs';
+import { GATE_RUNS_FILE, WARM_STAMP } from './review-gate.mjs';
 import {
   CLI,
   DRIFTED,
@@ -973,6 +973,8 @@ describe('review-gate run', () => {
       expect(result.stderr).not.toContain('waiting for the gate');
       expect(result.stdout).not.toContain('review-gate: plan ');
       expect(existsSync(path.join(repo, 'ran.txt'))).toBe(false);
+      // It never queued, so it is no run of the gate-runs ledger's.
+      expect(existsSync(path.join(repo, '.git', GATE_RUNS_FILE))).toBe(false);
     });
 
     it('refuses a nothing-to-check run there too, and leaves the marker and plan record as they were', async () => {

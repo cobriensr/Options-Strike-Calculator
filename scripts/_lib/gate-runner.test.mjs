@@ -38,6 +38,7 @@ import {
   deepestCommand,
   jointLock,
   runGate,
+  survivorsOf,
 } from './gate-runner.mjs';
 import { makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
 import {
@@ -154,19 +155,28 @@ function fakeChain(pid = 4242) {
 
 /**
  * Stand-in for the OS tool the runner runs: the process list (PowerShell on
- * Windows, ps elsewhere). Any other tool it is asked to run is recorded in
+ * Windows, ps elsewhere). `list` is the listing every call gets, or a queue
+ * that answers one call each, in turn: a listing, an Error for a call that
+ * fails, or a promise of either, for a call that answers late. A call past the
+ * end of the queue fails. Any other tool it is asked to run is recorded in
  * `others` and fails, so a test can show the runner started nothing else.
  */
 function fakeTools({ list = '', listFails = false } = {}) {
   const listings = [];
   const others = [];
+  const queue = Array.isArray(list) ? [...list] : null;
   vi.spyOn(childProcess, 'execFile').mockImplementation(
     (file, args, options, callback) => {
       const tool = path.win32.basename(path.posix.basename(file)).toLowerCase();
       if (tool === 'powershell.exe' || tool === 'ps') {
         listings.push({ file, args });
-        if (listFails) callback(new Error('process list unavailable'), '', '');
-        else callback(null, list, '');
+        let next = list;
+        if (queue) next = queue.shift() ?? new Error('one listing too many');
+        if (listFails) next = new Error('process list unavailable');
+        Promise.resolve(next).then((answer) => {
+          if (answer instanceof Error) callback(answer, '', '');
+          else callback(null, answer, '');
+        });
       } else {
         others.push({ file, args, options });
         callback(new Error(`unexpected tool ${tool}`), '', '');
@@ -300,7 +310,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     });
     child.emit('exit', null, 'SIGKILL');
 
-    expect(await run).toBe(1);
+    expect(await run).toEqual({ code: 1, cap: 'none' });
     expect(lock.release).toHaveBeenCalledTimes(1);
   });
 
@@ -368,7 +378,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     await waitFor(() => kill.mock.calls.length > 0, 'the group kill');
     child.emit('exit', 0, null);
 
-    expect(await run).toBe(1);
+    expect((await run).code).toBe(1);
     expect(kill).toHaveBeenCalledWith(-4242, 'SIGKILL');
     const capLine = error.mock.calls
       .map((call) => String(call[0]))
@@ -431,7 +441,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     await waitFor(() => error.mock.calls.length > 0, 'the cap line');
     child.emit('exit', null, 'SIGKILL');
 
-    expect(await run).toBe(1);
+    expect((await run).code).toBe(1);
     expect(spawn.mock.calls[0][1].env).toEqual({ ...process.env });
     // The 75 min cap, and nothing after what was running: no hint.
     expect(error).toHaveBeenCalledWith(
@@ -486,7 +496,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     expect(lock.release).not.toHaveBeenCalled();
 
     child.emit('exit', 130, null);
-    expect(await run).toBe(130);
+    expect(await run).toEqual({ code: 130, cap: 'none' });
     expect(lock.release).toHaveBeenCalledTimes(1);
     expectSignalListenersRestored(before);
   });
@@ -514,7 +524,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     expect(kill).not.toHaveBeenCalled();
     expect(lock.release).not.toHaveBeenCalled();
     child.emit('exit', 0, null);
-    expect(await run).toBe(0);
+    expect(await run).toEqual({ code: 0, cap: 'none' });
     expectSignalListenersRestored(before);
   });
 
@@ -537,7 +547,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     ).not.toThrow();
     expect(kill).toHaveBeenCalled();
     child.emit('exit', 0, null);
-    expect(await run).toBe(0);
+    expect(await run).toEqual({ code: 0, cap: 'none' });
   });
 
   it('leaves no signal listener behind when the spawn fails', async () => {
@@ -599,9 +609,10 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     // A chain killed at the cap that still reports a clean exit is a 1.
     child.emit('exit', 0, null);
 
-    expect(await run).toBe(1);
+    expect((await run).code).toBe(1);
     expect(kill).toHaveBeenCalledWith(-4242, 'SIGKILL');
-    expect(tools.listings).toHaveLength(1);
+    // The list before the kill, and the one after the exit.
+    expect(tools.listings).toHaveLength(2);
     expect(tools.listings[0].file).toBe('/bin/ps');
     expect(error).toHaveBeenCalledWith(
       expect.stringMatching(
@@ -644,7 +655,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
         list: chainListing,
       });
 
-      expect(result).toBe(1);
+      expect(result.code).toBe(1);
       const killed = killedPids(kill);
       // Exactly the chain: no foreign pid, none of the unrelated ones.
       expect([...killed].sort((a, b) => a - b)).toEqual([
@@ -674,7 +685,8 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
 
       const { tools, spawn } = await hitWindowsCap({ list: chainListing });
 
-      expect(tools.listings).toHaveLength(1);
+      // The list before the kill, and the one after the exit.
+      expect(tools.listings).toHaveLength(2);
       expect(tools.others).toEqual([]);
       // The one spawn is the chain itself: a kill done through a tool started
       // with spawn would show here.
@@ -729,7 +741,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
         listFails: true,
       });
 
-      expect(result).toBe(1);
+      expect(result.code).toBe(1);
       expect(child.kill).toHaveBeenCalledTimes(1);
       expect(child.kill).toHaveBeenCalledWith('SIGKILL');
       expect(kill).not.toHaveBeenCalled();
@@ -876,6 +888,172 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     });
   });
 
+  describe('whether a capped chain is confirmed dead', () => {
+    // The chain at the cap: the shell 4242 and one process under it.
+    const shell = winLine(4242, 1, startedAt(10), 'bash.exe -c x');
+    const step = winLine(4243, 4242, startedAt(11), 'node.exe a.js');
+    const atKill = [shell, step].join('\n');
+    const unrelated = winLine(9999, 1, startedAt(1), 'unrelated');
+
+    it('is confirmed when the exit was seen and the second listing is empty', async () => {
+      const { result, tools } = await hitWindowsCap({ list: [atKill, ''] });
+
+      expect(result).toEqual({ code: 1, cap: 'confirmed' });
+      expect(tools.listings).toHaveLength(2);
+    });
+
+    it("is confirmed when the second listing holds nothing of the chain, a chain pid's new owner among it", async () => {
+      const after = [
+        unrelated,
+        winLine(4243, 9999, startedAt(40), 'node.exe a-new-owner-of-the-pid'),
+      ].join('\n');
+
+      const { result } = await hitWindowsCap({ list: [atKill, after] });
+
+      expect(result).toEqual({ code: 1, cap: 'confirmed' });
+    });
+
+    it.each([
+      ['a process of the chain is still alive', step],
+      [
+        'a worker absent from the first listing has a listed parent',
+        winLine(4300, 4243, startedAt(30), 'node.exe vitest-worker.js'),
+      ],
+      [
+        'a process absent from the first listing has the root shell for parent',
+        winLine(4301, 4242, startedAt(30), 'node.exe gate-select.mjs'),
+      ],
+    ])('is unconfirmed when %s', async (_what, left) => {
+      const { result } = await hitWindowsCap({
+        list: [atKill, [unrelated, left].join('\n')],
+      });
+
+      expect(result).toEqual({ code: 1, cap: 'unconfirmed' });
+    });
+
+    // The second listing is empty in each, so only the first one is why.
+    it.each([
+      ['the first listing cannot be read', new Error('timed out')],
+      ['only the shell is stopped, as it is not listed', step],
+      [
+        'only the shell is stopped, as it has no start time',
+        [winLine(4242, 1, null, 'bash.exe -c x'), step].join('\n'),
+      ],
+      [
+        'a process under the chain had no start time',
+        [atKill, winLine(4250, 4242, null, 'node.exe no-start-time')].join(
+          '\n',
+        ),
+      ],
+    ])('is unconfirmed when %s', async (_what, first) => {
+      const { result } = await hitWindowsCap({ list: [first, ''] });
+
+      expect(result).toEqual({ code: 1, cap: 'unconfirmed' });
+    });
+
+    it('is unconfirmed when the second listing rejects: an unreadable listing is not an empty one', async () => {
+      const { result, tools } = await hitWindowsCap({
+        list: [atKill, new Error('timed out')],
+      });
+
+      expect(result).toEqual({ code: 1, cap: 'unconfirmed' });
+      expect(tools.listings).toHaveLength(2);
+    });
+
+    it('takes the second listing once the exit is seen, and waits past the give-up time for its answer', async () => {
+      pretendPlatform('win32');
+      vi.useFakeTimers(FAKE_TIMERS);
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+      const late = Promise.withResolvers();
+      const tools = fakeTools({ list: [atKill, late.promise] });
+      const { child } = fakeChain(4242);
+      const lock = fakeLock();
+
+      let settled = false;
+      const run = runGate({
+        stepsCmd: 'x',
+        shell: 'C:\\bash.exe',
+        lock,
+        holdCapMs: HOLD_CAP_MS,
+      }).finally(() => {
+        settled = true;
+      });
+      vi.advanceTimersByTime(HOLD_CAP_MS);
+      await waitFor(() => kill.mock.calls.length > 0, 'the kill');
+      // Not before the exit: a list taken now could still hold the chain.
+      expect(tools.listings).toHaveLength(1);
+      child.emit('exit', 1, null);
+      expect(tools.listings).toHaveLength(2);
+
+      await vi.advanceTimersByTimeAsync(2 * KILL_WAIT_MS);
+      await realSleep(50);
+      expect(settled).toBe(false);
+      expect(lock.release).not.toHaveBeenCalled();
+      late.resolve('');
+
+      expect(await soon(run, 'the second listing to be read')).toEqual({
+        code: 1,
+        cap: 'confirmed',
+      });
+      expect(lock.release).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['confirmed', 'the second listing holds nothing of the chain', ''],
+      [
+        'unconfirmed',
+        'a chain process is still there under the same pid',
+        ' 4243     1 node a.js',
+      ],
+    ])('on Linux is %s when %s', async (cap, _what, left) => {
+      pretendPlatform('linux');
+      vi.useFakeTimers(FAKE_TIMERS);
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+      fakeTools({
+        list: [
+          ' 4242     1 bash -c x\n 4243  4242 node a.js',
+          `${left}\n 9999     1 unrelated`,
+        ],
+      });
+      const { child } = fakeChain(4242);
+
+      const run = runGate({
+        stepsCmd: 'x',
+        shell: '/bin/sh',
+        lock: fakeLock(),
+        holdCapMs: HOLD_CAP_MS,
+      });
+      vi.advanceTimersByTime(HOLD_CAP_MS);
+      await waitFor(() => kill.mock.calls.length > 0, 'the group kill');
+      child.emit('exit', null, 'SIGKILL');
+
+      expect(await run).toEqual({ code: 1, cap });
+    });
+
+    it('on Linux is unconfirmed when the first listing has no root process, so the root is not known', async () => {
+      pretendPlatform('linux');
+      vi.useFakeTimers(FAKE_TIMERS);
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+      fakeTools({ list: [' 4243  4242 node a.js', ''] });
+      const { child } = fakeChain(4242);
+
+      const run = runGate({
+        stepsCmd: 'x',
+        shell: '/bin/sh',
+        lock: fakeLock(),
+        holdCapMs: HOLD_CAP_MS,
+      });
+      vi.advanceTimersByTime(HOLD_CAP_MS);
+      await waitFor(() => kill.mock.calls.length > 0, 'the group kill');
+      child.emit('exit', null, 'SIGKILL');
+
+      expect(await run).toEqual({ code: 1, cap: 'unconfirmed' });
+    });
+  });
+
   it('still kills the process group on Linux, and says it does not know what ran, when ps fails', async () => {
     pretendPlatform('linux');
     vi.useFakeTimers(FAKE_TIMERS);
@@ -894,7 +1072,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     await waitFor(() => kill.mock.calls.length > 0, 'the group kill');
     child.emit('exit', null, 'SIGKILL');
 
-    expect(await run).toBe(1);
+    expect((await run).code).toBe(1);
     expect(kill).toHaveBeenCalledWith(-4242, 'SIGKILL');
     expect(child.kill).not.toHaveBeenCalled();
     const line = error.mock.calls
@@ -909,14 +1087,17 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     expect(KILL_WAIT_MS).toBeGreaterThanOrEqual(5_000);
   });
 
-  it.each([['linux'], ['win32']])(
-    'gives up on %s when the chain never reports its exit after the kill, releases once, and still resolves 1',
-    async (platform) => {
+  it.each([
+    ['linux', ' 4242     1 bash -c x'],
+    ['win32', winLine(4242, 1, startedAt(10), 'bash.exe -c x')],
+  ])(
+    'gives up on %s when the chain never reports its exit after the kill, releases once, and resolves 1, unconfirmed',
+    async (platform, list) => {
       pretendPlatform(platform);
       vi.useFakeTimers(FAKE_TIMERS);
       vi.spyOn(console, 'error').mockImplementation(() => {});
       const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
-      fakeTools({ list: '' });
+      const tools = fakeTools({ list });
       const { child } = fakeChain(4242);
       const lock = fakeLock();
 
@@ -944,9 +1125,15 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
       expect(lock.release).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
 
-      expect(await soon(run, 'the runner to give up waiting')).toBe(1);
+      expect(await soon(run, 'the runner to give up waiting')).toEqual({
+        code: 1,
+        cap: 'unconfirmed',
+      });
       expect(lock.release).toHaveBeenCalledTimes(1);
       expect(vi.getTimerCount()).toBe(0);
+      // An exit that comes after the give-up has nothing left to confirm.
+      child.emit('exit', null, 'SIGKILL');
+      expect(tools.listings).toHaveLength(1);
     },
   );
 
@@ -970,7 +1157,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     await waitFor(() => child.kill.mock.calls.length > 0, 'the fallback kill');
     child.emit('exit', null, 'SIGKILL');
 
-    expect(await run).toBe(1);
+    expect((await run).code).toBe(1);
     expect(kill).toHaveBeenCalledWith(-4242, 'SIGKILL');
     expect(child.kill).toHaveBeenCalledWith('SIGKILL');
   });
@@ -993,7 +1180,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     await waitFor(() => child.kill.mock.calls.length > 0, 'the shell kill');
     child.emit('exit', null, 'SIGKILL');
 
-    expect(await run).toBe(1);
+    expect((await run).code).toBe(1);
     expect(child.kill).toHaveBeenCalledWith('SIGKILL');
     // No group to signal: it was not started as a group leader.
     expect(kill).not.toHaveBeenCalled();
@@ -1026,7 +1213,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     expect(lock.release).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledWith(expect.stringContaining('kill EPERM'));
     child.emit('exit', 2, null);
-    expect(await run).toBe(2);
+    expect(await run).toEqual({ code: 2, cap: 'none' });
     expect(lock.release).toHaveBeenCalledTimes(1);
     expectSignalListenersRestored(before);
   });
@@ -1070,7 +1257,7 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
       holdCapMs: HOLD_CAP_MS,
     });
     child.emit('exit', 0, null);
-    expect(await run).toBe(0);
+    expect(await run).toEqual({ code: 0, cap: 'none' });
     vi.advanceTimersByTime(2 * HOLD_CAP_MS);
 
     expect(kill).not.toHaveBeenCalled();
@@ -1096,12 +1283,67 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     // The cap has fired and is looking at the process list; the chain finishes.
     child.emit('exit', 0, null);
 
-    expect(await run).toBe(0);
+    expect(await run).toEqual({ code: 0, cap: 'none' });
     // The cap then finds the chain gone and does nothing: no kill (the pid may
     // be somebody else's by now) and no line saying the chain was killed.
     await realSleep(100);
     expect(kill).not.toHaveBeenCalled();
     expect(error).not.toHaveBeenCalled();
+  });
+});
+
+describe('survivorsOf', () => {
+  const at = (pid, ppid, created) => ({ pid, ppid, cmd: `p${pid}`, created });
+  // The root shell and two processes under it, as the list at the kill had them.
+  const first = [at(100, 1, 10), at(101, 100, 11), at(102, 101, 12)];
+  const survivors = (second, checkCreation = true) =>
+    survivorsOf(first, second, { checkCreation }).sort((a, b) => a - b);
+
+  it.each([
+    ['an empty second listing', [], []],
+    ['only processes outside the chain', [at(7, 1, 5), at(8, 7, 20)], []],
+    ['a pid reused with another start time', [at(101, 1, 30)], []],
+    ['a process of the chain still alive', [at(102, 101, 12)], [102]],
+    ['the root itself still alive', [at(100, 1, 10)], [100]],
+    ['an orphan created after its listed parent', [at(200, 101, 15)], [200]],
+    [
+      'a child of the root created after the first listing',
+      [at(201, 100, 40)],
+      [201],
+    ],
+    ["a child started in its parent's own tick", [at(206, 101, 11)], [206]],
+    ['a child dated before its parent', [at(202, 101, 9)], []],
+    [
+      'a grandchild listed before its parent',
+      [at(204, 203, 42), at(203, 102, 41)],
+      [203, 204],
+    ],
+    [
+      'what hangs below a child that is left out',
+      [at(202, 101, 9), at(207, 202, 50)],
+      [],
+    ],
+    [
+      'a child with no start time, which nothing rules out',
+      [at(205, 101, null)],
+      [205],
+    ],
+    // The root's parent is no process of the chain, so only its pid finds it.
+    [
+      'a chain pid with no start time, which nothing rules out',
+      [at(100, 1, null)],
+      [100],
+    ],
+  ])('with start times checked: %s', (_what, second, expected) => {
+    expect(survivors(second)).toEqual(expected);
+  });
+
+  it('with checkCreation false (Linux) goes by the pid alone', () => {
+    // The same pid with another start time, and a child dated before the
+    // process it names: neither is ruled out.
+    expect(survivors([at(101, 1, 30), at(202, 102, 1)], false)).toEqual([
+      101, 202,
+    ]);
   });
 });
 
@@ -1122,7 +1364,7 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
         holdCapMs: HOLD_CAP_MS,
       });
 
-      expect(result).toBe(code);
+      expect(result).toEqual({ code, cap: 'none' });
       expect(lock.release).toHaveBeenCalledTimes(1);
     },
   );
@@ -1138,7 +1380,7 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
       holdCapMs: HOLD_CAP_MS,
     });
 
-    expect(result).toBe(0);
+    expect(result).toEqual({ code: 0, cap: 'none' });
   });
 
   it('runs the chain with the env it was given on top of the one it was started with', async () => {
@@ -1153,7 +1395,7 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
       env: { GATE_RUNNER_GIVEN: 'given' },
     });
 
-    expect(result).toBe(0);
+    expect(result).toEqual({ code: 0, cap: 'none' });
   });
 
   it('rejects when the shell cannot be started, and still releases the lock', async () => {
@@ -1191,7 +1433,7 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
       holdCapMs: HOLD_CAP_MS,
     });
 
-    expect(result).toBe(3);
+    expect(result).toEqual({ code: 3, cap: 'none' });
     expect(error).toHaveBeenCalledWith(
       expect.stringMatching(/could not release the gate lock.*pipe gone/s),
     );
@@ -1269,7 +1511,7 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
     // kills whatever Windows hands that pid to next. One still alive stays
     // recorded, for the clean-up to stop, whatever the assertions below say.
     if (!isAlive(chainPid)) chainPid = undefined;
-    expect(result).toBe(5);
+    expect(result).toEqual({ code: 5, cap: 'none' });
     expect(aliveAtRelease).toBe(false);
     expect(chainPid).toBeUndefined();
     expect(lock.release).toHaveBeenCalledTimes(1);
@@ -1400,7 +1642,11 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
       CHILD_TIMEOUT,
     );
 
-    expect(result).toBe(1);
+    expect(result.code).toBe(1);
+    // What the real second list says on this machine. Linux is not held to
+    // 'confirmed': a process not yet reaped is still listed there.
+    expect(['confirmed', 'unconfirmed']).toContain(result.cap);
+    if (process.platform === 'win32') expect(result.cap).toBe('confirmed');
     // Each pid is forgotten the moment it is seen dead, not when both are: if
     // the outer node dies and the inner one does not (the regression this test
     // is for), the clean-up must not still hold the outer's pid for the rest

@@ -403,7 +403,7 @@ async function sync(root) {
   }
   // runGate releases both in a `finally`, whatever the install does: the lane
   // first, then the main lock, the reverse of the order they were taken in.
-  const code = await runGate({
+  const { code } = await runGate({
     stepsCmd: `${quote(process.execPath)} ${quote(SELF)} --install`,
     shell: true,
     lock: jointLock([lane, main]),
