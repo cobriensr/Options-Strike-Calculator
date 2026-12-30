@@ -68,6 +68,7 @@ import {
   neonOverPglite,
 } from '../../api/__tests__/pglite-migrations.js';
 import {
+  CME_FULL_CLOSURE_DATES,
   compareExpiry,
   parseContract,
   type FuturesRoot,
@@ -107,6 +108,11 @@ function isWeekend(date: string): boolean {
   return day === 0 || day === 6;
 }
 
+/** No CME session has this trade date. */
+function isNoSession(date: string): boolean {
+  return isWeekend(date) || CME_FULL_CLOSURE_DATES.has(date);
+}
+
 /** The first `count` weekdays from `start`. */
 function weekdaysFrom(start: string, count: number): string[] {
   const days: string[] = [];
@@ -144,7 +150,11 @@ function buildHistory(index: number): History {
     root === 'ES'
       ? ['ESU6', 'ESZ6']
       : ['CLU6', 'CLV6', 'CLX6', 'CLZ6'].slice(0, 2 + Math.floor(rand() * 3));
-  const sessions = weekdaysFrom(SEED_START, 8 + Math.floor(rand() * 15));
+  // A CME full-closure day has no session, so no candles either:
+  // ensureFrontMonth would fill a date that had volume.
+  const sessions = weekdaysFrom(SEED_START, 8 + Math.floor(rand() * 15)).filter(
+    (d) => !CME_FULL_CLOSURE_DATES.has(d),
+  );
   const last = sessions.at(-1) ?? SEED_START;
   // The running session, or the day after the last one with candles (a
   // weekend, or a weekday whose first candle UW has not posted yet).
@@ -323,15 +333,16 @@ describe('the seed against ensureFrontMonth, on real SQL', () => {
         (r) => r.source === 'candles',
       );
       expect(written.length).toBeGreaterThan(0);
-      // The running session is decided too, unless the date is a weekend
-      // (no CME session has one; a row already stored there stays).
+      // The running session is decided too, unless the date is a weekend or a
+      // CME full-closure day (no CME session has one; a row already stored
+      // there stays).
       expect(
         h.stored.some((s) => s.tradeDate === h.today) ||
           written.some((r) => r.trade_date === h.today),
       ).toBe(
-        !isWeekend(h.today) || h.stored.some((s) => s.tradeDate === h.today),
+        !isNoSession(h.today) || h.stored.some((s) => s.tradeDate === h.today),
       );
-      expect(written.filter((r) => isWeekend(r.trade_date))).toEqual([]);
+      expect(written.filter((r) => isNoSession(r.trade_date))).toEqual([]);
 
       // 2. Decide every one of those dates again, one at a time, oldest
       //    first, from the volumes and the stored rows that remain.
