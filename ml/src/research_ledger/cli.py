@@ -79,6 +79,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -649,7 +650,11 @@ def _import_problems(sources: Mapping[str, bytes]) -> list[str]:
     for path, source in sources.items():
         where = report.ascii_inline(path)
         try:
-            tree = ast.parse(source, filename=where)
+            # A warning about an invalid escape would print a character of the file
+            # raw, and where warnings are errors the file would not parse.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(source, filename=where)
         except (SyntaxError, ValueError, MemoryError, RecursionError) as error:
             line = getattr(error, "lineno", None) or "unknown"
             found.append((path, 0, f"{where} cannot be parsed (line {line})"))

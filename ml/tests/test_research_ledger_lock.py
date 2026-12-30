@@ -597,6 +597,10 @@ def test_lock_signs_the_commit_it_pinned_even_if_head_moves(
     for command in ("show", "merge-base", "ls-tree"):
         [args] = [args for args in later if args[0] == command]
         assert any(word == SHA or word.startswith(f"{SHA}:") for word in args)
+    # FakeGit lists the same files whatever it is asked for, so pin what `lock` asks
+    # ls-tree for: the plan, its code and the study's entry files.
+    [listing] = [args for args in later if args[0] == "ls-tree"]
+    assert listing[listing.index("--") + 1 :] == (PLAN_PATH, CODE, ENTRY)
     # The forward check, then each scanned file's bytes, all at the pinned commit.
     assert [args for args in later if args[0] == "cat-file"] == [
         ("cat-file", "-e", f"{SHA}:{FORWARD}"),

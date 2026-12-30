@@ -9,6 +9,7 @@ also proven on a made-up repository.
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -136,8 +137,8 @@ def problems_of(source: str | bytes, path: str = "a.py") -> list[str]:
             ["2: opens research_run outside a function"],
             id="run-in-a-class-body",
         ),
-        # A recursive walk raises RecursionError on this; ast.parse takes it (3.12 to
-        # 3.14 all refuse one near 3000 terms).
+        # A recursive walk raises RecursionError on this, and ast.parse takes it (3.12
+        # and 3.13 refuse one near 3000 terms; 3.14 takes far more).
         pytest.param(
             "def f():\n    x = 1" + "+1" * 1500 + "\n    import y\n",
             ["3: imports y inside f"],
@@ -276,6 +277,19 @@ def test_a_bom_or_a_coding_cookie_is_read(source):
 )
 def test_a_file_that_does_not_parse_is_a_problem(source, line):
     assert problems_of(source) == [f"a.py cannot be parsed (line {line})"]
+
+
+def test_a_syntax_warning_is_neither_printed_nor_a_problem():
+    # `\d` is an invalid escape. The parser's warning would print a character of the
+    # file raw, and where warnings are errors the file would not parse.
+    source = b'p = "\\d"\n'
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert problems_of(source) == []
+    with warnings.catch_warnings(record=True) as printed:
+        warnings.simplefilter("always")
+        assert problems_of(source) == []
+    assert printed == []
 
 
 def test_a_value_error_from_the_parser_is_a_problem(monkeypatch):
