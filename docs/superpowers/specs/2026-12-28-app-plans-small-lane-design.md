@@ -378,8 +378,8 @@ That rule says to show the time saved, from existing numbers, before building.
   - with no `lane`, nothing changes.
 - **`runGate`:**
   - a normal end gives `cap: 'none'`;
-  - a cap with the chain's exit seen and an empty second listing gives `'confirmed'`;
-  - each of these gives `'unconfirmed'`: the give-up timer, the shell-only case, a process without a start time, a descendant in the second listing.
+  - a cap with the chain's exit seen and a second listing that holds the gate's own process but no survivor gives `'confirmed'`;
+  - each of these gives `'unconfirmed'`: the give-up timer, the shell-only case, a process without a start time, a descendant in the second listing, a second listing without the gate's own process (an empty one included). A real listing always holds the process taking it, so one without it means the listing tool failed silently (ruling R2, 2026-12-29).
 - **`sync`:** still logs "failed: the install step exited with code N" from the new result.
 - **`runPlan`:**
   - an app gate takes main when main is free; the lane when a full gate holds main, or a holder with no `full`; and main's line when any other gate holds it;

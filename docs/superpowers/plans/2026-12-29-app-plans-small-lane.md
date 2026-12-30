@@ -149,7 +149,7 @@
 - `cap` is `'confirmed'` only when all four hold:
   - the child's exit was seen after the kill, before the `KILL_WAIT_MS` give-up;
   - the kill-time walk's `noStartTime` is 0 and it wasn't `SHELL_ONLY`;
-  - the second `listProcesses` resolved. A timeout (`LIST_TIMEOUT_MS`) or a tool error makes the cap `'unconfirmed'`: an unreadable listing is never read as an empty one;
+  - the second `listProcesses` resolved and holds the gate's own `process.pid`. A timeout (`LIST_TIMEOUT_MS`), a tool error, or a listing without that pid (an empty one included) makes the cap `'unconfirmed'`: a real listing always holds the process taking it, so an unreadable or silently failed listing is never read as an empty one (ruling R2, 2026-12-29);
   - `survivorsOf(...)` over it is empty.
 
   Every other capped end is `'unconfirmed'`, the give-up timer included.
@@ -158,7 +158,7 @@
 - [ ] **Step 1: Write the failing tests** in `gate-runner.test.mjs`, with the file's `fakeChain`, `fakeTools`, `winLine`, `hitWindowsCap` and fake timers.
   - **Setup:** `fakeTools` returns the same `list` on every call today. Let it take a queue of listings, or a rejection, one per call.
   - A normal end gives `{ code: 0, cap: 'none' }`.
-  - A Windows cap with the exit seen and an empty second listing gives `{ code: 1, cap: 'confirmed' }`.
+  - A Windows cap with the exit seen and a second listing holding only the gate's own process gives `{ code: 1, cap: 'confirmed' }`.
   - Each of these gives `'unconfirmed'`:
     - the give-up timer firing;
     - `SHELL_ONLY`;
@@ -166,7 +166,8 @@
     - a survivor in the second listing;
     - a worker absent from the first listing whose parent was listed;
     - a process absent from the first listing whose parent is the root shell;
-    - a second listing that rejects.
+    - a second listing that rejects;
+    - a second listing without the gate's own pid, an empty one included.
   - A `survivorsOf` table covers:
     - an empty second listing;
     - a pid reused with another `created` (not a survivor);
