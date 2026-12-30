@@ -18,6 +18,7 @@ New to the repo? Read [README.md](../README.md) → [ONBOARDING.md](ONBOARDING.m
 | [ARCHITECTURE.md](ARCHITECTURE.md)         | System design, project structure, data flow, security, math, data pipeline                           |
 | [FEATURES.md](FEATURES.md)                 | Full feature surface                                                                                 |
 | [AI_SYSTEMS.md](AI_SYSTEMS.md)             | The Claude pipeline, retrieval and memory, LLM evaluation and the agent workflow, mapped to code     |
+| [case-studies/](case-studies/README.md)    | First-person write-ups of parts of the repo, one per kind of engineering work                        |
 | [DEPLOYMENT.md](DEPLOYMENT.md)             | Vercel + Railway deploy, test suites, CI                                                             |
 | [ENVIRONMENT.md](ENVIRONMENT.md)           | The environment variables and where each comes from                                                  |
 | [TRADING_WORKFLOW.md](TRADING_WORKFLOW.md) | The 5-phase intraday workflow and the structure-selection and management rules in the analyze prompt |
