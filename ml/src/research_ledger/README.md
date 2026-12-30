@@ -174,15 +174,25 @@ Exit codes: `0` ok, `1` a check failed, `2` the ledger was unavailable or the us
   2. The plan file passes the policy, and matches its committed text.
   3. The plan holds no secret value.
   4. After `git fetch origin`, the commit is on `origin/main`.
-  5. The plan file and every `code` path are tracked at the commit and clean, with `HEAD` still at that commit, so the files on disk are the ones being locked.
+  5. The plan file, every `code` path and the study's registered entry files are tracked at the commit and clean, with `HEAD` still at that commit, so the files on disk are the ones being locked.
   6. The commit has `ml/src/research_ledger/forward.py`, so it can run its own forward test. **Until Plan 3's Phase 5a lands, every lock is refused here.**
-  7. The plan id is unused, and `supersedes` names a plan of the same study.
-  8. Both history windows end before today in New York, and the holdout holds at least `min_n` NYSE sessions.
-  9. A signer is stored, and every plan with a verified signature can be read.
+  7. The study files import everything at the top. Every `.py` file of the `code` paths and every entry file, read as the commit holds it, imports nothing inside a function and opens `research_run` only inside one. An `import` or `from` statement counts, and so does a call to `__import__` or to anything named `import_module`. A lambda's body is a function body. A decorator or a default argument is not, unless its `def` is itself inside a function. A file that does not parse fails too. The refusal lists every problem, 20 lines at most and then `and <k> more`, such as `ml/src/example_study/run.py:41: imports my_settings inside evaluate`. Why: a confirmatory run compares what is loaded at [start check 6](#confirmatory-runs). A module imported later is compared only at the finish, after the held-back days were read, so a mismatch there uses them up.
+  8. The plan id is unused, and `supersedes` names a plan of the same study.
+  9. Both history windows end before today in New York, and the holdout holds at least `min_n` NYSE sessions.
+  10. A signer is stored, and every plan with a verified signature can be read.
 
   Then it prints the study, the plan id and the commit it is about to sign, and the family the plan would join, with this plan in it: its plans, `m` and the threshold, the holdout's state and the unpinned params. Every plan object that does not count, of any study, is listed as ignored under the report's warning; it blocks nothing. Then it asks for the plan id and then `yes`, signs, checks the signature against the stored signer, checks that redaction would leave the object as it is, and writes it. A plan id is used up only by a write.
 
 - **`checkout <study> <plan_id>`** reads the plan object, verifies its signature, and checks out the locked commit, detached, at `.worktrees/research.<study>.<plan_id>` under the main checkout. It locks the worktree (`git worktree lock`), so the prune hook keeps it. A repeat prints the path; a worktree there at another commit exits 1. It writes nothing to the ledger and signs nothing, so a Claude session may run it. It links no data and no venv: `ml/data/` and the venvs live in the main folder. To run the study there, see [Confirmatory runs](#confirmatory-runs).
+
+#### What lock check 7 does not cover
+
+- **Files outside the scanned ones,** such as a shared helper under `ml/src/utils/`. Their imports inside functions are not checked, so one that imports a file the commit does not hold, such as a gitignored one, still fails only at the finish. A committed file imported late matches the locked commit, except under `constants.OUTPUT_PATHS` (such as `ml/experiments/`): the clean-tree check ignores changes there, so an edited or untracked `.py` in one can mismatch.
+- **Other ways to import:** `exec`, `runpy`, `importlib.util.spec_from_file_location` with `exec_module`, `importlib.reload`, an `import_module` under another name (`from importlib import import_module as load`) or reached through `getattr`, and unpickling (`pickle` or `joblib` import the class's module).
+- **A generator expression at module level** that is consumed later.
+- **`research_run` is matched by name.** Under another name (`as rr`), or through a function that returns `research_run(…)` for the module to enter, a run at module level passes. No study does either.
+- **A file edited during a run,** after it was loaded. The finish check reads the bytes on disk.
+- **A Python with lazy imports** (PEP 810, planned for 3.15) would defer module-level imports. Revisit this check before the ml venv moves to one.
 
 ### Plans in the report
 
@@ -225,7 +235,7 @@ Run confirmatory studies with the repo venv, built from a Python that is not the
 3. `HEAD` is the locked SHA.
 4. No loaded module comes from outside this checkout and the interpreter's own install. This catches the main folder's edited `ml/src` reached through `PYTHONPATH`, `sys.path` or a `.pth` file. It also refuses whatever else loads from elsewhere, such as an editor's debugger or a package in the user site-packages folder. The refusal names the modules, never their paths.
 5. The tree is clean outside `constants.OUTPUT_PATHS`.
-6. The code check below passes on what is loaded by then. So a gitignored `.py` the study has already imported, a module from a nested worktree or a checkout with CRLF line endings is refused before the study reads anything, and no holdout is used up. A module first imported inside the run's body is compared at the finish only, after the data was read, so a mismatch there does use the holdout up: import everything at the top of the script.
+6. The code check below passes on what is loaded by then. So a gitignored `.py` the study has already imported, a module from a nested worktree or a checkout with CRLF line endings is refused before the study reads anything, and no holdout is used up. A module first imported inside the run's body is compared at the finish only, after the data was read, so a mismatch there does use the holdout up: import everything at the top of the script. `lock` refuses a plan whose scanned files import inside a function ([lock check 7](#signing-and-locking-a-plan)), so their own imports happen at load.
 7. `declared_window` runs from the first day of the tune window to the last day of the holdout, or of the tune window when there is none.
 8. The seeds are the plan's.
 9. Every param the plan pins is there with the same value, and every other one is listed in `unpinned_params` (the study's own plan argument among them, when `params` is `vars(args)`). Values compare as canonical JSON, so `5` and `5.0` differ. The refusal names the key, never a value.

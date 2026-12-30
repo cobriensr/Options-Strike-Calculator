@@ -95,6 +95,26 @@ pass more often than the test says.
 
 A new fill check is a change to `research_ledger/plan.py`.
 
+## The study's files
+
+`lock` reads every `.py` file that `code` names, and the study's entry files, as the
+locked commit holds them. It refuses the plan when one of them imports inside a
+function or opens `research_run` outside one
+([lock check 7](../src/research_ledger/README.md#signing-and-locking-a-plan)). So:
+
+- **Import everything at the top of each file.** An import inside a function, a method
+  or a lambda is refused, a standard-library one too.
+- **Open `research_run` inside a function,** never at module level or in the
+  `if __name__ == "__main__":` block.
+- **List in `code` every repo helper the study loads,** so the check reads it too. The
+  shared plumbing in `INFRA_MODULES` (such as `ml/src/utils/`) cannot be listed, and
+  is not checked.
+
+Why: a confirmatory run compares the code it has loaded when it starts. A module
+imported later is compared only at the finish. Say `evaluate()` does
+`import my_settings`, a file git ignores: the run reads the held-back days, then fails
+its code check, and those days count as seen for every later plan of the family.
+
 ## Changing a plan
 
 A locked plan never changes. Write a new plan with a new `plan_id`, set `supersedes`

@@ -319,6 +319,7 @@ Required fields:
 1. It refuses when `CLAUDECODE=1`, as a tripwire only, and asks the owner to type the `plan_id`. It does not test `isatty()`, which is normally false in Git Bash's mintty and would refuse the owner.
 2. It validates the schema, and checks that the verdict rule's required keys equal the plan's threshold keys exactly. A missing **or extra** key is an error; this is the PAC failure mode.
 3. It runs `git fetch`, then requires HEAD to be on `origin/main` (`git merge-base --is-ancestor HEAD origin/main`) and the plan file and `code` paths to be committed and clean. That way a later rebase cannot strand the locked SHA. It also refuses unless the HEAD tree contains Phase 5a's `forward.py`, so every locked commit can run its own forward test.
+   - Added 2026-12-29: it also refuses a study file that imports inside a function or opens `research_run` outside one ([design](2026-12-29-research-ledger-top-imports-design.md)).
 4. It prints the family the plan joins, with every plan already in it and the family's current Bonferroni threshold (see "Families"), and the holdout status. Then it asks for a final yes.
 5. It signs `plan_sha256` and the locked SHA with the owner's dedicated lock key (`ssh-keygen -Y sign -n research-ledger-lock`). `ssh-keygen` asks for the key's passphrase.
 6. It writes the plan object with `If-None-Match: *`. Its `LastModified` is the lock time.

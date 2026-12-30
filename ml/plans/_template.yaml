@@ -61,5 +61,8 @@ params:
   exit_fill: bid
 unpinned_params: [data_dir, out_dir]
 
+# List every repo helper the study loads, apart from the shared plumbing. In these
+# files, and in the study's entry files, import everything at the top: `lock` refuses
+# an import inside a function (see README.md, "The study's files").
 code:
   - ml/src/example_study/
