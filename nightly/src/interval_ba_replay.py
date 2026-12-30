@@ -68,7 +68,7 @@ import contextlib
 import hashlib
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Context, Decimal
 from typing import Any
@@ -811,6 +811,10 @@ class DayPlan:
     removed because they hold an acknowledgement, which a delete would lose. sha256 is over the
     day and the four write lists, in canonical order, so a stored plan can be checked against a
     fresh one.
+
+    value_mismatched_rows names each row value_mismatched counts, for the health alert: its key
+    (option_chain, bucket_start in UTC) and the columns that differ, never their values. It is
+    left out of to_json, the sha and equality, so a plan read back from a file has none.
     """
 
     day: date
@@ -833,6 +837,9 @@ class DayPlan:
     flag_updates: tuple[tuple[int, bool, bool], ...]
     spot_updates: tuple[tuple[int, Decimal], ...]
     sha256: str
+    value_mismatched_rows: tuple[tuple[tuple[str, datetime], tuple[str, ...]], ...] = field(
+        default=(), compare=False
+    )
 
     def to_json(self) -> dict[str, Any]:
         """The plan as JSON values: the day and times in ISO form, Decimals as strings."""
@@ -866,11 +873,20 @@ class DayPlan:
         )
 
 
-# A DayPlan's count fields: all but the day, the four write lists and the sha.
+# A DayPlan's count fields: all but the day, the four write lists, the sha and the mismatched rows.
 _PLAN_COUNTS: tuple[str, ...] = tuple(
     f.name
     for f in fields(DayPlan)
-    if f.name not in {"day", "inserts", "removes", "flag_updates", "spot_updates", "sha256"}
+    if f.name
+    not in {
+        "day",
+        "inserts",
+        "removes",
+        "flag_updates",
+        "spot_updates",
+        "sha256",
+        "value_mismatched_rows",
+    }
 )
 
 
@@ -1047,11 +1063,12 @@ def _plan_day(
     tape_on = {alert.key: alert for alert in replay.alerts if alert.ticker in on}
     live_on = {row.key: row for row in live if row.ticker in on}
     matched = tape_on.keys() & live_on.keys()
-    mismatched = sum(
-        1
-        for key in matched
-        if any(getattr(tape_on[key], c) != getattr(live_on[key], c) for c in _COMPARED_COLUMNS)
-    )
+    mismatched: list[tuple[tuple[str, datetime], tuple[str, ...]]] = []
+    for key in sorted(matched):
+        alert, row = tape_on[key], live_on[key]
+        columns = tuple(c for c in _COMPARED_COLUMNS if getattr(alert, c) != getattr(row, c))
+        if columns:
+            mismatched.append((alert.key, columns))  # the tape's key: its bucket is in UTC
 
     # Step 3: the on tickers' tape alerts at keys with no row of either source.
     taken = {row.key for row in rows}
@@ -1091,7 +1108,7 @@ def _plan_day(
         live_rows=len(live_on),
         live_missed=len(tape_on.keys() - live_on.keys()),
         live_only=len(live_on.keys() - tape_on.keys()),
-        value_mismatched=mismatched,
+        value_mismatched=len(mismatched),
         inserted=len(inserts),
         inserts_held=held,
         removed=len(removes),
@@ -1105,6 +1122,7 @@ def _plan_day(
         flag_updates=flag_updates,
         spot_updates=spot_updates,
         sha256=_write_set_sha(day, inserts, removes, flag_updates, spot_updates),
+        value_mismatched_rows=tuple(mismatched),
     )
 
 

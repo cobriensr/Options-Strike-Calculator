@@ -114,6 +114,7 @@ COUNT_NAMES = {
 }
 # The DayPlan counts a health message carries, in its `interval_ba_day` context.
 HEALTH_CONTEXT = "interval_ba_day"
+ROWS_KEY = "value_mismatched_rows"  # beside the counts when live and tape rows differ
 HEALTH_COUNTS = (
     "tape_alerts",
     "live_rows",
@@ -1516,8 +1517,8 @@ PRECEDENCE = [
     ({"live_rows": 0, "matched": 0, "live_missed": 40}, "live wrote no alerts"),
     # 5 missed of 40 tape alerts, and 5 live-only of 40 live rows as well.
     ({"live_missed": 5, "live_only": 5, "matched": 35}, "live missed alerts"),
-    # 2 of 20 matched keys differ.
-    ({"matched": 20, "value_mismatched": 2}, "live and tape rows disagree"),
+    # 5 of 20 matched keys differ.
+    ({"matched": 20, "value_mismatched": 5}, "live and tape rows disagree"),
     # 5 of 40 live rows have no tape alert.
     ({"live_only": 5, "matched": 35, "tape_alerts": 35}, "live and tape rows disagree"),
 ]
@@ -1568,10 +1569,15 @@ def test_one_health_message_per_day_by_precedence(
             {"live_missed": 5, "tape_alerts": 49, "live_rows": 44, "matched": 44},
             "live missed alerts",
         ),
-        # value mismatches: at least 20 matched keys, and more than 5% of them.
+        # value mismatches: at least 20 matched keys, at least 5 that differ, and more than 5%.
         ({"matched": 19, "value_mismatched": 19}, None),
-        ({"matched": 20, "value_mismatched": 1}, None),
-        ({"matched": 39, "value_mismatched": 2}, "live and tape rows disagree"),
+        ({"matched": 34, "value_mismatched": 2}, None),  # 2026-12-28: 5.9%, but 2 rows
+        ({"matched": 20, "value_mismatched": 4}, None),  # 20%, but 4 rows
+        ({"matched": 20, "value_mismatched": 5}, "live and tape rows disagree"),
+        ({"matched": 60, "value_mismatched": 5}, "live and tape rows disagree"),
+        ({"matched": 100, "value_mismatched": 5}, None),  # 5% exactly
+        ({"matched": 99, "value_mismatched": 5}, "live and tape rows disagree"),
+        ({"matched": 200, "value_mismatched": 5}, None),  # 2.5%
         # live-only rows: at least 5, and more than 10% of the live rows.
         ({"live_only": 4, "live_rows": 4, "matched": 0}, None),
         ({"live_only": 5, "live_rows": 50, "matched": 45}, None),
@@ -1659,6 +1665,64 @@ def test_every_health_count_reaches_sentry(sdk_transport: _MemoryTransport) -> N
     assert event["fingerprint"] == ["interval-ba-live-health", "live missed alerts", iso]
     assert event["server_name"] == "nightly"
     assert not set(HEALTH_COUNTS) & set(event.get("extra", {}))  # not split across the two
+
+
+def _differing(day: date, count: int, columns: tuple[str, ...]) -> tuple[Any, ...]:
+    """`count` differing rows as a plan records them, ((option_chain, bucket_start), columns),
+    in key order."""
+    return tuple(
+        ((_chain("SPY", "C", 600 + n, day), _at("14:30:00", day)), columns) for n in range(count)
+    )
+
+
+def _row_id(day: date, strike: int) -> str:
+    """The id the health context gives `_differing`'s row at `strike`: its contract and bucket."""
+    return f"{_chain('SPY', 'C', strike, day)} {day.isoformat()}T14:30Z"
+
+
+def test_the_health_context_names_every_differing_row_and_no_value(
+    capture_message: MagicMock,
+) -> None:
+    day = WORK[4]
+    columns = ("ratio_pct", "ask_premium")
+    rows = _differing(day, 12, columns)
+    plan = _plan(day, value_mismatched=12, value_mismatched_rows=rows)
+
+    assert interval_ba_step._report_health(day, plan, FIRED) is True
+
+    # The whole context: the counts, and each row's key with its column names. No UW value.
+    assert capture_message.call_args.kwargs["contexts"] == {
+        HEALTH_CONTEXT: {
+            **{name: getattr(plan, name) for name in HEALTH_COUNTS},
+            ROWS_KEY: {_row_id(day, strike): list(columns) for strike in range(600, 612)},
+        }
+    }
+    assert _row_id(day, 600) == "SPY261104C00600000 2026-11-04T14:30Z"
+
+
+def test_fifty_differing_rows_and_the_total_reach_sentry(sdk_transport: _MemoryTransport) -> None:
+    # Every column of every row differs, the largest the context gets. Through the real SDK:
+    # its `extra` trimming (10 keys) would cut the rows, and `contexts` is not trimmed.
+    day = WORK[4]
+    columns = (
+        "ratio_pct",
+        "ask_premium",
+        "total_premium",
+        "trade_count",
+        "top_trade_premium",
+        "top_trade_size",
+    )
+    plan = _plan(day, value_mismatched=60, value_mismatched_rows=_differing(day, 60, columns))
+
+    assert interval_ba_step._report_health(day, plan, FIRED) is True
+    sentry_sdk.get_client().flush(timeout=5)
+
+    (event,) = [e for e in map(json.loads, sdk_transport.payloads) if "level" in e]
+    context = event["contexts"][HEALTH_CONTEXT]
+    assert context[ROWS_KEY] == {_row_id(day, strike): list(columns) for strike in range(600, 650)}
+    assert context["value_mismatched"] == 60  # the total, beside the 50 listed
+    # Sentry's server may cut a context at about 8 KB (unverified): stay under it.
+    assert len(json.dumps(context)) < 8192
 
 
 def _run_registered(settings: Settings, clock: Clock, run_seconds: float) -> StepOutcome:

@@ -383,6 +383,9 @@ def _health_phrase(plan: DayPlan, fired: int) -> str | None:
     behind a hold. It is judged on `fired`, not on the plan's `tape_alerts`: that counts only the
     tickers live had on, so it is 0 on every day live's detector was off, and on a day one
     ticker was left on and fired nothing.
+
+    The value check also needs 5 differing rows (owner, 2026-12-29): the share alone flagged 2
+    of 34 on 2026-12-28.
     """
     if fired == 0:
         return "tape fired no alerts"  # the replay or the tape read broke
@@ -393,11 +396,13 @@ def _health_phrase(plan: DayPlan, fired: int) -> str | None:
     # At least 5, and more than 10% of the tape's alerts.
     if plan.live_missed >= 5 and plan.live_missed * 10 > plan.tape_alerts:
         return "live missed alerts"
-    # A rule change the settings record does not show: more than 5% of at least 20 matched keys
-    # differ, or at least 5 live rows, more than 10% of them, have no tape alert.
-    if (plan.matched >= 20 and plan.value_mismatched * 20 > plan.matched) or (
-        plan.live_only >= 5 and plan.live_only * 10 > plan.live_rows
-    ):
+    # A rule change the settings record does not show: of at least 20 matched keys, at least 5
+    # and more than 5% differ; or at least 5 live rows, more than 10% of them, have no tape alert.
+    if (
+        plan.matched >= 20
+        and plan.value_mismatched >= 5
+        and plan.value_mismatched * 20 > plan.matched
+    ) or (plan.live_only >= 5 and plan.live_only * 10 > plan.live_rows):
         return "live and tape rows disagree"
     return None
 
@@ -407,19 +412,30 @@ def _report_health(day: date, plan: DayPlan, fired: int) -> bool:
 
     The fingerprint names the day, as report_outcome does for a re-land, so each day opens its
     own issue, which the nightly new-issue rule (events tagged service=nightly) mails. The day's
-    counts, and nothing else, go in the `interval_ba_day` context, not in extras: the SDK trims
-    `extra` to its first 10 keys (MAX_DATABAG_BREADTH), which would drop 3 of the 13, and it does
-    not trim a context.
+    counts go in the `interval_ba_day` context, not in extras: the SDK trims `extra` to its
+    first 10 keys (MAX_DATABAG_BREADTH), which would drop 3 of the 13, and it does not trim a
+    context.
+
+    When matched rows differ, the context also has `value_mismatched_rows`: each row's key
+    ("option_chain bucket_start", UTC) with the columns that differ, for at most 50 rows
+    (`value_mismatched` is the total). So they can be checked, in Neon and the day's replay
+    file, without a tape replay. Never a value: those are UW data.
     """
     phrase = _health_phrase(plan, fired)
     if phrase is None:
         return False
     iso = day.isoformat()
+    context: dict[str, object] = {name: getattr(plan, name) for name in _PLAN_COUNT_NAMES}
+    if plan.value_mismatched_rows:
+        context["value_mismatched_rows"] = {
+            f"{chain} {bucket:%Y-%m-%dT%H:%MZ}": list(columns)
+            for (chain, bucket), columns in plan.value_mismatched_rows[:50]
+        }
     sentry_sdk.capture_message(
         f"nightly interval-ba live health: {phrase}",
         level="error",
         tags={"service": "nightly", "step": _STEP, "day": iso},
-        contexts={"interval_ba_day": {name: getattr(plan, name) for name in _PLAN_COUNT_NAMES}},
+        contexts={"interval_ba_day": context},
         fingerprint=["interval-ba-live-health", phrase, iso],
     )
     return True

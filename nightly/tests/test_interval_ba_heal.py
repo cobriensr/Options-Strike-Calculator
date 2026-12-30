@@ -1185,6 +1185,74 @@ def test_dayplan_json_round_trips(tmp_path, con):
     assert DayPlan.from_json(json.loads(json.dumps(no_spot.to_json()))) == no_spot
 
 
+def test_plan_records_each_differing_row_and_its_columns(tmp_path, con):
+    # B differs in its ratio (the scenario's one). A differs in two columns too, and its live row
+    # was read in another session time zone.
+    tape = _day_tape(tmp_path)
+    _, rows = _scenario(con, tape)
+    rows = [
+        replace(
+            row,
+            ask_premium=Decimal("249000.00"),
+            top_trade_size=6,
+            bucket_start=row.bucket_start.astimezone(ZoneInfo("America/Chicago")),
+        )
+        if row.id == 101
+        else row
+        for row in rows
+    ]
+
+    plan = _heal(_FakeConn(rows), con, tape, [default_settings()], apply=True)
+
+    # In key order, at the tape's UTC bucket, each row with the columns that differ.
+    assert plan.value_mismatched_rows == (
+        ((QQQ_C, _at("14:30:00")), ("ratio_pct",)),
+        ((SPY_C, _at("14:30:00")), ("ask_premium", "top_trade_size")),
+    )
+    assert [at.utcoffset() for (_, at), _ in plan.value_mismatched_rows] == [timedelta(0)] * 2
+    assert plan.value_mismatched == 2
+
+
+def test_differing_rows_stay_out_of_the_stored_plan(tmp_path, con):
+    tape = _day_tape(tmp_path)
+    _, rows = _scenario(con, tape)
+    plan = _heal(_FakeConn(rows), con, tape, [default_settings()])
+    assert plan.value_mismatched_rows
+
+    stored = json.loads(json.dumps(plan.to_json()))
+
+    # The plan file holds what it held before the field, and its sha256 is the same: the one-off
+    # tool reads stored plans back.
+    assert set(stored) == {
+        "day",
+        "root_label_mismatch",
+        "tape_alerts",
+        "live_rows",
+        "live_missed",
+        "live_only",
+        "value_mismatched",
+        "inserted",
+        "inserts_held",
+        "removed",
+        "acknowledged_kept",
+        "flags_changed",
+        "flags_unmatched",
+        "spot_filled",
+        "matched",
+        "inserts",
+        "removes",
+        "flag_updates",
+        "spot_updates",
+        "sha256",
+    }
+    bare = replace(plan, value_mismatched_rows=())
+    assert json.loads(json.dumps(bare.to_json())) == stored
+    read_back = DayPlan.from_json(stored)
+    assert read_back.value_mismatched_rows == ()
+    assert read_back == plan  # equality ignores the rows
+    assert read_back.sha256 == plan.sha256
+
+
 # --- The readers --------------------------------------------------------------------------------
 
 
