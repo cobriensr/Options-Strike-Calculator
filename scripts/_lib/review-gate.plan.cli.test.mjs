@@ -59,6 +59,7 @@ import {
 } from './review-gate.fixtures.mjs';
 import {
   CACHE_DIR,
+  FAILURES_FILE,
   GATE_RUNS_FILE,
   PLAN_FILE,
   TIME_LIMITS_FILE,
@@ -115,18 +116,34 @@ const lingering = () => lingerPreload(cleanups).preload;
 /** A time as the ledger writes it. */
 const ISO = expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
 
-/** A hold under which a chain ran to its end and hit no time limit. */
-const RAN_QUIETLY = { cap: 'none', timeLimits: [], timeLimitCount: 0 };
+/** A hold under which a chain ran to its end and recorded nothing. */
+const RAN_QUIETLY = {
+  cap: 'none',
+  timeLimits: [],
+  timeLimitCount: 0,
+  failures: [],
+  failureCount: 0,
+};
 
 /** A hold under which no chain ran. */
-const NO_CHAIN = { cap: null, timeLimits: null, timeLimitCount: null };
+const NO_CHAIN = {
+  cap: null,
+  timeLimits: null,
+  timeLimitCount: null,
+  failures: null,
+  failureCount: null,
+};
 
-/** A hold as the ledger records one that was given back. */
-const held = (pipe, kind, chain = RAN_QUIETLY) => ({
+/**
+ * A hold as the ledger records one that was given back, with what `chain` says
+ * of it and, for the rest, RAN_QUIETLY.
+ */
+const held = (pipe, kind, chain = {}) => ({
   pipe,
   kind,
   lockedAt: ISO,
   releasedAt: ISO,
+  ...RAN_QUIETLY,
   ...chain,
 });
 
@@ -141,20 +158,39 @@ const limitEntry = (n) => ({
   at: '2026-01-02T03:04:05.000Z',
 });
 
+/** A made-up failure note, told apart from another by `n`. */
+const noteEntry = (n, extra = {}) => ({
+  where: 'test',
+  name: 'AssertionError',
+  project: 'scripts-main',
+  file: 'scripts/_lib/made-up.test.mjs',
+  test: `made up ${n}`,
+  message: 'expected 1 to be 2',
+  expected: '2',
+  actual: '1',
+  at: '2026-01-02T03:04:05.000Z',
+  ...extra,
+});
+
 /**
  * A chain script that does what the reporter does: append `$LIMITS` made-up
- * entries (one, by default) to the file the gate's reporter list names. With
- * `$LIST_TO` set, it also writes the list there, as it was handed over.
+ * entries (one, by default) to the file the gate's reporter list names, and
+ * each note of `$NOTES` (a JSON list, none by default) to the failures file it
+ * names. With `$LIST_TO` set, it also writes the list there, as it was handed
+ * over.
  */
 const APPEND_LIMITS = [
   "const fs = require('node:fs');",
   'const list = process.env.REVIEW_GATE_VITEST_REPORTERS;',
   'if (process.env.LIST_TO) fs.writeFileSync(process.env.LIST_TO, list);',
-  'const [, { file }] = JSON.parse(list).at(-1);',
+  'const [, { file, failuresFile }] = JSON.parse(list).at(-1);',
   'for (let n = 0; n < Number(process.env.LIMITS ?? 1); n++) {',
   `  const entry = ${JSON.stringify(limitEntry(0))};`,
   "  entry.test = 'made up ' + n;",
   "  fs.appendFileSync(file, JSON.stringify(entry) + '\\n');",
+  '}',
+  "for (const note of JSON.parse(process.env.NOTES ?? '[]')) {",
+  "  fs.appendFileSync(failuresFile, JSON.stringify(note) + '\\n');",
   '}',
 ].join('\n');
 
@@ -174,8 +210,8 @@ function ledger(repo) {
  * steps run it), and `vitest` is a stand-in first on the PATH that writes down
  * each run it is asked for as `$VITEST_MAX_WORKERS|<its arguments>`: a line
  * starts `1|` under the small lane's worker cap, and `|` with none. With
- * STANDIN_APPEND set, it appends a made-up time-limit entry as APPEND_LIMITS
- * does. With STANDIN_HOLD set to a path, the stand-in then prints `stand-in
+ * STANDIN_APPEND set, it appends a made-up time-limit entry, and any notes of
+ * $NOTES, as APPEND_LIMITS does. With STANDIN_HOLD set to a path, the stand-in then prints `stand-in
  * vitest is holding` and waits until that file exists (60 s at most), so a
  * test can read the lock while the chain runs; `letGo()` makes the file.
  *
@@ -701,7 +737,7 @@ describe('review-gate run', () => {
       expect(ledger(repo)).toEqual([expect.objectContaining({ code: 3 })]);
     });
 
-    it('records no cap or time limits for a chain that could not be started', () => {
+    it('records no cap, time limits or notes for a chain that could not be started', () => {
       writePackage(repo, 'node chain.cjs');
 
       const missing = path.join(repo, 'no-such-shell');
@@ -772,8 +808,9 @@ describe('review-gate run', () => {
       expect(stamp() !== null).toBe(stamped);
     });
 
-    /** The time-limit file of `repo`'s own worktree. */
+    /** The time-limit and failures files of `repo`'s own worktree. */
     const limitsFile = () => path.join(repo, '.git', TIME_LIMITS_FILE);
+    const failuresFile = () => path.join(repo, '.git', FAILURES_FILE);
 
     /** The holds of the one line `repo`'s ledger has. */
     const holds = () => ledger(repo)[0].holds;
@@ -801,21 +838,87 @@ describe('review-gate run', () => {
           ...own,
           [
             expect.stringMatching(/gate-time-limits-reporter\.mjs$/),
-            { file: expect.any(String) },
+            { file: expect.any(String), failuresFile: expect.any(String) },
           ],
         ]);
-        expect(path.resolve(names.at(-1)[1].file)).toBe(
-          path.resolve(limitsFile()),
+        const [, options] = names.at(-1);
+        expect(path.resolve(options.file)).toBe(path.resolve(limitsFile()));
+        expect(path.resolve(options.failuresFile)).toBe(
+          path.resolve(failuresFile()),
         );
         expect(holds()).toEqual([
           held('main', 'main', {
-            cap: 'none',
             timeLimits: [limitEntry(0)],
             timeLimitCount: 1,
           }),
         ]);
       },
     );
+
+    it("puts the chain's failure notes on the hold, and counts them", () => {
+      write(repo, 'chain.cjs', APPEND_LIMITS);
+      fullPlanRepo();
+
+      const result = runCli(repo, {
+        LIMITS: '0',
+        NOTES: JSON.stringify([noteEntry(0)]),
+      });
+
+      expect(result.status).toBe(0);
+      expect(holds()).toEqual([
+        held('main', 'main', { failures: [noteEntry(0)], failureCount: 1 }),
+      ]);
+    });
+
+    it('keeps 20 of the notes on the hold, and counts them all', () => {
+      write(repo, 'chain.cjs', APPEND_LIMITS);
+      fullPlanRepo();
+      const notes = Array.from({ length: 25 }, (_, n) => noteEntry(n));
+
+      const result = runCli(repo, {
+        LIMITS: '0',
+        NOTES: JSON.stringify(notes),
+      });
+
+      expect(result.status).toBe(0);
+      const [{ failures, failureCount }] = holds();
+      expect(failures).toEqual(notes.slice(0, 20));
+      expect(failureCount).toBe(25);
+    });
+
+    it('keeps the notes that are no assertion, then the stall-like ones, then the rest, each in the order seen', () => {
+      write(repo, 'chain.cjs', APPEND_LIMITS);
+      fullPlanRepo();
+      const plain = Array.from({ length: 18 }, (_, n) => noteEntry(n));
+      const killed = [18, 19].map((n) => noteEntry(n, { actual: 'null' }));
+      const slow = [
+        noteEntry(20, { message: 'expected 61000 to be less than 60000' }),
+      ];
+      const errors = [21, 22, 23, 24].map((n) =>
+        noteEntry(n, {
+          // An error with no name is no assertion either.
+          name: n === 24 ? null : 'TypeError',
+          message: 'x is not a function',
+          expected: null,
+          actual: null,
+        }),
+      );
+
+      const result = runCli(repo, {
+        LIMITS: '0',
+        NOTES: JSON.stringify([...plain, ...killed, ...slow, ...errors]),
+      });
+
+      expect(result.status).toBe(0);
+      const [{ failures, failureCount }] = holds();
+      expect(failures).toEqual([
+        ...errors,
+        ...killed,
+        ...slow,
+        ...plain.slice(0, 13),
+      ]);
+      expect(failureCount).toBe(25);
+    });
 
     it('keeps the first 50 entries on the hold, and counts them all', () => {
       write(repo, 'chain.cjs', APPEND_LIMITS);
@@ -830,9 +933,10 @@ describe('review-gate run', () => {
       expect(timeLimitCount).toBe(53);
     });
 
-    it("clears an earlier chain's file before the chain starts", () => {
+    it("clears an earlier chain's files before the chain starts", () => {
       writePackage(repo, 'node chain.cjs');
       writeFileSync(limitsFile(), `${JSON.stringify(limitEntry(7))}\n`);
+      writeFileSync(failuresFile(), `${JSON.stringify(noteEntry(7))}\n`);
 
       const result = runCli(repo);
 
@@ -840,63 +944,82 @@ describe('review-gate run', () => {
       expect(holds()).toEqual([held('main', 'main')]);
     });
 
-    it('records null, and keeps the exit code, when the file cannot be read', () => {
-      // The chain leaves a folder where the file goes.
-      write(
-        repo,
-        'chain.cjs',
-        [
-          'const [, { file }] = JSON.parse(',
-          '  process.env.REVIEW_GATE_VITEST_REPORTERS,',
-          ').at(-1);',
-          "require('node:fs').mkdirSync(file);",
-          'process.exit(3);',
-        ].join('\n'),
-      );
-      fullPlanRepo();
+    it.each([
+      ['time limits', 'file', { timeLimits: null, timeLimitCount: null }],
+      ['failures', 'failuresFile', { failures: null, failureCount: null }],
+    ])(
+      'records null for the %s, and keeps the exit code, when their file cannot be read',
+      (what, option, nulls) => {
+        // The chain leaves a folder where the file goes.
+        write(
+          repo,
+          'chain.cjs',
+          [
+            'const [, options] = JSON.parse(',
+            '  process.env.REVIEW_GATE_VITEST_REPORTERS,',
+            ').at(-1);',
+            `require('node:fs').mkdirSync(options.${option});`,
+            'process.exit(3);',
+          ].join('\n'),
+        );
+        fullPlanRepo();
 
-      const result = runCli(repo);
+        const result = runCli(repo);
 
-      expect(result.status).toBe(3);
-      expect(result.stderr).toMatch(
-        /^review-gate: could not read the time limits: .*EISDIR/m,
-      );
-      expect(holds()).toEqual([
-        held('main', 'main', {
-          cap: 'none',
-          timeLimits: null,
-          timeLimitCount: null,
-        }),
-      ]);
-    });
+        expect(result.status).toBe(3);
+        expect(result.stderr).toMatch(
+          new RegExp(`^review-gate: could not read the ${what}: .*EISDIR`, 'm'),
+        );
+        expect(holds()).toEqual([held('main', 'main', nulls)]);
+      },
+    );
 
-    it('records null, and keeps the chain running, when the file cannot be cleared', () => {
-      write(repo, 'chain.cjs', APPEND_LIMITS);
-      fullPlanRepo();
-
-      const result = run(
-        repo,
-        process.execPath,
-        ['--require', gatePreload(), CLI, 'run'],
+    it.each([
+      [
+        'time limits',
+        TIME_LIMITS_FILE,
         {
-          npm_config_script_shell: chainShell(),
-          PRELOAD_FAIL_RM: TIME_LIMITS_FILE,
-        },
-      );
-
-      expect(result.status).toBe(0);
-      expect(result.stderr).toMatch(
-        /^review-gate: could not clear the time limits: EBUSY/m,
-      );
-      // What the file holds may be an earlier chain's, so none of it is kept.
-      expect(holds()).toEqual([
-        held('main', 'main', {
-          cap: 'none',
           timeLimits: null,
           timeLimitCount: null,
-        }),
-      ]);
-    });
+          failures: [noteEntry(0)],
+          failureCount: 1,
+        },
+      ],
+      [
+        'failures',
+        FAILURES_FILE,
+        {
+          timeLimits: [limitEntry(0)],
+          timeLimitCount: 1,
+          failures: null,
+          failureCount: null,
+        },
+      ],
+    ])(
+      'records null for the %s, and keeps the chain running, when their file cannot be cleared',
+      (what, fileName, chain) => {
+        write(repo, 'chain.cjs', APPEND_LIMITS);
+        fullPlanRepo();
+
+        const result = run(
+          repo,
+          process.execPath,
+          ['--require', gatePreload(), CLI, 'run'],
+          {
+            npm_config_script_shell: chainShell(),
+            PRELOAD_FAIL_RM: fileName,
+            NOTES: JSON.stringify([noteEntry(0)]),
+          },
+        );
+
+        expect(result.status).toBe(0);
+        expect(result.stderr).toMatch(
+          new RegExp(`^review-gate: could not clear the ${what}: EBUSY`, 'm'),
+        );
+        // What the file holds may be an earlier chain's, so none of it is kept.
+        expect(holds()).toEqual([held('main', 'main', chain)]);
+      },
+    );
 
     it('keeps a passing chain passing, and says so, when the stamp cannot be written', () => {
       // The chain leaves a folder where the stamp goes.
@@ -1105,6 +1228,7 @@ describe('review-gate run', () => {
     it("records a moved gate's two holds, the lane's and then the gate lock's", async () => {
       const { gateRun, mainHolder } = await startMove([], {
         STANDIN_APPEND: '1',
+        NOTES: JSON.stringify([noteEntry(0)]),
       });
       mainHolder.child.kill();
       const { code } = await soon(gateRun.exited, 'the run to end');
@@ -1113,13 +1237,14 @@ describe('review-gate run', () => {
       expect(ledger(repo)).toEqual([
         expect.objectContaining({
           // No chain ran in the lane. The one under the gate lock ran both
-          // Vitest runs, and each added its entry to the same file.
+          // Vitest runs, and each added its entries to the same files.
           holds: [
             held('lane', 'small', NO_CHAIN),
             held('main', 'main', {
-              cap: 'none',
               timeLimits: [limitEntry(0), limitEntry(0)],
               timeLimitCount: 2,
+              failures: [noteEntry(0), noteEntry(0)],
+              failureCount: 2,
             }),
           ],
           full: false,

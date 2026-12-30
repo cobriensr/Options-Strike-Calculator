@@ -505,6 +505,11 @@ export const RULES = Object.freeze(
       tests: ['scripts/_lib/flow-data-backfill.test.mjs', NO_SESSION_SET_TEST],
       why: "flow-data-backfill.test.mjs reads migration #4's CREATE TABLE for flow_data; no-session-set.test.ts checks its SET LOCAL lines (flow-data-backfill-pglite imports the migrations, so a graph finds it)",
     },
+    {
+      pattern: 'api/__tests__/no-database-guard.test.ts',
+      tests: ['scripts/_lib/gate-time-limits-reporter.test.mjs'],
+      why: "gate-time-limits-reporter.test.mjs reads runProbe's time-limit message from it, to hold the reporter's pattern to the wording",
+    },
     // A spawn test whose spawned scripts import an `src/` or `api/` file that
     // the test does not import itself: no graph links the file to the test.
     // spawn-closure-guard.test.mjs fails on a file like that with no row here,

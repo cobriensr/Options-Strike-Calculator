@@ -66,6 +66,7 @@ import {
 } from './review-gate.fixtures.mjs';
 import {
   CACHE_DIR,
+  FAILURES_FILE,
   GATE_RUNS_FILE,
   GATE_RUNS_MAX_BYTES,
   PLAN_FILE,
@@ -75,11 +76,14 @@ import {
   cachesWarm,
   chainReporters,
   clearCaches,
+  clearFailures,
   clearTimeLimits,
   decideCommit,
   decidePlanCoverage,
+  failuresPath,
   needsMarker,
   planFlags,
+  readFailures,
   readGateRuns,
   readMarker,
   readPlanRecord,
@@ -748,7 +752,22 @@ describe('the warm stamp', () => {
   });
 });
 
-describe('the time-limit file', () => {
+describe.each([
+  [
+    'the time-limit file',
+    TIME_LIMITS_FILE,
+    timeLimitsPath,
+    readTimeLimits,
+    clearTimeLimits,
+  ],
+  [
+    'the failures file',
+    FAILURES_FILE,
+    failuresPath,
+    readFailures,
+    clearFailures,
+  ],
+])('%s', (_what, name, pathOf, read, clearFile) => {
   // The library reads the git dir of the current directory, so each test moves
   // into its own repo.
   let repo = '';
@@ -762,14 +781,14 @@ describe('the time-limit file', () => {
     process.chdir(ROOT);
   });
 
-  const file = () => path.join(adminDir(repo), TIME_LIMITS_FILE);
+  const file = () => path.join(adminDir(repo), name);
 
   it("is this worktree's, in its git dir", () => {
-    expect(timeLimitsPath()).toBe(path.resolve(file()));
+    expect(pathOf()).toBe(path.resolve(file()));
   });
 
   it('holds no entry where there is no file', () => {
-    expect(readTimeLimits()).toEqual([]);
+    expect(read()).toEqual([]);
   });
 
   it('gives back what was appended, skipping a torn line', () => {
@@ -779,28 +798,29 @@ describe('the time-limit file', () => {
     appendFileSync(file(), '{"kind":\n');
     appendFileSync(file(), `${JSON.stringify(second)}\n`);
 
-    expect(readTimeLimits()).toEqual([first, second]);
+    expect(read()).toEqual([first, second]);
   });
 
   it('is emptied by a clear, which is fine with nothing to clear', () => {
     appendFileSync(file(), '{"kind":"rpc"}\n');
 
-    clearTimeLimits();
-    clearTimeLimits();
+    clearFile();
+    clearFile();
 
     expect(existsSync(file())).toBe(false);
-    expect(readTimeLimits()).toEqual([]);
+    expect(read()).toEqual([]);
   });
 
   it('throws when the file cannot be read, for the caller to report', () => {
     mkdirSync(file());
 
-    expect(() => readTimeLimits()).toThrow(/EISDIR/);
+    expect(() => read()).toThrow(/EISDIR/);
   });
 });
 
 describe('chainReporters', () => {
   const file = 'C:/made-up/review-gate-time-limits.jsonl';
+  const failuresFile = 'C:/made-up/review-gate-failures.jsonl';
   const reporter = expect.stringMatching(/gate-time-limits-reporter\.mjs$/);
 
   it.each([
@@ -811,10 +831,9 @@ describe('chainReporters', () => {
   ])(
     'names Vitest own pick for agent %s and githubActions %s, then the recorder',
     (agent, githubActions, own) => {
-      expect(chainReporters({ agent, githubActions, file })).toEqual([
-        ...own,
-        [reporter, { file }],
-      ]);
+      expect(
+        chainReporters({ agent, githubActions, file, failuresFile }),
+      ).toEqual([...own, [reporter, { file, failuresFile }]]);
     },
   );
 
@@ -823,6 +842,7 @@ describe('chainReporters', () => {
       agent: true,
       githubActions: false,
       file,
+      failuresFile,
     }).at(-1);
 
     expect(path.isAbsolute(name)).toBe(true);

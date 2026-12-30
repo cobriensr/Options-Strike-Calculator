@@ -88,13 +88,16 @@ import {
   chainReporters,
   clear,
   clearCaches,
+  clearFailures,
   clearTimeLimits,
   decideCommit,
   decidePlanCoverage,
   driftedPaths,
+  failuresPath,
   markerPath,
   needsMarker,
   planFlags,
+  readFailures,
   readMarker,
   readTimeLimits,
   seal,
@@ -107,12 +110,16 @@ import {
 /** @typedef {import('./_lib/review-gate.mjs').GateRun} GateRun */
 /** @typedef {import('./_lib/review-gate.mjs').Hold} Hold */
 /** @typedef {import('./_lib/gate-plan.mjs').Plan} Plan */
+/** @typedef {import('./_lib/gate-time-limits-reporter.mjs').FailureNote} FailureNote */
 
 const USAGE =
   'usage: node scripts/review-gate.mjs <clear|seal|check|run [--full]|stage <id>>';
 
 /** The most time-limit failures a hold lists; it counts them all. */
 const MAX_HOLD_TIME_LIMITS = 50;
+
+/** The most other failures a hold lists; it counts all it read. */
+const MAX_HOLD_FAILURES = 20;
 
 /** The flags each command takes; any other extra argument is a usage error. */
 const FLAGS = new Map([['run', ['--full']]]);
@@ -254,6 +261,8 @@ async function queueAndRecordHold(pipeName, worktree, holds) {
     cap: null,
     timeLimits: null,
     timeLimitCount: null,
+    failures: null,
+    failureCount: null,
   };
   holds.push(hold);
   return {
@@ -266,45 +275,77 @@ async function queueAndRecordHold(pipeName, worktree, holds) {
 }
 
 /**
- * Empty the time-limit file before a chain, so what it holds afterwards is that
- * chain's. False when it could not be emptied: then nothing in it can be
- * trusted. A ledger detail, so it is a warning line and no more.
+ * Empty a file the chain's reporter appends to, before the chain, so what it
+ * holds afterwards is that chain's. False when it could not be emptied: then
+ * nothing in it can be trusted. A ledger detail, so it is a warning line and no
+ * more.
  *
+ * @param {() => void} clearFile
+ * @param {string} what What the file records, for the warning.
  * @returns {boolean}
  */
-function emptiedTimeLimits() {
+function emptied(clearFile, what) {
   try {
-    clearTimeLimits();
+    clearFile();
     return true;
   } catch (err) {
-    console.error(
-      `review-gate: could not clear the time limits: ${err.message}`,
-    );
+    console.error(`review-gate: could not clear the ${what}: ${err.message}`);
     return false;
   }
 }
 
 /**
+ * Where a noted failure sorts on a hold, the likeliest stall under load first:
+ * an error that is no failed assertion; then an assertion that got `null` where
+ * it expected a value (a wait that gave up) or that holds a time under a
+ * ceiling; then every other assertion.
+ *
+ * @param {FailureNote} note
+ * @returns {0 | 1 | 2}
+ */
+function noteTier(note) {
+  if (note.name !== 'AssertionError') return 0;
+  if (note.actual === 'null' || note.message.includes('to be less than')) {
+    return 1;
+  }
+  return 2;
+}
+
+/**
  * Put on `hold` what the chain that just ran under it did: what runGate said of
- * the hold cap, and the failures on a time limit its reporter wrote, when the
- * file was emptied first. A file that cannot be read leaves them null, and the
- * exit code stays the chain's.
+ * the hold cap, and the failures its reporter wrote, those on a time limit and
+ * the others, each only when its file was emptied first. A file that cannot be
+ * read leaves its two fields null, and the exit code stays the chain's.
  *
  * @param {Hold} hold
  * @param {NonNullable<Hold['cap']>} cap
- * @param {boolean} emptied
+ * @param {{ timeLimits: boolean, failures: boolean }} trusted Which of the
+ *   files was emptied before the chain.
  */
-function recordChain(hold, cap, emptied) {
+function recordChain(hold, cap, trusted) {
   hold.cap = cap;
-  if (!emptied) return;
-  try {
-    const limits = readTimeLimits();
-    hold.timeLimits = limits.slice(0, MAX_HOLD_TIME_LIMITS);
-    hold.timeLimitCount = limits.length;
-  } catch (err) {
-    console.error(
-      `review-gate: could not read the time limits: ${err.message}`,
-    );
+  if (trusted.timeLimits) {
+    try {
+      const limits = readTimeLimits();
+      hold.timeLimits = limits.slice(0, MAX_HOLD_TIME_LIMITS);
+      hold.timeLimitCount = limits.length;
+    } catch (err) {
+      console.error(
+        `review-gate: could not read the time limits: ${err.message}`,
+      );
+    }
+  }
+  if (trusted.failures) {
+    try {
+      const notes = readFailures();
+      // A stable sort: within a tier the notes stay in the order seen.
+      hold.failures = notes
+        .toSorted((a, b) => noteTier(a) - noteTier(b))
+        .slice(0, MAX_HOLD_FAILURES);
+      hold.failureCount = notes.length;
+    } catch (err) {
+      console.error(`review-gate: could not read the failures: ${err.message}`);
+    }
   }
 }
 
@@ -399,10 +440,14 @@ async function runQueued({
           agent: Boolean(process.env.CLAUDECODE),
           githubActions: process.env.GITHUB_ACTIONS === 'true',
           file: timeLimitsPath(),
+          failuresFile: failuresPath(),
         }),
       ),
     };
-    const emptied = emptiedTimeLimits();
+    const trusted = {
+      timeLimits: emptied(clearTimeLimits, 'time limits'),
+      failures: emptied(clearFailures, 'failures'),
+    };
     handedOver = true;
     const { code, cap } = await runGate({
       stepsCmd,
@@ -413,7 +458,7 @@ async function runQueued({
       capHint: lane.capHint,
     });
     record.plan = plan;
-    recordChain(lock.hold, cap, emptied);
+    recordChain(lock.hold, cap, trusted);
     // Only a full or an `app` chain type-checks src and api.
     if (code === 0 && (plan.full || plan.areas.includes('app'))) {
       stampWarm(worktree);
@@ -462,18 +507,18 @@ async function runQueued({
  *    Then the chain is built (a bad `review:steps` fails before anything is
  *    deleted), the caches go when the plan says so (a gate ahead may have
  *    been using them until now), `coverage/` goes (every chain starts without
- *    the last run's), and the plan is recorded for `seal`. The time-limit file
- *    is emptied, and the chain runs under that lane's hold cap, environment
- *    (the lane's one Vitest worker, and for every lock the reporter list that
- *    records its time-limit failures) and cap-line hint.
+ *    the last run's), and the plan is recorded for `seal`. The time-limit and
+ *    failures files are emptied, and the chain runs under that lane's hold cap,
+ *    environment (the lane's one Vitest worker, and for every lock the reporter
+ *    list that records its failures in those files) and cap-line hint.
  * 5. Two records (spec: 2026-12-28-app-plans-small-lane-design.md, Design 2
  *    and 6). A chain that passes under a full or `app` plan leaves the warm
  *    stamp. A gate that queued for a lock adds one line to the gate-runs
  *    ledger as its run returns or throws, with each lock it held and, under
- *    the ones a chain ran, its cap and its time-limit failures. A gate killed
- *    first (Ctrl+C while queued, or a closed terminal) adds none, nor does one
- *    refused its worktree, or sealed with nothing to check before it queued.
- *    Neither record can change the exit code.
+ *    the ones a chain ran, its cap, its time-limit failures and its other
+ *    failures. A gate killed first (Ctrl+C while queued, or a closed terminal)
+ *    adds none, nor does one refused its worktree, or sealed with nothing to
+ *    check before it queued. Neither record can change the exit code.
  *
  * The lock rules (R6): each lock is the OS's, tied to this process, so it is
  * freed however the process ends. Even so, a lock is given back as soon as the

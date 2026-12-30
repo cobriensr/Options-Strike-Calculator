@@ -19,9 +19,10 @@
  *
  * `run` also keeps two records that no commit check reads: the gate-runs
  * ledger (one line a gate, in the git common dir) and the warm stamp (in
- * CACHE_DIR, so clearing the caches removes it). A third file, this
- * worktree's `review-gate-time-limits.jsonl`, is how a chain tells the gate
- * which of its tests failed on a time limit. Spec:
+ * CACHE_DIR, so clearing the caches removes it). Two more files of this
+ * worktree are how a chain tells the gate which of its tests failed:
+ * `review-gate-time-limits.jsonl` (on a time limit) and
+ * `review-gate-failures.jsonl` (on anything else). Spec:
  * docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md, Design 2
  * and 6.
  *
@@ -54,6 +55,7 @@ import { git } from './git-run.mjs';
 
 /** @typedef {import('./gate-plan.mjs').Plan} Plan */
 /** @typedef {import('./gate-time-limits-reporter.mjs').TimeLimit} TimeLimit */
+/** @typedef {import('./gate-time-limits-reporter.mjs').FailureNote} FailureNote */
 /** @typedef {{ full: boolean, areas: string[] }} MarkerPlan */
 /**
  * @typedef {object} Marker
@@ -132,6 +134,12 @@ export function clearCaches(worktreeRoot) {
  *   time limit; null when no chain ran, or its file could not be cleared or
  *   read. A capped chain's are a floor.
  * @property {number | null} timeLimitCount How many there were; null as above.
+ * @property {FailureNote[] | null} failures 20 of the chain's other failures,
+ *   the likeliest stalls first (noteTier in scripts/review-gate.mjs); null as
+ *   for timeLimits.
+ * @property {number | null} failureCount How many there were; null as above.
+ *   Each of the chain's Vitest runs writes at most 200, so a chain that reaches
+ *   that has a floor.
  */
 /**
  * @typedef {object} GateRun One line of the gate-runs ledger: a gate that
@@ -227,7 +235,10 @@ export function readGateRuns(commonDir) {
  */
 export const TIME_LIMITS_FILE = 'review-gate-time-limits.jsonl';
 
-/** The reporter that appends to it. */
+/** The same for that chain's other failures, which the same reporter writes. */
+export const FAILURES_FILE = 'review-gate-failures.jsonl';
+
+/** The reporter that appends to them. */
 const TIME_LIMITS_REPORTER = fileURLToPath(
   new URL('./gate-time-limits-reporter.mjs', import.meta.url),
 );
@@ -235,17 +246,23 @@ const TIME_LIMITS_REPORTER = fileURLToPath(
 /**
  * The reporter list a chain's Vitest runs take (`test.reporters`): Vitest's own
  * pick, named again because any list replaces it, then the reporter that
- * writes the time-limit failures to `file`. Vitest's pick is `agent` in an
- * agent's shell, else `default`, plus `github-actions` on a runner of its.
+ * writes the time-limit failures to `file` and the other failures to
+ * `failuresFile`. Vitest's pick is `agent` in an agent's shell, else
+ * `default`, plus `github-actions` on a runner of its.
  *
- * @param {{ agent: boolean, githubActions: boolean, file: string }} chain
- * @returns {(string | [string, { file: string }])[]}
+ * @param {{
+ *   agent: boolean,
+ *   githubActions: boolean,
+ *   file: string,
+ *   failuresFile: string,
+ * }} chain
+ * @returns {(string | [string, { file: string, failuresFile: string }])[]}
  */
-export function chainReporters({ agent, githubActions, file }) {
+export function chainReporters({ agent, githubActions, file, failuresFile }) {
   return [
     agent ? 'agent' : 'default',
     ...(githubActions ? ['github-actions'] : []),
-    [TIME_LIMITS_REPORTER, { file }],
+    [TIME_LIMITS_REPORTER, { file, failuresFile }],
   ];
 }
 
@@ -348,6 +365,25 @@ export function clearTimeLimits() {
  */
 export function readTimeLimits() {
   return jsonLinesIn(timeLimitsPath());
+}
+
+/** @returns {string} Absolute path of this worktree's failures file. */
+export function failuresPath() {
+  return gitPath(FAILURES_FILE);
+}
+
+/** Delete the failures file; a no-op when there is none. */
+export function clearFailures() {
+  rmSync(failuresPath(), { force: true });
+}
+
+/**
+ * What the failures file holds; none when there is no file.
+ *
+ * @returns {FailureNote[]}
+ */
+export function readFailures() {
+  return jsonLinesIn(failuresPath());
 }
 
 /** Delete this worktree's marker; a no-op when there is none. */
