@@ -9,7 +9,10 @@
  * tree object of the whole working tree (tracked, modified and untracked,
  * minus gitignored) as review saw it, and the plan the review ran: whether it
  * was full, and which areas it checked. The plan itself is handed from `run`
- * to `seal` in a second file beside the marker, `review-gate-plan.json`.
+ * to `seal` in a second file beside the marker, `review-gate-plan.json`. An app
+ * chain in the small lane can ask to leave it with a third,
+ * `review-gate-leave-lane.json`, which gate-select writes (spec:
+ * docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md, Design 5).
  *
  * The hook's `check` asks three things of a commit, in this order. It needs a
  * marker at all unless every staged path is `docs`, `python` or `none`
@@ -72,6 +75,9 @@ export const MARKER_FILE = 'review-gate.json';
 
 /** The plan record's file name inside this worktree's git dir. */
 export const PLAN_FILE = 'review-gate-plan.json';
+
+/** The request to leave the small lane, beside the plan record. */
+export const LEAVE_LANE_FILE = 'review-gate-leave-lane.json';
 
 /**
  * Where `review:steps` keeps the tsc, ESLint and Prettier caches, under the
@@ -476,19 +482,23 @@ function isPlan(value) {
 /**
  * Hand the plan this run made to the `seal` that ends its chain, in a file
  * beside the marker. `run` writes it once it holds the lock, before the chain
- * starts, so the plan is the one the chain ran.
+ * starts, so the plan is the one the chain ran. `lane` is written only when it
+ * is `'app'`, for an app chain in the small lane, where gate-select checks its
+ * selection against the lane's limits.
  *
- * @param {{ plan: Plan }} record
+ * @param {{ plan: Plan, lane?: string | null }} record
  */
-export function writePlanRecord({ plan }) {
-  writeFileSync(gitPath(PLAN_FILE), `${JSON.stringify({ plan }, null, 2)}\n`);
+export function writePlanRecord({ plan, lane }) {
+  const record = lane === 'app' ? { plan, lane } : { plan };
+  writeFileSync(gitPath(PLAN_FILE), `${JSON.stringify(record, null, 2)}\n`);
 }
 
 /**
  * The plan of the run in progress, or null when no run has recorded one.
- * Throws on a record it can't trust, so `seal` fails closed.
+ * Throws on a record it can't trust, so `seal` fails closed. `lane` is `'app'`
+ * for an app chain in the small lane, else null.
  *
- * @returns {{ plan: Plan } | null}
+ * @returns {{ plan: Plan, lane: 'app' | null } | null}
  */
 export function readPlanRecord() {
   const file = gitPath(PLAN_FILE);
@@ -501,7 +511,55 @@ export function readPlanRecord() {
     );
   }
   const { full, areas, extraTests, paths, reason } = data.plan;
-  return { plan: { full, areas, extraTests, paths, reason } };
+  return {
+    plan: { full, areas, extraTests, paths, reason },
+    lane: data.lane === 'app' ? 'app' : null,
+  };
+}
+
+/**
+ * Ask the gate that runs this chain to take it out of the small lane:
+ * gate-select writes this, and exits 1, when its selection is not one the lane
+ * takes (gate-select.mjs, appLaneLeaveReason).
+ *
+ * @param {{ stage: string, reason: string }} request
+ */
+export function writeLeaveRequest({ stage, reason }) {
+  writeFileSync(
+    gitPath(LEAVE_LANE_FILE),
+    `${JSON.stringify({ stage, reason }, null, 2)}\n`,
+  );
+}
+
+/**
+ * The request to leave the small lane in this worktree, or null when there is
+ * none. A file that can't be read, or doesn't hold one (a torn write), reads
+ * as `'unreadable'`: something asked, so it is not "no request".
+ *
+ * @returns {{ stage: string, reason: string } | 'unreadable' | null}
+ */
+export function readLeaveRequest() {
+  const file = gitPath(LEAVE_LANE_FILE);
+  let data;
+  try {
+    data = readJsonFile(file, 'leave request');
+  } catch {
+    return 'unreadable';
+  }
+  if (data === undefined) return null;
+  if (
+    !isRecord(data) ||
+    typeof data.stage !== 'string' ||
+    typeof data.reason !== 'string'
+  ) {
+    return 'unreadable';
+  }
+  return { stage: data.stage, reason: data.reason };
+}
+
+/** Delete this worktree's leave request; a no-op when there is none. */
+export function clearLeaveRequest() {
+  rmSync(gitPath(LEAVE_LANE_FILE), { force: true });
 }
 
 /**

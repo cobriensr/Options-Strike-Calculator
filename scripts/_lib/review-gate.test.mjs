@@ -69,6 +69,7 @@ import {
   FAILURES_FILE,
   GATE_RUNS_FILE,
   GATE_RUNS_MAX_BYTES,
+  LEAVE_LANE_FILE,
   PLAN_FILE,
   TIME_LIMITS_FILE,
   WARM_STAMP,
@@ -77,6 +78,7 @@ import {
   chainReporters,
   clearCaches,
   clearFailures,
+  clearLeaveRequest,
   clearTimeLimits,
   decideCommit,
   decidePlanCoverage,
@@ -85,11 +87,13 @@ import {
   planFlags,
   readFailures,
   readGateRuns,
+  readLeaveRequest,
   readMarker,
   readPlanRecord,
   readTimeLimits,
   seal,
   timeLimitsPath,
+  writeLeaveRequest,
   writePlanRecord,
   writeWarmStamp,
 } from './review-gate.mjs';
@@ -926,7 +930,32 @@ describe('the plan record, seal and readMarker', () => {
       writePlanRecord({ plan });
 
       expect(existsSync(path.join(adminDir(repo), PLAN_FILE))).toBe(true);
-      expect(readPlanRecord()).toEqual({ plan: recorded });
+      expect(readPlanRecord()).toEqual({ plan: recorded, lane: null });
+    });
+
+    it('keep the lane of an app chain in the small lane', () => {
+      writePlanRecord({ plan, lane: 'app' });
+
+      expect(readPlanRecord()).toEqual({ plan: recorded, lane: 'app' });
+    });
+
+    it.each([
+      ['no lane', undefined],
+      ['a null lane', null],
+      ['a small lane', 'small'],
+      ['a main lane', 'main'],
+    ])('write no lane for %s, and read it as null', (_label, lane) => {
+      writePlanRecord({ plan, lane });
+
+      const written = JSON.parse(readFileSync(planFile(repo), 'utf8'));
+      expect(written).not.toHaveProperty('lane');
+      expect(readPlanRecord()).toEqual({ plan: recorded, lane: null });
+    });
+
+    it('read a lane it does not know as null', () => {
+      writeFileSync(planFile(repo), JSON.stringify({ plan, lane: 'big' }));
+
+      expect(readPlanRecord().lane).toBeNull();
     });
 
     it('read back the plan without its Vitest stages, though the plan has them', () => {
@@ -945,10 +974,10 @@ describe('the plan record, seal and readMarker', () => {
     });
 
     it('write over an earlier plan', () => {
-      writePlanRecord({ plan: FULL_PLAN });
+      writePlanRecord({ plan: FULL_PLAN, lane: 'app' });
       writePlanRecord({ plan });
 
-      expect(readPlanRecord()).toEqual({ plan: recorded });
+      expect(readPlanRecord()).toEqual({ plan: recorded, lane: null });
     });
 
     it.each([
@@ -996,6 +1025,48 @@ describe('the plan record, seal and readMarker', () => {
         expect(() => readPlanRecord()).toThrow(detail);
       },
     );
+  });
+
+  describe('the leave request', () => {
+    const request = {
+      stage: 'scripts-vitest',
+      reason: 'the selection holds the spawn test scripts/_lib/x.test.mjs',
+    };
+    const leaveFile = () => path.join(adminDir(repo), LEAVE_LANE_FILE);
+
+    it('is kept beside the plan record, and read back as written', () => {
+      writeLeaveRequest(request);
+
+      expect(existsSync(leaveFile())).toBe(true);
+      expect(readLeaveRequest()).toEqual(request);
+    });
+
+    it('reads null when no run asked to leave', () => {
+      expect(readLeaveRequest()).toBeNull();
+    });
+
+    it.each([
+      ['torn', '{"stage":"vitest","rea'],
+      ['empty', ''],
+      ['an empty object', '{}'],
+      ['null', 'null'],
+      ['an array', '[]'],
+      ['without a reason', '{"stage":"vitest"}'],
+      ['with a stage that is not a string', '{"stage":1,"reason":"r"}'],
+    ])('reads unreadable for a file that is %s', (_label, body) => {
+      writeFileSync(leaveFile(), body);
+
+      expect(readLeaveRequest()).toBe('unreadable');
+    });
+
+    it('is gone after clearLeaveRequest, which also takes no request', () => {
+      writeLeaveRequest(request);
+      clearLeaveRequest();
+
+      expect(existsSync(leaveFile())).toBe(false);
+      expect(readLeaveRequest()).toBeNull();
+      expect(() => clearLeaveRequest()).not.toThrow();
+    });
   });
 
   describe('seal', () => {
