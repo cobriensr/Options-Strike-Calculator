@@ -56,7 +56,7 @@ For each fire (`id`, `option_chain_id`, `trigger_time_ct`, `dte`), from `aggrega
 
 ## Checks before any write
 
-- **Right file.** The source's time range comes from its own first and last print, never from `--date` or `replay-day.ts`'s constants. The script refuses (exit non-zero, writes nothing) a source whose prints don't all fall on `--date`'s ET date. Why: the folder also holds the 10-26 and 10-27 exports, and with the wrong file every window would look covered and empty.
+- **Right file.** The source's time range comes from its own first and last print, never from `--date` or `replay-day.ts`'s constants. The script refuses (exit non-zero, writes nothing) a source whose first or last print falls outside the tape's daily boundary for `--date`: `[day − 1 day 20:00 ET, day 20:00 ET)`, as `session_window` in `nightly/src/tape_convert.py` defines it. Why: the folder also holds the 10-26 and 10-27 exports, and with the wrong file every window would look covered and empty. *Correction 12-30, from the build:* the first draft said "on `--date`'s ET date". That would refuse every real Full Tape, whose overnight SPX prints start at 20:00 ET the evening before.
 - **Fire present in the source.** `trigger_time_ct` is a real print's time (`triggerTimeCt: cur.executedAt` in `api/_lib/lottery-finder.ts`). So a fire counts as covered only when:
   - its trigger print is in the source, on its chain, at exactly `trigger_time_ct` (truncated to the millisecond on the tape route);
   - its window `(trigger, trigger + 60 min]` is inside the source's range;
@@ -68,7 +68,7 @@ For each fire (`id`, `option_chain_id`, `trigger_time_ct`, `dte`), from `aggrega
   - agreement for the whole day, and per CT hour, with the 08:00 hour (about 1,444 valued fires) on its own, since every target sits there;
   - agreement among the fires where the cron's deduct was non-zero;
   - a confusion table of the deducts;
-  - the share where the tape had more total size.
+  - the share where the tape had more total size. *As built:* not available on 11-05. The cron stored no total, and `ws_option_trades` no longer holds 11-05. V3 reports this share against the export instead.
 
   The bar is Open question 2.
 - **V3, the tape route against the export (10-28).** Run the tape route on 10-28 and compare it fire by fire with the export route: all covered 10-28 fires, including the 1,174 targets. This measures the tape route on the same open-hour fires, on a day before the 11-13 mirror sockets. It is reported, not gated.
@@ -104,7 +104,7 @@ Skipped fires under `--validate` or the dry run are counted and reported. They a
 
 1. **Script and tests** (implementer, this worktree's branch). Create `scripts/backfill_round_trip_aged_out.py` and `scripts/test_backfill_round_trip_aged_out.py`. Neither is a nightly watch path (`nightly/README.md`), and no watch-path file may change. Run it with `ml/.venv/Scripts/python`.
    - **CLI.** `--date YYYY-MM-DD` and `--source export|fulltape` are required; `--export-path` is required for `export`. `--validate` compares against valued fires and never writes. `--apply` writes; without it the script does a dry run. `--out` sets the output folder.
-   - **Database.** Find `.env.local` with `resolve_env_file` in `ml/src/anchor_backfill_extract.py`: it tries this checkout, then the main checkout, then `--env-file`. Read only `DATABASE_URL`, and never print it. The script runs from the worktree, which has no `.env.local`. Use psycopg2, one transaction per date, rolled back on any error.
+   - **Database.** Find `.env.local` with `resolve_env_file` in `ml/src/anchor_backfill_extract.py`. *As built:* its real order is `--env-file` if given, else this checkout, else the main checkout. The `fulltape` route also reads the `R2_*` names from that file. Read only `DATABASE_URL`, and never print it. The script runs from the worktree, which has no `.env.local`. Use psycopg2, one transaction per date, rolled back on any error.
    - **Exit codes.** As in "Exit codes" above.
    - **Tests (TDD).** A table of window cases:
      - a trade at exactly `trigger_time_ct` is excluded;
