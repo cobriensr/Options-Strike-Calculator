@@ -433,10 +433,10 @@ Each phase ships on its own:
 3. **The entry print.** **Decided 2026-12-29: wait up to 10 s, then a provisional entry.** Measured on the study's streaming first fires: the chain's next print comes within 5 s for 52%, within 10 s for 62%, within 30 s for 76% and within 60 s for 84%.
    - Default: wait up to 10 s, then write the fire with the trigger print as a provisional entry (`entry_provisional`), and replace it and rescore Take-It once when the next print comes. The feed's entry and Take-It value can change once on about 38% of first fires.
    - Alternatives: always wait for the next print, which costs a quarter of first fires more than 30 s; or never wait.
-   - **Still open (review 2): a time cap on the replacement.** Only 84% of first fires get a next print within 60 s, so with no cap some entries and Take-It values would change tens of minutes after the owner saw the fire.
+   - **A time cap on the replacement (review 2). Decided 2026-12-29: 60 s.** Only 84% of first fires get a next print within 60 s, so with no cap some entries and Take-It values would change tens of minutes after the owner saw the fire.
      - Default: replace only when the next print comes within 60 s of the trigger. After that, the provisional entry is final. That is about what the cron sees today: its run reads the slice 16–76 s after the trigger.
      - Alternatives: a shorter cap such as 30 s, or no cap.
-4. **Delivery to the feed.** Seconds from trigger to when the owner sees a fire:
+4. **Delivery to the feed.** **Decided 2026-12-29: the 5 s check (Phase 8), with the 30 s full poll kept.** Seconds from trigger to when the owner sees a fire:
 
    | Delivery | When the owner sees it |
    |---|---|
@@ -451,16 +451,16 @@ Each phase ships on its own:
 5. **Deploys of shared code.** **Decided 2026-12-29: an automatic redeploy after the close.** The service bundles shared `api/_lib` and `src/` files, and through `db.ts` that reaches the migration and `db-*` modules. A guard on those files would hold most backend pushes until after the close.
    - Default: the service watches only its own folder. Shared-code changes reach it in an automatic redeploy after the close each session day. A fix for a broken live feed is redeployed by hand at once. Until the close, the service runs the code it started with. A migration that changes `lottery_finder_fires` is applied after the close.
    - Alternatives: watch the shared files with no window, so each daytime push restarts the service and delays alerts while it rebuilds (time measured in Phase 6); or a push window on all of them.
-6. **The other Take-It inputs that depend on the slice.** These are `alert_seq`, `minutes_since_prev_fire`, `burst_ratio_vs_prev`, `entry_drop_pct_vs_prev`, `reload_tagged` and `spot_at_first`.
+6. **The other Take-It inputs that depend on the slice.** **Decided 2026-12-29: the cron's values.** These are `alert_seq`, `minutes_since_prev_fire`, `burst_ratio_vs_prev`, `entry_drop_pct_vs_prev`, `reload_tagged` and `spot_at_first`.
    - Default: the cron's values, as for question 2. That keeps the sequence fields at their first-of-run values, which `api/lottery-finder.ts` already calls broken.
    - Alternative: compute them over the chain's day. That fixes the fields, matches the backfilled training rows, and shifts Take-It's inputs.
-7. **Fires found late after a restart or outage.** `wave2-confirmation` assumes every fire is stored within 15 minutes of its trigger.
+7. **Fires found late after a restart or outage.** **Decided 2026-12-29: write those within 15 minutes.** `wave2-confirmation` assumes every fire is stored within 15 minutes of its trigger.
    - Default: write those within 15 minutes, and log and count the rest.
    - Alternative: write them all, which can mislabel wave-2 on neighbors.
-8. **The shadow bar.**
+8. **The shadow bar.** **Decided 2026-12-29: the default bar, on the main group, with the lag from trigger to insert.**
    - Default: 5 sessions, each with contract-day Jaccard ≥ 0.95, fires the complete data doesn't reproduce ≤ 2% of stored fires, and a median lag ≤ 10 s. The bar covers the main group. The index group (SPXW, NDXP) is reported with its own numbers and no bar.
    - Alternative: more sessions, or a lag bar on p90.
-   - **Still open (review 2): what the lag counts.** Trigger to insert includes the entry wait (median about 4 s on first fires, at most 10 s), uw-stream's 2 s flush, the 1 s poll and scoring. So a median of 10 s or less is tight.
+   - **What the lag counts (review 2). Decided 2026-12-29: trigger to insert, median ≤ 10 s.** Trigger to insert includes the entry wait (median about 4 s on first fires, at most 10 s), uw-stream's 2 s flush, the 1 s poll and scoring. So a median of 10 s or less is tight.
      - Default: keep trigger to insert, median ≤ 10 s. The report also gives the lag from when the entry is known (the entry print's commit, or trigger + 10 s).
      - Alternatives: a 15 s bar on trigger to insert; or the bar on the entry-known lag, say 5 s.
 
@@ -550,3 +550,5 @@ Each phase ships on its own:
   - Phase 4 splits;
   - re-derivation uses the bar known at the print's time;
   - a lost lease means exit and restart.
+
+**Owner decisions after review 3, 2026-12-29 ~23:40 CT.** Every remaining question took its default: the 60 s replacement cap (3); the 5 s check (4); the cron's sequence values (6); late fires written within 15 minutes (7); and the shadow bar with the lag from trigger to insert, median ≤ 10 s, on the main group only (8). No owner question is open.
