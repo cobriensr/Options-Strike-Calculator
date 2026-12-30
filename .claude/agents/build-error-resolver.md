@@ -46,7 +46,7 @@ npm run review 2>&1
 11. `vitest run --config vitest.scripts.config.ts` (the `scripts/_lib` tests, with no coverage)
 12. `node scripts/review-gate.mjs seal`
 
-A smaller plan runs part of that. An `app` plan runs stages 1-7, then `scripts/gate-select.mjs` for the two Vitest stages (the tests the change reaches, and the per-file coverage floor on the changed files). A `scripts` plan runs the scripts type-check, ESLint, Prettier and every scripts test. A `tooling` plan runs Prettier and the tooling syntax check (stages 4 and 5) between `clear` and `seal`. The first output line, `review-gate: plan ...`, names the plan.
+A smaller plan runs part of that. An `app` plan runs stages 1-7, then `scripts/gate-select.mjs` for the two Vitest stages (the tests the change reaches, and the per-file coverage floor on the changed files). A `scripts` plan runs the scripts type-check, ESLint, Prettier and, through `scripts/gate-select.mjs`, the scripts tests the change reaches (all of them when `vitest.scripts.config.ts` changed or a `scripts` path is gone). A `tooling` plan runs Prettier and the tooling syntax check (stages 4 and 5) between `clear` and `seal`. The first output line, `review-gate: plan ...`, names the plan.
 
 To check types and lint without building or testing, run `npm run lint` (type-check, then eslint). It stops at the first failing tsconfig; run `npx eslint .` separately to see lint errors too.
 
