@@ -2,49 +2,11 @@
 
 A single-owner tool for trading same-day-expiry (0DTE) S&P 500 index options, live at [theta-options.com](https://theta-options.com). It streams per-trade options data for 86 tickers over a websocket, scores intraday alerts with gradient-boosted models, and asks Claude for a trading plan built from chart screenshots and market data. It is built with Claude Code: about 90% of its 8,100 commits (December 2026) carry a Claude co-author line, and hooks and gates check the agents' work.
 
-```mermaid
-flowchart TD
-    subgraph sources["Market data"]
-        direction LR
-        UW["Unusual Whales<br/>websocket, REST, daily Full Tape"]
-        GEX["GEXBot<br/>dealer exposure"]
-        SCH["Schwab API<br/>quotes, chains, positions"]
-    end
-    subgraph ingest["Ingest services on Railway (Python)"]
-        direction LR
-        STR["uw-stream<br/>websocket consumer,<br/>Interval B/A alerts"]
-        NGT["nightly<br/>tape, outcomes, shadow refits"]
-    end
-    subgraph stores["Storage"]
-        direction LR
-        NEON[("Neon Postgres<br/>with pgvector")]
-        R2[("Cloudflare R2<br/>tape, snapshots, reports")]
-        BLOB[("Vercel Blob<br/>model bundles, plots")]
-    end
-    API["Vercel Functions<br/>readers, analyze, crons:<br/>REST polls, alert detection, Take-It scoring"]
-    subgraph called["Called by the Functions"]
-        direction LR
-        LLM["Claude Opus and Sonnet<br/>OpenAI embeddings"]
-        SDC["sidecar on Railway<br/>SHAP, frozen archive"]
-    end
-    SPA["React 19 PWA"]
-
-    UW --> STR
-    UW --> NGT
-    STR --> NEON
-    STR --> R2
-    NGT --> NEON
-    NGT --> R2
-    UW --> API
-    GEX --> API
-    SCH --> API
-    STR -->|alert pushes| API
-    NEON <--> API
-    BLOB <--> API
-    API <--> LLM
-    API <--> SDC
-    API <--> SPA
-```
+<!-- Diagram source: docs/images/architecture.mmd, which gives the commands that re-render both images. -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
+  <img alt="Architecture diagram. Unusual Whales, GEXBot and the Schwab API feed the Vercel Functions. Unusual Whales also feeds two Python ingest services on Railway: uw-stream, a websocket consumer that also sends alert pushes to the Functions, and nightly, which handles the daily tape, outcomes and shadow refits. Both write to Neon Postgres (with pgvector) and Cloudflare R2. The Functions read and write Neon and Vercel Blob, call Claude Opus and Sonnet, OpenAI embeddings and the sidecar on Railway, and serve the React 19 PWA." src="docs/images/architecture-light.svg">
+</picture>
 
 Simplified: the Functions also store GEXBot's end-of-day files in R2, and the sidecar loads its model bundles from Blob.
 

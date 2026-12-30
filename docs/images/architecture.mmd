@@ -1,0 +1,59 @@
+---
+config:
+  fontFamily: Arial, Helvetica, sans-serif
+  htmlLabels: false
+  flowchart:
+    htmlLabels: false
+    useMaxWidth: false
+    wrappingWidth: 600
+---
+%% Source of the architecture diagram in the top-level README.md, which shows it
+%% as two SVG images: a light one, and a dark one for GitHub's dark themes.
+%% After editing this file, re-render both from the repo root:
+%%   npx -p @mermaid-js/mermaid-cli@12.2.0 mmdc -i docs/images/architecture.mmd -o docs/images/architecture-light.svg -t default -b white
+%%   npx -p @mermaid-js/mermaid-cli@12.2.0 mmdc -i docs/images/architecture.mmd -o docs/images/architecture-dark.svg -t dark -b "#0d1117"
+%% Labels are SVG text rather than HTML (htmlLabels: false), so a viewer needn't
+%% draw HTML inside the SVG to show them. wrappingWidth stops Mermaid wrapping a
+%% label anywhere but at its <br/> breaks. Each image has a solid background, so
+%% it stays readable if it is ever shown on the other theme.
+flowchart TD
+    subgraph sources["Market data"]
+        direction LR
+        UW["Unusual Whales<br/>websocket, REST, daily Full Tape"]
+        GEX["GEXBot<br/>dealer exposure"]
+        SCH["Schwab API<br/>quotes, chains, positions"]
+    end
+    subgraph ingest["Ingest services on Railway (Python)"]
+        direction LR
+        STR["uw-stream<br/>websocket consumer,<br/>Interval B/A alerts"]
+        NGT["nightly<br/>tape, outcomes, shadow refits"]
+    end
+    subgraph stores["Storage"]
+        direction LR
+        NEON[("Neon Postgres<br/>with pgvector")]
+        R2[("Cloudflare R2<br/>tape, snapshots, reports")]
+        BLOB[("Vercel Blob<br/>model bundles, plots")]
+    end
+    API["Vercel Functions<br/>readers, analyze, crons:<br/>REST polls, alert detection, Take-It scoring"]
+    subgraph called["Called by the Functions"]
+        direction LR
+        LLM["Claude Opus and Sonnet<br/>OpenAI embeddings"]
+        SDC["sidecar on Railway<br/>SHAP, frozen archive"]
+    end
+    SPA["React 19 PWA"]
+
+    UW --> STR
+    UW --> NGT
+    STR --> NEON
+    STR --> R2
+    NGT --> NEON
+    NGT --> R2
+    UW --> API
+    GEX --> API
+    SCH --> API
+    STR -->|alert pushes| API
+    NEON <--> API
+    BLOB <--> API
+    API <--> LLM
+    API <--> SDC
+    API <--> SPA
