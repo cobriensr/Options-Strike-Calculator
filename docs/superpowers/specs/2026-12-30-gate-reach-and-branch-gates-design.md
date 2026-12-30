@@ -139,6 +139,11 @@ For the spawned scripts in Part 1:
 - **A test that runs a shell hook declares its rows by hand,** for the hook and for each script the hook runs. The guard fails a spawn test that mentions `.githooks`, in its own source or in a fixture module it imports, and has neither a row for a hook nor a reason. Ten mention it today, four of them only through a folder constant in a fixture module.
 - **What's left uncovered:** a test that names one script in quotes and also builds a second name at run time. The proof run (1.5) finds today's cases. A new one is caught by CI.
 
+**As built (2026-12-30), 1.2 differs in two ways.** The plan's deviation table has the reasons.
+
+- **A `RULES` row doesn't satisfy the guard.** A test names its script, declares it in `DECLARED_SPAWNS` (`spawn-reach.mjs`), or is on the list with a reason (`STARTS_NO_SCRIPT` in `spawn-closure-guard.test.mjs`).
+- **A test that runs a hook declares only the hook,** in `DECLARED_SPAWNS`. The scripts the hook runs are read from the hook's own text. A test that mentions `.githooks` and runs no hook says why in `MENTIONS_NO_HOOK`. The guard also fails on a file in `.githooks/` that no test declares. It doesn't catch a test that declares one hook and also runs another, when some other test declares that one.
+
 ### 1.3 Tests that read `scripts/` files
 
 - `READS_ONLY_COVERED` narrows to tests that read only `global` paths. Every test that reads a `scripts`-area path gets a `RULES` row for it, unless 1.2 covers it. Two places to look: the entries whose comment says `(scripts)`, and every test already named in `RULES`, which the guard never checks for a second kind of read. Known today:
