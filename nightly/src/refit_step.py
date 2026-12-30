@@ -132,7 +132,6 @@ COUNT_NAMES = (
     "candidates_rejected",
     "already_built",
     "already_decided",
-    "skipped_young_window",
     "sessions_recorded",
     "waiting",
     "passed",
@@ -143,6 +142,7 @@ COUNT_NAMES = (
     "train_rows",
     "eval_rows",
     "fires_off_version",
+    "skipped_young_window",
 )
 
 # `StepResult.detail` is part of the `nightly step partial` fingerprint: a fixed phrase.
@@ -215,8 +215,9 @@ def _report_off_version(conn: connection, active: StoredVersion, counts: dict[st
     by a live writer that fell back to the seed, or was left behind by a by-hand undo. A
     cache period of the Vercel loader is enough to produce some. The count changes no
     status and no later decision: it is a repair for the owner, whose notice carries the
-    count and groups by the active version, so each active version mails once. Before the
-    first promotion the only tag is the seed's, which is the active one: the count is 0.
+    count and groups by the active version, so each active version is one issue, which mails
+    again when it recurs on a later night. Before the first promotion the only tag is the
+    seed's, which is the active one: the count is 0.
     """
     off_version = count_off_version(conn, active.version)
     counts["fires_off_version"] = off_version
@@ -237,9 +238,10 @@ def _build_candidate(
 ) -> tuple[str, str]:
     trained_through = ctx.last_session
     version = refit_version_id(trained_through)
-    # Two no-ops, in this order: the version this night would build exists (a re-run after a
-    # candidate was built or rejected at creation), or the night already decided a shadow
-    # (a re-run after its rejection, pass or promotion, when no shadow is left to find).
+    # Two no-ops before the window is read, in this order: the version this night would build
+    # exists (a re-run after a candidate was built or rejected at creation), or the night
+    # already decided a shadow (a re-run after its rejection, pass or promotion, when no
+    # shadow is left to find).
     if version_exists(conn, version):
         counts["already_built"] += 1
         return version, "already built"

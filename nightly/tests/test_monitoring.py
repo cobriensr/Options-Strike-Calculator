@@ -44,6 +44,7 @@ from monitoring import (
     report_step,
     scrub_event,
 )
+from refit_step import COUNT_NAMES as REFIT_COUNT_NAMES
 from steps import Step, StepContext, StepOutcome, StepResult, run_steps
 from tape_job import RELAND_IDENTICAL, DayOutcome, DayStatus
 
@@ -984,8 +985,8 @@ def test_report_step_sends_nothing_for_ok_or_a_step_that_raised(
 
 
 def test_report_step_groups_one_reason_into_one_issue(capture_message) -> None:
-    # Sentry mails on new issues only: the same step, status and reason night after night
-    # is one issue (the owner accepted that on 2026-11-06); a new reason opens another.
+    # The same step, status and reason night after night is one issue (which still mails each
+    # night, see `report_step`); a new reason opens another.
     report_step(_step_outcome("partial", detail="work left", counts={"days_left": 3}))
     report_step(_step_outcome("partial", detail="work left", counts={"days_left": 9}))
     report_step(_step_outcome("partial", detail="a different reason"))
@@ -1023,6 +1024,19 @@ def test_report_step_through_the_sdk(sdk_transport: _MemoryTransport) -> None:
     assert event["extra"] == {"counts": {"days_left": 3}, "detail": "work left"}
     assert event["fingerprint"] == ["nightly-step", "enrich-outcomes", "partial", "work left"]
     assert event["server_name"] == "nightly"
+
+
+def test_a_deferred_refit_step_alert_keeps_its_deferral_count(
+    sdk_transport: _MemoryTransport,
+) -> None:
+    # The SDK keeps the first 10 keys of a dict in `extra`, so a count's place in
+    # COUNT_NAMES decides whether it reaches the alert.
+    counts = dict.fromkeys(REFIT_COUNT_NAMES, 0) | {"promotion_deferred": 1}
+    report_step(_step_outcome("partial", name=REFIT_STEP_NAME, counts=counts))
+    sentry_sdk.get_client().flush(timeout=5)
+
+    (event,) = [e for e in map(json.loads, sdk_transport.payloads) if "level" in e]
+    assert event["extra"]["counts"]["promotion_deferred"] == 1
 
 
 def test_a_step_that_raises_sends_a_tagged_event_without_the_database_host(
@@ -1191,8 +1205,8 @@ def test_report_refit_sends_a_nan_extra_as_text_not_a_dropped_event(
 
 
 def test_report_refit_fingerprints_group_by_what_should_email(capture_message) -> None:
-    # Sentry mails on new issues only. A creation rejection groups by its first reason (a
-    # thin-data streak mails once); every other kind names its version (each one mails).
+    # Sentry mails a new or regressed issue. A creation rejection groups by its first reason
+    # (a thin-data streak is one issue); every other kind names its version (each one mails).
     for version in (REFIT_VERSION, OTHER_REFIT_VERSION):
         report_refit("candidate_rejected", version=version, reasons=("a", "b"), extras={})
         report_refit("candidate_rejected", version=version, reasons=("b", "a"), extras={})
