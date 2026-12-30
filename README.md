@@ -1,8 +1,59 @@
 # 0DTE Options Strike Calculator
 
-Production-grade 0DTE SPX options analysis platform: Black-Scholes pricing, AI-powered chart analysis (Claude Opus 4.7), live market data (Schwab, Unusual Whales, GEXBot), dealer-positioning dashboards, intraday unusual-options alerts, position tracking, and an ML research pipeline. Single-owner tool with optional guest read access. Live at [theta-options.com](https://theta-options.com).
+A single-owner tool for trading same-day-expiry (0DTE) S&P 500 index options, live at [theta-options.com](https://theta-options.com). It streams per-trade options data for 86 tickers over a websocket, scores intraday alerts with gradient-boosted models, and asks Claude for a trading plan built from chart screenshots and market data. It is built with Claude Code: about 90% of its 8,100 commits (December 2026) carry a Claude co-author line, and hooks and gates check the agents' work.
 
-**AI systems:** [docs/AI_SYSTEMS.md](docs/AI_SYSTEMS.md) maps the production Claude pipeline, retrieval and memory, LLM evaluation and the agent-built workflow to the code.
+```mermaid
+flowchart TD
+    subgraph sources["Market data"]
+        direction LR
+        UW["Unusual Whales<br/>websocket, REST, daily Full Tape"]
+        GEX["GEXBot<br/>dealer exposure"]
+        SCH["Schwab API<br/>quotes, chains, positions"]
+    end
+    subgraph ingest["Ingest services on Railway (Python)"]
+        direction LR
+        STR["uw-stream<br/>websocket consumer,<br/>Interval B/A alerts"]
+        NGT["nightly<br/>tape, outcomes, shadow refits"]
+    end
+    subgraph stores["Storage"]
+        direction LR
+        NEON[("Neon Postgres<br/>with pgvector")]
+        R2[("Cloudflare R2<br/>tape, snapshots, reports")]
+        BLOB[("Vercel Blob<br/>model bundles, plots")]
+    end
+    API["Vercel Functions<br/>readers, analyze, crons:<br/>REST polls, alert detection, Take-It scoring"]
+    subgraph called["Called by the Functions"]
+        direction LR
+        LLM["Claude Opus and Sonnet<br/>OpenAI embeddings"]
+        SDC["sidecar on Railway<br/>SHAP, frozen archive"]
+    end
+    SPA["React 19 PWA"]
+
+    UW --> STR
+    UW --> NGT
+    STR --> NEON
+    STR --> R2
+    NGT --> NEON
+    NGT --> R2
+    UW --> API
+    GEX --> API
+    SCH --> API
+    STR -->|alert pushes| API
+    NEON <--> API
+    BLOB <--> API
+    API <--> LLM
+    API <--> SDC
+    API <--> SPA
+```
+
+Simplified: the Functions also store GEXBot's end-of-day files in R2, and the sidecar loads its model bundles from Blob.
+
+## Four hard problems
+
+- **An LLM that must not see the future.** `POST /api/analyze` sends Claude up to two chart screenshots and more than thirty blocks of market data, and gets back a structured trading plan. The same endpoint replays past days, so most database reads stop at the entry time. The stable prompt sits behind one cache breakpoint, and a test keeps that block byte-identical across data sources. Every answer is checked with Zod, and a hash of the cached block is saved with it. What isn't covered yet is listed, most serious first. [docs/AI_SYSTEMS.md](docs/AI_SYSTEMS.md)
+- **A websocket that drops connections and never replays.** The connections to Unusual Whales dropped 70–120 times a weekday when last counted (late October to mid-November), and nothing is replayed after a drop. `uw-stream` now runs 267 channels on 9 sockets: two mirror sockets join every per-ticker trade channel a second time, and the handler drops the second copy of each trade by its id, so a drop on one socket loses no option trades while its twin is up. Overnight it holds futures bars and writes them hourly. With a cron changed to match, that lets the database sleep: night-time compute fell 60–63% on the first two nights measured. [uw-stream/README.md](uw-stream/README.md)
+- **Live model scores that match the training library.** Each Lottery Finder and Silent Boom alert carries a Take-It probability from XGBoost models trained in Python but scored live in TypeScript from the exported trees. The scorer does its arithmetic in float32, in the same order XGBoost and scikit-learn do. A NumPy copy of that arithmetic matched XGBoost's tree sum bit for bit on 200,082 generated rows per model, and the TypeScript itself is tested on a fixture of those rows, in CI against a small model kept in the repo. [Design and as-built notes](docs/superpowers/specs/2026-12-26-takeit-float32-scoring-design.md)
+- **Agents that write the code, checked rather than trusted.** Twelve subagents split the work: an implementer writes one task test-first in a worktree and never pushes, and seven read-only agents review the work. Hooks enforce part of the workflow. The implementer's edit tools stay blocked until it has listed the facts its task rests on and what it opened to check each one. A new design doc holds up the end of the turn until it has had an adversarial review (twice, then the owner is warned), and an agent can't commit one without that review or the owner's waiver. An agent's commit is refused unless the last passing run of the check script (`npm run review`) covered its files; commits of only docs or Python are exempt. [.claude/README.md](.claude/README.md)
 
 ## What's where
 
@@ -12,6 +63,7 @@ Production-grade 0DTE SPX options analysis platform: Black-Scholes pricing, AI-p
 | Run it locally                                               | [docs/LOCAL_DEV.md](docs/LOCAL_DEV.md)                                                                                                                                                   |
 | Features (chart analysis, regime intelligence, positions, …) | [docs/FEATURES.md](docs/FEATURES.md)                                                                                                                                                     |
 | Architecture, project structure, data flow, security, math   | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)                                                                                                                                             |
+| AI systems: the Claude pipeline, retrieval, evals, agents    | [docs/AI_SYSTEMS.md](docs/AI_SYSTEMS.md)                                                                                                                                                 |
 | Deployment + testing                                         | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)                                                                                                                                                 |
 | Trading workflow + position sizing rules                     | [docs/TRADING_WORKFLOW.md](docs/TRADING_WORKFLOW.md)                                                                                                                                     |
 | Design specs and runbooks                                    | [docs/INDEX.md](docs/INDEX.md)                                                                                                                                                           |
