@@ -976,15 +976,18 @@ describe('review-gate run', () => {
       write(repo, ...SMALL_CHANGE);
 
       // The lane's cap (SMALL_HOLD_CAP_MS) is FAST_CAP_MS in the gate, and
-      // the stand-in holds the chain past it.
+      // the stand-in records one time-limit failure and then holds the chain
+      // past it.
       const gateRun = spawnCollected(
         ['--require', fastCapPreload(SMALL_HOLD_CAP_MS), CLI, 'run'],
         repo,
-        { ...env, STANDIN_HOLD: hold },
+        { ...env, STANDIN_APPEND: '1', STANDIN_HOLD: hold },
       );
       const { code } = await soon(gateRun.exited, 'the capped run to end');
 
       expect(code).toBe(1);
+      // The cap caught the chain after the stand-in had written its entry.
+      expect(gateRun.out.stdout).toContain('stand-in vitest is holding');
       const capLine = gateRun.out.stderr
         .split('\n')
         .find((line) => line.startsWith('review-gate: the chain hit the'));
@@ -994,14 +997,16 @@ describe('review-gate run', () => {
       expect(capLine?.endsWith(` ${laneOf(lanePipe()).capHint}`)).toBe(true);
       // The ledger says the cap was hit. Whether the kill was confirmed
       // depends on where the cap caught the chain (gate-runner.test.mjs holds
-      // that still); either way it is not 'none'.
+      // that still); either way it is not 'none'. What the chain had written
+      // before the kill is kept.
       expect(ledger(repo)).toEqual([
         expect.objectContaining({
           code: 1,
           holds: [
             held('lane', 'small', {
-              ...RAN_QUIETLY,
               cap: expect.stringMatching(/^(?:un)?confirmed$/),
+              timeLimits: [limitEntry(0)],
+              timeLimitCount: 1,
             }),
           ],
         }),

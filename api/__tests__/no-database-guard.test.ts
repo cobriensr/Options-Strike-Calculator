@@ -8,8 +8,15 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
@@ -172,10 +179,14 @@ describe('the setup.ts hooks, run in a one-file project', () => {
 `,
       );
       writeFileSync(path.join(dir, 'probe.test.ts'), testSource);
-      // A nested run must not think it is a worker of this one.
+      // A nested run must not think it is a worker of this one. Nor may it add
+      // to a CI runner's job summary: its github-actions reporter would.
       const env = Object.fromEntries(
         Object.entries(process.env).filter(
-          ([key]) => !key.startsWith('VITEST') && key !== 'NODE_OPTIONS',
+          ([key]) =>
+            !key.startsWith('VITEST') &&
+            key !== 'NODE_OPTIONS' &&
+            key !== 'GITHUB_STEP_SUMMARY',
         ),
       );
       // The run's cwd is the repo root, with the project passed by absolute
@@ -269,9 +280,20 @@ describe('the setup.ts hooks, run in a one-file project', () => {
     );
   });
 
-  it('passes the same file when nothing tried', () => {
-    const { status, output } = runProbe(probe('void neon;'));
-    expect(status, output).toBe(0);
+  it('passes the same file when nothing tried, and adds no job summary', () => {
+    // As on a CI runner, where Vitest adds its github-actions reporter and
+    // that one appends a job summary for every run, pass or fail.
+    const dir = mkdtempSync(path.join(tmpdir(), 'no-db-summary-'));
+    const summary = path.join(dir, 'summary.md');
+    vi.stubEnv('GITHUB_ACTIONS', 'true');
+    vi.stubEnv('GITHUB_STEP_SUMMARY', summary);
+    try {
+      const { status, output } = runProbe(probe('void neon;'));
+      expect(status, output).toBe(0);
+      expect(existsSync(summary), 'the job summary').toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }, 240_000);
 
   // The import after the reset runs the setup.ts mock factory afresh, which

@@ -16,7 +16,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { chainReporters } from './review-gate.mjs';
 import {
   cleanEnv,
@@ -82,8 +82,9 @@ function project() {
  * none, unset; its exit code and everything it printed.
  */
 function runVitest(dir, list) {
-  // A nested run must not think it is a worker of this one, and the gate this
-  // test may run under must not hand it its own list.
+  // A nested run must not think it is a worker of this one, the gate this test
+  // may run under must not hand it its own list, and a CI runner's job summary
+  // is not its to add to.
   const inherited = Object.keys(process.env).filter((name) =>
     name.toUpperCase().startsWith('VITEST'),
   );
@@ -104,7 +105,7 @@ function runVitest(dir, list) {
           FORCE_COLOR: undefined,
           REVIEW_GATE_VITEST_REPORTERS: list && JSON.stringify(list),
         },
-        [...inherited, 'NODE_OPTIONS'],
+        [...inherited, 'NODE_OPTIONS', 'GITHUB_STEP_SUMMARY'],
       ),
       encoding: 'utf8',
       timeout: VITEST_TIMEOUT,
@@ -115,6 +116,10 @@ function runVitest(dir, list) {
 }
 
 describe('a Vitest run of the config line', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it('records its timed-out test and hooks, and still prints their failures', () => {
     const dir = project();
     const file = path.join(dir, 'limits.jsonl');
@@ -157,6 +162,11 @@ describe('a Vitest run of the config line', () => {
 
   it("runs, and prints its failures, with the variable unset: Vitest's own pick", () => {
     const dir = project();
+    // As on a CI runner, where the pick gains the github-actions reporter and
+    // that one appends a job summary for every run it sees.
+    const summary = path.join(dir, 'summary.md');
+    vi.stubEnv('GITHUB_ACTIONS', 'true');
+    vi.stubEnv('GITHUB_STEP_SUMMARY', summary);
 
     const { status, output } = runVitest(dir);
 
@@ -164,5 +174,9 @@ describe('a Vitest run of the config line', () => {
     expect(output).toContain('Test timed out in 50ms.');
     expect(output).toContain('Test Files  3 failed (3)');
     expect(existsSync(path.join(dir, 'limits.jsonl'))).toBe(false);
+    // The runner's reporter was in the pick, and the runner's summary was not
+    // this run's to write.
+    expect(output).toContain('::error ');
+    expect(existsSync(summary), 'the job summary').toBe(false);
   });
 });
