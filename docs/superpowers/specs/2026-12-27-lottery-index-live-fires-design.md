@@ -131,7 +131,7 @@ RUTW has the same gap, but there are no RUT bars to price it from (see Non-goals
   - sets `underlyingPrice` to that price when one exists;
   - otherwise sets it to null.
 
-  A UW price on the tick is replaced either way, so every index fire is priced by the one rule. The replay (Phase 3) reads tape prints that do carry a UW price. It returns counts per symbol: ticks priced, ticks left without a price, and 0DTE chains seen.
+  A UW price on the tick is replaced either way, so every index fire is priced by the one rule. The replay (Phase 3) reads tape prints. SPXW's carry a UW price, but NDXP's never do: on 2026-12-09, 0 of 23,138 NDXP 0DTE prints had one (checked 2026-12-29, verifier-confirmed). So NDXP's history comes only from this fill. It returns counts per symbol: ticks priced, ticks left without a price, and 0DTE chains seen.
 
 **Wiring in `api/cron/detect-lottery-fires.ts`:**
 
@@ -170,6 +170,8 @@ Example: an SPXW 7425C prints at 10:02:40 CT with no spot. Its minute is 10:02 C
 - *After the fire:* nothing pushes a notification per fire. `enrich-lottery-outcomes`, `evaluate-round-trip`, the honest exit and nightly's outcome fill all work from the contract's own prints, with no underlying price.
 
 **Expected volume.** The old backfill averaged 175 SPXW fires a day, about 41 chains. Live will likely be lower, because the port's whole-day `cum_vol` is more permissive. NDXP trades about 2% of SPXW's volume. Against 1.7k–8.7k fires a day across all tickers, that is about +3%.
+
+**Correction, 2026-12-29: NDXP fires far more than its volume share.** The volume-gate study's replay gave NDXP zero fires, only because the tape has no NDXP spot. With a placeholder spot on every NDXP print, 12-09 gave 451 NDXP fires under the 7-minute window and 402 under `streaming`, against SPXW's 2,978 under the 7-minute window. That is 15% by fire count, on one heavy day, so it isn't a daily rate.
 
 **Tests (TDD, in the same commit):**
 
