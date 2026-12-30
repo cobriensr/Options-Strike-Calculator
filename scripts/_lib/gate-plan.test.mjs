@@ -87,6 +87,12 @@ const XLSX_GUARD_TEST = 'scripts/_lib/eslint-xlsx-guard.test.mjs';
 const PRIVATE_HOOK_TEST = 'scripts/_lib/private-content.hook.test.mjs';
 /** The guard: the describe block at the end of this file. */
 const GUARD_TEST = 'scripts/_lib/gate-plan.test.mjs';
+const TREE_KILL_TEST = 'scripts/_lib/tree-kill-name.test.mjs';
+const UNCHECKED_WRITERS_TEST = 'scripts/_lib/unchecked-writers.test.mjs';
+const SIDECAR_HEADERS_TEST = 'scripts/_lib/sidecar-headers-wiring.test.mjs';
+const SESSION_STATUS_TEST = 'scripts/_lib/session-status.test.mjs';
+const WATCH_DEPLOY_TEST = 'scripts/_lib/watch-deploy.test.mjs';
+const TIME_LIMITS_TEST = 'scripts/_lib/gate-time-limits-reporter.test.mjs';
 const MAIN_TSX_TESTS = [
   'src/__tests__/live-session-signal.test.ts',
   'src/__tests__/owner-session-renewal.test.ts',
@@ -136,6 +142,16 @@ const ARIA_TESTS = [
 ];
 /** A copy of a list, in the code-unit order `rulesFor` sorts by. */
 const sorted = (list) => [...list].sort();
+
+/** The tests that read every script file under scripts/. */
+const EVERY_SCRIPT = sorted([
+  SPAWN_CLOSURE_TEST,
+  SPAWN_GROUP_TEST,
+  TREE_KILL_TEST,
+  UNCHECKED_WRITERS_TEST,
+]);
+/** What RULES names for a script directly in scripts/, such as scripts/a.mjs. */
+const TOP_SCRIPT_TESTS = sorted([...EVERY_SCRIPT, SIDECAR_HEADERS_TEST]);
 
 // The chain's two scripts-run segments: the marker that opens the scripts
 // tests' zone in the summary, and the scripts Vitest run itself (the app
@@ -598,7 +614,7 @@ describe('rulesFor', () => {
     [['nightly/Dockerfile'], [NIGHTLY_TEST]],
     [['nightly/src/main.py'], [NIGHTLY_TEST]],
     [['nightly/src/constants.py'], [NIGHTLY_TEST]],
-    [['.githooks/pre-push'], [NIGHTLY_TEST, PRE_PUSH_TEST]],
+    [['.githooks/pre-push'], [NIGHTLY_TEST, PRE_PUSH_TEST, SPAWN_CLOSURE_TEST]],
     [
       ['docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md'],
       ['api/__tests__/cron-schedules.test.ts'],
@@ -757,7 +773,6 @@ describe('rulesFor: the app rules', () => {
       'api/x.py',
       'src/x.css',
       'e2e/x.ts',
-      'scripts/_lib/x.mjs',
       'public/vix-data.json',
     ]) {
       expect(rulesFor([filePath]), filePath).not.toContain(SPAWN_CLOSURE_TEST);
@@ -823,9 +838,49 @@ describe('rulesFor: the app rules', () => {
     expect(rows.sort()).toEqual(listed.sort());
   });
 
-  it('adds no spawn-test-group row for a scripts/_lib/ change, whose area runs every scripts test', () => {
-    expect(rulesFor(['scripts/_lib/x.mjs'])).toEqual([]);
-    expect(rulesFor(['scripts/_lib/x.test.mjs'])).toEqual([]);
+  // The scripts tests that read a scripts file (or a hook) without importing
+  // it. Whole lists, so a row that stops matching fails here as much as one
+  // that matches too much. No list for a Python, shell or Markdown file under
+  // scripts/: those plans run no Vitest stage.
+  it.each([
+    ['a module', 'scripts/_lib/x.mjs', EVERY_SCRIPT],
+    ['a TypeScript script', 'scripts/_lib/x.ts', EVERY_SCRIPT],
+    ['a top-level script', 'scripts/x.mjs', TOP_SCRIPT_TESTS],
+    [
+      'a test file',
+      'scripts/_lib/x.test.mjs',
+      sorted([...EVERY_SCRIPT, GUARD_TEST]),
+    ],
+    [
+      'the waivers file',
+      'scripts/_lib/unchecked-writers-waivers.json',
+      sorted([TREE_KILL_TEST, UNCHECKED_WRITERS_TEST]),
+    ],
+    [
+      'a watch-deploy fixture',
+      'scripts/_lib/watch-deploy-fixtures/a.json',
+      sorted([SESSION_STATUS_TEST, TREE_KILL_TEST, WATCH_DEPLOY_TEST]),
+    ],
+    [
+      'the spawn-timeout fixtures',
+      'scripts/_lib/spawn-timeout.fixtures.mjs',
+      sorted([...EVERY_SCRIPT, TIME_LIMITS_TEST]),
+    ],
+    [
+      'the scratch-git fixtures',
+      'scripts/_lib/scratch-git.fixtures.mjs',
+      sorted([...EVERY_SCRIPT, TIME_LIMITS_TEST]),
+    ],
+    [
+      'the private-content hook',
+      '.githooks/private-content-push.sh',
+      [SPAWN_CLOSURE_TEST],
+    ],
+    ['a Python script', 'scripts/x.py', []],
+    ['a shell script', 'scripts/x.sh', []],
+    ['a Markdown file', 'scripts/x.md', []],
+  ])('names the scripts tests that read %s', (_what, file, expected) => {
+    expect(rulesFor([file])).toEqual(expected);
   });
 
   it.each([
@@ -871,11 +926,13 @@ describe('rulesFor: the app rules', () => {
     expect(rows.sort()).toEqual([...config.test.coverage.include].sort());
   });
 
-  it('copies TEST_INCLUDE into the guard rows, so a new test glob fails here', () => {
+  it("copies both configs' test globs into the guard rows, so a new test glob fails here", () => {
     const rows = RULES.filter(({ tests }) => tests.includes(GUARD_TEST)).map(
       ({ pattern }) => pattern,
     );
-    expect(rows.sort()).toEqual([...TEST_INCLUDE].sort());
+    expect(rows.sort()).toEqual(
+      [...TEST_INCLUDE, ...SCRIPTS_TEST_INCLUDE].sort(),
+    );
   });
 
   it('sends every RULES test to the Vitest run whose config collects it', () => {
@@ -915,7 +972,7 @@ describe('buildPlan', () => {
     expect(planFor(['scripts/a.mjs'])).toMatchObject({
       full: false,
       areas: ['scripts'],
-      extraTests: ['scripts/_lib/'],
+      extraTests: [...TOP_SCRIPT_TESTS, 'scripts/_lib/'],
     });
   });
 
@@ -1017,7 +1074,10 @@ describe('buildPlan', () => {
   it('puts the rule tests before the scripts/_lib/ prefix', () => {
     expect(planFor(['.githooks/pre-push', 'scripts/a.mjs'])).toMatchObject({
       areas: ['scripts'],
-      extraTests: [NIGHTLY_TEST, PRE_PUSH_TEST, 'scripts/_lib/'],
+      extraTests: [
+        ...sorted([NIGHTLY_TEST, PRE_PUSH_TEST, ...TOP_SCRIPT_TESTS]),
+        'scripts/_lib/',
+      ],
     });
   });
 
@@ -1553,7 +1613,8 @@ describe('isSmallPlan', () => {
       'is not small for scripts: lint stages and a folder filter',
       ['scripts/foo.mjs'],
       ['scripts'],
-      1,
+      // the five tests RULES names for a top-level script, and the folder
+      6,
       false,
     ],
     [
@@ -1834,7 +1895,7 @@ describe('chainFor', () => {
         eslint,
         prettier,
         MARKER_STEP,
-        `${SCRIPTS_RUN} scripts/_lib/`,
+        `${SCRIPTS_RUN} ${TOP_SCRIPT_TESTS.join(' ')} scripts/_lib/`,
         'node scripts/review-gate.mjs seal',
       ].join(' && '),
     );
@@ -1871,7 +1932,7 @@ describe('chainFor', () => {
         'eslint . --max-warnings 0',
         'prettier --check "x/**"',
         MARKER_STEP,
-        `${SCRIPTS_RUN} --reporter=dot scripts/_lib/`,
+        `${SCRIPTS_RUN} --reporter=dot ${TOP_SCRIPT_TESTS.join(' ')} scripts/_lib/`,
         'node scripts/review-gate.mjs seal',
       ].join(' && '),
     );
@@ -1934,8 +1995,9 @@ describe('chainFor', () => {
   it('lists every test of a plan that mixes scripts and guarded files', () => {
     const plan = planFor(['scripts/a.mjs', 'nightly/src/constants.py']);
     const chain = chainFor(plan, PACKAGE_JSON.scripts);
+    const tests = sorted([NIGHTLY_TEST, ...TOP_SCRIPT_TESTS]);
     expect(chain).toContain(
-      `${MARKER_STEP} && ${SCRIPTS_RUN} ${NIGHTLY_TEST} scripts/_lib/ && `,
+      `${MARKER_STEP} && ${SCRIPTS_RUN} ${tests.join(' ')} scripts/_lib/ && `,
     );
     expect(chain).toContain('npm run type-check:scripts');
   });
@@ -1952,7 +2014,7 @@ describe('chainFor', () => {
         segmentOf('prettier'),
         `vitest run ${FOMC_TEST}`,
         MARKER_STEP,
-        `${SCRIPTS_RUN} scripts/_lib/`,
+        `${SCRIPTS_RUN} ${TOP_SCRIPT_TESTS.join(' ')} scripts/_lib/`,
         'node scripts/review-gate.mjs seal',
       ].join(' && '),
     );
@@ -2143,21 +2205,20 @@ describe('chainFor', () => {
         PACKAGE_JSON.scripts,
       );
 
-      // The scripts tests the api/ rules name come first, as in a scripts
-      // plan; scripts/_lib/ runs every scripts test anyway.
-      const rulesOfApi = sorted([
+      // The scripts tests the api/ and scripts/ rules name come first, as in a
+      // scripts plan; scripts/_lib/ runs every scripts test anyway.
+      const ruleTests = new Set([
         API_GUARD_TEST,
         API_SRC_SCOPE_TEST,
         BUILD_FILE_SET_TEST,
         COVERAGE_THRESHOLDS_TEST,
         IMPORT_CYCLES_TEST,
-        SPAWN_CLOSURE_TEST,
-        SPAWN_GROUP_TEST,
+        ...TOP_SCRIPT_TESTS,
       ]);
       expect(chain).toBe(
         [
           ...appHead(),
-          `${SCRIPTS_RUN} ${rulesOfApi.join(' ')} scripts/_lib/`,
+          `${SCRIPTS_RUN} ${sorted(ruleTests).join(' ')} scripts/_lib/`,
           SEAL,
         ].join(' && '),
       );
@@ -2195,7 +2256,7 @@ describe('chainFor', () => {
           BUILD_OUTPUT,
           `${GATE_SELECT} vitest`,
           MARKER_STEP,
-          `${SCRIPTS_RUN} --reporter=dot scripts/_lib/`,
+          `${SCRIPTS_RUN} --reporter=dot ${TOP_SCRIPT_TESTS.join(' ')} scripts/_lib/`,
           SEAL,
         ].join(' && '),
       );
@@ -2457,7 +2518,7 @@ describe('a plan with tooling paths', () => {
       PRETTIER,
       SYNTAX,
       MARKER_STEP,
-      `${SCRIPTS_RUN} scripts/_lib/`,
+      `${SCRIPTS_RUN} ${TOP_SCRIPT_TESTS.join(' ')} scripts/_lib/`,
       SEAL,
     ]);
   });
@@ -3240,10 +3301,9 @@ describe('the tests whose inputs are not imports', () => {
       'these test files read repo files and no list names them. A change to a ' +
         'file they read would not select them, and only CI would catch it. Add a ' +
         'RULES row for the path they read, or list them in READS_ONLY_TEMP (they ' +
-        'read only temp dirs) or READS_ONLY_COVERED (they read only paths whose ' +
-        'area already runs them; gate-runner.test.mjs is its one exception, a ' +
-        'decision of the owner and no precedent), with a comment saying what ' +
-        'they read',
+        'read only temp dirs) or READS_ONLY_COVERED (they read only global ' +
+        'paths, which give a full plan, or run a script that spawn-reach.mjs ' +
+        'follows), with a comment saying what they read',
     ).toEqual([]);
   });
 

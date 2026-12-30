@@ -279,6 +279,8 @@ const COVERAGE_THRESHOLDS_TEST = 'scripts/_lib/coverage-thresholds.test.mjs';
 const BUILD_FILE_SET_TEST = 'scripts/_lib/vercel-build-file-set.test.mjs';
 const IMPORT_CYCLES_TEST = 'scripts/_lib/import-cycles.test.mjs';
 const SPAWN_CLOSURE_TEST = 'scripts/_lib/spawn-closure-guard.test.mjs';
+const TREE_KILL_TEST = 'scripts/_lib/tree-kill-name.test.mjs';
+const UNCHECKED_WRITERS_TEST = 'scripts/_lib/unchecked-writers.test.mjs';
 const NO_SESSION_SET_TEST = 'api/__tests__/no-session-set.test.ts';
 const BOTID_SYNC_TEST = 'api/__tests__/botid-protect-sync.test.ts';
 const API_SRC_SCOPE_TEST = 'scripts/_lib/eslint-api-src-scope.test.mjs';
@@ -286,8 +288,9 @@ const API_SRC_SCOPE_TEST = 'scripts/_lib/eslint-api-src-scope.test.mjs';
 /**
  * The tests that read a file the JS tree doesn't import, so no graph finds
  * them (spec Facts, "Tests whose inputs are not imports"): the `guarded` files
- * outside the JS tree, and the `app` files that a test reads as text or lints.
- * The `guarded` area runs the first kind for the files it covers.
+ * outside the JS tree, the `scripts` files that a test reads as text or walks,
+ * and the `app` files that a test reads as text or lints. The `guarded` area
+ * runs the first kind for the files it covers.
  *
  * Every test file that reads repo files at run time is named here (in `tests`),
  * or in READS_ONLY_TEMP or READS_ONLY_COVERED below. The guard in
@@ -431,6 +434,52 @@ export const RULES = Object.freeze(
       tests: ['scripts/_lib/private-content.hook.test.mjs'],
       why: 'private-content.hook.test.mjs registers the push scan in its scratch repos from the setup lines of its "Push scan setup" section',
     },
+    // The `scripts` rows: the tests that read a scripts file or a hook without
+    // importing it, which neither Vitest's graph nor the spawned-script walk
+    // (spawn-reach.mjs) finds. No row matches a Python, shell or Markdown file
+    // under scripts/: a plan of those runs no Vitest stage.
+    {
+      pattern: 'scripts/**/*.{ts,tsx,mts,mjs,js,jsx,cjs}',
+      tests: [
+        SPAWN_CLOSURE_TEST,
+        SPAWN_GROUP_TEST,
+        TREE_KILL_TEST,
+        UNCHECKED_WRITERS_TEST,
+      ],
+      why: 'spawn-closure-guard reads each spawn test and the scripts it runs, spawn-test-group follows the imports of every scripts test file, unchecked-writers scans the scripts for production writes, and tree-kill-name reads every file under scripts/. That last one also reads the Python, shell and Markdown files, which no row names: by owner decision ("ml isnt vitest, its python", gate-tiers spec Design 1) only CI\'s full run checks those, and it is no precedent for another reader',
+    },
+    {
+      pattern: 'scripts/*.{ts,mts,mjs,js}',
+      tests: ['scripts/_lib/sidecar-headers-wiring.test.mjs'],
+      why: 'sidecar-headers-wiring.test.mjs reads every script directly in scripts/, to check that each sidecar archive call passes its headers',
+    },
+    {
+      pattern: 'scripts/_lib/unchecked-writers-waivers.json',
+      tests: [TREE_KILL_TEST, UNCHECKED_WRITERS_TEST],
+      why: 'unchecked-writers.test.mjs reads its waivers from it, and tree-kill-name.test.mjs reads every file under scripts/',
+    },
+    {
+      pattern: 'scripts/_lib/watch-deploy-fixtures/**',
+      tests: [
+        'scripts/_lib/session-status.test.mjs',
+        TREE_KILL_TEST,
+        'scripts/_lib/watch-deploy.test.mjs',
+      ],
+      why: 'session-status.test.mjs and watch-deploy.test.mjs read their payloads from this folder, and tree-kill-name.test.mjs reads every file under scripts/',
+    },
+    {
+      pattern: '.githooks/**',
+      tests: [SPAWN_CLOSURE_TEST],
+      why: 'spawn-closure-guard.test.mjs reads each hook a spawn test declares, for the scripts the hook runs',
+    },
+    ...[
+      'scripts/_lib/spawn-timeout.fixtures.mjs',
+      'scripts/_lib/scratch-git.fixtures.mjs',
+    ].map((pattern) => ({
+      pattern,
+      tests: ['scripts/_lib/gate-time-limits-reporter.test.mjs'],
+      why: "gate-time-limits-reporter.test.mjs reads this file's time-limit message, to hold the reporter's pattern to the wording",
+    })),
     // The `app` rows.
     {
       pattern: 'vercel.json',
@@ -587,10 +636,10 @@ export const RULES = Object.freeze(
       tests: [SPAWN_GROUP_TEST],
       why: 'spawn-test-group.test.mjs globs every test file and follows the modules each imports, to check SPAWN_TEST_FILES holds exactly the files that start a child process',
     })),
-    // The guard reads every TEST_INCLUDE test file: a new or changed one can be a
-    // reader with no rule, and without this row only CI would find it. A scripts
-    // test needs no row, since the scripts area runs every scripts test. A copy
-    // of TEST_INCLUDE in vite.config.ts.
+    // The guard reads every test file of both Vitest configs: a new or changed
+    // one can be a reader with no rule, and without these rows only CI would
+    // find it. A copy of TEST_INCLUDE in vite.config.ts and of
+    // SCRIPTS_TEST_INCLUDE in vitest.scripts.config.ts.
     {
       pattern: 'src/**/*.{test,spec}.{ts,tsx}',
       tests: [GUARD_TEST],
@@ -600,6 +649,11 @@ export const RULES = Object.freeze(
       pattern: 'api/**/*.{test,spec}.{ts,tsx}',
       tests: [GUARD_TEST, 'scripts/_lib/test-environment-lines.test.mjs'],
       why: 'gate-plan.test.mjs, the guard, fails on a test file that reads repo files and is in no rule; test-environment-lines.test.mjs reads every api/ test file for its environment comment',
+    },
+    {
+      pattern: 'scripts/_lib/**/*.{test,spec}.{ts,mjs}',
+      tests: [GUARD_TEST],
+      why: 'gate-plan.test.mjs, the guard, fails on a test file that reads repo files and is in no rule',
     },
   ].map((rule) =>
     Object.freeze({ ...rule, tests: Object.freeze([...rule.tests]) }),
@@ -634,78 +688,62 @@ export const READS_ONLY_TEMP = Object.freeze([
 ]);
 
 /**
- * Test files that read repo-root paths, but only ones whose area already runs
- * them: `scripts` paths for a scripts test (that area runs every scripts test),
- * or `global` paths (a full plan). The test is by area, not by folder: a test
- * that reads a `guarded` or `app` path (scripts/README.md is `guarded`) needs a
- * RULES row instead. The guard skips these. Each entry says what it reads.
- *
- * One entry is an exception to that, by owner decision: gate-runner.test.mjs
- * reads every file under scripts/, and the python, shell and Markdown ones
- * among them are checked only by CI's full run ("ml isnt vitest, its python",
- * spec Design 1). It is not a precedent: a new reader of files its area does
- * not run gets a RULES row, not an entry here.
+ * Test files that read repo-root paths, but whose tests a change to those paths
+ * runs without a RULES row, in one of two ways: a `global` path gives a full
+ * plan, and a script a spawn test runs is followed, with its imports, by
+ * spawn-reach.mjs. A test that reads any other file as data (a `scripts`,
+ * `guarded` or `app` one: scripts/README.md is `guarded`) needs a RULES row
+ * instead. The guard skips these. Each entry says what it reads and which of the
+ * two covers it.
  *
  * @type {readonly string[]}
  */
 export const READS_ONLY_COVERED = Object.freeze([
-  // package.json (global) and the thrift and uuid packages in node_modules.
+  // package.json and the thrift and uuid packages in node_modules: global.
   'api/__tests__/gexbot-parquet-deps.test.ts',
-  // A nested Vitest run over src/__tests__/setup.ts (global).
+  // A nested Vitest run over src/__tests__/setup.ts: global.
   'api/__tests__/no-database-guard.test.ts',
-  // Runs scripts/check-build-output.mjs (global) in a temp dir.
+  // Runs scripts/check-build-output.mjs in a temp dir: global.
   'scripts/_lib/build-output.test.mjs',
-  // Runs scripts/check-coverage-floor.mjs (global) in a temp dir.
+  // Runs scripts/check-coverage-floor.mjs in a temp dir: global.
   'scripts/_lib/coverage-floor.test.mjs',
   // Copies scripts/check-deps-sync.mjs and the deps-sync and git-run modules
-  // (global) into temp dirs, and runs the global setup file.
+  // into temp dirs, and runs the global setup file: global.
   'scripts/_lib/deps-sync-entry.test.mjs',
-  // Runs scripts/format-staged.mjs (scripts) over scratch repos, and reads
-  // package.json (global).
+  // Runs scripts/format-staged.mjs and the pre-commit hook over scratch repos:
+  // spawn-reach.mjs follows both. Reads package.json: global.
   'scripts/_lib/format-staged.test.mjs',
-  // Child processes import scripts/_lib/gate-lock.mjs (global).
+  // Child processes import scripts/_lib/gate-lock.mjs: global.
   'scripts/_lib/gate-lock.test.mjs',
-  // THE EXCEPTION (see above). Reads every file under scripts/ for the Windows
-  // tree-kill tool's name. The scripts and global ones are covered; the
-  // python-area ones (.py, .sh, ...) and the docs ones are not, so a change to
-  // one is checked only in a full run, which CI does.
-  'scripts/_lib/gate-runner.test.mjs',
-  // Copies its scripts/_lib/gate-select-fixtures folder (global) into temp
-  // dirs, and runs scripts/gate-select.mjs and review-gate.mjs (global) there.
+  // Copies its scripts/_lib/gate-select-fixtures folder into temp dirs, and runs
+  // scripts/gate-select.mjs and review-gate.mjs there: global.
   'scripts/_lib/gate-select.cli.test.mjs',
   // A nested Vitest run in a temp dir that loads
-  // scripts/_lib/gate-time-limits-reporter.mjs (global).
+  // scripts/_lib/gate-time-limits-reporter.mjs: global.
   'scripts/_lib/gate-time-limits-reporter.spawn.test.mjs',
-  // Runs scripts/prune-merged-worktrees.mjs (scripts) over scratch repos.
+  // Runs scripts/prune-merged-worktrees.mjs over scratch repos: spawn-reach.mjs
+  // follows it.
   'scripts/_lib/prune-worktrees.test.mjs',
   // Runs scripts/review-gate.mjs, scripts/check-tooling-syntax.mjs and the
-  // .githooks hooks (all global) over scratch repos.
+  // pre-commit hook over scratch repos: global.
   'scripts/_lib/review-gate.cli.test.mjs',
-  // Runs scripts/review-gate.mjs and the .githooks hooks (global) over scratch
-  // repos, and reads package.json (global).
+  // Runs scripts/review-gate.mjs and the pre-commit hook over scratch repos, and
+  // reads package.json: global.
   'scripts/_lib/review-gate.test.mjs',
-  // Its own scripts/_lib/review-summary-fixtures folder (global).
+  // Its own scripts/_lib/review-summary-fixtures folder: global.
   'scripts/_lib/review-summary.test.mjs',
-  // Runs scripts/session-status.mjs and scripts/prune-merged-worktrees.mjs
-  // (scripts).
+  // Runs scripts/session-status.mjs and scripts/prune-merged-worktrees.mjs:
+  // spawn-reach.mjs follows them.
   'scripts/_lib/session-status.cli.test.mjs',
-  // The scripts/_lib/watch-deploy-fixtures folder (scripts).
-  'scripts/_lib/session-status.test.mjs',
-  // The top-level .mjs, .mts, .ts and .js files in scripts/ (scripts).
-  'scripts/_lib/sidecar-headers-wiring.test.mjs',
-  // Runs scripts/spec-review-check.mjs (scripts) over scratch repos.
+  // Runs scripts/spec-review-check.mjs over scratch repos: spawn-reach.mjs
+  // follows it.
   'scripts/_lib/spec-review-check.cli.test.mjs',
-  // Runs scripts/sync-deps.mjs and copies the modules it imports (global).
+  // Runs scripts/sync-deps.mjs and copies the modules it imports: global.
   'scripts/_lib/sync-deps.test.mjs',
-  // Runs scripts/check-tooling-syntax.mjs (global) in a temp dir.
+  // Runs scripts/check-tooling-syntax.mjs in a temp dir: global.
   'scripts/_lib/tooling-syntax.test.mjs',
-  // The .ts, .mts and .mjs files under scripts/ and its waivers file in
-  // scripts/_lib (scripts), and tsconfig.scripts.json (global).
-  'scripts/_lib/unchecked-writers.test.mjs',
-  // Runs scripts/watch-deploy.mjs (scripts).
+  // Runs scripts/watch-deploy.mjs: spawn-reach.mjs follows it.
   'scripts/_lib/watch-deploy.cli.test.mjs',
-  // Its own scripts/_lib/watch-deploy-fixtures folder (scripts).
-  'scripts/_lib/watch-deploy.test.mjs',
 ]);
 
 /**

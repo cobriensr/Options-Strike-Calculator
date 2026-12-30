@@ -26,9 +26,8 @@
 
 import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { chainShell } from './chain-shell.mjs';
 import { HOLD_CAP_MS, SMALL_HOLD_CAP_MS } from './gate-lock.mjs';
@@ -2054,29 +2053,5 @@ describe('deepestCommand', () => {
 
     expect(nameFor(10, listing, BY_START_TIME)).toBe('chain leaf');
     expect(nameFor(10, listing, BY_PARENT_PID)).toBe('foreign leaf');
-  });
-});
-
-describe('the scripts folder', () => {
-  it('has no file that names the Windows tree-kill tool, which walks the tree by parent pid alone', () => {
-    // Built from pieces so this file does not name it either.
-    const tool = ['task', 'kill'].join('');
-    const scripts = path.resolve(
-      path.dirname(fileURLToPath(import.meta.url)),
-      '..',
-    );
-
-    const naming = readdirSync(scripts, {
-      recursive: true,
-      withFileTypes: true,
-    })
-      .filter((entry) => entry.isFile())
-      .map((entry) => path.join(entry.parentPath, entry.name))
-      .filter((file) =>
-        readFileSync(file).toString('latin1').toLowerCase().includes(tool),
-      )
-      .map((file) => path.relative(scripts, file));
-
-    expect(naming).toEqual([]);
   });
 });
