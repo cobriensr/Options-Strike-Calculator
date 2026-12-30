@@ -30,6 +30,36 @@ function daysBetween(a, b) {
   return (Date.parse(`${b}T12:00:00Z`) - Date.parse(`${a}T12:00:00Z`)) / DAY_MS;
 }
 
+/** The newest Mon–Fri date strictly before `dateStr` (YYYY-MM-DD). */
+function weekdayBefore(dateStr) {
+  let ms = Date.parse(`${dateStr}T12:00:00Z`);
+  let day;
+  do {
+    ms -= DAY_MS;
+    day = new Date(ms).toISOString().slice(0, 10);
+  } while (weekday(day) === 0 || weekday(day) === 6);
+  return day;
+}
+
+/**
+ * Consecutive dates are one day apart, or three when the later one is a Monday.
+ * A skipped weekday or a Saturday label breaks that.
+ */
+function expectNoSkippedWeekday(dates) {
+  for (let i = 1; i < dates.length; i += 1) {
+    const gap = daysBetween(dates[i - 1], dates[i]);
+    expect(gap === 1 || (gap === 3 && weekday(dates[i]) === 1)).toBe(true);
+  }
+}
+
+// The hourly sweeps run over a spring-forward week, a fall-back week and a
+// December week, so both the CDT and the CST offset are covered.
+const SWEEP_WEEKS = [
+  ['spring forward 2026-03-08', '2026-03-04T00:00:00Z'],
+  ['fall back 2026-11-01', '2026-10-28T00:00:00Z'],
+  ['December', '2026-12-22T00:00:00Z'],
+];
+
 afterEach(() => {
   vi.useRealTimers();
 });
@@ -108,14 +138,7 @@ describe('getTradingDays in the CT evening', () => {
     expect(getTradingDays(count)).toEqual(expected);
   });
 
-  // Every hour across a spring-forward week, a fall-back week and a December
-  // week: consecutive dates are one day apart, or three when the later one is
-  // a Monday. A Saturday label or a skipped Monday breaks that.
-  it.each([
-    ['spring forward 2026-03-08', '2026-03-04T00:00:00Z'],
-    ['fall back 2026-11-01', '2026-10-28T00:00:00Z'],
-    ['December', '2026-12-22T00:00:00Z'],
-  ])(
+  it.each(SWEEP_WEEKS)(
     'never emits a weekend date or skips a Monday, every hour of the %s week',
     (_label, start) => {
       vi.useFakeTimers();
@@ -125,20 +148,17 @@ describe('getTradingDays in the CT evening', () => {
         const out = getTradingDays(8);
         const today = CHICAGO_DATE.format(now);
         expect(out).toHaveLength(8);
-        // Today's CT date is the last entry on a weekday, else it is left out.
+        // Today's CT date is the last entry on a weekday, else the Friday before.
         if (weekday(today) >= 1 && weekday(today) <= 5) {
           expect(out.at(-1)).toBe(today);
         } else {
-          expect(out.at(-1) < today).toBe(true);
+          expect(out.at(-1)).toBe(weekdayBefore(today));
         }
         for (const d of out) {
           expect(weekday(d)).toBeGreaterThanOrEqual(1);
           expect(weekday(d)).toBeLessThanOrEqual(5);
         }
-        for (let i = 1; i < out.length; i += 1) {
-          const gap = daysBetween(out[i - 1], out[i]);
-          expect(gap === 1 || (gap === 3 && weekday(out[i]) === 1)).toBe(true);
-        }
+        expectNoSkippedWeekday(out);
       }
     },
   );
@@ -178,22 +198,27 @@ describe('getTradingDaysBeforeToday', () => {
     expect(getTradingDaysBeforeToday(count)).toEqual(expected);
   });
 
-  it('returns `count` ascending weekdays strictly before today in CT, every hour of a week', () => {
-    vi.useFakeTimers();
-    for (let h = 0; h < 8 * 24; h += 1) {
-      const now = new Date(Date.parse('2026-06-03T00:00:00Z') + h * HOUR_MS);
-      vi.setSystemTime(now);
-      const out = getTradingDaysBeforeToday(4);
-      const today = CHICAGO_DATE.format(now);
-      expect(out).toHaveLength(4);
-      expect([...out].sort((a, b) => a.localeCompare(b))).toEqual(out);
-      for (const d of out) {
-        expect(d < today).toBe(true);
-        expect(weekday(d)).toBeGreaterThanOrEqual(1);
-        expect(weekday(d)).toBeLessThanOrEqual(5);
+  it.each(SWEEP_WEEKS)(
+    'returns the `count` newest weekdays before today in CT, every hour of the %s week',
+    (_label, start) => {
+      vi.useFakeTimers();
+      for (let h = 0; h < 8 * 24; h += 1) {
+        const now = new Date(Date.parse(start) + h * HOUR_MS);
+        vi.setSystemTime(now);
+        const out = getTradingDaysBeforeToday(4);
+        const today = CHICAGO_DATE.format(now);
+        expect(out).toHaveLength(4);
+        expect([...out].sort((a, b) => a.localeCompare(b))).toEqual(out);
+        expect(out.at(-1)).toBe(weekdayBefore(today));
+        for (const d of out) {
+          expect(d < today).toBe(true);
+          expect(weekday(d)).toBeGreaterThanOrEqual(1);
+          expect(weekday(d)).toBeLessThanOrEqual(5);
+        }
+        expectNoSkippedWeekday(out);
       }
-    }
-  });
+    },
+  );
 });
 
 describe('getTradingDaysForward', () => {
