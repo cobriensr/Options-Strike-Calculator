@@ -2,7 +2,7 @@
 
 Starts the HTTP server (port 8080) that serves:
 
-- ``GET /health`` — liveness/readiness (DB reachability).
+- ``GET /health`` — liveness: the process answers (no database call).
 - ``GET /takeit/health`` + ``POST /takeit/explain`` — take-it SHAP
   explainer used by the ``takeit-fill-shap`` Vercel cron.
 - ``GET /archive/*`` — read-only DuckDB queries over the frozen
@@ -37,7 +37,6 @@ import archive_seeder
 import takeit_server
 from auth import weak_secret_names
 from config import settings
-from db import is_db_healthy
 from health import start_health_server
 from logger_setup import log
 from sentry_setup import init_sentry
@@ -55,31 +54,19 @@ def shutdown(signum: int, frame: object) -> None:
     sig_name = signal.Signals(signum).name
     log.info("Shutting down gracefully (signal: %s)", sig_name)
 
-    # Give in-flight requests a moment to complete. No connection to close:
-    # each database probe opens its own and closes it.
+    # Give in-flight requests a moment to complete.
     time.sleep(1)
     log.info("Shutdown complete")
     sys.exit(0)
 
 
 def main() -> None:
-    """Main entry point: verify env, start the HTTP server, then probe the DB."""
+    """Main entry point: start the HTTP server and the Take-It warm-up, then wait."""
     log.info("Sidecar starting")
 
     # Initialize Sentry first so any later failures get reported.
     # No-op locally if SENTRY_DSN is unset. Never raises.
     init_sentry()
-
-    # Verify required env vars BEFORE starting any subsystem, so a
-    # misconfigured deploy fails fast with a clear log line.
-    required = ["DATABASE_URL"]
-    missing = [key for key in required if not os.environ.get(key)]
-    if missing:
-        log.error(
-            "Missing required environment variable(s): %s",
-            ", ".join(missing),
-        )
-        sys.exit(1)
 
     # A short shared secret is a weak lock, but the sidecar still serves with
     # it: report it (Sentry turns the ERROR into an event) and keep booting.
@@ -122,7 +109,6 @@ def main() -> None:
 
     start_health_server(
         port=settings.port,
-        is_db_healthy=is_db_healthy,
         seed_archive=seed_callable,
         seed_is_busy=archive_seeder.is_seeding,
     )
@@ -140,18 +126,6 @@ def main() -> None:
         name="takeit-warm-up",
         daemon=True,
     ).start()
-
-    # Only now touch Neon, and NON-fatally: SHAP (/takeit/*) and the archive
-    # (/archive/*) don't use it, so a Neon outage during a restart must not
-    # keep them down, and the server and the signal handlers are already in
-    # place. The probe is bounded (db.PROBE_WALL_S), so SIGTERM is handled
-    # within that long. It has already reported a failure to Sentry, once;
-    # /health keeps answering 503 until Neon is reachable, which is the honest
-    # readiness signal.
-    if is_db_healthy():
-        log.info("Database reachable")
-    else:
-        log.warning("Database unreachable at boot; continuing without it")
 
     wait_for_shutdown()
 

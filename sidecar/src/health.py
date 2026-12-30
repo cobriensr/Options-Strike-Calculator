@@ -1,7 +1,7 @@
 """HTTP server on port 8080 — health check + admin endpoints.
 
-Serves `GET /health` for liveness/readiness monitoring (DB
-reachability), the take-it SHAP routes under `/takeit/*`,
+Serves `GET /health` for liveness (answered from the process alone, with no
+database call), the take-it SHAP routes under `/takeit/*`,
 read-only DuckDB queries under `/archive/*`, and
 `POST /admin/seed-archive` for one-shot seeding of the persistent
 volume from Vercel Blob. Every `/archive/*` path and `POST /takeit/explain`
@@ -204,14 +204,6 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
 class HealthHandler(BaseHTTPRequestHandler):
     """Handle GET /health + POST /admin/seed-archive requests."""
 
-    # DB check — always required. The only input to /health's status. It
-    # answers False for a failure and reports it itself, so it raises no
-    # `Exception`. It raises a non-`Exception` only as the test guard's block,
-    # and nothing here catches that: `_serve` and the server catch `Exception`
-    # only, so it ends the request thread, the socket closes with no response,
-    # and threading's excepthook prints it.
-    is_db_healthy: Callable[[], bool]
-
     # Archive seeder — optional. When set, enables POST /admin/seed-archive.
     # The callable returns a dict suitable for JSON serialization.
     seed_archive: Callable[[], dict[str, Any]] | None = None
@@ -325,26 +317,9 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"Not found")
             return
 
-        # The probe reports its own failure and answers False (see
-        # db.is_db_healthy), so there is nothing to catch here. A probe that
-        # broke that with an `Exception` would be a fault for `_serve` to
-        # report as a 500. A non-`Exception` is not caught by `_serve` or by
-        # the server (see the comment on `is_db_healthy`).
-        checks = {"db": self.is_db_healthy()}
-
-        healthy = all(checks.values())
-        status = 200 if healthy else 503
-        body = json.dumps(
-            {
-                "status": "ok" if healthy else "degraded",
-                "checks": checks,
-            }
-        )
-
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(body.encode())
+        # From the process alone. No database call belongs here: something
+        # polls this path around the clock, so one would keep Neon awake.
+        self._send_json(200, {"status": "ok"})
 
     def _route_post(self) -> None:
         if self.path == "/takeit/explain":
@@ -690,9 +665,9 @@ class HealthHandler(BaseHTTPRequestHandler):
     ) -> None:
         """Log + Sentry-capture an archive query failure, then 500.
 
-        DRY helper for the archive read handlers. Mirrors the /health
-        DB probe's use of `capture_exception`, so archive 500s surface in
-        Sentry instead of dying in logs only.
+        DRY helper for the archive read handlers. It files the exception through
+        `capture_exception`, so archive 500s surface in Sentry instead of dying
+        in logs only.
         The route's own line is a WARNING: an ERROR would be a second Sentry
         event for the same failure, because `capture_exception` files the
         exception's event. The line stays in the Railway logs and rides along
@@ -740,7 +715,6 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 def start_health_server(
     port: int,
-    is_db_healthy: Callable[[], bool],
     *,
     seed_archive: Callable[[], dict[str, Any]] | None = None,
     seed_is_busy: Callable[[], bool] | None = None,
@@ -754,8 +728,6 @@ def start_health_server(
     Class-level state is reset between calls so tests that spin up
     multiple servers in one process don't bleed state across runs.
     """
-    HealthHandler.is_db_healthy = staticmethod(is_db_healthy)  # type: ignore[assignment]
-
     HealthHandler.seed_archive = (
         staticmethod(seed_archive) if seed_archive is not None else None  # type: ignore[assignment]
     )

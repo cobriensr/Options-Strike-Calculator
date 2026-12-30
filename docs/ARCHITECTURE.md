@@ -692,7 +692,6 @@ See [sidecar/README.md](../sidecar/README.md) for the deployment + local-dev pat
   ├─ archive_query.py    — DuckDB layer over the frozen Parquet archive
   ├─ front_month.py      — shared front-month-contract CTE builder for archive_query
   ├─ health.py           — /health + /takeit/* + /archive/* + /admin/seed-archive HTTP server
-  ├─ db.py               — the /health database probe (fresh connection per probe, timeouts, 6 s wall, one at a time)
   ├─ config.py           — env settings
   ├─ logger_setup.py     — logging setup
   └─ sentry_setup.py     — Sentry init (separate DSN from Vercel side)
@@ -705,13 +704,13 @@ Railway Volume [/data/archive]
 1. **Take-It SHAP** — `/takeit/explain` + `/takeit/health` for the `takeit-fill-shap` cron. Enabled per deployment with `TAKEIT_SERVER_ENABLED=1`.
 2. **Frozen archive** — one-shot `POST /admin/seed-archive` pulls the Parquet archive (originally built from Databento) from Vercel Blob into the `/data/archive` Railway volume (SHA-resumable, single-flight-locked). Nothing appends to it any more. DuckDB serves it read-only through thread-local connections capped at 500 MB memory with spill to `/tmp/duckdb`.
 
-Boot requires only `DATABASE_URL`, which now backs nothing but the `/health` db check (the sidecar writes nothing to Neon). The boot-time DB check is non-fatal, so SHAP and `/archive/*` stay up through a Neon outage while `/health` reports 503.
+Boot requires no variable, and the sidecar never connects to Neon: `/health` answers from the process alone, so polling it can't keep Neon from suspending.
 
 **HTTP endpoints (consumed by Vercel):**
 
 | Endpoint                                            | Returns                                               |
 | --------------------------------------------------- | ----------------------------------------------------- |
-| `GET /health`                                       | Liveness + DB status (`{status, checks: {db}}`)       |
+| `GET /health`                                       | Liveness, no database call (`{status: "ok"}`)         |
 | `GET /takeit/health`, `POST /takeit/explain`        | Take-It SHAP readiness + top-K explanations           |
 | `GET /archive/day-summary?date=YYYY-MM-DD`          | Deterministic session text for embedding pipeline     |
 | `GET /archive/day-features?date=YYYY-MM-DD`         | 60-dim numeric vector for engineered-analog retrieval |

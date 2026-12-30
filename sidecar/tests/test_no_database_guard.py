@@ -24,7 +24,6 @@ import psycopg2
 import psycopg2.pool
 import pytest
 
-import db
 from conftest import BLOCKED_ENV_NAMES, FAKE_DATABASE_URL, DatabaseAccessBlocked
 
 DSN = "postgresql://user:hunter2@invalid.invalid/db"
@@ -50,23 +49,8 @@ def test_pool_construction_is_blocked_and_recorded(db_block_attempts):
     db_block_attempts.discard()
 
 
-def test_the_health_probe_cannot_reach_a_database(monkeypatch, db_block_attempts):
-    # The production path: src/db.py's is_db_healthy() with the fake settings
-    # calls psycopg2.connect, the one connection the sidecar makes. The probe
-    # runs on a worker thread and catches Exception only, so the guard's
-    # BaseException still reaches the caller, and nothing is left cached or
-    # in flight.
-    monkeypatch.setattr(db, "_state", db._ProbeState())
-    with pytest.raises(DatabaseAccessBlocked, match=MESSAGE):
-        db.is_db_healthy()
-    assert db_block_attempts.new == ["psycopg2.connect"]
-    assert db._state.probe is None
-    assert db._state.ok is None
-    db_block_attempts.discard()
-
-
 def test_a_test_that_patches_connect_replaces_the_stub(monkeypatch):
-    # tests/test_db.py patches psycopg2.connect this way.
+    # tests/test_health.py patches psycopg2.connect this way.
     connect = MagicMock()
     monkeypatch.setattr(psycopg2, "connect", connect)
     assert psycopg2.connect(DSN) is connect.return_value

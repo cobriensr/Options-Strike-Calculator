@@ -29,7 +29,7 @@ api/              Vercel Serverless Functions
   tracker/        Contract tracker (contracts, alerts)
 
 sidecar/          Railway. Take-It SHAP scoring and read-only /archive/* queries over a frozen archive.
-                  Ingests no market data and writes nothing to Neon (psycopg2, health check only)
+                  Ingests no market data and never connects to Neon
 uw-stream/        Railway. Unusual Whales websocket consumer (asyncio + asyncpg) that writes to Neon, plus
                   Periscope snapshots to R2. The only live source of futures bars; from 18:00 to 05:00 CT
                   it writes them hourly so Neon can sleep

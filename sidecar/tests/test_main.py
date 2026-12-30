@@ -1,24 +1,17 @@
 """Tests for sidecar/src/main.py.
 
-Focused on the entry-point's early-exit behavior. The main concern is
-that env-var validation runs BEFORE any subsystem starts, so a
-misconfigured deployment fails fast with a clear log line.
+The entry point: what it starts and in what order, what it needs to boot, and
+how it shuts down.
 
 Mock strategy:
-- conftest.py provides session-wide mocks for `psycopg2` and
-  `sentry_sdk` when they aren't in the test venv.
-- `Settings()` runs at config.py import time and requires DATABASE_URL
-  to construct, so we set it BEFORE importing `main`. The early-exit
-  code path then deletes it to exercise the validation branch directly.
-- All side-effecting subsystems (is_db_healthy, start_health_server,
-  init_sentry, wait_for_shutdown) are monkeypatched so the test doesn't make
-  any I/O or block.
+- All side-effecting subsystems (start_health_server, init_sentry,
+  wait_for_shutdown, the warm-up thread) are monkeypatched so the test doesn't
+  make any I/O or block.
 """
 
 from __future__ import annotations
 
 import signal
-import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -26,7 +19,6 @@ import pytest
 import auth
 import config
 import main
-from conftest import FAKE_DATABASE_URL as _FAKE_DB_URL
 
 
 @pytest.fixture()
@@ -38,7 +30,6 @@ def patched_subsystems(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
     """
     mocks = {
         "init_sentry": MagicMock(),
-        "is_db_healthy": MagicMock(return_value=True),
         "start_health_server": MagicMock(),
         "wait_for_shutdown": MagicMock(),
         # `threading.Thread` as `main` sees it: the Take-It warm-up thread.
@@ -46,11 +37,10 @@ def patched_subsystems(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
     }
 
     monkeypatch.setattr(main, "init_sentry", mocks["init_sentry"])
-    monkeypatch.setattr(main, "is_db_healthy", mocks["is_db_healthy"])
     monkeypatch.setattr(main, "start_health_server", mocks["start_health_server"])
     monkeypatch.setattr(main, "wait_for_shutdown", mocks["wait_for_shutdown"])
     # Replace the name `threading` inside `main`, not an attribute of the shared
-    # module: a test below starts a real `threading.Thread` of its own.
+    # module, which everything else that imports it would see.
     monkeypatch.setattr(main, "threading", MagicMock(Thread=mocks["Thread"]))
     # Signal registration is process-global; never let a test install
     # the real shutdown handler into the pytest process.
@@ -76,168 +66,64 @@ def test_settings_constructs_without_databento_api_key(
     at config.py import time — taking the whole sidecar (SHAP + archive
     serving) down once the key is deleted from Railway."""
     monkeypatch.delenv("DATABENTO_API_KEY", raising=False)
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
 
     settings = config.Settings()
 
-    assert settings.database_url == _FAKE_DB_URL
     assert not hasattr(settings, "databento_api_key")
 
 
-def test_settings_still_requires_database_url(
+def test_settings_constructs_without_database_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """DATABASE_URL remains a hard requirement for Settings()."""
-    from pydantic import ValidationError
-
+    """Settings() runs at import, so a required field for a variable Railway no
+    longer holds would stop the sidecar at boot."""
     monkeypatch.delenv("DATABASE_URL", raising=False)
 
-    with pytest.raises(ValidationError):
-        # _env_file=None so a developer's local sidecar/.env can't
-        # satisfy the requirement and mask a regression.
-        config.Settings(_env_file=None)
+    # _env_file=None so a developer's local sidecar/.env can't satisfy a
+    # required field and mask a regression.
+    settings = config.Settings(_env_file=None)
+
+    assert not hasattr(settings, "database_url")
 
 
 # ---------------------------------------------------------------------------
-# main() — env validation
+# main() — boot
 # ---------------------------------------------------------------------------
 
 
-def test_main_exits_when_database_url_missing(
+def test_main_boots_without_database_url(
     monkeypatch: pytest.MonkeyPatch,
     patched_subsystems: dict[str, MagicMock],
 ) -> None:
-    """Missing DATABASE_URL must SystemExit(1) before any subsystem
-    starts, so a doomed run fails fast with a clear log line."""
+    """The sidecar reads nothing from Neon, so removing DATABASE_URL from
+    Railway must not make it exit at boot."""
     monkeypatch.delenv("DATABASE_URL", raising=False)
 
-    with pytest.raises(SystemExit) as exc_info:
-        main.main()
+    main.main()
 
-    assert exc_info.value.code == 1
-    # Sentry init still runs first by design (so we can report later
-    # failures), but no other subsystem may have been touched.
     patched_subsystems["init_sentry"].assert_called_once()
-    patched_subsystems["is_db_healthy"].assert_not_called()
-    patched_subsystems["start_health_server"].assert_not_called()
-    patched_subsystems["wait_for_shutdown"].assert_not_called()
+    patched_subsystems["start_health_server"].assert_called_once()
+    patched_subsystems["wait_for_shutdown"].assert_called_once()
 
 
 def test_main_boots_without_databento_api_key(
     monkeypatch: pytest.MonkeyPatch,
     patched_subsystems: dict[str, MagicMock],
 ) -> None:
-    """DATABENTO_API_KEY is no longer required: with only DATABASE_URL
-    set, main() must boot through to the HTTP server rather than
-    sys.exit(1) (the pre-removal behavior that would have taken SHAP +
-    archive serving down with it)."""
+    """DATABENTO_API_KEY is no longer required: main() must boot through to the
+    HTTP server without it rather than sys.exit(1) (the pre-removal behavior
+    that would have taken SHAP + archive serving down with it)."""
     monkeypatch.delenv("DATABENTO_API_KEY", raising=False)
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
 
     main.main()
 
-    patched_subsystems["is_db_healthy"].assert_called_once()
-    patched_subsystems["start_health_server"].assert_called_once()
-    patched_subsystems["wait_for_shutdown"].assert_called_once()
-
-
-def test_main_proceeds_when_required_env_present(
-    monkeypatch: pytest.MonkeyPatch,
-    patched_subsystems: dict[str, MagicMock],
-) -> None:
-    """With DATABASE_URL set, validation passes and the server starts.
-
-    This is the happy-path complement to the missing-env test above:
-    proves the validation gate doesn't false-positive when env is good.
-    """
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
-
-    main.main()
-
-    patched_subsystems["init_sentry"].assert_called_once()
-    patched_subsystems["is_db_healthy"].assert_called_once()
     patched_subsystems["start_health_server"].assert_called_once()
     patched_subsystems["wait_for_shutdown"].assert_called_once()
 
 
 # ---------------------------------------------------------------------------
-# main() — boot order: serve first, then touch Neon
+# main() — boot order
 # ---------------------------------------------------------------------------
-
-
-def _log_lines(log_mock: MagicMock, level: str) -> list[str]:
-    return [c.args[0] % c.args[1:] for c in getattr(log_mock, level).call_args_list]
-
-
-def test_main_keeps_booting_when_the_database_is_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
-    patched_subsystems: dict[str, MagicMock],
-    sentry_events,
-) -> None:
-    """A Neon outage at boot must NOT take the sidecar down: SHAP and the
-    archive don't use Neon. The probe has already reported the failure (once,
-    through capture_exception), so main() only logs a WARNING, and the HTTP
-    server is up while /health reports db:false."""
-    transport = sentry_events()
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
-    patched_subsystems["is_db_healthy"].return_value = False
-    log_mock = MagicMock()
-    monkeypatch.setattr(main, "log", log_mock)
-
-    main.main()
-
-    boot_lines = [
-        w
-        for w in _log_lines(log_mock, "warning")
-        if "Database unreachable at boot" in w
-    ]
-    assert len(boot_lines) == 1
-    assert "Database reachable" not in _log_lines(log_mock, "info")
-    # The probe is mocked, so it reported nothing: boot files no event of its own.
-    assert transport.events() == []
-    patched_subsystems["start_health_server"].assert_called_once()
-    patched_subsystems["wait_for_shutdown"].assert_called_once()
-
-
-def test_main_logs_database_reachable_when_the_probe_passes(
-    monkeypatch: pytest.MonkeyPatch,
-    patched_subsystems: dict[str, MagicMock],
-) -> None:
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
-    log_mock = MagicMock()
-    monkeypatch.setattr(main, "log", log_mock)
-
-    main.main()
-
-    assert "Database reachable" in _log_lines(log_mock, "info")
-    assert not [
-        w for w in _log_lines(log_mock, "warning") if "Database unreachable" in w
-    ]
-
-
-def test_main_serves_and_registers_signals_before_the_first_probe(
-    monkeypatch: pytest.MonkeyPatch,
-    patched_subsystems: dict[str, MagicMock],
-) -> None:
-    """Nothing touches Neon until the HTTP server is up and SIGTERM has a
-    handler, so a slow or silent Neon can't keep SHAP and the archive down or
-    swallow a shutdown request."""
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
-    order: list[str] = []
-    patched_subsystems["start_health_server"].side_effect = lambda **_kw: order.append(
-        "server"
-    )
-    monkeypatch.setattr(
-        main.signal, "signal", MagicMock(side_effect=lambda *_a: order.append("signal"))
-    )
-    patched_subsystems["is_db_healthy"].side_effect = lambda: (
-        order.append("probe") or True
-    )
-    patched_subsystems["wait_for_shutdown"].side_effect = lambda: order.append("wait")
-
-    main.main()
-
-    assert order == ["server", "signal", "signal", "probe", "wait"]
 
 
 def test_main_starts_the_takeit_warm_up_after_the_server(
@@ -245,9 +131,8 @@ def test_main_starts_the_takeit_warm_up_after_the_server(
     patched_subsystems: dict[str, MagicMock],
 ) -> None:
     """The warm-up (a load failure of a new image shows up at deploy time) runs
-    on a daemon thread, so it neither holds up the probe nor outlives the
-    process, and starts once the server is up and SIGTERM has a handler."""
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
+    on a daemon thread, so it neither holds up boot nor outlives the process,
+    and starts once the server is up and SIGTERM has a handler."""
     order: list[str] = []
     patched_subsystems["start_health_server"].side_effect = lambda **_kw: order.append(
         "server"
@@ -257,9 +142,7 @@ def test_main_starts_the_takeit_warm_up_after_the_server(
     )
     thread = patched_subsystems["Thread"]
     thread.return_value.start.side_effect = lambda: order.append("warm-up")
-    patched_subsystems["is_db_healthy"].side_effect = lambda: (
-        order.append("probe") or True
-    )
+    patched_subsystems["wait_for_shutdown"].side_effect = lambda: order.append("wait")
 
     main.main()
 
@@ -269,39 +152,7 @@ def test_main_starts_the_takeit_warm_up_after_the_server(
         daemon=True,
     )
     thread.return_value.start.assert_called_once_with()
-    assert order == ["server", "signal", "signal", "warm-up", "probe"]
-
-
-def test_main_starts_the_server_while_the_probe_is_still_blocked(
-    monkeypatch: pytest.MonkeyPatch,
-    patched_subsystems: dict[str, MagicMock],
-) -> None:
-    """A probe that never answers holds boot at the probe and nowhere earlier:
-    the server and the signal handlers are in place before it is called, and
-    boot continues the moment it returns."""
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
-    probe_entered = threading.Event()
-    release = threading.Event()
-
-    def blocked_probe() -> bool:
-        probe_entered.set()
-        release.wait(timeout=10)  # bounded, so a failing test cannot hang the run
-        return False
-
-    patched_subsystems["is_db_healthy"].side_effect = blocked_probe
-    booted = threading.Thread(target=main.main, name="boot")
-    booted.start()
-    try:
-        assert probe_entered.wait(timeout=5)
-        patched_subsystems["start_health_server"].assert_called_once()
-        assert main.signal.signal.call_count == 2
-        patched_subsystems["wait_for_shutdown"].assert_not_called()
-    finally:
-        release.set()
-        booted.join(timeout=5)
-
-    assert not booted.is_alive()
-    patched_subsystems["wait_for_shutdown"].assert_called_once()
+    assert order == ["server", "signal", "signal", "warm-up", "wait"]
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +176,6 @@ def test_main_logs_one_error_naming_a_short_secret_and_not_its_value(
     """The error names the variable. It carries no value and no length, not
     even the minimum, and a short secret does not stop the boot."""
     short = "short-shared-value"  # 18 characters
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
     monkeypatch.setenv(auth.SHARED_SECRET_ENV, short)
     monkeypatch.setenv(auth.SEED_TOKEN_ENV, "t" * 40)
 
@@ -347,7 +197,6 @@ def test_main_names_every_short_secret_in_the_one_error(
     patched_subsystems: dict[str, MagicMock],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
     monkeypatch.setenv(auth.SHARED_SECRET_ENV, "x" * 7)
     monkeypatch.setenv(auth.SEED_TOKEN_ENV, "y" * 9)
 
@@ -373,7 +222,6 @@ def test_main_logs_no_secret_error_when_no_secret_is_short(
     shared: str | None,
     seed: str | None,
 ) -> None:
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
     for name, value in ((auth.SHARED_SECRET_ENV, shared), (auth.SEED_TOKEN_ENV, seed)):
         if value is None:
             monkeypatch.delenv(name, raising=False)
@@ -385,21 +233,17 @@ def test_main_logs_no_secret_error_when_no_secret_is_short(
     assert _boot_errors(caplog) == []
 
 
-def test_main_wires_health_server_with_db_probe_and_seeder_only(
-    monkeypatch: pytest.MonkeyPatch,
+def test_main_wires_health_server_with_the_seeder_only(
     patched_subsystems: dict[str, MagicMock],
 ) -> None:
-    """The health server gets the DB probe and the archive seeder, and
-    nothing Databento- or Theta-shaped (both integrations are gone)."""
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
-
+    """The health server gets the archive seeder, and no database, Databento or
+    Theta reporter (all three are gone)."""
     main.main()
 
     kwargs = patched_subsystems["start_health_server"].call_args.kwargs
     assert kwargs["port"] == main.settings.port
-    assert kwargs["is_db_healthy"] is main.is_db_healthy
     assert kwargs["seed_is_busy"] is main.archive_seeder.is_seeding
-    assert set(kwargs) == {"port", "is_db_healthy", "seed_archive", "seed_is_busy"}
+    assert set(kwargs) == {"port", "seed_archive", "seed_is_busy"}
 
 
 # ---------------------------------------------------------------------------
@@ -414,7 +258,6 @@ def test_main_builds_seed_callable_when_archive_env_present(
     """When ARCHIVE_MANIFEST_URL + BLOB_READ_WRITE_TOKEN are set, main()
     must define a seed_callable that delegates to archive_seeder and
     pass it to start_health_server."""
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
     monkeypatch.setenv("ARCHIVE_MANIFEST_URL", "https://example.com/m.json")
     monkeypatch.setenv("BLOB_READ_WRITE_TOKEN", "blob-token")
     monkeypatch.setenv("ARCHIVE_ROOT", "/tmp/archive-test")
@@ -447,7 +290,6 @@ def test_main_disables_seed_callable_when_archive_env_missing(
 ) -> None:
     """Without the archive env vars, seed_archive must be None so the
     health server rejects POST /admin/seed-archive with 401."""
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
     monkeypatch.delenv("ARCHIVE_MANIFEST_URL", raising=False)
     monkeypatch.delenv("BLOB_READ_WRITE_TOKEN", raising=False)
 
@@ -480,11 +322,10 @@ def shutdown_fixtures(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
     return mocks
 
 
-def test_shutdown_exits_zero_and_holds_no_pool_to_drain(
+def test_shutdown_exits_zero(
     shutdown_fixtures: dict[str, MagicMock],
 ) -> None:
-    """shutdown exits 0. The probe opens a connection of its own each time
-    and closes it, so there is nothing for the handler to drain."""
+    """shutdown exits 0 and marks the process as shutting down."""
     with pytest.raises(SystemExit):
         main.shutdown(signal.SIGTERM, None)
 
@@ -596,8 +437,6 @@ def test_main_registers_signal_handlers_before_waiting(
     """main() must register shutdown for SIGTERM AND SIGINT before
     parking in wait_for_shutdown, so Railway scaledown / Ctrl-C both
     trigger graceful drain."""
-    monkeypatch.setenv("DATABASE_URL", _FAKE_DB_URL)
-
     call_order: list[str] = []
     signal_mock = MagicMock(side_effect=lambda *_a: call_order.append("signal"))
     monkeypatch.setattr(main.signal, "signal", signal_mock)

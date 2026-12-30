@@ -4,13 +4,12 @@ test off a real database.
 No test may connect to or write to a real database (owner rule, 2026-11-04;
 spec: docs/superpowers/specs/tests-no-db-2026-11-04.md). This file installs
 a session-wide mock for psycopg2, and one for sentry_sdk when it isn't
-installed. Both packages are in requirements.txt, so the mocks don't exist for
-a missing install: they keep tests from ever needing a live database driver or
-database. The real sentry_sdk is used when present: with no client set up it
-sends nothing, and tests that need a client build one over an in-memory
-transport (tests/conftest.py). Every other mock (db, logger_setup, config,
-sentry_setup) is managed per-test-file so each file's assertions match its own
-fixture setup.
+installed. The psycopg2 mock is there whether or not the driver is installed,
+so no test can need a live database driver or database. The real sentry_sdk is
+used when present: with no client set up it sends nothing, and tests that need
+a client build one over an in-memory transport (tests/conftest.py). Every other
+mock (logger_setup, config, sentry_setup) is managed per-test-file so each
+file's assertions match its own fixture setup.
 
 The psycopg2 mock is installed unconditionally, replacing a real psycopg2
 that a plugin or an earlier conftest may have imported. Its connect() and
@@ -18,14 +17,13 @@ ThreadedConnectionPool(...) do not return a MagicMock that a test could mistake
 for a connection: each records the attempt and raises a BaseException, which
 an `except Exception` in the code under test does not swallow. A caller that
 swallows it anyway (`except BaseException`, a bare `except:`) is caught by
-the session-end check. The sidecar's one database connection is
-db.is_db_healthy -> psycopg2.connect (the /health probe); tests that exercise
-it patch psycopg2.connect themselves, which replaces the stub. The pool stub
-stays as a second line of defence for a pool added back later.
+the session-end check. The sidecar makes no database connection (/health
+answers from the process alone), so the stubs are there to catch one added
+later before it can reach a real database from a test.
 
-DATABASE_URL is forced to a fake value here, so config.Settings() (which
-validates at import) never sees a real one, and the other database and
-writable-store env names, and SENTRY_DSN, are removed before every test.
+DATABASE_URL is forced to a fake value here, so no code under test can see a
+real one, and the other database and writable-store env names, and SENTRY_DSN,
+are removed before every test.
 
 Twin of the guard in uw-stream/conftest.py, ml/conftest.py and
 scripts/conftest.py. sidecar/tests/test_no_database_guard.py proves each
@@ -151,9 +149,8 @@ def _tests_never_reach_a_database():
             f"{_BLOCK_MESSAGE}; this run tried {len(_attempts)} time(s):\n"
             f"{listed}\n"
             "Mock the connection at the module boundary (patch "
-            "psycopg2.connect, which db.is_db_healthy, the sidecar's one "
-            "database connection, calls). A self-test that provokes an "
-            "attempt on purpose calls db_block_attempts.discard() itself.",
+            "psycopg2.connect). A self-test that provokes an attempt on "
+            "purpose calls db_block_attempts.discard() itself.",
             pytrace=False,
         )
 
@@ -167,12 +164,12 @@ def _tests_never_reach_a_database():
 # sentry_sdk is mocked only when it can't be imported (see the end of this
 # file). Nothing in the sidecar imports either before this conftest loads.
 #
-# Packages like `db`, `logger_setup`, `config`, and `sentry_setup` are
+# Packages like `logger_setup`, `config`, and `sentry_setup` are
 # all sidecar source modules that exist on disk and can be imported
 # directly from sidecar/src/. Test files that want to mock those should
 # install their own mocks per-file.
 
-# psycopg2 — used by sidecar/src/db.py.
+# psycopg2 — nothing in sidecar/src imports it; see the module docstring.
 mock_psycopg2 = MagicMock()
 mock_psycopg2.connect = _blocked("psycopg2.connect")
 mock_psycopg2_pool = MagicMock()

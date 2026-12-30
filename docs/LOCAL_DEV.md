@@ -53,7 +53,7 @@ curl -H "Authorization: Bearer $CRON_SECRET" \
 
 The API can't run against a local Postgres as-is. `getDb()` in [api/\_lib/db.ts](../api/_lib/db.ts) uses the Neon serverless driver's HTTP mode (`neon(url)`), which sends queries over HTTPS to Neon's `/sql` endpoint, and a plain Postgres container serves no such endpoint. Supporting it would take a Neon-compatible local HTTP proxy in front of Postgres plus a dev-only `neonConfig.fetchEndpoint` override in `db.ts`.
 
-[docker-compose.dev.yml](../docker-compose.dev.yml) (`npm run db:up` / `db:down` / `db:reset`) still starts a plain Postgres 17 at `postgresql://strike:strike@localhost:5432/strike_dev`. Clients that speak the Postgres wire protocol can connect to it, for example the sidecar, whose only database use is its `/health` check (a commented-out service in the same compose file). The app's schema is created through the API, so the container starts empty.
+[docker-compose.dev.yml](../docker-compose.dev.yml) (`npm run db:up` / `db:down` / `db:reset`) still starts a plain Postgres 17 at `postgresql://strike:strike@localhost:5432/strike_dev`. Clients that speak the Postgres wire protocol can connect to it. The app's schema is created through the API, so the container starts empty.
 
 ## Schwab OAuth (local)
 

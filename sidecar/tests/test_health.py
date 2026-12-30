@@ -27,8 +27,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import auth
-import db
 import health
+import main
 from health import HealthHandler
 
 SHARED_SECRET = "test-shared-secret"
@@ -110,32 +110,32 @@ def _run_request(
         return status, {"_raw": body_text}
 
 
-@pytest.fixture
-def configure_base_callables() -> None:
-    """Install a DB-health reporter that returns OK."""
-    HealthHandler.is_db_healthy = staticmethod(lambda: True)
+def test_health_as_main_wires_it_touches_no_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Something calls /health every 30 s around the clock, so a database call
+    there keeps Neon from ever suspending. Neither boot nor the route connects:
+    the answer comes from the process alone."""
+    connect = MagicMock(side_effect=AssertionError("must not connect"))
+    monkeypatch.setattr(psycopg2, "connect", connect)
+    for name in ("init_sentry", "wait_for_shutdown", "threading"):
+        monkeypatch.setattr(main, name, MagicMock())
+    monkeypatch.setattr(main.signal, "signal", MagicMock())
+    with (
+        patch("health._QuietThreadingHTTPServer"),
+        patch("health.threading.Thread"),
+    ):
+        main.main()
 
-
-def test_health_returns_200_when_all_ok(configure_base_callables) -> None:
     status, body = _run_request()
 
     assert status == 200
-    # DB is the only check: Databento connectivity + futures data
-    # freshness were removed with the Databento ingestion path, and the
-    # `theta` block went with the Theta Data Terminal. Exact match so a
-    # re-added key fails here.
-    assert body == {"status": "ok", "checks": {"db": True}}
+    # Exact match so a re-added check fails here.
+    assert body == {"status": "ok"}
+    connect.assert_not_called()
 
 
-def test_health_returns_503_when_db_down(configure_base_callables) -> None:
-    HealthHandler.is_db_healthy = staticmethod(lambda: False)
-    status, body = _run_request()
-
-    assert status == 503
-    assert body == {"status": "degraded", "checks": {"db": False}}
-
-
-def test_health_returns_404_for_unknown_path(configure_base_callables) -> None:
+def test_health_returns_404_for_unknown_path() -> None:
     status, _body = _run_request(path="/foo")
     assert status == 404
 
@@ -147,9 +147,7 @@ def test_health_returns_404_for_unknown_path(configure_base_callables) -> None:
         "/archive/tbbo-ofi-percentile?symbol=ES&value=0.1&window=1h",
     ],
 )
-def test_removed_tbbo_routes_fall_through_to_404(
-    configure_base_callables, path: str
-) -> None:
+def test_removed_tbbo_routes_fall_through_to_404(path: str) -> None:
     """The TBBO routes were removed with Databento; they must not dispatch."""
     status, body = _run_request(path=path)
     assert status == 404
@@ -165,9 +163,7 @@ def test_removed_tbbo_routes_fall_through_to_404(
         "/archive/day-summary-prediction?date=2025-01-15",
     ],
 )
-def test_removed_archive_routes_fall_through_to_404(
-    configure_base_callables, path: str
-) -> None:
+def test_removed_archive_routes_fall_through_to_404(path: str) -> None:
     """Routes with no caller were removed; they must not dispatch.
 
     `/archive/day-summary-prediction` shares a prefix with the live
@@ -189,9 +185,7 @@ def test_removed_archive_routes_fall_through_to_404(
         "/archive/day-features-batches?from=2025-01-01&to=2025-01-02",
     ],
 )
-def test_archive_routes_match_the_exact_path(
-    configure_base_callables, path: str
-) -> None:
+def test_archive_routes_match_the_exact_path(path: str) -> None:
     """A path that merely starts with a route's path is not that route."""
     with (
         patch("archive_query.day_summary_text") as day_summary,
@@ -406,10 +400,10 @@ class TestArchiveRouteTable:
 
 
 class TestOpenRoutes:
-    def test_health_needs_no_bearer(self, configure_base_callables) -> None:
+    def test_health_needs_no_bearer(self) -> None:
         status, body = _run_request("/health", headers={})
         assert status == 200
-        assert body == {"status": "ok", "checks": {"db": True}}
+        assert body == {"status": "ok"}
 
     def test_takeit_health_needs_no_bearer(self) -> None:
         with patch("takeit_server.is_enabled", return_value=False):
@@ -418,7 +412,7 @@ class TestOpenRoutes:
         assert body["status"] == "ok"
 
     def test_health_stays_open_when_the_secret_is_not_configured(
-        self, monkeypatch: pytest.MonkeyPatch, configure_base_callables
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.delenv("TAKEIT_SIDECAR_SHARED_SECRET")
         status, _body = _run_request("/health", headers={})
@@ -820,7 +814,7 @@ class TestArchiveDaySummaryExceptions:
 
         return (datetime.now(UTC).date() - timedelta(days=45)).isoformat()
 
-    def test_day_summary_404_on_value_error(self, configure_base_callables) -> None:
+    def test_day_summary_404_on_value_error(self) -> None:
         with patch(
             "archive_query.day_summary_text",
             side_effect=ValueError("no rows for date"),
@@ -831,7 +825,7 @@ class TestArchiveDaySummaryExceptions:
         assert status == 404
         assert body["error"] == "no rows for date"
 
-    def test_day_summary_500_on_unexpected(self, configure_base_callables) -> None:
+    def test_day_summary_500_on_unexpected(self) -> None:
         with patch(
             "archive_query.day_summary_text",
             side_effect=RuntimeError("boom"),
@@ -842,7 +836,7 @@ class TestArchiveDaySummaryExceptions:
         assert status == 500
         assert body["error"] == "query failed"
 
-    def test_day_features_400_on_bad_date(self, configure_base_callables) -> None:
+    def test_day_features_400_on_bad_date(self) -> None:
         """Cover the _BadRequestError branch (lines 392-394) — bad date 400s
         before the today-or-future guard runs."""
         with patch("archive_query.day_features_vector") as mock_q:
@@ -851,7 +845,7 @@ class TestArchiveDaySummaryExceptions:
         assert "YYYY-MM-DD" in body["error"]
         mock_q.assert_not_called()
 
-    def test_day_features_404_on_value_error(self, configure_base_callables) -> None:
+    def test_day_features_404_on_value_error(self) -> None:
         with patch(
             "archive_query.day_features_vector",
             side_effect=ValueError("no rows"),
@@ -862,7 +856,7 @@ class TestArchiveDaySummaryExceptions:
         assert status == 404
         assert body["error"] == "no rows"
 
-    def test_day_features_500_on_unexpected(self, configure_base_callables) -> None:
+    def test_day_features_500_on_unexpected(self) -> None:
         with patch(
             "archive_query.day_features_vector",
             side_effect=RuntimeError("boom"),
@@ -881,14 +875,14 @@ class TestArchiveDaySummaryExceptions:
 
 
 class TestArchiveBatchHandlers:
-    def test_features_batch_400_on_bad_range(self, configure_base_callables) -> None:
+    def test_features_batch_400_on_bad_range(self) -> None:
         status, body = _run_request(
             "/archive/day-features-batch?from=bad&to=2024-01-02"
         )
         assert status == 400
         assert "YYYY-MM-DD" in body["error"]
 
-    def test_features_batch_200(self, configure_base_callables) -> None:
+    def test_features_batch_200(self) -> None:
         rows = [{"date": "2024-01-01", "vector": [0.1] * 60}]
         with patch("archive_query.day_features_batch", return_value=rows) as mock_q:
             status, body = _run_request(
@@ -900,7 +894,7 @@ class TestArchiveBatchHandlers:
         assert body["rows"] == rows
         mock_q.assert_called_once_with("2024-01-01", "2024-01-02")
 
-    def test_features_batch_500_on_exception(self, configure_base_callables) -> None:
+    def test_features_batch_500_on_exception(self) -> None:
         with patch(
             "archive_query.day_features_batch",
             side_effect=RuntimeError("boom"),
@@ -911,13 +905,13 @@ class TestArchiveBatchHandlers:
         assert status == 500
         assert body["error"] == "query failed"
 
-    def test_summary_batch_400_on_bad_range(self, configure_base_callables) -> None:
+    def test_summary_batch_400_on_bad_range(self) -> None:
         status, _body = _run_request(
             "/archive/day-summary-batch?from=bad&to=2024-01-02"
         )
         assert status == 400
 
-    def test_summary_batch_200(self, configure_base_callables) -> None:
+    def test_summary_batch_200(self) -> None:
         rows = [{"date": "2024-01-01", "summary": "x"}]
         with patch("archive_query.day_summary_batch", return_value=rows) as mock_q:
             status, body = _run_request(
@@ -927,7 +921,7 @@ class TestArchiveBatchHandlers:
         assert body["rows"] == rows
         mock_q.assert_called_once_with("2024-01-01", "2024-01-02")
 
-    def test_summary_batch_500_on_exception(self, configure_base_callables) -> None:
+    def test_summary_batch_500_on_exception(self) -> None:
         with patch(
             "archive_query.day_summary_batch",
             side_effect=RuntimeError("boom"),
@@ -937,13 +931,13 @@ class TestArchiveBatchHandlers:
             )
         assert status == 500
 
-    def test_summary_prediction_batch_400(self, configure_base_callables) -> None:
+    def test_summary_prediction_batch_400(self) -> None:
         status, _body = _run_request(
             "/archive/day-summary-prediction-batch?from=bad&to=2024-01-02"
         )
         assert status == 400
 
-    def test_summary_prediction_batch_200(self, configure_base_callables) -> None:
+    def test_summary_prediction_batch_200(self) -> None:
         rows = [{"date": "2024-01-01", "summary": "x"}]
         with patch(
             "archive_query.day_summary_prediction_batch", return_value=rows
@@ -955,7 +949,7 @@ class TestArchiveBatchHandlers:
         assert body["rows"] == rows
         mock_q.assert_called_once_with("2024-01-01", "2024-01-02")
 
-    def test_summary_prediction_batch_500(self, configure_base_callables) -> None:
+    def test_summary_prediction_batch_500(self) -> None:
         with patch(
             "archive_query.day_summary_prediction_batch",
             side_effect=RuntimeError("boom"),
@@ -967,90 +961,16 @@ class TestArchiveBatchHandlers:
 
 
 # ---------------------------------------------------------------------------
-# Health endpoint DB check — the only input to /health's status
-# ---------------------------------------------------------------------------
-
-
-class TestHealthDbCheck:
-    """/health through the real probe, `db.is_db_healthy`, with the driver patched.
-
-    The probe reports its own failure, so the route has no handler for it:
-    a failed probe is a 503 and one event from the probe, and a probe that
-    raises is a fault for the request boundary.
-    """
-
-    @pytest.fixture(autouse=True)
-    def _real_probe(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(db, "_state", db._ProbeState())
-        # raising=False: the class declares the callable but holds none until
-        # `start_health_server` or a test installs one.
-        monkeypatch.setattr(
-            HealthHandler,
-            "is_db_healthy",
-            staticmethod(db.is_db_healthy),
-            raising=False,
-        )
-
-    @pytest.fixture
-    def connect(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
-        mock = MagicMock(name="connect")
-        monkeypatch.setattr(psycopg2, "connect", mock)
-        return mock
-
-    def test_a_failed_probe_answers_503_and_files_one_event(
-        self, connect: MagicMock, sentry_events
-    ) -> None:
-        transport = sentry_events()
-        connect.side_effect = ConnectionRefusedError("connection refused")
-
-        status, body = _run_request()
-
-        assert status == 503
-        assert body == {"status": "degraded", "checks": {"db": False}}
-        (event,) = transport.events()
-        assert event["exception"]["values"][0]["type"] == "ConnectionRefusedError"
-        assert event["tags"] == {"component": "db", "check": "health_probe"}
-
-    def test_a_good_probe_answers_200(self, connect: MagicMock, sentry_events) -> None:
-        transport = sentry_events()
-
-        status, body = _run_request()
-
-        assert status == 200
-        assert body == {"status": "ok", "checks": {"db": True}}
-        assert transport.events() == []
-
-    def test_a_probe_that_raises_goes_to_the_request_boundary(
-        self, monkeypatch: pytest.MonkeyPatch, sentry_events
-    ) -> None:
-        """No handler in the route swallows it: one 500 and one event, tagged
-        by the boundary, with nothing from the probe's own reporting."""
-        transport = sentry_events()
-
-        def boom() -> bool:
-            raise RuntimeError(_FAULT)
-
-        monkeypatch.setattr(
-            HealthHandler, "is_db_healthy", staticmethod(boom), raising=False
-        )
-        served = _serve_raw(_raw_request("GET", "/health"), via_server=True)
-
-        _assert_filed_once(served, transport, method="GET", route="/health")
-
-
-# ---------------------------------------------------------------------------
 # start_health_server — wiring smoke test
 # ---------------------------------------------------------------------------
 
 
 class TestStartHealthServer:
     def test_wires_class_callables_and_returns_server(self) -> None:
-        import health
-
-        db_healthy = lambda: True  # noqa: E731
-
         # Patch ThreadingHTTPServer to avoid actually binding a port.
         from unittest.mock import MagicMock as _MagicMock
+
+        import health
 
         fake_server = _MagicMock()
         with (
@@ -1058,12 +978,12 @@ class TestStartHealthServer:
             patch("health.threading.Thread") as fake_thread,
         ):
             fake_srv_cls.return_value = fake_server
-            result = health.start_health_server(0, db_healthy)
+            result = health.start_health_server(0)
         assert result is fake_server
         fake_srv_cls.assert_called_once()
         fake_thread.assert_called_once()
-        # Class-level callables must be installed.
-        assert health.HealthHandler.is_db_healthy() is True
+        # The database reporter is gone from the handler contract.
+        assert not hasattr(health.HealthHandler, "is_db_healthy")
         # The Databento reporters are gone from the handler contract.
         assert not hasattr(health.HealthHandler, "is_connected")
         assert not hasattr(health.HealthHandler, "last_bar_at")
@@ -1087,7 +1007,6 @@ class TestStartHealthServer:
             fake_srv_cls.return_value = _MagicMock()
             health.start_health_server(
                 0,
-                lambda: True,
                 seed_archive=lambda: {"failed": 0},
                 seed_is_busy=lambda: False,
             )
@@ -1101,7 +1020,7 @@ class TestStartHealthServer:
         import health
 
         with pytest.raises(TypeError):
-            health.start_health_server(0, lambda: True, theta_is_running=lambda: True)
+            health.start_health_server(0, theta_is_running=lambda: True)
 
 
 # ---------------------------------------------------------------------------
@@ -1419,9 +1338,7 @@ class TestTakeitExplainBearerGate:
 
 
 class TestArchive500Sentry:
-    def test_day_features_batch_500_captures_to_sentry(
-        self, configure_base_callables
-    ) -> None:
+    def test_day_features_batch_500_captures_to_sentry(self) -> None:
         with (
             patch(
                 "archive_query.day_features_batch",
@@ -1470,7 +1387,6 @@ class TestArchive500Sentry:
     )
     def test_a_failing_query_files_one_event_and_answers_500(
         self,
-        configure_base_callables,
         sentry_events,
         path: str,
         query: str,
@@ -2100,7 +2016,7 @@ class TestRequestBoundary:
         }
 
     def test_each_request_on_a_connection_starts_with_no_response_sent(
-        self, sentry_events, configure_base_callables
+        self, sentry_events
     ) -> None:
         """The first request answered 200; the second must still get its 500."""
         transport = sentry_events()
@@ -2113,7 +2029,7 @@ class TestRequestBoundary:
                 via_server=True,
             )
         assert served.statuses == [200, 500]
-        assert served.body == {"status": "ok", "checks": {"db": True}}
+        assert served.body == {"status": "ok"}
         (event,) = transport.events()
         assert event["tags"]["route"] == "/takeit/health"
 
@@ -2207,9 +2123,7 @@ class TestRoutesStillReportOnce:
             "route": "/admin/seed-archive",
         }
 
-    def test_a_failing_archive_query_files_one_event(
-        self, sentry_events, configure_base_callables
-    ) -> None:
+    def test_a_failing_archive_query_files_one_event(self, sentry_events) -> None:
         transport = sentry_events()
         with patch("archive_query.day_summary_batch", side_effect=RuntimeError(_FAULT)):
             served = _serve_raw(
@@ -2266,7 +2180,6 @@ class TestAClientThatLeavesIsNotAFailure:
     )
     def test_an_archive_response_to_a_gone_client_files_nothing(
         self,
-        configure_base_callables,
         sentry_events,
         capsys: pytest.CaptureFixture[str],
         path: str,
