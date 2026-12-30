@@ -73,10 +73,10 @@
   },
   "overrides": {
     "@sentry/bundler-plugin-core": {
-      "glob": "^14.0.6"
+      "glob": "^15.0.5"
     },
     "@vercel/nft": {
-      "glob": "^14.0.6"
+      "glob": "^15.0.5"
     },
     "@vercel/node": {
       "undici": "^6.29.1"
@@ -88,7 +88,7 @@
       "uuid": "^11.1.1"
     },
     "workbox-build": {
-      "glob": "^14.0.6"
+      "glob": "^15.0.5"
     }
   },
   "devDependencies": {

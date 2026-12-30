@@ -159,37 +159,40 @@
     // dependencies.@tinyhttp/app` reports a version whose send is >=2.2.6.
 
     // glob is NOT allowlisted: package.json `overrides` forces glob onto
-    // the patched 14.x line (`^14.0.6`) under each of its three users.
-    // 14.0.2 fixed GHSA-3g3m-2fjr-6pw4 (an aborted async walk keeps reading
-    // directories) and 14.0.6 fixed GHSA-qxr8-q827-836c (published
-    // 2026-12-01; affects 13.0.5 through 14.0.5), so the floor is 14.0.6.
+    // the patched 15.x line (`^15.0.5`) under each of its three users.
+    // Three advisories published 2026-12-30 set that floor: GHSA-ph72-6qx5-m2gq
+    // is fixed only in 15.0.5 (14.0.9, the last 14.x release, has no
+    // backport); GHSA-c2rc-mfgr-7g6v and GHSA-hp5p-9wvv-f553 were fixed in
+    // 14.0.9 and 14.0.8. It also clears the older GHSA-3g3m-2fjr-6pw4 and
+    // GHSA-qxr8-q827-836c.
     // Nested overrides only apply inside the named package, so each needs
-    // an entry. No parent upgrade exists (checked 2026-12-02): the latest
-    // @sentry/bundler-plugin-core 5.3.0 depends on `glob ^13.0.6`,
-    // workbox-build 7.4.1 (the latest) on `glob ^11.0.1`, and the
-    // @vercel/nft 1.10.0 that @vercel/node pins (also in 34.0.0, the
-    // latest) on `glob ^13.0.0`. @sentry/bundler-plugins 11.22.0 (behind
-    // @sentry/vite-plugin 11.x) and @vercel/nft 1.11.18 do ask for
-    // `^14.0.6`, but the first is a 5 to 11 major bump and @vercel/node
-    // still pins the older nft.
+    // an entry. No parent upgrade exists (checked 2026-12-30): the latest
+    // @sentry/bundler-plugin-core 5.3.0 depends on `glob ^13.0.6`, the
+    // latest workbox-build 7.4.1 on `^11.0.1`, and the @vercel/nft 1.10.0
+    // that the installed @vercel/node pins on `^13.0.0`. Newer lines stop at
+    // 14: nft 1.11.2 (pinned by the latest @vercel/node, 44.0.0) and
+    // @sentry/bundler-plugins 11.30.0 (behind @sentry/vite-plugin 11.x) ask
+    // for `^14.0.6`, nft 1.11.23 for `^14.0.7`.
     // The jump is safe for all three. glob 14 removes the `debug` option,
     // renames Pattern/Processor internals, makes walk() return arrays and
-    // roots an `ignore` pattern that starts with `/` at the cwd root. Each
+    // roots an `ignore` pattern that starts with `/` at the cwd root; glob
+    // 15 removes the stream API and changes the iterators' types. Each
     // parent calls only glob()/globSync() with cwd, absolute, nodir,
-    // ignore, dot, mark and follow, and none passes `signal`. For those
-    // call shapes glob 11.1.0, 13.0.6, 14.0.3 and 14.0.7 return identical
-    // file sets on this repo's dist/ (44 files for workbox's pattern), on
-    // api/ and node_modules subtrees, and on a tree with dot directories
-    // (re-run for 14.0.3 against 14.0.7 on 2026-12-02), so the service
-    // worker's precache list cannot change. All three are build-time tools:
-    // the Sentry plugin and workbox-build run in `vite build`, nft inside
-    // @vercel/node. glob 14.0.7 also depends on minimatch ^11.0.5, which
-    // clears GHSA-g3hv-75wg-m249 and GHSA-cf2h-pxjq-68xw on these three
-    // paths. Remove each entry once `npm view <parent> dependencies.glob`
-    // reports >=14.0.6; for @vercel/nft, check the exact version
-    // @vercel/node pins, not nft's latest. If @sentry/vite-plugin moves to
-    // 11.x, re-key the Sentry entry to @sentry/bundler-plugins, or glob 13
-    // comes back (audit-ci flags it).
+    // ignore, dot, mark and follow. For those call shapes 11.1.0, 13.0.6,
+    // 14.0.3 and 14.0.7 returned identical file sets (2026-12-02), and so
+    // did 14.0.7, 14.0.9 and 15.0.10 (2026-12-30, on this repo's dist/,
+    // api/ and node_modules subtrees, and a tree with dot directories and
+    // glob characters in its names). 15 returns them in another order: that
+    // only reorders the service worker's precache list, and the Sentry
+    // plugin sorts its own. All three are build-time tools: the Sentry
+    // plugin and workbox-build run in `vite build`, nft inside @vercel/node.
+    // glob 15.0.10 also depends on minimatch ^11.0.22, which clears
+    // GHSA-g3hv-75wg-m249 and GHSA-cf2h-pxjq-68xw on these three paths.
+    // Remove each entry once `npm view <parent> dependencies.glob` reports
+    // >=15.0.5; for @vercel/nft, check the exact version @vercel/node pins,
+    // not nft's latest. If @sentry/vite-plugin moves to 11.x, re-key the
+    // Sentry entry to @sentry/bundler-plugins, or an older glob comes back
+    // (audit-ci flags it).
 
     // ── minimatch (dev and build tooling only) ────────────────────────────
     // GHSA-g3hv-75wg-m249: at `optimizationLevel >= 2` a crafted glob
@@ -258,8 +261,8 @@
 
     // GHSA-p9q2-3w37-w9wr (medium, published 2026-12-30 UTC: slow compile in
     // mergeRows()) is NOT allowlisted: package-lock.json moves the copy
-    // nested under glob from 11.0.10 to 11.0.26, inside glob 14.0.7's
-    // `^11.0.5`. It affects `>=11.0.0 <11.0.25`, so the lint chain's 10.2.6
+    // nested under glob from 11.0.10 to 11.0.26, inside the range glob
+    // asks for. It affects `>=11.0.0 <11.0.25`, so the lint chain's 10.2.6
     // was never in range. audit-ci still printed eslint's paths, because npm
     // groups findings by package name: read the advisory's range and
     // `npm ls minimatch` to see which copy a new minimatch advisory means.
