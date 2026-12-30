@@ -10,7 +10,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import config from '../../vite.config.ts';
+import { APP_LANE_MAX_FILES, BUILD_FILE_SET_TEST } from './gate-plan.mjs';
 import {
+  appLaneLeaveReason,
   coverageSet,
   decideSelection,
   hasRuntimeCode,
@@ -278,6 +280,140 @@ describe('decideSelection', () => {
       decideSelection({ selected, total, coverage: false, coverageSet: [] }),
     ).toBe(expected);
   });
+});
+
+describe('appLaneLeaveReason', () => {
+  /** A selected test file of a Vitest project. */
+  const file = (id, project) => ({ id, project });
+  const files = (count) =>
+    Array.from({ length: count }, (_, i) =>
+      file(`src/__tests__/t${i}.test.ts`, 'main'),
+    );
+  const reasonFor = (given) =>
+    appLaneLeaveReason({
+      stage: 'vitest',
+      decision: 'run',
+      runAllReason: null,
+      selected: files(1),
+      ...given,
+    });
+  const WHOLE_APP =
+    'the whole vitest suite would run (more than half the test files are selected)';
+
+  it('has a cap for each Vitest stage', () => {
+    expect(APP_LANE_MAX_FILES).toEqual({ vitest: 60, 'scripts-vitest': 30 });
+    expect(Object.isFrozen(APP_LANE_MAX_FILES)).toBe(true);
+  });
+
+  it.each([
+    ['nothing selected', []],
+    ['a few main-project files', files(3)],
+  ])('stays for %s', (_what, selected) => {
+    expect(reasonFor({ selected })).toBeNull();
+  });
+
+  it.each([
+    ['the app stage run-all', { decision: 'run-all' }, WHOLE_APP],
+    [
+      'the scripts stage run-all',
+      { stage: 'scripts-vitest', runAllReason: 'scripts/gone.mjs is gone' },
+      'the whole scripts-vitest suite would run (scripts/gone.mjs is gone)',
+    ],
+  ])('leaves for %s', (_what, given, expected) => {
+    expect(reasonFor(given)).toBe(expected);
+  });
+
+  it.each([
+    ['a spawn file', 'vitest', 'spawn', 'api/__tests__/git.test.ts'],
+    [
+      'a scripts-spawn file',
+      'scripts-vitest',
+      'scripts-spawn',
+      'scripts/_lib/pre-push.test.mjs',
+    ],
+  ])('leaves for %s', (_what, stage, project, id) => {
+    expect(
+      reasonFor({ stage, selected: [...files(2), file(id, project)] }),
+    ).toBe(`the selection holds the spawn test ${id}`);
+  });
+
+  it('names the first spawn test in sorted order', () => {
+    const selected = [
+      file('scripts/_lib/c.test.mjs', 'scripts-spawn'),
+      file('scripts/_lib/a.test.mjs', 'scripts-spawn'),
+      file('scripts/_lib/b.test.mjs', 'scripts-spawn'),
+    ];
+
+    expect(reasonFor({ stage: 'scripts-vitest', selected })).toBe(
+      'the selection holds the spawn test scripts/_lib/a.test.mjs',
+    );
+  });
+
+  it('lets the build-file-set test through, alone or beside other files', () => {
+    const build = file(BUILD_FILE_SET_TEST, 'scripts-spawn');
+    const main = file('scripts/_lib/x.test.mjs', 'scripts-main');
+
+    for (const selected of [[build], [build, main]]) {
+      expect(reasonFor({ stage: 'scripts-vitest', selected })).toBeNull();
+    }
+  });
+
+  it('names a spawn test beside the build-file-set test, not that one', () => {
+    const selected = [
+      file(BUILD_FILE_SET_TEST, 'scripts-spawn'),
+      file('scripts/_lib/z.test.mjs', 'scripts-spawn'),
+    ];
+
+    expect(reasonFor({ stage: 'scripts-vitest', selected })).toBe(
+      'the selection holds the spawn test scripts/_lib/z.test.mjs',
+    );
+  });
+
+  it.each([
+    ['vitest', 60],
+    ['scripts-vitest', 30],
+  ])('takes up to the %s cap of %i files, and no more', (stage, max) => {
+    expect(reasonFor({ stage, selected: files(max) })).toBeNull();
+    expect(reasonFor({ stage, selected: files(max + 1) })).toBe(
+      `${max + 1} test files selected, more than ${max}`,
+    );
+  });
+
+  // When several hold, the first of these: the whole suite, then a spawn test,
+  // then the count.
+  it('names the whole suite before a spawn test', () => {
+    const selected = [file('api/__tests__/git.test.ts', 'spawn'), ...files(70)];
+
+    expect(reasonFor({ decision: 'run-all', selected })).toBe(WHOLE_APP);
+    expect(
+      reasonFor({
+        stage: 'scripts-vitest',
+        runAllReason: 'no rule names scripts/x.json',
+        selected,
+      }),
+    ).toBe(
+      'the whole scripts-vitest suite would run (no rule names scripts/x.json)',
+    );
+  });
+
+  it('names a spawn test before the count', () => {
+    const selected = [...files(70), file('api/__tests__/git.test.ts', 'spawn')];
+
+    expect(reasonFor({ selected })).toBe(
+      'the selection holds the spawn test api/__tests__/git.test.ts',
+    );
+  });
+
+  // Without this a missing cap would compare `n > undefined`, which is false,
+  // and the count trigger would be off without a word.
+  it.each(['nope', 'toString', undefined])(
+    'throws for the unknown stage %s',
+    (stage) => {
+      expect(() => reasonFor({ stage })).toThrow(
+        `gate-select: unknown stage ${stage} for the small lane`,
+      );
+    },
+  );
 });
 
 describe('scriptsRunAllReason', () => {

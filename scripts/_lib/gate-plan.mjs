@@ -281,7 +281,8 @@ export const AREA_PATTERNS = Object.freeze({
 const GUARD_TEST = 'scripts/_lib/gate-plan.test.mjs';
 const SPAWN_GROUP_TEST = 'scripts/_lib/spawn-test-group.test.mjs';
 const COVERAGE_THRESHOLDS_TEST = 'scripts/_lib/coverage-thresholds.test.mjs';
-const BUILD_FILE_SET_TEST = 'scripts/_lib/vercel-build-file-set.test.mjs';
+export const BUILD_FILE_SET_TEST =
+  'scripts/_lib/vercel-build-file-set.test.mjs';
 const IMPORT_CYCLES_TEST = 'scripts/_lib/import-cycles.test.mjs';
 const SPAWN_CLOSURE_TEST = 'scripts/_lib/spawn-closure-guard.test.mjs';
 const TREE_KILL_TEST = 'scripts/_lib/tree-kill-name.test.mjs';
@@ -575,9 +576,9 @@ export const RULES = Object.freeze(
     // A spawn test whose spawned scripts import an `src/` or `api/` file that
     // the test does not import itself: no graph links the file to the test.
     // The spawned-script walk now selects a scripts spawn test for such a
-    // file, so this row is a second cover. It stays because it names a spawn
-    // test in the plan before Vitest starts, which the paused app-lane work
-    // reads (SPAWN_RULE_TESTS).
+    // file, so this row is a second cover. It stays because it puts that spawn
+    // test in the plan before Vitest starts, where a check of SPAWN_RULE_TESTS
+    // sees it, and the walk runs only inside the chain.
     {
       pattern: 'api/_lib/bulk-upsert.ts',
       tests: ['scripts/_lib/greek-nope-backfill.cli.test.mjs'],
@@ -1089,6 +1090,17 @@ export function isNothingToCheck(plan) {
 
 /** The most test files a small plan names (isSmallPlan). */
 export const SMALL_MAX_TEST_FILES = 3;
+
+/**
+ * The most test files each Vitest stage of an app gate may select in the small
+ * lane. Past it, gate-select asks to leave (gate-select.mjs,
+ * appLaneLeaveReason). Spec:
+ * docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md, Design 5.
+ */
+export const APP_LANE_MAX_FILES = Object.freeze({
+  vitest: 60,
+  'scripts-vitest': 30,
+});
 
 /**
  * Whether the plan is small, so its gate can run in the small lane beside a

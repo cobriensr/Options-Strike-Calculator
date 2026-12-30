@@ -23,6 +23,11 @@
  * app's test files are selected the run is the full one instead, with the
  * thresholds. The scripts stage has no thresholds, so it runs what it selected.
  *
+ * In an app chain in the small lane (`lane: 'app'`), a selection the lane does
+ * not take (`appLaneLeaveReason`) runs no test: the run resolves a request to
+ * leave, which the CLI writes beside the plan record. Spec:
+ * docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md, Design 5.
+ *
  * Imports only builtins, Vitest's dependency tree, TypeScript and the
  * coverage-floor, gate-plan and spawn-reach modules, and nothing that reaches
  * `node:child_process`: gate-select.test.mjs stays in the `scripts-main`
@@ -41,6 +46,8 @@ import {
   parseLcov,
 } from './coverage-floor.mjs';
 import {
+  APP_LANE_MAX_FILES,
+  BUILD_FILE_SET_TEST,
   classifyPath,
   normalizePath,
   rulesFor,
@@ -69,6 +76,11 @@ const LCOV_REPORT = 'coverage/lcov.info';
 const SCRIPTS_CONFIG = 'vitest.scripts.config.ts';
 /** The project of that config whose tests start child processes (spawn-test-group.test.mjs pins it). */
 const SPAWN_PROJECT = 'scripts-spawn';
+/**
+ * The projects whose tests start child processes: the app config's `spawn`
+ * (spawn-test-group.test.mjs pins it too) and the scripts config's.
+ */
+const LANE_SPAWN_PROJECTS = Object.freeze(['spawn', SPAWN_PROJECT]);
 
 /** A path with forward slashes. */
 function slash(file) {
@@ -233,6 +245,58 @@ export function scriptsRunAllReason(changed, root) {
     (file) => !SCRIPT_NAME.test(file) && rulesFor([file]).length === 0,
   );
   return unnamed === undefined ? null : `no rule names ${unnamed}`;
+}
+
+/**
+ * Why an app gate in the small lane should leave it for this selection, or null
+ * when the lane takes it. It is the first of these that holds: the stage would
+ * run every test file; the selection holds a spawn test other than the build
+ * file set's (a child process starts about ten times slower beside a full
+ * gate); or it holds more files than the stage's cap. The reasons are fixed
+ * text, because the gate-runs ledger keeps them and moves are counted by them.
+ *
+ * No `runPlan` route reaches the `runAllReason` case: every path
+ * `scriptsRunAllReason` reads is in the `scripts` area, its config file
+ * included, and a plan with that area doesn't take the lane (the app-lane spec,
+ * Design 1). It is checked all the same, because gate-select takes the record
+ * as it finds it, and only the file count would stand in for it.
+ *
+ * Throws for a stage with no cap: a comparison with `undefined` is false, so
+ * the count check would be off without a word.
+ *
+ * @param {{ stage: string, decision: string, runAllReason: string | null,
+ *   selected: { id: string, project: string }[] }} input `selected` is each
+ *   selected test file's repo path and Vitest project.
+ * @returns {string | null}
+ */
+export function appLaneLeaveReason({
+  stage,
+  decision,
+  runAllReason,
+  selected,
+}) {
+  if (!Object.hasOwn(APP_LANE_MAX_FILES, stage)) {
+    throw new Error(`gate-select: unknown stage ${stage} for the small lane`);
+  }
+  const whole =
+    decision === 'run-all'
+      ? 'more than half the test files are selected'
+      : runAllReason;
+  if (whole != null) return `the whole ${stage} suite would run (${whole})`;
+  const spawnTests = selected
+    .filter(
+      ({ id, project }) =>
+        LANE_SPAWN_PROJECTS.includes(project) && id !== BUILD_FILE_SET_TEST,
+    )
+    .map(({ id }) => id)
+    .sort();
+  if (spawnTests.length > 0) {
+    return `the selection holds the spawn test ${spawnTests[0]}`;
+  }
+  const max = APP_LANE_MAX_FILES[stage];
+  return selected.length > max
+    ? `${selected.length} test files selected, more than ${max}`
+    : null;
 }
 
 /**
@@ -425,20 +489,29 @@ async function runSpecs(vitest, specs) {
  * A clean run ends on its own with its output flushed; a handle that a plugin or
  * pool worker leaves open then can't hold the gate until its hold cap.
  *
+ * With `lane: 'app'`, a selection the lane does not take resolves `{ leave }`
+ * in place of an exit code, with no test run. That ends with exit code 1.
+ *
  * @param {object} options
  * @param {string} options.root
  * @param {string | null} options.config
  * @param {boolean} options.coverage
  * @param {string[]} options.changed Changed paths, repo-relative or absolute.
  * @param {string[]} options.extraTests Test entries the plan's rules name.
- * @returns {Promise<0 | 1>}
+ * @param {'app' | null} [options.lane] `'app'` for an app chain in the small
+ *   lane, as the plan record says.
+ * @param {string} [options.stage] The Vitest stage, whose cap the lane check
+ *   reads. Needed with `lane: 'app'`.
+ * @returns {Promise<0 | 1 | { leave: { stage: string, reason: string } }>}
  */
 export async function runGateSelect(options) {
   const opened = [];
   let code = 1;
   try {
-    code = await selectAndRun(options, opened);
-    return code;
+    const result = await selectAndRun(options, opened);
+    // A request to leave keeps the 1: process.exit throws on an object.
+    if (typeof result === 'number') code = result;
+    return result;
   } finally {
     const teardownMs =
       opened.at(-1)?.config?.teardownTimeout ?? DEFAULT_TEARDOWN_MS;
@@ -455,10 +528,10 @@ export async function runGateSelect(options) {
  *
  * @param {Parameters<typeof runGateSelect>[0]} options
  * @param {any[]} opened
- * @returns {Promise<0 | 1>}
+ * @returns {ReturnType<typeof runGateSelect>}
  */
 async function selectAndRun(
-  { root, config, coverage, changed, extraTests },
+  { root, config, coverage, changed, extraTests, lane, stage },
   opened,
 ) {
   const { createVitest, resolveConfig } = await import('vitest/node');
@@ -554,6 +627,18 @@ async function selectAndRun(
     coverage,
     coverageSet: set,
   });
+  if (lane === 'app') {
+    const why = appLaneLeaveReason({
+      stage,
+      decision,
+      runAllReason: reason,
+      selected: selected.map((id) => ({
+        id,
+        project: all.get(id).project.name,
+      })),
+    });
+    if (why !== null) return { leave: { stage, reason: why } };
+  }
   if (decision === 'unreached') {
     for (const file of set) console.error(unreachedLine(file));
     return 1;
