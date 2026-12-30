@@ -137,16 +137,58 @@ function drive(copy, options, limit = NESTED_RUN_LIMIT) {
  * from its cwd, so it runs in a child from the copy: run here, it would
  * overwrite this worktree's live record.
  */
-function recordPlan(copy, { paths, extraTests = [] }) {
+function recordPlan(copy, { paths, extraTests = [], lane }) {
   const plan = { full: false, areas: ['app'], extraTests, paths, reason: '' };
   const script =
     `import { writePlanRecord } from ${JSON.stringify(REVIEW_GATE_URL.href)};\n` +
-    'writePlanRecord({ plan: JSON.parse(process.argv[1]) });';
+    'writePlanRecord(JSON.parse(process.argv[1]));';
   const result = node(
-    ['--input-type=module', '-e', script, JSON.stringify(plan)],
+    ['--input-type=module', '-e', script, JSON.stringify({ plan, lane })],
     copy,
   );
   expect(result.status, result.output).toBe(0);
+}
+
+/** The leave request gate-select wrote in the copy's git dir, or null. */
+function leaveRequest(copy) {
+  const file = path.join(
+    git(copy, 'rev-parse', '--absolute-git-dir'),
+    'review-gate-leave-lane.json',
+  );
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
+}
+
+/** The stdout line drive.mjs prints for a request to leave the lane. */
+function leaveLine(stage, reason) {
+  return JSON.stringify({ leave: { stage, reason } });
+}
+
+/**
+ * The copy's app config with two projects, `spawn` (one test) and `main`, as
+ * the real one has, and no root include: a project that extends the config
+ * joins its include onto the root one, so a root include would put every test
+ * in `spawn`.
+ */
+function addSpawnProject(copy) {
+  edit(
+    copy,
+    'vitest.config.mjs',
+    "    include: ['tests/**/*.fixture-test.mjs'],\n",
+    `    projects: [
+      {
+        extends: true,
+        test: { name: 'spawn', include: ['tests/a.fixture-test.mjs'] },
+      },
+      {
+        extends: true,
+        test: {
+          name: 'main',
+          include: ['tests/**/*.fixture-test.mjs'],
+          exclude: ['tests/a.fixture-test.mjs'],
+        },
+      },
+    ],\n`,
+  );
 }
 
 /** `scripts/gate-select.mjs <stage>`, run from `cwd` (the copy by default). */
@@ -245,9 +287,10 @@ function addGlobNamed(copy, name) {
 
 /**
  * A test reporter in the copy that starts an interval nothing clears, in the
- * main process: a handle that keeps node alive after the run, as a plugin or a
- * worker pool can. `teardownTimeout` is short, so the timer that ends the
- * process after it is quick to see.
+ * main process, as soon as Vitest makes it: a handle that keeps node alive
+ * after the run, as a plugin or a worker pool can. A run that runs no test
+ * makes it too. `teardownTimeout` is short, so the timer that ends the process
+ * after it is quick to see.
  */
 const HELD_OPEN_MS = 1_500;
 /** What a run that holds a handle open gets: far above its own run and the hold. */
@@ -257,7 +300,7 @@ function holdProcessOpen(copy) {
   put(
     copy,
     'hold-open.mjs',
-    'export default class HoldOpen {\n  onInit() {\n    setInterval(() => {}, 60_000);\n  }\n}\n',
+    'export default class HoldOpen {\n  constructor() {\n    setInterval(() => {}, 60_000);\n  }\n}\n',
   );
   edit(
     copy,
@@ -833,6 +876,97 @@ describe('gate-select, the scripts stage, through drive.mjs', () => {
   });
 });
 
+// An app lane chain's gate-select asks to leave instead of running what the lane
+// should not take (gate-select.mjs, appLaneLeaveReason). The fixture's
+// api/spawned.mjs is reached only through deep-s.mjs, which the spawn test's
+// run-s.mjs imports.
+describe('gate-select in the small lane, through drive.mjs', () => {
+  /** runGateSelect over the fixture's scripts config, as the lane runs it. */
+  const scriptsLane = (copy, options) =>
+    drive(copy, {
+      config: 'vitest.scripts.config.ts',
+      coverage: false,
+      lane: 'app',
+      stage: 'scripts-vitest',
+      ...options,
+    });
+  /** runGateSelect over the fixture's app config, as the lane runs it. */
+  const appLane = (copy, options, limit) =>
+    drive(copy, { lane: 'app', stage: 'vitest', ...options }, limit);
+  const WHOLE_APP = leaveLine(
+    'vitest',
+    'the whole vitest suite would run (more than half the test files are selected)',
+  );
+
+  it('asks to leave, and runs no test, when the spawned script reaches a spawn test', () => {
+    const copy = copyProject();
+    const result = scriptsLane(copy, { changed: ['api/spawned.mjs'] });
+
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain(
+      'gate-select: 1 of 3 test files selected (0 by import graph, 1 by spawned script, 0 by rule); no coverage',
+    );
+    expect(result.output.split(/\r?\n/)).toContain(
+      leaveLine(
+        'scripts-vitest',
+        'the selection holds the spawn test scripts/s.fixture-test.mjs',
+      ),
+    );
+    expect(result.output).not.toMatch(BANNER);
+    expect(result.output).not.toContain('Test Files');
+  });
+
+  it('asks to leave when the scripts stage would run every test', () => {
+    const copy = copyProject();
+    const result = scriptsLane(copy, { changed: ['scripts/gone.mjs'] });
+
+    expect(result.status, result.output).toBe(1);
+    expect(result.output.split(/\r?\n/)).toContain(
+      leaveLine(
+        'scripts-vitest',
+        'the whole scripts-vitest suite would run (scripts/gone.mjs is gone)',
+      ),
+    );
+    expect(result.output).not.toMatch(BANNER);
+  });
+
+  it('asks to leave before the app stage runs every test', () => {
+    const copy = copyProject();
+    const result = appLane(copy, { changed: ['src/shared.mjs'] });
+
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain('gate-select: 3 of 4 test files selected');
+    expect(result.output.split(/\r?\n/)).toContain(WHOLE_APP);
+    expect(result.output).not.toContain('so all of them run');
+    expect(result.output).not.toMatch(BANNER);
+  });
+
+  it('runs a selection that has nothing to leave for', () => {
+    const copy = copyProject();
+    const result = appLane(copy, { changed: ['src/a.mjs'] });
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain('coverage floor: OK (1 changed files)');
+    expect(result.output).not.toContain('"leave"');
+  });
+
+  // The timer that ends a held process takes the exit code of the run. An
+  // object there makes process.exit throw, with a stack in the gate log.
+  it('ends a leave that leaves a handle open, with exit code 1 and no error', () => {
+    const copy = copyProject();
+    holdProcessOpen(copy);
+    const result = appLane(
+      copy,
+      { changed: ['src/shared.mjs'] },
+      HELD_OPEN_LIMIT,
+    );
+
+    expect(result.status, result.output).toBe(1);
+    expect(result.output.split(/\r?\n/)).toContain(WHOLE_APP);
+    expect(result.output).not.toContain('ERR_INVALID_ARG_TYPE');
+  });
+});
+
 describe('gate-select, through the CLI', () => {
   it('(n) reads the plan record and runs its changed paths', () => {
     const copy = gitCopy();
@@ -866,6 +1000,73 @@ describe('gate-select, through the CLI', () => {
     expect(result.output).not.toContain('scripts/s.fixture-test.mjs');
     expect(result.output).not.toContain('matches no test file');
     expect(result.output).toContain('no coverage');
+  });
+
+  it.each([
+    ['vitest', 'src/a.mjs', addSpawnProject, 'tests/a.fixture-test.mjs'],
+    [
+      'scripts-vitest',
+      'api/spawned.mjs',
+      () => {},
+      'scripts/s.fixture-test.mjs',
+    ],
+  ])(
+    'writes a leave request and exits 1 when a %s run in the lane selects a spawn test',
+    (stage, changed, prepare, spawnTest) => {
+      const copy = gitCopy();
+      prepare(copy);
+      recordPlan(copy, { paths: [changed], lane: 'app' });
+      const result = cli(copy, stage);
+
+      const reason = `the selection holds the spawn test ${spawnTest}`;
+      expect(result.status, result.output).toBe(1);
+      expect(result.output).toContain(
+        `gate-select: leaving the small lane: ${reason}`,
+      );
+      expect(leaveRequest(copy)).toEqual({ stage, reason });
+      expect(result.output).not.toMatch(BANNER);
+    },
+  );
+
+  it('runs a small lane selection that holds only the build-file-set test', () => {
+    const copy = gitCopy();
+    const name = 'scripts/_lib/vercel-build-file-set.test.mjs';
+    mkdirSync(path.join(copy, 'scripts/_lib'));
+    put(
+      copy,
+      name,
+      "/* global describe, it, expect */\n\ndescribe('build file set', () => {\n  it('passes', () => {\n    expect(1).toBe(1);\n  });\n});\n",
+    );
+    edit(
+      copy,
+      'vitest.scripts.config.ts',
+      "include: ['scripts/s.fixture-test.mjs'],",
+      `include: ['scripts/s.fixture-test.mjs', '${name}'],`,
+    );
+    recordPlan(copy, {
+      paths: ['public/x.txt'],
+      extraTests: [name],
+      lane: 'app',
+    });
+    const result = cli(copy, 'scripts-vitest');
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain(
+      'gate-select: 1 of 4 test files selected (0 by import graph, 0 by spawned script, 1 by rule); no coverage',
+    );
+    expect(result.output).toMatch(/Test Files\s+1 passed \(1\)/);
+    expect(leaveRequest(copy)).toBeNull();
+  });
+
+  it('runs a spawn test as before when no lane is on record', () => {
+    const copy = gitCopy();
+    recordPlan(copy, { paths: ['api/spawned.mjs'] });
+    const result = cli(copy, 'scripts-vitest');
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toMatch(/Test Files\s+1 passed \(1\)/);
+    expect(result.output).not.toContain('leaving the small lane');
+    expect(leaveRequest(copy)).toBeNull();
   });
 
   it('(r) refuses a stage it does not know', () => {

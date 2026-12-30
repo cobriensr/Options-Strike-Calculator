@@ -13,12 +13,17 @@
  * name, of which each stage takes its own (`testsForStage`). The selection, the
  * run and the floor are in scripts/_lib/gate-select.mjs.
  *
- * Exit codes: 0 ok, 1 a failed test, a failed floor, an unknown stage or no
- * plan on record. Spec: docs/superpowers/specs/2026-12-04-gate-tiers-design.md,
- * Design 3.
+ * When the record says the chain runs in the small lane (`lane: 'app'`) and the
+ * lane does not take the selection, it runs no test: it writes a request to
+ * leave the lane beside the record (`writeLeaveRequest`), says so and exits 1.
+ *
+ * Exit codes: 0 ok, 1 a failed test, a failed floor, an unknown stage, no plan
+ * on record or a request to leave the lane. Specs:
+ * docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design 3, and
+ * 2026-12-28-app-plans-small-lane-design.md, Design 5, in the same folder.
  */
 import { runGateSelect, testsForStage } from './_lib/gate-select.mjs';
-import { readPlanRecord } from './_lib/review-gate.mjs';
+import { readPlanRecord, writeLeaveRequest } from './_lib/review-gate.mjs';
 
 /** What each stage runs: the config file (null: Vitest's own lookup) and whether it has coverage. */
 const STAGE_RUNS = {
@@ -58,13 +63,19 @@ async function main(stage) {
   const root = rootDirectory();
   if (root !== process.cwd()) process.chdir(root);
   const { config, coverage } = STAGE_RUNS[stage];
-  return runGateSelect({
+  const result = await runGateSelect({
     root,
     config,
     coverage,
     changed: record.plan.paths,
     extraTests: testsForStage(record.plan.extraTests, stage),
+    lane: record.lane,
+    stage,
   });
+  if (typeof result === 'number') return result;
+  writeLeaveRequest(result.leave);
+  console.log(`gate-select: leaving the small lane: ${result.leave.reason}`);
+  return 1;
 }
 
 let code;

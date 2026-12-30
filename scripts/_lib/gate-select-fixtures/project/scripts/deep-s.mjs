@@ -1,3 +1,5 @@
+import { spawned } from '../api/spawned.mjs';
+
 export function deep(n) {
-  return n * 3;
+  return spawned(n) * 3;
 }
