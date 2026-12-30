@@ -11,6 +11,7 @@
 //   node astra-review.mjs summary
 //
 // Exit: 0 done, 3 a run that did not happen (its reason is printed and logged), 2 a usage error (nothing is sent).
+// A run prints its verdict even when its files can't be saved, and says which ones weren't.
 // A run can take over 6 minutes: give the call a 10-minute timeout or run it in the background.
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomInt } from 'node:crypto';
@@ -855,19 +856,197 @@ function readEvents(log) {
 }
 
 const answered = (answer) => FINDING.test(answer) || NOTHING.test(answer);
+
+// --- one layout for every claim --------------------------------------------------------------------------------------
+
+// The two models lay a finding out differently, which would tell a reader who wrote it. So each claim is printed under
+// the same labels, without its confidence. Nothing else is dropped: text with no place of its own stays in the part
+// before it, or in the first part when nothing comes before it.
+
+const PARTS = ['Where', 'Problem', 'Example'];
+const RATING = PARTS.length; // the part number of the confidence, which is left out
+/**
+ * A part's label, and not a bold name that only starts with one, such as `**Section 4**`. The groups are the three
+ * parts in order, then a qualifier, as in "Example (restart)".
+ */
+const PART_LABEL =
+  /^(?:\*\*)?(?:(file and lines?|files?|location|where|section)|(what is wrong|problem|issue)|(examples?|concrete (?:cases?|example|input)|cases?|input|sequence(?: of events)?|scenario))( \([^)]*\))?(?::\*{0,2}|\.\*\*|\*\*(?=\s*(?::|—|–|- |$)))\s*(?:[:—–-]\s+)?/i;
+/** The confidence label with a level or nothing after it, so that a sentence about confidence is not one. */
+const CONFIDENCE =
+  /^(?:\*\*)?(?:your )?confidence(?: level)?(?:\*\*)?\s*(?::|—|–|- )\s*(?:\*\*)?\s*(?:(?:very )?(?:high|medium|moderate|low)\b|certain\b|\d+ ?%|$)/i;
+/** `4. High.`: a rating with no label, in the numbered layout. */
+const BARE_LEVEL = /^(?:\*\*)?(?:high|medium|low)(?:\*\*)?(?:[.(]| [—–]|$)/i;
+/** A code block's opening fence. A line such as ```x``` is inline code, not a fence. */
+const FENCE = /^( *)(`{3,}(?=[^`]*$)|~{3,})/;
+/** A line that starts a block of its own: a list item, a fence, a heading, a table or a quote. */
+const BLOCK = /^(?:[-*+] |\d+[.)] |```|~~~|#|\||>)/;
+
+/** For each line: null outside a code block (its opening fence too), else the indent of that fence. */
+function codeIndents(lines) {
+  let open = null;
+  return lines.map((line) => {
+    if (open) {
+      const { indent, mark } = open;
+      const rest = line.trim();
+      if (rest.startsWith(mark) && /^(?:`+|~+)$/.test(rest)) open = null;
+      return indent;
+    }
+    const number = /^[1-4]\. /.exec(line)?.[0] ?? '';
+    const fence = FENCE.exec(line.slice(number.length));
+    if (fence)
+      open = { indent: number.length + fence[1].length, mark: fence[2] };
+    return null;
+  });
+}
+
+/** What a line starts, or null: `part` is an index of PARTS, or RATING. `rest` is the line without number and label. */
+function startOf(line, numbered) {
+  const mark = numbered ? /^([1-4])\. +/.exec(line) : null;
+  const rest = mark ? line.slice(mark[0].length) : line;
+  const number = mark ? Number(mark[1]) : 0;
+  if (CONFIDENCE.test(rest) || (number === 4 && BARE_LEVEL.test(rest)))
+    return { part: RATING };
+  const label = PART_LABEL.exec(rest);
+  if (label) {
+    const part = label.slice(1, 4).findIndex(Boolean);
+    const qualifier = label[4] ? `${label[4].trim()} ` : '';
+    const text = `${qualifier}${rest.slice(label[0].length)}`;
+    return { part, number, labelled: true, rest: text };
+  }
+  if (number === 0 || number > PARTS.length) return null;
+  return { part: number - 1, number, labelled: false, rest };
+}
+
+/** A sentence's first word with a capital, unless it reads as a name in code. */
+const capitalized = (sentence) =>
+  sentence.replace(/^[a-z](?=[a-z]*[ ,])/, (first) => first.toUpperCase());
+
+/** A blank line before what comes next, unless there is one. */
+const gap = (rows) => {
+  if (rows.at(-1)?.trim()) rows.push('');
+};
+
+/** The lines of a finding under each of PARTS, and those before the first. */
+function partsOf(lines) {
+  const numbered = /^1\. /.test(lines[0]);
+  const code = codeIndents(lines);
+  const starts = lines.map((line, i) =>
+    code[i] === null ? startOf(line, numbered) : null,
+  );
+  const exampleNamed = starts.some((start) => start?.part === 2);
+  const parts = PARTS.map(() => []);
+  const lead = [];
+  const opened = new Set();
+  let into = lead; // where a line with no place of its own goes
+  let number = 0; // of the last part, in the numbered layout
+  let rating = null; // set inside the confidence
+
+  /** A part with no label of its own, which only a new paragraph can start. */
+  const unnamed = (line, i) => {
+    if (code[i] !== null || (i > 0 && lines[i - 1].trim() !== '')) return null;
+    const example =
+      !opened.has(2) &&
+      !exampleNamed &&
+      /^for (?:example|instance), +/i.exec(line);
+    if (example)
+      return { part: 2, rest: capitalized(line.slice(example[0].length)) };
+    // In the bold-label layout the problem is the paragraph after the place.
+    const problem =
+      !numbered &&
+      !opened.has(1) &&
+      into === parts[0] &&
+      into.some((row) => row.trim()) &&
+      line.trim() !== '' &&
+      !/^\s/.test(line) &&
+      !BLOCK.test(line);
+    return problem ? { part: 1, rest: line } : null;
+  };
+
+  for (const [i, line] of lines.entries()) {
+    let start = starts[i];
+    // A part starts at its label when it has not started yet, or at the next number.
+    if (
+      start &&
+      start.part !== RATING &&
+      !(start.labelled && !opened.has(start.part)) &&
+      start.number !== number + 1
+    )
+      start = null;
+    start ??= unnamed(line, i);
+
+    if (start?.part === RATING) {
+      rating = { broken: false };
+      continue;
+    }
+    if (rating && !start) {
+      if (line.trim() === '') {
+        rating.broken = true;
+        continue;
+      }
+      // Its explanation: indented under it, or running straight on from it.
+      if (/^\s{2}/.test(line) || (!rating.broken && !BLOCK.test(line)))
+        continue;
+      gap(into);
+    }
+    rating = null;
+
+    if (start) {
+      number = start.number || number;
+      opened.add(start.part);
+      into = parts[start.part];
+      gap(into);
+      into.push(start.rest);
+    } else {
+      // A numbered item's further lines are indented under its number.
+      const indent = numbered ? Math.min(code[i] ?? 3, 3) : 0;
+      into.push(line.replace(new RegExp(`^ {0,${indent}}`), ''));
+    }
+  }
+  return { lead, parts };
+}
+
+/** The rest of a `### Finding N` line, without a confidence rating. */
+function titleOf(heading) {
+  const title = heading
+    .replace(
+      /\s*\((?:confidence:? *(?:high|medium|low)|(?:high|medium|low) confidence)\)/i,
+      '',
+    )
+    .trim();
+  return CONFIDENCE.test(title) ? '' : title;
+}
+
+/**
+ * A finding, from the end of its `### Finding N` on, under the labels of PARTS. A part with no text is left out, and a
+ * finding with nothing to put under any label is printed as written.
+ */
+function layout(finding) {
+  const [heading, ...after] = finding.split('\n');
+  const title = titleOf(heading);
+  const body = after.join('\n').trim();
+  const { lead, parts } = partsOf(body.split(/\r?\n/));
+  parts[0] = [title, '', ...lead, ...parts[0]];
+  const labelled = PARTS.flatMap((name, i) => {
+    const text = parts[i].join('\n').trim();
+    if (!text) return [];
+    return `**${name}:**${BLOCK.test(text) ? '\n\n' : ' '}${text}`;
+  });
+  return labelled.join('\n\n') || [title, body].filter(Boolean).join('\n\n');
+}
+
 const findingsIn = (answer) =>
   answer
-    .split(new RegExp(FINDING, 'm'))
+    .split(/^###[ \t]*Finding\b[ \t]*\d*[ \t]*[.:)—–-]*/m)
     .slice(1)
-    .map((finding) => finding.trim());
+    .map(layout);
+
+// --- whether each read can be used -----------------------------------------------------------------------------------
 
 /** Why Astra's answer can't be used, or null. A tool comes first: it matters even when the run also failed. */
 function codexFailure(result, events, answer) {
   if (events.tools.length > 0)
-    return new DidNotRun(
-      'tool-use',
-      `Astra used ${events.tools.join(', ')}; later runs are held until it is cleared`,
-    );
+    // "Later runs are held" is added once the run's line is saved: without that line nothing is held.
+    return new DidNotRun('tool-use', `Astra used ${events.tools.join(', ')}`);
   if (result.timedOut)
     return new DidNotRun(
       'timeout',
@@ -933,7 +1112,8 @@ function startClaude(text, cwd) {
       const reason = judge(result);
       if (reason === null)
         return { state: 'ran', reason, seconds, tokens: null, answer };
-      return { state: 'failed', reason, seconds, detail: stderr.slice(-500) };
+      const detail = stderr.slice(-500);
+      return { state: 'failed', reason, seconds, detail, answer };
     }),
   };
 }
@@ -1037,7 +1217,10 @@ function scan(text, work) {
     throw new DidNotRun('private-content', result.stderr || 'the scan failed');
 }
 
-/** Send `text` to both at once and give each one's findings. Throws DidNotRun when Astra's answer can't be used. */
+/**
+ * Send `text` to both at once, and give each one's findings and both answers as written. Throws DidNotRun when
+ * Astra's answer can't be used.
+ */
 async function ask(text, work, [command, first], run, store) {
   const [astraFolder, claudeFolder] = ['codex', 'claude'].map((name) => {
     mkdirSync(join(work, name));
@@ -1083,7 +1266,18 @@ async function ask(text, work, [command, first], run, store) {
       }
       throw failure;
     }
-    return { astra: findingsIn(answer), claude: findingsIn(other) };
+    // A read that failed gives no claims, whatever it wrote.
+    const read = comparison.state === 'ran';
+    const claudeSaid = read
+      ? other
+      : `the read failed (${comparison.reason})\n\n${other}`;
+    return {
+      findings: {
+        astra: findingsIn(answer),
+        claude: read ? findingsIn(other) : [],
+      },
+      raw: `## Astra\n\n${answer.trimEnd()}\n\n## Claude\n\n${claudeSaid.trimEnd()}\n`,
+    };
   } finally {
     claude.stop(); // an unexpected error must not leave it running; one that has ended is left alone
   }
@@ -1101,6 +1295,60 @@ function merge(found) {
     [claims[i], claims[j]] = [claims[j], claims[i]];
   }
   return claims;
+}
+
+/** Do a save that the verdict must outlive: the error's code when it fails, else null. */
+function unsaved(save) {
+  try {
+    save();
+    return null;
+  } catch (error) {
+    return error.code ?? error.name;
+  }
+}
+
+/** A finished run: save its list, its raw answers and its log line, and give what to print. */
+function finished(run, claims, raw, store) {
+  const both = run.claude.state === 'ran';
+  const list =
+    claims
+      .map((claim, i) => `### Claim ${i + 1}\n\n${claim.finding}\n`)
+      .join('\n') || (both ? 'Both found nothing.\n' : 'No findings.\n');
+  const save = (path, text) =>
+    unsaved(() => {
+      mkdirSync(store, { recursive: true });
+      writeFileSync(path, text);
+    });
+  const file = join(store, `${run.id}.md`);
+  const noList = save(file, list);
+  // Not named in what is printed, which goes to whoever checks the claims.
+  const noRaw = save(join(store, `${run.id}.raw.md`), raw);
+  const noLine = unsaved(() => append(store, run));
+  const failed = both
+    ? ''
+    : `; the comparison read failed (${run.claude.reason}), so this item doesn't count`;
+  const saved = noList ? '' : ` Saved to ${file}`;
+  const lines = [
+    `ran: ${countOfClaims(claims.length)}${failed}.${saved}`,
+    noList && `The list was not saved (${noList}).`,
+    noRaw && `The raw answers were not saved (${noRaw}).`,
+    noLine &&
+      `The run was not logged (${noLine}), so it can't be labelled and doesn't count.`,
+  ];
+  return `${lines.filter(Boolean).join('\n')}\n\n${list}`;
+}
+
+/** A run that did not happen: save its log line, and give what to print. */
+function didNotRun(run, store) {
+  const noLine = unsaved(() => append(store, run));
+  const toolUse = run.reason === 'tool-use';
+  const held =
+    toolUse && !noLine ? '; later runs are held until it is cleared' : '';
+  const unheld = toolUse
+    ? ", so nothing is held: later runs won't stop by themselves"
+    : '';
+  const lost = noLine ? `The run was not logged (${noLine})${unheld}.\n` : '';
+  return `did-not-run: ${run.reason}: ${run.detail}${held}\n${lost}`;
 }
 
 async function review(type, plan, store, isTest) {
@@ -1122,8 +1370,8 @@ async function review(type, plan, store, isTest) {
   // Outside the home folder: on Windows the temp folder is inside it.
   const base = (WINDOWS && process.env.ProgramData) || tmpdir();
   const work = mkdtempSync(join(base, 'astra-review-'));
-  const file = join(store, `${run.id}.md`);
-  let said;
+  let claims; // set when the run finished
+  let raw;
   try {
     const held = heldRun(readLog(store));
     if (held)
@@ -1135,25 +1383,15 @@ async function review(type, plan, store, isTest) {
     await checkVersion(codex, work);
     const text = plan.text();
     scan(text, work);
-    const claims = merge(await ask(text, work, codex, run, store));
+    const answers = await ask(text, work, codex, run, store);
+    claims = merge(answers.findings);
+    raw = answers.raw;
     run.state = 'ran';
     run.sources = claims.map((claim) => claim.source);
-    const both = run.claude.state === 'ran';
-    const list =
-      claims
-        .map((claim, i) => `### Claim ${i + 1}\n\n${claim.finding}\n`)
-        .join('\n') || (both ? 'Both found nothing.\n' : 'No findings.\n');
-    mkdirSync(store, { recursive: true });
-    writeFileSync(file, list);
-    const failed = both
-      ? ''
-      : `; the comparison read failed (${run.claude.reason}), so this item doesn't count`;
-    said = `ran: ${countOfClaims(claims.length)}${failed}. Saved to ${file}\n\n${list}`;
   } catch (error) {
     if (!(error instanceof DidNotRun)) throw error;
     run.reason = error.reason;
     run.detail = error.message.replace(/\s+/g, ' ').trim().slice(0, 600);
-    said = `did-not-run: ${run.reason}: ${run.detail}\n`;
     process.exitCode = 3;
   } finally {
     // A process that is still closing can hold the folder on Windows; the answer matters more than the folder.
@@ -1166,7 +1404,9 @@ async function review(type, plan, store, isTest) {
     }
   }
   run.seconds = Math.round((Date.now() - began) / 1000);
-  append(store, run);
+  const said = claims
+    ? finished(run, claims, raw, store)
+    : didNotRun(run, store);
   process.stdout.write(`${run.id}\n${said}`);
 }
 
