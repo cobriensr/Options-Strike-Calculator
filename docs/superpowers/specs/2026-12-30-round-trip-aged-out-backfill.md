@@ -1,6 +1,19 @@
 # Backfill the round-trip values the cron lost on 10-28 and 11-05
 
 **Status:** Approved by the owner, 2026-12-30 ~02:05 CT, after an adversarial review (Opus). The owner chose Open question 2's default bar: the 08:00 CT hour, both parts.
+**As built (2026-12-30):** `scripts/backfill_round_trip_aged_out.py` and its test. Phase 2 checks, 05:20–05:40 CT, read-only:
+- V1, 10-28: 3,698 fires, 100% the same deduct and net.
+- V2, 11-05, 08:00 CT hour: 1,444 fires, 100% the same deduct; 377/377 docked fires reproduced.
+- V3, reported only: the tape and the export agree on 99.49% of deducts overall and 96.81% in the 08:00 CT hour.
+- Dry runs: no target skipped.
+- Hand check: 4 fires recomputed by separate code, all equal.
+
+The owner said yes to the owner read at 16:07 CT. Both dates were applied at 16:08–16:10 CT:
+- 10-28 (export): 1,174 rows written; combined_score changed on 183.
+- 11-05 (tape): 497 rows written; combined_score changed on 118.
+
+Neon afterwards shows 0 NULL `round_trip_net_pct` on either date. Each date's deduct counts equal the cron's own plus the backfill's. Backups are in the main checkout's `docs/tmp/round-trip-backfill-2026-12-30/` (`<date>-before.csv`, `<date>-after.csv`). Open question 1 (the older days) is still open.
+
 **Owner decision (12-30 ~01:40 CT, by AskUserQuestion):** "Backfill both". Fill both days. 10-28 comes from its saved trade export. 11-05 comes from the R2 Full Tape, after the method has been checked against values the cron stored.
 
 **Goal:** fill `round_trip_net_pct` and `round_trip_score_deduct` on the 1,671 Lottery Finder fires dated 2026-10-28 (1,174) and 2026-11-05 (497) that `evaluate-round-trip` never evaluated. Compute them exactly as the cron would have, from trade data saved outside Neon.
