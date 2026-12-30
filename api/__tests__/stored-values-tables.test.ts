@@ -135,6 +135,13 @@ describe('tablesIn', () => {
       ['new_name'],
     ],
     [
+      'does not count the rename of a name it never saw created',
+      `sql\`CREATE TABLE made_up (id INT)\`,
+       sql\`ALTER TABLE old_view RENAME TO new_view\``,
+      '',
+      ['made_up'],
+    ],
+    [
       'does not count a view, nor a renamed column',
       `sql\`CREATE TABLE made_up (id INT)\`,
        sql\`CREATE OR REPLACE VIEW made_up_view AS SELECT * FROM made_up\`,
@@ -178,7 +185,7 @@ describe('listedIn', () => {
       'TABLES: dict[str, Table] = {table.name: table for table in _ENTRIES}',
       'SKIPPED: dict[str, str] = {',
       '    "skipped_one": "user action: a reason with a colon",',
-      '    # "commented_skip": "a reason",',
+      '    # "commented_skip": "a brace } in a comment must not end the dict",',
       '    "skipped_two": "another",',
       '}',
     ].join('\n');
