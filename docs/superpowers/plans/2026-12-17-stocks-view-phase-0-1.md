@@ -3968,6 +3968,7 @@ export function HistoryPanel(props: {
     Escape closes it, and focus returns to the row.
 - **`SettingsMenu`** (⚙) takes the `useStockSettings` result and holds the hurdle rate and the margin of safety as percentages, with `min` and `max` from `SETTINGS_BOUNDS`. The DCF edits read "arrive in P3". A margin of `null` reads "By uncertainty (catalog 2.23)" over an empty field: typing one sets the override, and a "Use uncertainty" button, shown while one is set, sends `{ field: 'marginOfSafety', value: null }` (owner, 2026-12-22).
   - A field saves on Enter or when it loses focus, not on each keystroke, by calling `save({ field, value })` with the percentage as a fraction. A value outside the bounds, an empty field or anything that isn't a number isn't sent: the field shows the allowed range. A field left unchanged sends nothing.
+  - Spec decision 53 (2026-12-30) adds three things. A refused value stays in the field with `aria-invalid="true"`, and its error, linked by `aria-describedby`, names the range and the value still in use ("Enter 1 to 30. The page still uses 10%."). Escape puts back the value in use. A line under the menu's title reads "A change applies when you press Enter or leave the field; Escape puts back the value in use.", and each field's `aria-describedby` names it too.
   - With status `'ok'`, `stored: false` shows "Using the defaults". `saveError` shows under the fields.
   - While status is `'loading'`, the fields are disabled and the menu says "Loading settings".
   - On `'error'` the fields are disabled, and the menu says "Settings from this browser; the server's copy is unavailable" (or "Using the defaults; the server's copy is unavailable" with no browser copy), with Retry. The ⚙ button's accessible name then adds "not synced".
@@ -3990,6 +3991,8 @@ export function HistoryPanel(props: {
   - `the 3.14 drawer shows one line per ranked leg; a REIT's 4.10 leg reads "ranked on plain EBITDA (property-sale gains and impairments left in, 5.6× here)" and lists the peers' 4.10:plain values`.
   - `typing 12 in the hurdle and pressing Enter calls save({ field: 'hurdleRate', value: 0.12 }) once`.
   - `a hurdle of 45 isn't sent, and the field shows 1–30%`.
+  - `typing 50 over a 10% hurdle sends nothing until Enter, which refuses it: the field keeps 50, marked invalid, and says the page still uses 10%` (spec decision 53).
+  - `Escape after typing puts back the value in use and sends nothing` (spec decision 53).
   - `an empty hurdle field and a blur with no change send nothing`.
   - `ok with stored false shows "Using the defaults"; saveError shows under the fields`.
   - `a null margin reads "By uncertainty (catalog 2.23)" with no "Use uncertainty" button; with a margin set, "Use uncertainty" calls save({ field: 'marginOfSafety', value: null })`.
