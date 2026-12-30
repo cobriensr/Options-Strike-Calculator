@@ -96,24 +96,64 @@ describe('fetchGexTarget', () => {
     expect(result).toBeNull();
   });
 
-  it('reads the latest oi row at or before the fire from any day, skipping zero rows', async () => {
-    // Text pin only: the SQL carries the zero skip and no date bound. The
-    // behavior (a zero row is skipped to the latest non-zero row, from any
-    // day; a strike with only zero rows gives null) is proven on real SQL in
-    // periscope-lottery-gex-zero-pglite.test.ts.
+  it('reads the latest oi row at or before the fire from any day, with no zero or date filter', async () => {
+    // Text pin only: the SQL takes the strike's latest oi row and filters
+    // nothing else. A zero filter in the WHERE would make an older row answer
+    // beneath a zero row, and a date bound would drop the any-day lookup the
+    // rules were tuned on. The behavior (a zero latest row gives null, never
+    // an older row; the latest row answers from any day) is proven on real SQL
+    // in periscope-lottery-gex-zero-pglite.test.ts.
     mockSql.mockResolvedValueOnce([]);
     const fireAt = new Date('2026-05-18T18:43:12Z');
     await fetchGexTarget(7380, fireAt);
 
     const call = mockSql.mock.calls[0]!;
     const sqlText = (call[0] as string[]).join('?').replace(/\s+/g, ' ');
-    expect(sqlText).toContain('gex_dollars <> 0');
     expect(sqlText).toContain("mode = 'oi'");
     expect(sqlText).toContain('timestamp <= ?');
     expect(sqlText).toContain('ORDER BY timestamp DESC LIMIT 1');
+    // The SELECT list names gex_dollars; the WHERE clause must not.
+    const whereClause = sqlText.slice(sqlText.indexOf('WHERE'));
+    expect(whereClause).not.toContain('gex_dollars');
     // No same-session bound: the rules were tuned on the any-day lookup.
     expect(sqlText).not.toMatch(/\bdate\b/);
     expect(call.slice(1)).toEqual([7380, fireAt]);
+  });
+
+  it.each([
+    ['0', '0'],
+    ['0.00', '0'],
+    ['-0', '0'],
+    ['0', '0.6'],
+    [0, 0],
+  ])(
+    'returns null when the latest row has gex_dollars %j (call_ratio %j): a zero row is no reading',
+    async (gex, ratio) => {
+      // NUMERIC arrives as a string, so the zero test is numeric: '0.00' and
+      // '-0' are zeros too. The key is gex_dollars alone, so a zero gex beside
+      // a non-zero call_ratio is still a zero row.
+      mockSql.mockResolvedValueOnce([{ gex_dollars: gex, call_ratio: ratio }]);
+
+      expect(await fetchGexTarget(7380, new Date())).toBeNull();
+    },
+  );
+
+  it('returns a row with a real gex and a zero call_ratio (no volume yet)', async () => {
+    mockSql.mockResolvedValueOnce([{ gex_dollars: '700', call_ratio: '0' }]);
+
+    expect(await fetchGexTarget(7380, new Date())).toEqual({
+      gex_dollars: '700',
+      call_ratio: '0',
+    });
+  });
+
+  it('returns a row with a negative gex', async () => {
+    mockSql.mockResolvedValueOnce([{ gex_dollars: '-500', call_ratio: '0.8' }]);
+
+    expect(await fetchGexTarget(7380, new Date())).toEqual({
+      gex_dollars: '-500',
+      call_ratio: '0.8',
+    });
   });
 
   it('surfaces a rejected query to the caller', async () => {

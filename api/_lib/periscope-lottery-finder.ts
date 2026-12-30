@@ -149,19 +149,25 @@ async function fetchCandidates(
 
 /**
  * Fetch gex_target_features (mode='oi') for the given strike at-or-before ts:
- * the latest row that is not a zero row, from any day. Returns null when the
- * strike has no such row.
+ * the strike's latest row, from any day. Returns null when the strike has no
+ * row, or when that latest row is a zero row.
  *
- * Any earlier row counts, as the thresholds were tuned: the table keeps only
- * the top 10 strikes by |gex| per mode per ladder, so a strike outside that
- * day's top 10 has its latest row on an earlier day, and that row answers.
+ * The latest row answers from any day, as the thresholds were tuned: the table
+ * keeps only the top 10 strikes by |gex| per mode per ladder, so a strike
+ * outside that day's top 10 has its latest row on an earlier day.
  *
- * A zero row counts as missing: on a broken opening ladder (all or mostly
- * zero gamma) the ties fall on the lowest strikes with gex_dollars = 0 and
- * call_ratio = 0, a ladder with no reading. A zero passes both gates
- * (call_ratio under the put gate's CALL_RATIO_MAX, gex_dollars under the call
- * gate's GEX_DOLLARS_MAX), so the lookup skips it and the latest non-zero row
- * at or before ts answers, however old.
+ * A zero row (gex_dollars = 0) is a broken opening ladder (all or mostly zero
+ * gamma), whose ties fall on the lowest strikes with call_ratio = 0 too: no
+ * reading, so the function returns null and neither gate fires (owner
+ * decision, 2026-12-28). A zero passes both gates (call_ratio under the put
+ * gate's CALL_RATIO_MAX, gex_dollars under the call gate's GEX_DOLLARS_MAX),
+ * so it must not reach them. The function deliberately does not fall back to
+ * the strike's last non-zero row: on history that would have re-fired 261 of
+ * the 341 deleted put fires, on readings 2 to 30+ days old. Once the ladder
+ * recovers, its later non-zero row is the latest row and answers again.
+ *
+ * gex_dollars is NUMERIC, which the driver returns as a string, so the zero
+ * test is numeric ('0', '0.00' and '-0' are all zero).
  */
 async function fetchGexTarget(
   strike: number,
@@ -174,11 +180,12 @@ async function fetchGexTarget(
     WHERE strike = ${strike}
       AND mode = 'oi'
       AND timestamp <= ${ts}
-      AND gex_dollars <> 0
     ORDER BY timestamp DESC
     LIMIT 1
   `) as GexTargetRow[];
-  return rows[0] ?? null;
+  const latest = rows[0];
+  if (!latest || toNum(latest.gex_dollars) === 0) return null;
+  return latest;
 }
 
 /**
