@@ -499,6 +499,9 @@ owner picked the recommended option for each.
      `rho_active - rho_candidate <= 0.01` (`ShadowVerdict` in `ml/src/lottery_refit_gates.py`) is
      recorded as today (the row's status and report, the research report), but no Sentry event
      is sent.
+     - **As built (2026-12-29):** the reject path writes no research report. `_DECIDE_SQL`
+       (`nightly/src/weights_store.py`) sets only `status`, `decided_at` and `gate_report`, and a
+       near-tie writes exactly those, plus one info log line with both ρ values.
      - **Owner decision (12-29, after the second review): near-ties only.** A clear loss, such as
        −0.30 against −0.10, still raises the error. 0.01 is about 1.5 standard errors of ρ at
        the 12-29 verdict's 23,452 rows; that verdict's gap was 0.0023.

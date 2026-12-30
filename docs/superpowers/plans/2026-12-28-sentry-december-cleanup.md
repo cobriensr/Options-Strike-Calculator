@@ -549,6 +549,7 @@ A read-only agent.
   row's status, report and research report are written as today, and no Sentry event is sent.
   A larger loss, or any other reason alone or alongside it, still raises. Creation is untouched
   (it has no rho gate). Write the 0.01 inline.
+  - As built (2026-12-29): the reject path writes no research report; see the spec's 7a-2 note.
 - **Fields:** the SDK keeps 10 keys of `extra` (`MAX_DATABAG_BREADTH = 10` in
   `sentry_sdk/serializer.py`; `_is_databag` covers `extra`, not `contexts`).
   - Move `report_refit`'s extras into a named context.
