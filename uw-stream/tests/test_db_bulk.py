@@ -589,7 +589,7 @@ class TestFlushTransaction:
         assert pool.acquire.call_count == 1
 
     @pytest.mark.asyncio
-    async def test_a_realistic_flush_over_the_cacheable_size_keeps_its_transaction(self):
+    async def test_a_values_flush_over_the_cacheable_size_keeps_its_transaction(self):
         """500 rows x 10 columns is one chunk (5,000 parameters) but a 30 KB-plus INSERT."""
         columns = [f"c{i}" for i in range(10)]
         rows = [tuple(range(i, i + 10)) for i in range(500)]
