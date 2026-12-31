@@ -39,9 +39,9 @@
 | `LOTTERY_SPEC_V4` | `volToOiWindowMin 0.05, volToOiCumMin 0.1, ivMin 0.35, absDeltaMin 0.13, askPctMin 0.52, dteMax 7, cntWindowMin 5, cooldownMin 5` | `api/_lib/lottery-finder.ts` (unchanged) |
 | window | `(t − 5 min, t]`; a tick evicts when `t − t_old >= 300_000` | `detectChainFires` |
 | cooldown | blocked while `t − lastFire < 300_000`; exactly 5:00.000 later fires | `detectChainFires` |
-| `SCAN_WINDOW_MIN` | 7 | `api/_lib/lottery-tick-scan.ts` |
+| `SCAN_WINDOW_MIN` | 7 | `api/_lib/lottery-finder.ts` (re-exported by `lottery-tick-scan.ts`) |
 | `PER_CHAIN_MIN_PRINTS` | 5 | moves to `lottery-tick-scan.ts` (Task 1) |
-| `PRIOR_FIRE_LOOKBACK_MIN` | 10 | moves to `lottery-tick-scan.ts` (Task 1) |
+| `PRIOR_FIRE_LOOKBACK_MIN` | 12 (SCAN_WINDOW_MIN + cooldownMin, since the cooldown seed fix, live 2026-12-31) | moves to `lottery-tick-scan.ts` (Task 1) |
 | `SCAN_OFFSET_MS` | 16_000 | the study's `SCAN_OFFSET_MS` |
 | scan ends | every minute from open − 5 min through close + 5 min, inclusive, plus `SCAN_OFFSET_MS`; none on a non-trading day | the study's `cron_scan_ends` |
 | reach | `[scanEnds[0] − 420_000, scanEnds.at(-1)]`, closed; 08:18:16 → 15:05:16 CT on a full day | spec Phase 2 |
