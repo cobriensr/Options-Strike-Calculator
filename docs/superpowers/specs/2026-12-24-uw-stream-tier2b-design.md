@@ -452,9 +452,9 @@ plus their tests.
      after it.
      `Connector._connect_once` reads the session start just after `set_connection(True)` and
      passes it to `SocketStats.session_start` before the receive loop, so a reconnect restarts the
-     clock. The rule reads no wall-clock field, so it needs no conversion. The in-scope shards
-     share no channel (only `option_trades:` channels are mirrored), so each channel's stamp
-     belongs to one shard.
+     clock. The rule reads no wall-clock field, so it needs no conversion. A stamp is kept per
+     channel name, not per socket, so on a socket that also holds a channel no other socket holds,
+     a channel that another socket joins too doesn't count toward its clock (`_newest_data`).
    - When the clock is N or more old (one N for every in-scope socket, from Phase 0), in this
      order:
      - first **one forced reconnect** (`Connector.force_reconnect`, a new reason

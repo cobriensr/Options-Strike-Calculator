@@ -142,7 +142,10 @@ shard has two alarms, armed or fired for the current outage (``_ShardState``):
 * **Silent.** Connected, and ``SHARD_SILENT_S`` or more with no *data frame* on any of
   its channels that counts (``_newest_data``): on a socket that also holds another
   family, the IV channels (``SNAPSHOT_FAMILIES``) don't, since their frames would keep
-  its clock fresh after net_flow stopped. A data frame is one ``Router.dispatch``
+  its clock fresh after net_flow stopped. Of the channels left, on a socket that also
+  holds one no other socket holds, those another socket holds too don't either: the
+  stamp is per channel name, so the other socket's copies would keep this clock fresh
+  after this socket went quiet. A data frame is one ``Router.dispatch``
   passes on: not a join ack, not an ``{"error": ...}`` payload
   (``ChannelMetrics.last_data_at``, monotonic). The shard's clock is the newest of
   that stamp, the watch start and the session start, so a reconnect restarts it, and
@@ -198,6 +201,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -339,6 +343,10 @@ class _Watch:
     # The ET date of the session the shard rule last ran in; ``None`` before the first
     # check inside the window. A different date clears ``shards``.
     shard_session: date | None = None
+    # Channels that two or more connectors join (the mirrors), which ``_newest_data``
+    # leaves out of a socket's silence clock. Set once, from the shard layout, by
+    # ``run_stuck_socket_watchdog``.
+    shared_channels: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -826,21 +834,33 @@ def _in_scope(connector: Connector) -> bool:
     return not all(channel.startswith(_PERISCOPE_PREFIX) for channel in channels)
 
 
-def _newest_data(channels: list[str]) -> float | None:
-    """The newest ``last_data_at`` over ``channels``, or ``None`` if none has had a data frame.
+def _shared_channels(connectors: Mapping[str, Connector]) -> frozenset[str]:
+    """The channels that two or more connectors join."""
+    sockets = Counter(
+        channel for connector in connectors.values() for channel in set(connector.channels)
+    )
+    return frozenset(channel for channel, count in sockets.items() if count > 1)
 
-    On a socket that also holds another family, the ``SNAPSHOT_FAMILIES`` channels don't
-    count: their frames would keep the socket's clock fresh after net_flow on it stopped
-    (``iv_watch`` watches them by their rows). A socket that holds nothing else is judged by
-    their stamps.
 
-    Reads ``state.channels`` without creating entries. The channels of one in-scope
-    shard belong to it alone: only ``option_trades:`` channels are on two shards.
+def _newest_data(channels: list[str], shared: frozenset[str]) -> float | None:
+    """The newest ``last_data_at`` over the channels that count, or ``None`` if none has one.
+
+    Two filters, in this order, each skipped when it would leave no channel:
+
+    1. The ``SNAPSHOT_FAMILIES`` channels don't count on a socket that also holds another
+       family: their frames would keep the socket's clock fresh after net_flow on it
+       stopped (``iv_watch`` watches them by their rows).
+    2. Of those left, the ``shared`` channels, which another socket joins too, don't count:
+       ``last_data_at`` is kept per channel name, so the other socket's copies would keep
+       this socket's clock fresh after it went quiet.
+
+    Reads ``state.channels`` without creating entries.
     """
-    others = [c for c in channels if c.split(":", 1)[0] not in SNAPSHOT_FAMILIES]
+    counted = [c for c in channels if c.split(":", 1)[0] not in SNAPSHOT_FAMILIES] or channels
+    counted = [c for c in counted if c not in shared] or counted
     stamps = [
         stamp
-        for channel in others or channels
+        for channel in counted
         if (metrics := state.channels.get(channel)) is not None
         and (stamp := metrics.last_data_at) is not None
     ]
@@ -869,8 +889,8 @@ def _update_shard(
 
     1. **Down.** Not connected (``state.connections``): the first check that sees it
        starts the count. Connected: the down alarm is armed again.
-    2. **Resumed.** A fired silent alarm re-arms when the newest data frame on the
-       shard's channels is later than the check that judged it. It is the raw stamp,
+    2. **Resumed.** A fired silent alarm re-arms when the newest data frame that
+       counts (``_newest_data``) is later than the check that judged it. It is the raw stamp,
        not the floored clock: ``session_start`` moves the floored clock at every
        connect, the forced reconnect included, with no data at all. This runs before
        the connected gate on purpose: a data frame that reaches a shard already
@@ -897,7 +917,7 @@ def _update_shard(
         st.down_seen_at = now
 
     channels = connectors[name].channels
-    raw = _newest_data(channels)
+    raw = _newest_data(channels, watch.shared_channels)
     if st.silent_at is not None and raw is not None and raw > st.silent_at:
         log.info(
             "data resumed on a silent socket",
@@ -944,7 +964,7 @@ def _shard_context(
     context: dict[str, object] = {"channels": len(channels), "families": _families(channels)}
     st = watch.shards[name]
     if silent:
-        raw = _newest_data(channels)
+        raw = _newest_data(channels, watch.shared_channels)
         context["since_data_s"] = None if raw is None else round(now - raw, 3)
         context["reconnect_forced"] = st.reconnect_forced
     else:
@@ -1114,6 +1134,7 @@ async def run_stuck_socket_watchdog(connectors: Mapping[str, Connector]) -> None
     ends the loop; it does not cover the sleep, where a cancel arrives.
     """
     watch = _Watch()
+    watch.shared_channels = _shared_channels(connectors)
     while True:
         started = time.monotonic()
         await asyncio.sleep(STUCK_CHECK_INTERVAL_S)

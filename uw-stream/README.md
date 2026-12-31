@@ -521,7 +521,9 @@ Single asyncio process:
    socket (`conn2` to `conn5`) that is connected but delivers no data frame for
    360 s gets one forced reconnect and one alert, and one that stays down for
    120 s one alert, each once per outage. IV frames don't count as data frames
-   on a socket shared with another family. See Stuck trade sockets.
+   on a socket shared with another family, and a channel that two sockets join
+   doesn't count on a socket that also holds a channel no other socket has. See
+   Stuck trade sockets.
 10. **Periscope R2 archive** (`src/archive.py`): the one part that is not
     asyncio. A single daemon worker thread gzips each finalized Periscope
     snapshot and puts it in R2, so the event loop never waits on R2. Off
@@ -2557,6 +2559,13 @@ heals it (see Not covered).
   reconnect and one `socket_silent` warning, then nothing until a frame arrives.
   No socket is IV-only with the production list; it takes an IV group that fits no
   family socket (Architecture, above).
+- **Shared channels don't count as data** for `socket_silent` on a socket that also
+  holds a channel no other socket has. A channel's stamp is kept by name, not by
+  socket, so a `net_flow` mirror would keep `conn5`'s clock fresh after `conn5`
+  itself went quiet. They don't re-arm the alarm there either. The IV rule above
+  applies first, so a socket whose only channels of its own are IV ones is judged by
+  its shared channels. Today only `option_trades:` channels are on two sockets, and
+  the shard rule does not judge trade sockets.
 - **The clock for silence** is the newest data frame that counts on any of the
   socket's channels, but never earlier than the start of the process or the start
   of the socket's current connection. So a reconnect restarts it. A socket that was dead

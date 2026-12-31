@@ -2915,6 +2915,108 @@ class TestIvChannelsOnAShard:
         assert events.call_args.kwargs["context"]["shards"]["conn7"]["since_data_s"] == 360.0
 
 
+class TestSharedChannelsOnAShard:
+    """A channel joined on two sockets is stamped by name, so the other socket's copies
+    must not keep this socket's clock fresh."""
+
+    def test_newest_data_ignores_a_shared_channel_next_to_an_unshared_one(self):
+        state.channel("net_flow:ORCL").last_data_at = 100.0
+        state.channel("net_flow:SPY").last_data_at = 500.0
+
+        newest = stuck_sockets._newest_data(
+            ["net_flow:ORCL", "net_flow:SPY"], frozenset({"net_flow:SPY"})
+        )
+
+        assert newest == 100.0
+
+    def test_newest_data_uses_shared_channels_when_the_socket_holds_nothing_else(self):
+        state.channel("net_flow:SPY").last_data_at = 100.0
+        state.channel("net_flow:QQQ").last_data_at = 500.0
+        channels = ["net_flow:SPY", "net_flow:QQQ"]
+
+        assert stuck_sockets._newest_data(channels, frozenset(channels)) == 500.0
+
+    def test_newest_data_ignores_shared_and_snapshot_channels_together(self):
+        state.channel("net_flow:A").last_data_at = 100.0
+        state.channel("iv_term_structure:SPX").last_data_at = 300.0
+        state.channel("net_flow:SPY").last_data_at = 500.0
+        channels = ["net_flow:A", "iv_term_structure:SPX", "net_flow:SPY"]
+
+        assert stuck_sockets._newest_data(channels, frozenset({"net_flow:SPY"})) == 100.0
+
+    def test_newest_data_drops_the_snapshot_families_before_the_shared_channels(self):
+        # The only channel of its own is an IV one, which already doesn't count: the
+        # shared net_flow channel stays, not the IV frames.
+        state.channel("net_flow:SPY").last_data_at = 100.0
+        state.channel("iv_term_structure:SPX").last_data_at = 500.0
+        channels = ["net_flow:SPY", "iv_term_structure:SPX"]
+
+        assert stuck_sockets._newest_data(channels, frozenset({"net_flow:SPY"})) == 100.0
+
+    def test_silent_primary_is_judged_while_its_mirror_feeds_the_shared_channels(
+        self, wall_clock, events, logs
+    ):
+        wall_clock.utc = _LATE  # past the trade window: conn8's trade rules stay out of it
+        connectors = _connectors(
+            "conn5",
+            "conn8",
+            non_trade=("conn5",),
+            channels={
+                "conn5": ["net_flow:ORCL", "net_flow:SPY"],
+                "conn8": ["option_trades:ORCL", "net_flow:SPY"],
+            },
+        )
+        state.set_connection("conn5", True)
+        state.set_connection("conn8", True)
+        watch = _Watch(started_at=_S0, shared_channels=frozenset({"net_flow:SPY"}))
+        state.channel("net_flow:ORCL").last_data_at = _S0
+        judged = _S0 + stuck_sockets.SHARD_SILENT_S + 1.0
+
+        for now in (_S0 + 180.0, judged):
+            state.channel("net_flow:SPY").last_data_at = now
+            _check(watch, connectors, now)
+
+        assert _calls(events) == [_SHARD_SILENT + "conn5"]
+        context = events.call_args.kwargs["context"]["shards"]["conn5"]
+        assert context["since_data_s"] == 361.0
+        connectors["conn5"].force_reconnect.assert_called_once_with(_SHARD_REASON)
+        connectors["conn8"].force_reconnect.assert_not_called()
+
+        # The mirror's copies go on arriving: they don't re-arm the alarm either.
+        state.channel("net_flow:SPY").last_data_at = judged + 4.0
+        _check(watch, connectors, judged + 5.0)
+
+        assert _lines(logs, _SHARD_RESUMED) == []
+
+    @pytest.mark.asyncio
+    async def test_watch_shared_channels_come_from_the_connectors(self, monkeypatch):
+        connectors = _connectors(
+            "conn0",
+            "conn5",
+            "conn8",
+            non_trade=("conn5",),
+            channels={
+                "conn0": ["option_trades:ORCL"],
+                # Listed twice on one socket is still one socket.
+                "conn5": ["net_flow:ORCL", "net_flow:ORCL", "net_flow:SPY"],
+                "conn8": ["option_trades:ORCL", "net_flow:SPY"],
+            },
+        )
+        watches: list[_Watch] = []
+
+        def _build() -> _Watch:
+            watches.append(_Watch())
+            return watches[-1]
+
+        monkeypatch.setattr(stuck_sockets, "_Watch", _build)
+        _script_sleep(monkeypatch, [])
+
+        with pytest.raises(asyncio.CancelledError):
+            await run_stuck_socket_watchdog(connectors)
+
+        assert watches[0].shared_channels == {"option_trades:ORCL", "net_flow:SPY"}
+
+
 class TestWhichShardsAndWhen:
     @pytest.mark.parametrize(
         ("channels", "expected"),
