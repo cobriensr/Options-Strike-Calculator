@@ -56,7 +56,7 @@ stops counting channels that another socket also holds.
   `net_flow redundant-socket dedupe` (live), `net_flow mirror shadow` (shadow). The two net_flow
   lines add `judged`, `retired_interval`, `matched_interval`, `receive_queue_drops_interval`; the
   shadow line also `primary_only_interval`, `mirror_only_interval`,
-  `shadow_frames_dropped_interval`.
+  `shadow_frames_dropped_interval`, `mirror_acks_interval` (Task 4).
 - Gauges unchanged: `option_trades.dedupe_keys`, `option_trades:SPXW.dedupe_keys`; new
   `net_flow.dedupe_keys`.
 - The flags rule, in `shadow`: nothing `conn8` receives for the four reaches the router, and
@@ -491,13 +491,17 @@ in the commit that adds the routing):
 
 - [ ] **Step 1:** Edit these sections:
   - **Shard table:** the `conn8` row gains "+ the 4 `net_flow` mirrors (`net_flow:QQQ`, `SPX`,
-    `SPXW`, `SPY`)".
+    `SPXW`, `SPY`)", and its Count goes from 41 to 45.
   - **"Mirror sockets":** one paragraph on the net_flow mirror: why it exists, `shadow` then
     `live`, the copy-mismatch alarm and when it judges an interval.
   - **Triage when the alarm fires:**
     - In shadow, read the split. `conn5`-only and `conn8`-only rising about equally means the
       copies differ, so don't set `live`. One side only means a delivery gap: a lost `conn8` join
       (not re-sent in shadow) or a quiet socket.
+    - Before `live`, even with no alarm: an interval with no `conn5` or `conn8` reconnect where
+      both `primary_only_interval` and `mirror_only_interval` are above 0 may hold copies whose
+      amounts differ, and `live` would store each as a second tick (spec, "Equal amounts before
+      `live`").
     - In live there is no split. First look for a `socket silent` event or a reconnect of `conn5`
       or `conn8` within 6 minutes; a quiet stretch on one socket trips the alarm while the mirror
       is doing its job. A repeat with neither means the copies differ: set `off` in a uw-stream
@@ -519,4 +523,7 @@ in the commit that adds the routing):
 - A clean shadow session: at least 50 lines with `judged` true in regular hours (25 on a half
   day), every one under 1% singles, and `matched_interval` above 0 in each. Fewer judged lines
   prove nothing either way.
-- After 3 clean shadow sessions, ask the owner (AskUserQuestion) about `live`.
+- After 3 clean shadow sessions, ask the owner (AskUserQuestion) about `live`. The question
+  lists every judged interval of those sessions with no `conn5` or `conn8` reconnect where both
+  `primary_only_interval` and `mirror_only_interval` are above 0, and recommends `live` only
+  when there are none (spec, "Equal amounts before `live`").
