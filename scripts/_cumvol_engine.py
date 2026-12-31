@@ -99,9 +99,17 @@ SCAN_OFFSET_MS = 16_000
 # The versions that run on the cron's 7-minute slices (`walk_windowed`). They differ only in the
 # `cum_volume` handed to the detector: none (the slice's own sizes), UW's counter, the day's sum.
 WINDOWED = ('window7', 'uw-volume', 'day-sum')
-# lottery-tick-scan.ts's PER_CHAIN_MIN_PRINTS and the 10 minutes of PRIOR_FIRE_LOOKBACK_MIN.
+# lottery-tick-scan.ts's PER_CHAIN_MIN_PRINTS.
 PER_CHAIN_MIN_PRINTS = 5
-PRIOR_FIRE_LOOKBACK_MS = 600_000
+# How far back the cron's seed query reads a chain's stored fires, by the session it ran in
+# (docs/superpowers/specs/2026-12-30-lottery-cooldown-seed-fix.md). Before the fix it looked back
+# 10 minutes. From LOOKBACK_FIX_DAY it looks back the scan window plus the cooldown, 12 minutes,
+# which is lottery-tick-scan.ts's PRIOR_FIRE_LOOKBACK_MIN. A replay walks each day as the cron then
+# ran, so its fires compare with that day's stored rows. A deploy that lands after 08:30 CT on a
+# session day leaves that day's rows mixed, and the fix day is then the next session.
+PRIOR_FIRE_LOOKBACK_MS_BEFORE_FIX = 600_000
+PRIOR_FIRE_LOOKBACK_MS = 720_000
+LOOKBACK_FIX_DAY: date = date(2026, 12, 31)
 
 OCC_SUFFIX_LEN = 15  # YYMMDD + C|P + 8 digits of strike x 1000
 _MODE_B_EXCLUDED = frozenset({'SPY', 'IWM'})  # Mode A only (classify_mode)
@@ -809,6 +817,11 @@ def _can_pass_window_gate(chain: ChainDay, lo: int, hi: int, oi: int) -> bool:
 _COUNTER_FIELD = {'window7': 'day_cum', 'uw-volume': 'uw_cum', 'day-sum': 'day_cum'}
 
 
+def prior_fire_lookback_ms(day: date) -> int:
+    """How far back the cron's seed query read a chain's stored fires in the session `day`."""
+    return PRIOR_FIRE_LOOKBACK_MS_BEFORE_FIX if day < LOOKBACK_FIX_DAY else PRIOR_FIRE_LOOKBACK_MS
+
+
 def _require_ascending(scan_ends: list[int]) -> None:
     if any(later <= earlier for earlier, later in itertools.pairwise(scan_ends)):
         raise ValueError('scan_ends must ascend')
@@ -841,7 +854,8 @@ def walk_windowed(
     its volume cannot reach the window gate. Otherwise each version runs the detector on the slice
     with its own `cum_volume` (window7: none, so the slice's sizes; uw-volume: UW's counter; day-sum:
     the day's count) and the cron's seed: that version's last stored trigger on the chain, if no
-    older than `PRIOR_FIRE_LOOKBACK_MS`. A fire that `classify_mode` puts out of the universe is
+    older than `prior_fire_lookback_ms(day.day)`, what the cron looked back that session (10 minutes
+    before `LOOKBACK_FIX_DAY`, 12 from it). A fire that `classify_mode` puts out of the universe is
     dropped, as live drops it before the INSERT, and seeds nothing. A (chain, trigger) not stored
     yet is stored with this `scan_end`; one already stored is not stored again (live's ON CONFLICT).
 
@@ -857,6 +871,7 @@ def walk_windowed(
     _require_finite(day, sorted({_COUNTER_FIELD[version] for version in versions}))
 
     ends = np.asarray(scan_ends, dtype=np.int64)
+    lookback_ms = prior_fire_lookback_ms(day.day)
     found: dict[str, list[tuple[int, Fire]]] = {version: [] for version in versions}
     for chain in day.chains.values():
         # Every scan's slice at once: prints [lo, hi) of the chain.
@@ -873,7 +888,7 @@ def walk_windowed(
             ticks = ticks_for(chain, lo, hi)
             for version in versions:
                 last = last_trigger[version]
-                seed = last if last is not None and last >= scan_end - PRIOR_FIRE_LOOKBACK_MS else None
+                seed = last if last is not None and last >= scan_end - lookback_ms else None
                 counter = _counter_values(chain, version, lo, hi)
                 for k, tick in enumerate(ticks):
                     tick.cum_volume = None if counter is None else counter[k]

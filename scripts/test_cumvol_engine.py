@@ -967,9 +967,43 @@ def _ts_const(source: str, name: str) -> int:
 
 def test_walk_constants_are_lives():
     source = (REPO_ROOT / 'api' / '_lib' / 'lottery-tick-scan.ts').read_text(encoding='utf-8')
+    finder = (REPO_ROOT / 'api' / '_lib' / 'lottery-finder.ts').read_text(encoding='utf-8')
+    cooldown = re.search(r'LOTTERY_SPEC_V4 = \{.*?\bcooldownMin: (\d+),', finder, re.DOTALL)
+    assert cooldown, 'LOTTERY_SPEC_V4.cooldownMin'
     assert WINDOWED == ('window7', 'uw-volume', 'day-sum')
     assert PER_CHAIN_MIN_PRINTS == _ts_const(source, 'PER_CHAIN_MIN_PRINTS') == 5
-    assert PRIOR_FIRE_LOOKBACK_MS == _ts_const(source, 'PRIOR_FIRE_LOOKBACK_MIN') * 60_000 == 600_000
+    # What the cron looked back before the fix of
+    # docs/superpowers/specs/2026-12-30-lottery-cooldown-seed-fix.md: a value no TypeScript holds now.
+    assert engine.PRIOR_FIRE_LOOKBACK_MS_BEFORE_FIX == 600_000
+    # Since the fix: the scan window plus the cooldown, written as that sum in the TypeScript.
+    reach_ms = (_ts_const(source, 'SCAN_WINDOW_MIN') + int(cooldown.group(1))) * 60_000
+    assert PRIOR_FIRE_LOOKBACK_MS == reach_ms == 720_000
+    assert re.search(
+        r'const PRIOR_FIRE_LOOKBACK_MIN =\s*SCAN_WINDOW_MIN \+ LOTTERY_SPEC_V4\.cooldownMin;', source
+    )
+
+
+@pytest.mark.parametrize(('days_from_fix', 'fires'), [(-1, 2), (0, 1), (1, 1)])
+def test_the_seed_looks_back_ten_minutes_before_the_fix_day_and_twelve_from_it(days_from_fix, fires):
+    # A burst at 11:00 is stored by the first scan. The second scan, 11 minutes after that trigger,
+    # sees only a second burst at the front of its slice, 4 minutes after the first: inside the
+    # cooldown. A 10-minute lookback doesn't reach the stored trigger, so the second burst fires too.
+    first = _burst(_t(11, 0), 5, 1_000)
+    trigger = first[-1]
+    second = _burst(trigger + 240_000, 5, 1_000)
+    day = dataclasses.replace(
+        _frame(_chain_day([*first, *second], size=25)),
+        day=engine.LOOKBACK_FIX_DAY + timedelta(days=days_from_fix),
+    )
+    walked = walk_windowed(day, [trigger + 16_000, trigger + 660_000])
+    assert {version: len(found) for version, found in walked.items()} == dict.fromkeys(WINDOWED, fires)
+
+
+def test_the_lookback_changes_on_the_fix_day():
+    assert engine.LOOKBACK_FIX_DAY == date(2026, 12, 31)
+    assert engine.prior_fire_lookback_ms(date(2026, 12, 30)) == 600_000
+    assert engine.prior_fire_lookback_ms(date(2026, 12, 31)) == 720_000
+    assert engine.prior_fire_lookback_ms(date(2027, 1, 4)) == 720_000
 
 
 def test_ticks_for_builds_one_slice_of_detector_ticks():
@@ -1095,7 +1129,7 @@ def test_next_scan_adds_nothing_for_a_stored_trigger(monkeypatch):
 def test_a_trigger_seen_again_is_stored_once_with_its_first_scan(monkeypatch):
     # The dedupe is a guard behind the seed. With no lookback the seed is off, so the detector
     # emits the trigger a second time and only the guard keeps the list at one.
-    monkeypatch.setattr(engine, 'PRIOR_FIRE_LOOKBACK_MS', 0)
+    monkeypatch.setattr(engine, 'prior_fire_lookback_ms', lambda _day: 0)
     calls = _spying_detector(monkeypatch)
     scans = [_t(11, 2, 16), _t(11, 3, 16)]
     (fire,) = walk_windowed(_frame(_morning_chain()), scans, ('day-sum',))['day-sum']
@@ -1382,11 +1416,13 @@ def test_versions_share_all_but_cum_volume():
 def _scan_by_scan_walk(day: DayFrame, scans: list[int], versions=WINDOWED) -> dict[str, list[tuple]]:
     """The cron's own loop, written the long way: for each scan, for each chain, with no prefilter and
     no per-chain bookkeeping. Each version has a table of stored (chain, trigger) rows; the seed is the
-    largest trigger on the chain at or after `scan - 10 min`, as live's seed query reads it.
+    largest trigger on the chain at or after `scan` less that day's `prior_fire_lookback_ms`, as
+    live's seed query reads it.
     A fire is the tuple (scan end, chain, trigger ms, trigger idx, entry idx, entry price, cum used,
     vol/OI cum, OI, mode)."""
     table: dict[str, list[tuple[str, int]]] = {version: [] for version in versions}
     found: dict[str, list[tuple]] = {version: [] for version in versions}
+    lookback = engine.prior_fire_lookback_ms(day.day)
     for scan in scans:
         for chain in day.chains.values():
             inside = [i for i, t in enumerate(chain.t_ms.tolist()) if scan - SCAN_WINDOW_MS <= t <= scan]
@@ -1398,7 +1434,7 @@ def _scan_by_scan_walk(day: DayFrame, scans: list[int], versions=WINDOWED) -> di
             if oi <= 0:
                 continue
             for version in versions:
-                recent = [t for c, t in table[version] if c == chain.chain and t >= scan - PRIOR_FIRE_LOOKBACK_MS]
+                recent = [t for c, t in table[version] if c == chain.chain and t >= scan - lookback]
                 ticks = ticks_for(chain, lo, hi)
                 for k, tick in enumerate(ticks):
                     if version == 'uw-volume':
