@@ -976,7 +976,7 @@ def test_walk_constants_are_lives():
     # docs/superpowers/specs/2026-12-30-lottery-cooldown-seed-fix.md: a value no TypeScript holds now.
     assert engine.PRIOR_FIRE_LOOKBACK_MS_BEFORE_FIX == 600_000
     # Since the fix: the scan window plus the cooldown, written as that sum in the TypeScript.
-    reach_ms = (_ts_const(source, 'SCAN_WINDOW_MIN') + int(cooldown.group(1))) * 60_000
+    reach_ms = (_ts_const(finder, 'SCAN_WINDOW_MIN') + int(cooldown.group(1))) * 60_000
     assert PRIOR_FIRE_LOOKBACK_MS == reach_ms == 720_000
     assert re.search(
         r'const PRIOR_FIRE_LOOKBACK_MIN =\s*SCAN_WINDOW_MIN \+ LOTTERY_SPEC_V4\.cooldownMin;', source
