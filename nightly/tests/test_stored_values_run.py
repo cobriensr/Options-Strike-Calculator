@@ -1377,18 +1377,147 @@ def test_a_restart_on_a_trimmed_table_only_drops(check):
     assert sessions_of(state.tables["made_up_trimmed"].columns["AAA", "price"]) == [41]
 
 
-def test_a_restart_of_a_table_never_judged_waits(check):
+def test_a_restart_of_a_table_never_judged_is_done_in_its_first_run(check):
     source, state = Fake(A), run.State()
     named = [restart("made_up_a", "price", since=35)]
 
     first = check(source, state, 40, restarts=named)
 
-    assert first.restarting == ("made_up_a · price since 2026-04-21: not judged yet",)
-    assert state.restarting == {} and state.restarts_done == set()
+    assert first.restarting == () and len(state.restarts_done) == 1
+    assert sessions_of(state.tables["made_up_a"].columns["AAA", "price"]) == list(range(35, 41))
     source.queries.clear()
     check(source, state, 41, restarts=named)
-    assert source.reads() == [41, *range(35, 42)]
+    assert source.reads() == [41]
     assert sessions_of(state.tables["made_up_a"].columns["AAA", "price"]) == list(range(35, 42))
+
+
+def series_lists(state: run.State, table: str = "made_up_a") -> dict:
+    """Per series, its healthy sessions, and its latest ones with their flags."""
+    history = state.tables[table]
+    every = {(group, ""): series for group, series in history.groups.items()} | history.columns
+    return {
+        key: (
+            [SESSIONS.index(entry.session) for entry in series.healthy],
+            [(SESSIONS.index(entry.session), entry.flagged) for entry in series.recent],
+        )
+        for key, series in every.items()
+    }
+
+
+def night_by_night(check, source: Fake, **kwargs) -> tuple[run.State, run.RunResult]:
+    """A run for each night from 11 to 40, the sessions a first run on 40 seeds with. Each
+    night's tape lands the night after, but for the first: a table with no tape judged would
+    look `SEED_SESSIONS` sessions back for it, further than the seed."""
+    state = run.State()
+    since = dict.fromkeys([*source.tables, run.ETF_RATIO, run.TRADES_AND_FIRES], 11)
+    for night in range(11, 41):
+        tape = range(max(night, 12))
+        result = check(source, state, night, since=since, tape=tape, **kwargs)
+    return state, result
+
+
+def in_a_new_unit(since: int) -> Fake:
+    """`price` far larger from `since` on, and beside it a real fault: `volume` empty from 38."""
+    source = Fake(A, columns=("price", "volume"))
+    source.break_("made_up_a", from_(since), resized())
+    source.break_("made_up_a", from_(38), emptied("volume"))
+    return source
+
+
+def test_a_first_run_judges_a_restarted_column_against_its_new_unit_only(check):
+    source = Fake(A)
+    source.break_("made_up_a", from_(25), resized())
+    source.break_("made_up_a", from_(38), emptied())  # a real fault in the new unit
+    named = [restart("made_up_a", "price", since=25)]
+
+    result = check(source, run.State(), 40, since={"made_up_a": 11}, restarts=named)
+
+    assert {found.rule for found in result.findings} == {"empty"}
+    control = check(source, run.State(), 40, since={"made_up_a": 11})
+    assert "size" in {found.rule for found in control.findings}
+
+
+@pytest.mark.parametrize("seeded", [True, False], ids=["silent seed", "since given"])
+@pytest.mark.parametrize("since", [5, 11, 25, 39, 40, 45])
+def test_a_first_run_applies_a_restart_as_a_run_every_night_does(check, since, seeded):
+    """`since` before the seeded sessions, on the first, among the silent ones, on the last
+    silent one, on the last one and after it."""
+    named = [restart("made_up_a", "price", since=since)]
+    state = run.State()
+
+    result = check(
+        in_a_new_unit(since),
+        state,
+        40,
+        restarts=named,
+        since=None if seeded else {"made_up_a": 11},
+    )
+    nightly, last_night = night_by_night(check, in_a_new_unit(since), restarts=named)
+
+    assert series_lists(state) == series_lists(nightly)
+    assert sorted(state.open) == sorted(nightly.open)
+    assert ("made_up_a", "AAA", "volume", "empty") in state.open
+    assert "size" not in {found.rule for found in result.findings}
+    assert state.restarts_done == nightly.restarts_done
+    assert len(state.restarts_done) == (0 if since > 40 else 1)
+    waits = (f"made_up_a · price since {day(45)}: waits for {day(45)}",)
+    assert result.restarting == last_night.restarting == (waits if since > 40 else ())
+    assert result.stuck == ()
+    if not seeded:  # with nothing silent, the findings began on the same nights too
+        assert [(e.first, e.last) for _, e in sorted(state.open.items())] == [
+            (e.first, e.last) for _, e in sorted(nightly.open.items())
+        ]
+
+
+@pytest.mark.parametrize(
+    "reads", [0, 10, 20], ids=["before any read", "before since", "after since"]
+)
+def test_a_first_run_out_of_time_still_applies_its_restart(check, reads):
+    named = [restart("made_up_a", "price", since=25)]
+    whole, state = run.State(), run.State()
+    check(in_a_new_unit(25), whole, 40, restarts=named)
+    source = in_a_new_unit(25)
+    source.fail = budget(reads)  # sessions 11 on, one read each
+
+    first = check(source, state, 40, restarts=named)
+
+    assert first.stopped == "ran out of time"
+    waits = (f"made_up_a · price since {day(25)}: waits for {day(25)}",)
+    assert first.restarting == (() if reads == 20 else waits)
+    assert first.stuck == ()
+    source.fail = lambda *_: None
+    second = check(source, state, 40, restarts=named)
+    assert second.restarting == ()
+    assert series_lists(state) == series_lists(whole)
+    assert sorted(state.open) == sorted(whole.open)
+
+
+@pytest.mark.parametrize("seeded", [True, False], ids=["silent seed", "since given"])
+@pytest.mark.parametrize("column", ["outcome", "price", None])
+def test_a_first_run_applies_a_restart_to_tape_columns_as_every_night_does(check, column, seeded):
+    def source() -> Fake:
+        made = Fake(FIRES)
+        for name in ("price", "outcome") if column is None else (column,):
+            made.break_("made_up_fires", from_(25), resized(name))
+        return made
+
+    named = [restart("made_up_fires", column, since=25)]
+    state = run.State()
+
+    result = check(
+        source(),
+        state,
+        40,
+        tape=range(40),
+        restarts=named,
+        since=None if seeded else {"made_up_fires": 11},
+    )
+    nightly, _ = night_by_night(check, source(), restarts=named)
+
+    assert series_lists(state, "made_up_fires") == series_lists(nightly, "made_up_fires")
+    assert state.open == nightly.open == {}
+    assert result.findings == () and result.restarting == ()
+    assert state.restarts_done == nightly.restarts_done != set()
 
 
 def test_a_restart_from_the_last_judged_session_reads_it_again(check):

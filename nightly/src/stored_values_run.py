@@ -579,7 +579,8 @@ class _Run:
 
     def _start_restarts(self) -> None:
         """Drop what each new restart names, before anything is judged. One whose `since` is
-        after the last judged session waits: see `_drop_waiting`."""
+        after the last judged session waits, and so does one of a table never judged, which has
+        nothing to drop yet: see `_drop_waiting`."""
         for restart in self.exemptions.restarts:
             key = _restart_key(restart)
             if key in self.state.restarts_done:
@@ -593,10 +594,7 @@ class _Run:
                 continue
             if key not in self.state.restarting:
                 history = self.state.tables.get(restart.table)
-                if history is None or history.judged is None:
-                    self.unfinished[key] = (restart, "not judged yet")
-                    continue
-                if restart.since > history.judged:
+                if history is None or history.judged is None or restart.since > history.judged:
                     self.waiting[key] = restart
                     self.unfinished[key] = (restart, f"waits for {restart.since.isoformat()}")
                     continue

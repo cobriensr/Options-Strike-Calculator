@@ -925,16 +925,45 @@ def test_a_history_that_appeared_during_the_run_is_left_alone(rig, capsys):
     assert rig.store.uploaded == {}
 
 
-def test_an_unfinished_restart_is_printed_and_nothing_is_uploaded(rig, monkeypatch, capsys):
-    restart = Restart(TABLE, None, None, date(2026, 6, 26), "made up", date(2026, 6, 26))
+@pytest.mark.parametrize(
+    ("table", "since", "stuck"),
+    [
+        pytest.param("made_up_nothing", date(2026, 6, 26), True, id="not a checked table"),
+        pytest.param(TABLE, date(2026, 7, 6), False, id="waits for a later session"),
+    ],
+)
+def test_an_unfinished_restart_stops_the_upload(rig, monkeypatch, capsys, table, since, stuck):
+    restart = Restart(table, None, None, since, "made up", date(2026, 6, 26))
     monkeypatch.setattr(cli, "EXEMPTIONS", Exemptions(restarts=(restart,)))
 
     assert rig("--publish", "--from", "2026-06-26") == 2
 
     said = capsys.readouterr()
-    assert f"restarts not finished: 1 ({TABLE} since 2026-06-26)" in said.out
+    line = f"restarts not finished: 1 ({table} since {since.isoformat()})"
+    assert (line in said.out) is stuck  # one that only waits is not printed
     assert "restart" in said.err
     assert rig.store.uploaded == {}
+
+
+def test_a_restart_in_the_exemptions_gives_no_false_finding_and_is_published(rig, monkeypatch):
+    since = RANGE[18]
+
+    def in_a_new_unit(session, name):
+        found = healthy(session, name)
+        if name == "price" and session >= since:
+            return replace(found, size=100 * found.size)
+        return found
+
+    rig.neon.figure = in_a_new_unit  # in every table, and the restart names one of them
+    restart = Restart(TABLE, "price", None, since, "made up", since)
+    monkeypatch.setattr(cli, "EXEMPTIONS", Exemptions(restarts=(restart,)))
+
+    assert rig("--publish") == 0
+
+    sized = {f["table"] for f in rig.json("findings.json")["findings"] if f["rule"] == "size"}
+    assert TABLE not in sized
+    assert "flow_regime_slot_daily" in sized  # what the same figures give without a restart
+    assert list(rig.store.uploaded) == [HISTORY]
 
 
 def test_a_run_without_a_restart_prints_no_restart_line(rig, capsys):
