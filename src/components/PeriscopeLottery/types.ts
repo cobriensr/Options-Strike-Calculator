@@ -29,7 +29,7 @@ export interface PeriscopeLotteryFire {
   greekChgRank: number | null;
   /** Naive 0DTE GEX dollars at fire time. Null when scrub was unavailable. */
   gexDollars: number | null;
-  /** Tide call-ratio at fire time. */
+  /** Call share of the strike's gamma volume at fire time (−1..+1). */
   callRatio: number | null;
   /** QQQ net-prem 30m balance at fire time (call lottery only). */
   qqqNetPremBalance30m: number | null;

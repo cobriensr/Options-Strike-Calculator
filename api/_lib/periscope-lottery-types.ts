@@ -5,8 +5,8 @@
  *   - 'call_lottery' (Filter I) — gamma event at OTM call strike + deep_neg
  *     + strike_dist >= 15 + gex_dollars < 1e9. Hold to peak ≥ 600% (TP=5R).
  *   - 'put_lottery'  (Filter L) — charm event at OTM put strike + strike_dist
- *     >= 10 + call_ratio <= 0 or > 1/1.5 (or entry_px <= 1.0). Hold to
- *     peak ≥ 600%.
+ *     >= 10 + call_ratio in [-1, 0] or (1/1.5, 1] + entry_px <= 1.0 (a fire
+ *     with no entry_px is refused). Hold to peak ≥ 600%.
  *
  * Spec: docs/superpowers/specs/periscope-lottery-alerts-2026-05-19.md
  *
@@ -112,9 +112,10 @@ export const PERISCOPE_LOTTERY_THRESHOLDS = {
     STRIKE_DIST_MIN_PTS: 10,
     /**
      * Put-gate cutoff, on the OLD call_ratio scale it was tuned and
-     * backtested on: gross gamma volume over net, never below 1 in size. The
-     * stored call_ratio is now the call share (-1..+1), which is 1 / old, so
-     * the gate compares with 1 / CALL_RATIO_MAX (applyPutFilter).
+     * backtested on: gross gamma volume over net, which is 0, or at least 1
+     * in size. The stored call_ratio is now the call share (-1..+1), which is
+     * 1 / old (0 stays 0), so the gate compares with 1 / CALL_RATIO_MAX
+     * (applyPutFilter).
      */
     CALL_RATIO_MAX: 1.5,
     TRADE_OFFSET_PTS: 50,
