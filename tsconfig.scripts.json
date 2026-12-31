@@ -226,6 +226,10 @@
     "scripts/_probe-tastytrade.ts",
     "scripts/repair-iv-single-reading.ts",
     "scripts/_lib/iv-single-reading.ts",
-    "scripts/_lib/iv-single-reading-pglite.test.ts"
+    "scripts/_lib/iv-single-reading-pglite.test.ts",
+    "scripts/repair-vega-spikes.ts",
+    "scripts/_lib/vega-spike-repair.ts",
+    "scripts/_lib/vega-spike-repair-pglite.test.ts",
+    "scripts/_lib/vega-spike-repair-cli.test.ts"
   ]
 }
