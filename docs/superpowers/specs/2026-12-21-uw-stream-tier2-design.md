@@ -711,6 +711,36 @@ ON CONFLICT …`: the same text for every batch size, so asyncpg caches it, and 
   go in in input order. On Neon the unnest form also sends one statement where `VALUES` sends 12 (or 3)
   inside `BEGIN` and `COMMIT`.
 
+**P4: probe with the real helpers (2026-12-30, about 23:15 CT, plan Task 3).** Every check passed on
+`postgres:17.12` in Docker and on PGlite. The branch's `db.bulk_*` wrote copy B and `origin/main`'s
+wrote copy A, with the same batches, through one pool built like `init_pool`'s with `max_size=1`,
+against Task 1's DDL. The SQL was read from asyncpg's query logger.
+
+- **(a) to (d), as in Task 1.** The copies match for all nine tables, the two `interval_ba_*` tables
+  included. A second write returns 0 (`DO NOTHING`) or 4 (the two upserts) from both, the changed
+  `call_gamma_oi` and `qty` apply alike, and both refuse an older `reported_at`. Each unnest text is the
+  same for 1 row, the batch and 500 rows (530 to 3,254 characters) and goes with no `BEGIN`. 22001 and
+  22003 come back from both forms, and after each the next write to the table reads the catalog again.
+- **Path lines.** Nine `db insert path` lines: `unnest` with `ok` for seven tables, `values` with
+  `array_column` for `interval_ba_alerts` and `interval_ba_live_settings`. No retries and no warnings.
+- **A list in a numeric column** (`[0, [1], 0]` as `dark_pool_prints.price`): `VALUES` writes 1.0000, and
+  the unnest path refuses it with 22000 and writes nothing.
+- **(e) Timing on 17.12**, loopback, whole helper call:
+
+  | Batch                                 | `VALUES`, chunked, one transaction | unnest, one bare statement |
+  | ------------------------------------- | ---------------------------------- | -------------------------- |
+  | 30,000 `futures_bars` rows, 3 runs    | 12 statements, 1.37 to 1.58 s      | 0.74 to 0.88 s             |
+  | 5,000 `ws_option_trades` rows, 8 runs | 3 statements, median 833 ms        | median 1,093 ms (slower)   |
+  | 500 `ws_option_trades` rows, 8 runs   | 1 statement, median 45 ms          | median 25 ms               |
+
+  On 17.12 the wide 5,000-row batch was slower as unnest: in every run of the probe (1.03 to 1.21 s
+  against 0.72 to 0.95 s) and in every run of a second script that alternated which form went first. Task
+  1 found it faster in one run of the hand-built statement. Building the statement in Python is 34 ms of
+  the 1,093 ms, and the server's `EXPLAIN ANALYZE` execution time is 77 ms; where the rest goes was not
+  traced. At 500 rows, nearer the live flush sizes above, unnest was faster.
+  PGlite, two runs, was noisy: the bars took 0.61 to 1.53 s as unnest against 1.11 to 3.34 s, and the
+  wide batch 0.85 to 1.00 s against 0.62 to 1.19 s.
+
 ### P4: owner read
 
 Yes. Ruled 2026-12-23: `db.py` writes `ws_option_trades`, which feeds Take-It, so a change to how it
