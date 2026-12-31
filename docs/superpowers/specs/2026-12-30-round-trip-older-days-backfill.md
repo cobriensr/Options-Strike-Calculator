@@ -1,6 +1,6 @@
 # Backfill the round-trip values on the older NULL days
 
-**Status:** Draft, 2026-12-30 23:45 CT. The owner asked for it at 23:19 CT ("let's do this"). It extends `2026-12-30-round-trip-aged-out-backfill.md` (the parent), whose Open question 1 it answers. Nothing is written to production until the owner says yes to the results and the diff. It had two adversarial reviews (Opus), both "revise", with every finding settled in the doc. The second review's fixes add checks and refusals and don't change the method, so there is no third review.
+**Status:** Approved by the owner, 2026-12-31 ~00:25 CT, with its defaults, and Open question 4 = gate the day check. Drafted 2026-12-30 23:45 CT. The owner asked for it at 23:19 CT ("let's do this"). It extends `2026-12-30-round-trip-aged-out-backfill.md` (the parent), whose Open question 1 it answers. Nothing is written to production until the owner says yes to the results and the diff. It had two adversarial reviews (Opus), both "revise", with every finding settled in the doc. The second review's fixes add checks and refusals and don't change the method, so there is no third review.
 
 **Goal:** fill `round_trip_net_pct` and `round_trip_score_deduct` for the lottery and Silent Boom alerts the cron never valued on six October days: 10-02, 10-09, 10-16, 10-20, 10-21 and 10-22. The values come from the R2 Full Tape, and the tape is judged against the cron in the same CT hours of nearby days, because on these days the cron valued almost nothing in those hours.
 
