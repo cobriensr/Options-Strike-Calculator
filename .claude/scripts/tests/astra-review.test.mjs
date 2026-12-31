@@ -634,7 +634,7 @@ describe('astra-review', { concurrency: 4 }, () => {
   });
 
   test('only the confidence paragraph goes: what follows it stays', async () => {
-    const [blank, labelled, middle] = await claimsFor(
+    const [blank, labelled, middle, problemOnly] = await claimsFor(
       md(
         '**Where:** `src/f0.ts`',
         '',
@@ -655,7 +655,10 @@ describe('astra-review', { concurrency: 4 }, () => {
         '',
         '**Problem:** The rows repeat.',
       ),
+      // A `**Problem:**` line without a `**Where:**` one is enough.
+      md('**Problem:** `src/f3.ts` drops a row.', '', '**Confidence:** high'),
     );
+    assert.equal(problemOnly, '**Problem:** `src/f3.ts` drops a row.');
     assert.equal(
       blank,
       md('**Where:** `src/f0.ts`', '', 'See the caller too.'),
@@ -670,12 +673,24 @@ describe('astra-review', { concurrency: 4 }, () => {
     );
   });
 
-  test('a finding that would be empty without its confidence is printed whole', async () => {
+  test('a finding with no Where or Problem line is printed whole, its confidence too', async () => {
+    const claim = '**Confidence:** high that f2.ts drops the last row.';
     const findings = [
       md('**Confidence:** high', 'File f0.ts:3. The total drops a row.'),
-      '**Confidence:** high that f1.ts drops the last row.',
+      // Something is left without the paragraph, but not the claim.
+      md(
+        '**Confidence:** high',
+        'File f1.ts:3. The total drops a row.',
+        '',
+        '---',
+      ),
+      md(': The total is short', '', claim),
     ];
-    assert.deepEqual(await claimsFor(...findings), findings);
+    assert.deepEqual(await claimsFor(...findings), [
+      findings[0],
+      findings[1],
+      md('The total is short', '', claim),
+    ]);
   });
 
   test('a finding without that exact label at the start of a line is printed whole', async () => {
@@ -1281,6 +1296,106 @@ describe('astra-review', { concurrency: 4 }, () => {
     git(dir, 'add', '-f', '--', ...Object.keys(files));
   };
 
+  /** A repo with `base`, and with `forced` added against the rules, both on origin/main. */
+  function mistaken(forced, base = {}) {
+    const dir = repo({ '.gitignore': RULES, ...base });
+    force(dir, forced);
+    commit(dir, 'chore: Add them by mistake', {});
+    git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    return dir;
+  }
+
+  /** Run `args` in `dir`: it must end as `private-content`, be logged as that, and send nothing. */
+  const stopped = async (dir, args, env = {}) => {
+    const bin = standins();
+    const r = await run(dir, args, { bin, env });
+    expectDidNotRun(r, 'private-content');
+    nothingSent(bin);
+    assert.deepEqual(
+      logOf(dir).map((e) => [e.id, e.state, e.reason]),
+      [[r.id, 'did-not-run', 'private-content']],
+    );
+    return r;
+  };
+  const ignores = (path) =>
+    `did-not-run: private-content: git ignores ${path}, so nothing is sent`;
+
+  const SECRET = 'MADE_UP_TOKEN=zzz\n';
+  // Changes that each hold one ignored file, which `named` is. An ordinary file goes in with every one of them.
+  const HOLDING = [
+    {
+      change: 'adds an ignored file',
+      named: '.env.local',
+      edit: (dir) => force(dir, { '.env.local': SECRET }),
+    },
+    {
+      // Only the rules of the last commit match this one.
+      change: 'adds a file and the rule that ignores it',
+      named: 'a.secret',
+      edit: (dir) => {
+        force(dir, { 'a.secret': SECRET });
+        write(dir, { '.gitignore': `${RULES}*.secret\n` });
+      },
+    },
+    {
+      change: 'changes an ignored file',
+      named: '.env.local',
+      forced: { '.env.local': SECRET },
+      edit: (dir) => write(dir, { '.env.local': 'MADE_UP_TOKEN=new\n' }),
+    },
+    {
+      change: 'deletes an ignored file',
+      named: 'src/gone.local.ts',
+      forced: { 'src/gone.local.ts': 'gone\n' },
+      edit: (dir) => rmSync(join(dir, 'src/gone.local.ts')),
+    },
+    {
+      change: 'renames a file from an ignored name',
+      named: 'src/from.local.ts',
+      forced: { 'src/from.local.ts': 'moved\n' },
+      edit: (dir) => git(dir, 'mv', 'src/from.local.ts', 'src/from.ts'),
+    },
+    {
+      change: 'renames a file to an ignored name',
+      named: 'src/to.local.ts',
+      base: { 'src/to.ts': 'moved\n' },
+      edit: (dir) => git(dir, 'mv', 'src/to.ts', 'src/to.local.ts'),
+    },
+    {
+      // The diff of `src/two` by itself would carry the lines of the file that moved.
+      change: 'swaps a file for a folder that an ignored file moves into',
+      named: '.env.local',
+      base: { 'src/two': 'A plain file.\n' },
+      forced: { '.env.local': SECRET },
+      edit: (dir) => {
+        git(dir, 'rm', '-q', 'src/two');
+        mkdirSync(join(dir, 'src/two'), { recursive: true });
+        git(dir, 'mv', '.env.local', 'src/two/copy.ts');
+      },
+    },
+    {
+      // The rule goes with the file, so only the rules of the first commit match.
+      change: 'deletes a folder with the rule that ignores its file',
+      named: 'svc/secret.cfg',
+      base: { 'svc/.gitignore': 'secret.cfg\n' },
+      forced: { 'svc/secret.cfg': SECRET },
+      edit: (dir) => rmSync(join(dir, 'svc'), { recursive: true }),
+    },
+  ];
+
+  for (const { change, named, base, forced, edit } of HOLDING)
+    test(`diff: a change that ${change} does not run`, async () => {
+      const dir = forced
+        ? mistaken(forced, base)
+        : repo({ '.gitignore': RULES, ...base });
+      edit(dir);
+      commit(dir, 'feat: Add the sum', {
+        'src/a.ts': 'export const sum = 1;\n',
+      });
+      const r = await stopped(dir, ['diff']);
+      assert.equal(r.line, ignores(named));
+    });
+
   /** Neither reader got `secret`, and both were told of each of `paths` that git ignores it. */
   const heldFromBoth = (r, secret, ...paths) => {
     expectRan(r);
@@ -1296,112 +1411,22 @@ describe('astra-review', { concurrency: 4 }, () => {
     }
   };
 
-  test('diff: an ignored file that was committed is listed and nothing more, whatever its kind', async () => {
-    const dir = repo({ '.gitignore': RULES });
-    force(dir, {
-      '.env.local': 'MADE_UP_TOKEN=zzz-source-zzz\n',
-      'src/a.local.test.ts': 'const token = "zzz-test-zzz";\n',
-      'docs/a.local.md': 'The token is zzz-doc-zzz.\n',
-    });
-    commit(dir, 'feat: Add the sum', { 'src/a.ts': 'export const sum = 1;\n' });
-    const r = await run(dir, ['diff']);
-    heldFromBoth(
-      r,
-      /zzz-/,
-      '.env.local',
-      'src/a.local.test.ts',
-      'docs/a.local.md',
-    );
-    assert.match(r.sent, /\+export const sum = 1;/);
-  });
-
-  test('diff: an ignored file that was changed or deleted gives no line of its diff', async () => {
-    const dir = repo({ '.gitignore': RULES });
-    force(dir, {
-      '.env.local': 'MADE_UP_TOKEN=zzz-old-zzz\n',
-      'src/gone.local.ts': 'const token = "zzz-gone-zzz";\n',
-    });
-    commit(dir, 'chore: Add them by mistake', {});
-    git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
-    rmSync(join(dir, 'src/gone.local.ts'));
-    commit(dir, 'feat: Change the sum', {
-      '.env.local': 'MADE_UP_TOKEN=zzz-new-zzz\n',
-      'src/a.ts': 'export const sum = 2;\n',
-    });
-    const r = await run(dir, ['diff']);
-    heldFromBoth(r, /zzz-/, '.env.local', 'src/gone.local.ts');
-  });
-
-  test('diff: an ignored file that a changed file imports is not sent', async () => {
-    const dir = repo({ '.gitignore': RULES });
-    force(dir, { '.env.local': 'MADE_UP_TOKEN=zzz-imported-zzz\n' });
-    commit(dir, 'chore: Add it by mistake', {});
-    git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  test('diff: an ignored file that a changed file imports is listed and not sent', async () => {
+    const dir = mistaken({ '.env.local': 'MADE_UP_TOKEN=zzz-imported-zzz\n' });
     commit(dir, 'feat: Read it', {
       'src/a.ts': "import env from '../.env.local';\n",
     });
     heldFromBoth(await run(dir, ['diff']), /zzz-/, '.env.local');
   });
 
-  test('diff: a rename from or to an ignored name sends neither its diff nor its text', async () => {
-    const from = filler('zzz-from', 40, 40);
-    const to = filler('zzz-to', 40, 40);
-    const dir = repo({
-      '.gitignore': RULES,
-      'src/to.ts': `${to.join('\n')}\n`,
-    });
-    force(dir, { 'src/from.local.ts': `${from.join('\n')}\n` });
-    commit(dir, 'chore: Add it by mistake', {});
-    git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
-    git(dir, 'mv', 'src/from.local.ts', 'src/from.ts');
-    git(dir, 'mv', '-f', 'src/to.ts', 'src/to.local.ts');
-    write(dir, {
-      'src/from.ts': `${from.with(9, '// zzz-changed').join('\n')}\n`,
-      'src/to.local.ts': `${to.with(9, '// zzz-changed').join('\n')}\n`,
-    });
-    // The new ordinary name is imported as well: neither its text nor a second line on the list may come of it.
-    commit(dir, 'refactor: Rename', {
-      'src/a.ts': "import moved from './from';\n",
-    });
-    const r = await run(dir, ['diff']);
-    heldFromBoth(r, /zzz-/, 'src/from.ts', 'src/to.local.ts');
-    assert.doesNotMatch(r.sent, /rename from/);
-  });
-
-  test('diff: a file swapped for a folder, or back, does not carry the folder’s ignored file', async () => {
-    const dir = repo({ '.gitignore': RULES, 'src/one': 'A plain file.\n' });
-    force(dir, { 'src/two/.env.local': 'MADE_UP_TOKEN=zzz-two-zzz\n' });
-    commit(dir, 'chore: Add it by mistake', {});
-    git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
-    rmSync(join(dir, 'src/one'));
-    rmSync(join(dir, 'src/two'), { recursive: true });
-    force(dir, { 'src/one/.env.local': 'MADE_UP_TOKEN=zzz-one-zzz\n' });
-    commit(dir, 'refactor: Swap them', {
-      'src/two': 'A plain file now.\n',
-      'src/a.ts': 'export const sum = 1;\n',
-    });
-    heldFromBoth(
-      await run(dir, ['diff']),
-      /zzz-/,
-      'src/one',
-      'src/one/.env.local',
-      'src/two',
-      'src/two/.env.local',
-    );
-  });
-
-  test('doc: an ignored file that the doc names is not sent, and nor is an ignored CLAUDE.md', async () => {
-    const dir = repo({ '.gitignore': `${RULES}CLAUDE.md\n` });
-    force(dir, {
-      '.env.local': 'MADE_UP_TOKEN=zzz-named-zzz\n',
-      'CLAUDE.md': 'The token is zzz-rules-zzz.\n',
-    });
+  test('doc: an ignored file that the doc names is listed and not sent', async () => {
+    const dir = mistaken({ '.env.local': 'MADE_UP_TOKEN=zzz-named-zzz\n' });
     commit(dir, 'docs: Add a plan', {
       'docs/plan.md': 'Read `.env.local` and `src/a.ts`.\n',
       'src/a.ts': 'export const sum = 1;\n',
     });
     const r = await run(dir, ['doc', 'docs/plan.md']);
-    heldFromBoth(r, /zzz-/, '.env.local', 'CLAUDE.md');
+    heldFromBoth(r, /zzz-/, '.env.local');
     assert.match(r.sent, /## src\/a\.ts\n\n1\texport const sum = 1;/);
   });
 
@@ -1420,30 +1445,34 @@ describe('astra-review', { concurrency: 4 }, () => {
     assert.match(part(r.sent, 'Not included'), /Nothing was left out\./);
   });
 
-  test('an ignored doc, and a range of ignored files only, are usage errors and send nothing', async () => {
-    const dir = repo({ '.gitignore': RULES });
-    force(dir, { 'docs/plan.local.md': 'The plan.\n' });
-    commit(dir, 'docs: Add a plan by mistake', {});
-    for (const args of [['doc', 'docs/plan.local.md'], ['diff']]) {
-      const bin = standins();
-      const r = await run(dir, args, { bin });
-      assert.equal(r.status, 2, `${args}: ${r.stdout}${r.stderr}`);
-      assert.match(r.stderr, /ignore/, String(args));
-      nothingSent(bin);
-    }
-    assert.deepEqual(logOf(dir), []);
+  test('doc: an ignored document does not run', async () => {
+    const dir = mistaken({ 'docs/plan.local.md': 'The plan.\n' });
+    const r = await stopped(dir, ['doc', 'docs/plan.local.md']);
+    assert.equal(r.line, ignores('docs/plan.local.md'));
   });
 
-  test('when the ignore rules can’t be read, the run ends and nothing is sent', async () => {
-    const bin = standins();
-    const gone = join(scratch, 'no-such-folder');
-    const r = await run(changedRepo(), ['diff'], {
-      bin,
-      env: { TEMP: gone, TMP: gone, TMPDIR: gone },
-    });
-    assert.notEqual(r.status, 0, r.stdout);
-    assert.match(r.stderr, /ignored-adds: cannot make a temporary folder/);
-    nothingSent(bin);
+  test('doc: an ignored CLAUDE.md stops the run', async () => {
+    const dir = mistaken(
+      { 'CLAUDE.md': '# Rules\n' },
+      { '.gitignore': `${RULES}CLAUDE.md\n`, 'docs/plan.md': 'The plan.\n' },
+    );
+    const r = await stopped(dir, ['doc', 'docs/plan.md']);
+    assert.equal(r.line, ignores('CLAUDE.md'));
+  });
+
+  test('when the ignore rules can’t be read, neither kind of run sends anything', async () => {
+    for (const args of [['diff'], ['doc', 'docs/plan.md']]) {
+      const dir = repo({ 'docs/plan.md': 'The plan.\n' });
+      commit(dir, 'feat: Add the sum', {
+        'src/a.ts': 'export const sum = 1;\n',
+      });
+      // The rules are rebuilt in a folder of this name, which is made to take no file.
+      const r = await stopped(dir, args, fullDisk(/ignored-adds-/));
+      assert.equal(
+        r.line,
+        'did-not-run: private-content: the ignore rules can’t be read: made up: disk full',
+      );
+    }
   });
 
   // --- the text of a diff --------------------------------------------------------------------------------------------
