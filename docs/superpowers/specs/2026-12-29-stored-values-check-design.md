@@ -113,6 +113,8 @@ For each table, group and column, the step keeps the figures of past sessions in
 - **Why the wait:** some rules need several sessions to be sure (three, five or ten in a row). Without the wait, the first bad days would join the healthy list before the rule could fire, and the rule would then compare bad with bad.
 - **A rule that counts several sessions flags all of them**, not only the last one.
 - **A flagged session never joins.** So a column that breaks and stays broken for months is still compared with the days before it broke, and closing a finding doesn't let the broken days back in.
+- **While a finding is open, the healthy list of what it covers stays as it is** (as built, 2026-12-31). A fault can start on a night too thin to show it, and such nights would otherwise become normal and close the finding. So the sessions still waiting are flagged too, good ones included. Two exceptions: a list with fewer than 5 sessions keeps growing, or its finding could never close; and `no rows`, `wrong day` and `outside its window` leave the list alone, because one session's own rows settle those. A first read or a restart opens nothing, so there each finding flags the sessions waiting at that moment.
+- **A night with all-zero moments counts as flagged even when `zero` couldn't be raised,** because each moment had too few rows that night in a column that usually has enough (as built, 2026-12-31).
 - **An early close never joins.** A session where a column is all zero or all empty doesn't count for `size`, so a column that starts empty and is then filled raises nothing.
 - **A new column** gets the no-history rules at once, and the comparing rules after 15 sessions.
 
