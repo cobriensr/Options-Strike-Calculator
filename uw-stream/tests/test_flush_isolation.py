@@ -49,7 +49,7 @@ from handlers.night_hold import NightHoldHandler
 from sentry_setup import CAPTURE_THROTTLE_S
 from state import state
 from tests.handler_scan import assert_table_has_every_handler, handler_classes
-from tests.test_net_flow import FakeNetFlowDb
+from tests.net_flow_support import FakeNetFlowDb
 from tests.write_clock import assert_the_same_rows, spy_mark_written
 
 _exc = asyncpg.exceptions
