@@ -330,7 +330,7 @@ const homePath = () => ['', 'home', userInfo().username, 'notes'].join('/');
 const RUN_LOG = /runs\.jsonl$/;
 const RAW_LOG = /\.codex\.jsonl$/;
 const LIST = /-[0-9a-f]{4}\.md$/;
-const LIST_OR_RAW = /-[0-9a-f]{4}(\.raw)?\.md$/;
+const LIST_OR_RAW = /-[0-9a-f]{4}(\.md|\.raw\.txt)$/;
 
 /**
  * The environment in which every write to a path that matches `pattern` fails in the script's process, as on a full
@@ -503,7 +503,8 @@ describe('astra-review', { concurrency: 4 }, () => {
         'image_generation',
       ].flatMap((feature) => ['--disable', feature]),
       ...['--web-search', 'disabled', '--no-subagents', '--ephemeral'],
-      ...['--ignore-user-config', '--skip-git-repo-check', '--json'],
+      ...['--ignore-user-config', '-c', 'skills.include_instructions=false'],
+      ...['--skip-git-repo-check', '--json'],
       ...['--cd', cd, '--output-last-message', out, '-'],
     ]);
     assert.deepEqual(claude.args, [
@@ -523,7 +524,7 @@ describe('astra-review', { concurrency: 4 }, () => {
     );
     assert.deepEqual(readdirSync(astraDir(dir)).sort(), [
       `${r.id}.md`,
-      `${r.id}.raw.md`,
+      `${r.id}.raw.txt`,
       'runs.jsonl',
     ]);
     const [entry] = logOf(dir);
@@ -749,10 +750,15 @@ describe('astra-review', { concurrency: 4 }, () => {
     const r = await run(dir, ['diff'], { bin });
     expectRan(r);
     assert.equal(
-      readFileSync(join(astraDir(dir), `${r.id}.raw.md`), 'utf8'),
+      readFileSync(join(astraDir(dir), `${r.id}.raw.txt`), 'utf8'),
       `## Astra\n\n${said.trimEnd()}\n\n## Claude\n\n${finding('beta').trimEnd()}\n`,
     );
-    assert.doesNotMatch(r.stdout, /\.raw\.md|Some words first/);
+    assert.doesNotMatch(r.stdout, /\.raw\.txt|Some words first/);
+    // The checker searches `*.md` for earlier findings: only the list may turn up.
+    const searched = readdirSync(astraDir(dir)).filter((n) =>
+      n.endsWith('.md'),
+    );
+    assert.deepEqual(searched, [`${r.id}.md`]);
   });
 
   test('a comparison read that failed gives no claims, and its answer is kept as raw text', async () => {
@@ -763,7 +769,7 @@ describe('astra-review', { concurrency: 4 }, () => {
     assert.deepEqual(logOf(dir)[0].sources, ['astra']);
     assert.doesNotMatch(r.list, /beta/);
     assert.ok(
-      readFileSync(join(astraDir(dir), `${r.id}.raw.md`), 'utf8').endsWith(
+      readFileSync(join(astraDir(dir), `${r.id}.raw.txt`), 'utf8').endsWith(
         `## Claude\n\nthe read failed (error)\n\n${finding('beta').trimEnd()}\n`,
       ),
     );
@@ -820,7 +826,7 @@ describe('astra-review', { concurrency: 4 }, () => {
     assert.match(r.line, /^ran: 2 claims\.$/);
     assert.match(r.stdout, /The list was not saved \(ENOSPC\)\./);
     assert.match(r.stdout, /The raw answers were not saved \(ENOSPC\)\./);
-    assert.doesNotMatch(r.stdout, /Saved to|\.raw\.md/);
+    assert.doesNotMatch(r.stdout, /Saved to|\.raw\.txt/);
     assert.match(r.list, /alpha/);
     assert.match(r.list, /beta/);
     assert.deepEqual(readdirSync(astraDir(dir)), ['runs.jsonl']);
@@ -832,7 +838,7 @@ describe('astra-review', { concurrency: 4 }, () => {
     expectRan(second);
     assert.match(second.stdout, /The list was not saved \(ENOSPC\)\./);
     assert.doesNotMatch(second.stdout, /raw answers/);
-    assert.ok(existsSync(join(astraDir(other), `${second.id}.raw.md`)));
+    assert.ok(existsSync(join(astraDir(other), `${second.id}.raw.txt`)));
   });
 
   test('a log folder that can’t be made loses no verdict', async () => {
@@ -1487,6 +1493,53 @@ describe('astra-review', { concurrency: 4 }, () => {
     }
   });
 
+  // --- what Codex would add by itself --------------------------------------------------------------------------------
+
+  const PERSONAL = 'Answer in rhyme.\n';
+  /** A new folder that holds `files`. */
+  const holding = (label, files) => {
+    const dir = fresh(label);
+    write(dir, files);
+    return dir;
+  };
+  /** The environment of a made-up home folder that holds `files`. */
+  const homeWith = (files) => {
+    const own = holding('own-home', files);
+    return { HOME: own, USERPROFILE: own };
+  };
+
+  for (const name of ['AGENTS.md', 'AGENTS.override.md'])
+    test(`a personal ${name} for Codex stops the run before anything is sent`, async () => {
+      const set = holding('codex-home', { [name]: PERSONAL });
+      const unset = homeWith({ [`.codex/${name}`]: PERSONAL });
+      for (const [env, shown] of [
+        [{ CODEX_HOME: set }, `$CODEX_HOME/${name}`],
+        [unset, `~/.codex/${name}`],
+        // Codex takes an empty CODEX_HOME for none.
+        [{ ...unset, CODEX_HOME: '' }, `~/.codex/${name}`],
+      ]) {
+        const r = await stopped(changedRepo(), ['diff'], env);
+        // The file is named without the folder's own path, which holds the user name.
+        assert.equal(
+          r.line,
+          `did-not-run: private-content: Codex would add ${shown} to its request, so nothing is sent`,
+        );
+      }
+    });
+
+  test('a Codex settings folder with neither file lets the run go on, and no other folder is looked in', async () => {
+    const other = { 'config.toml': '# nothing\n', 'notes/AGENTS.md': PERSONAL };
+    for (const env of [
+      homeWith({ '.codex/config.toml': '# nothing\n', 'AGENTS.md': PERSONAL }),
+      // With CODEX_HOME set, Codex doesn't read `~/.codex`.
+      {
+        ...homeWith({ '.codex/AGENTS.md': PERSONAL }),
+        CODEX_HOME: holding('codex-home', other),
+      },
+    ])
+      expectRan(await run(changedRepo(), ['diff'], { env }));
+  });
+
   // --- the text of a diff --------------------------------------------------------------------------------------------
 
   test('diff: the parts in order, the commits oldest first, and --base', async () => {
@@ -2043,6 +2096,7 @@ describe('astra-review', { concurrency: 4 }, () => {
     const record = async (id, ...labels) => {
       const r = await run(dir, ['record', id, ...labels]);
       assert.equal(r.status, 0, r.stderr);
+      return r.stdout;
     };
     /** Labels by who made the claim, since the list is shuffled. */
     const by = (id, astra, claude) =>
@@ -2060,14 +2114,18 @@ describe('astra-review', { concurrency: 4 }, () => {
     const onlyAstra = await ran(['diff']);
     await record(onlyAstra, ...by(onlyAstra, 'real', 'wrong'));
     const failed = await ran(['diff'], { claude: null });
-    await record(failed, '1=real');
+    // Without the comparison read it isn't an item: the three before it are.
+    assert.match(await record(failed, '1=real'), /^diff: 3 of 15 items$/m);
     const quiet = await ran(['diff'], {
       codex: { answer: 'NO FINDINGS' },
       claude: { answer: 'NO FINDINGS' },
     });
     const unlabelled = await ran(['doc', 'docs/plan.md']);
     const trial = await ran(['doc', 'docs/plan.md', '--test']);
-    await record(trial, ...by(trial, 'minor', 'real'));
+    assert.match(
+      await record(trial, ...by(trial, 'minor', 'real')),
+      /^doc: 0 of 15 items$/m,
+    );
     await run(dir, ['diff', '--test'], {
       bin: standins({
         codex: { events: turnFailed(USAGE_LIMIT), answer: null, exit: 1 },
@@ -2110,5 +2168,115 @@ describe('astra-review', { concurrency: 4 }, () => {
     assert.ok(r.stdout.includes(`no labels yet: ${unlabelled}\n`), r.stdout);
     assert.ok(!r.stdout.includes(quiet));
     assert.doesNotMatch(r.stdout, /keep|drop/i);
+    assert.doesNotMatch(r.stdout, /cannot be read/);
+  });
+
+  /** A finished run's line, with what `record` and `summary` read of one. */
+  const ranLine = (id, more = {}) => ({
+    kind: 'run',
+    id,
+    type: 'diff',
+    test: false,
+    state: 'ran',
+    claude: { state: 'ran' },
+    sources: ['astra'],
+    ...more,
+  });
+  const labelsLine = (id, time = '2026-12-30T05:19:00.000Z') => ({
+    kind: 'labels',
+    id,
+    labels: { 1: 'real' },
+    time,
+  });
+  const seed = (dir, ...entries) =>
+    write(dir, {
+      'docs/tmp/astra/runs.jsonl': entries
+        .map((entry) => `${JSON.stringify(entry)}\n`)
+        .join(''),
+    });
+  /** Label the one claim of a seeded run, and give what `record` printed. */
+  const relabel = async (dir, id, env) => {
+    const r = await run(dir, ['record', id, '1=real'], { env });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+
+  test('record counts the items of its kind, and from the 15th on points to section 7', async () => {
+    const dir = changedRepo();
+    const thirteen = Array.from({ length: 13 }, (_, i) => `counted-${i}`);
+    seed(
+      dir,
+      ...thirteen.flatMap((id) => [ranLine(id), labelsLine(id)]),
+      // None of these is an item of `diff`.
+      ranLine('test-run', { test: true }),
+      labelsLine('test-run'),
+      ranLine('no-claude', { claude: { state: 'failed' } }),
+      labelsLine('no-claude'),
+      ranLine('unlabelled'),
+      // Claude may have answered before Astra failed.
+      ranLine('not-run', { state: 'did-not-run', sources: [] }),
+      ranLine('a-doc', { type: 'doc' }),
+      ranLine('fourteenth'),
+      ranLine('fifteenth'),
+      ranLine('sixteenth'),
+    );
+    const early = await relabel(dir, 'fourteenth');
+    assert.match(early, /^diff: 14 of 15 items$/m);
+    assert.doesNotMatch(early, /section 7|replaces/);
+    assert.match(
+      await relabel(dir, 'fifteenth'),
+      /^diff: 15 of 15 items, so section 7 of the design applies$/m,
+    );
+    assert.match(
+      await relabel(dir, 'sixteenth'),
+      /^diff: 16 of 15 items, so section 7 of the design applies$/m,
+    );
+    assert.match(await relabel(dir, 'a-doc'), /^doc: 1 of 15 items$/m);
+  });
+
+  test('record over earlier labels gives the time of those it replaces, in Central time', async () => {
+    const dir = changedRepo();
+    // December is CST, UTC-6, and July is CDT, UTC-5.
+    seed(
+      dir,
+      ranLine('winter'),
+      ranLine('summer'),
+      labelsLine('winter', '2026-12-28T10:00:00.000Z'),
+      labelsLine('winter', '2026-12-30T05:19:00.000Z'),
+      labelsLine('summer', '2026-07-01T05:19:00.000Z'),
+    );
+    // The machine's own zone plays no part.
+    const env = { TZ: 'Asia/Tokyo' };
+    assert.match(
+      await relabel(dir, 'winter', env),
+      /^replaces the labels recorded at 2026-12-29 23:19 CT$/m,
+    );
+    assert.match(
+      await relabel(dir, 'summer', env),
+      /^replaces the labels recorded at 2026-07-01 00:19 CT$/m,
+    );
+  });
+
+  test('a line that was cut short does not take the next one with it', async () => {
+    const dir = changedRepo();
+    const half = '{"kind":"run","id":"20261230-000000-0000","type":"di';
+    write(dir, { 'docs/tmp/astra/runs.jsonl': half });
+    const events = [item('command_execution'), ...GOOD_EVENTS];
+    const used = await run(dir, ['diff'], {
+      bin: standins({ codex: { events } }),
+    });
+    expectDidNotRun(used, 'tool-use');
+    assert.match(used.line, /; later runs are held until it is cleared$/);
+    const next = standins();
+    expectDidNotRun(await run(dir, ['diff'], { bin: next }), 'held');
+    nothingSent(next);
+
+    // The half line stays, on a line of its own, and no blank line is put between whole ones.
+    const log = readFileSync(join(astraDir(dir), 'runs.jsonl'), 'utf8');
+    assert.ok(log.startsWith(`${half}\n{`), log);
+    assert.doesNotMatch(log, /\n\n/);
+    const r = await run(dir, ['summary']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^lines of the log that cannot be read: 1$/m);
   });
 });

@@ -45,8 +45,9 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const SCANNER = join(HERE, '../../scripts/_lib/private-content.mjs');
 const WINDOWS = process.platform === 'win32';
 
-// Pinned: a newer Codex could switch on a tool that codexArgs doesn't disable. To move it, ask the new version what
-// tools it has, check that none reads files, and change this in the same commit.
+// Pinned: a newer Codex could switch on a tool that codexArgs doesn't disable, or add something private of its own to
+// the request. To move it, ask the new version what tools it has and check that none reads files, then read one whole
+// request on a stand-in server on this machine. Change this in the same commit.
 const CODEX_VERSION = '0.180.0';
 const CODEX_LIMIT_MS = 180_000;
 const CLAUDE_LIMIT_MS = 360_000;
@@ -89,7 +90,9 @@ const codexArgs = (folder, answerFile) => [
   ...['-c', 'approval_policy="never"'],
   ...DISABLED.flatMap((feature) => ['--disable', feature]),
   ...['--web-search', 'disabled', '--no-subagents', '--ephemeral'],
-  ...['--ignore-user-config', '--skip-git-repo-check', '--json'],
+  // Without the setting, Codex adds a list of this machine's skills to the request, with their folders under home.
+  ...['--ignore-user-config', '-c', 'skills.include_instructions=false'],
+  ...['--skip-git-repo-check', '--json'],
   ...['--cd', folder, '--output-last-message', answerFile, '-'],
 ];
 const CLAUDE_ARGS = [
@@ -1009,24 +1012,32 @@ function startClaude(text, cwd) {
 
 const logFile = (store) => join(store, 'runs.jsonl');
 
+const logText = (store) =>
+  existsSync(logFile(store)) ? readFileSync(logFile(store), 'utf8') : '';
+
+/** The log's entries, and how many of its lines can't be read. */
 function readLog(store) {
-  if (!existsSync(logFile(store))) return [];
-  return readFileSync(logFile(store), 'utf8')
-    .split('\n')
-    .flatMap((line) => {
-      try {
-        return [JSON.parse(line)];
-      } catch {
-        return []; // blank, or a line another session has half written
-      }
-    });
+  const entries = [];
+  let unread = 0;
+  for (const line of logText(store).split('\n')) {
+    try {
+      entries.push(JSON.parse(line));
+    } catch {
+      // Cut short, or half written by another session. A blank line is nothing.
+      if (line.trim() !== '') unread += 1;
+    }
+  }
+  return { entries, unread };
 }
 
 /** Lines are only ever added, so two sessions can write at once. */
 function append(store, entry) {
   mkdirSync(store, { recursive: true });
   const line = { ...entry, time: new Date().toISOString() };
-  appendFileSync(logFile(store), `${JSON.stringify(line)}\n`);
+  // A line that was cut short, by a full disk for one, has no newline, and this one must not join it.
+  const log = logText(store);
+  const start = log === '' || log.endsWith('\n') ? '' : '\n';
+  appendFileSync(logFile(store), `${start}${JSON.stringify(line)}\n`);
 }
 
 /** The first run that used a tool and has not been cleared. */
@@ -1078,6 +1089,22 @@ function underHome(folder) {
       return !isAbsolute(from) && from.split(sep)[0] !== '..';
     }),
   );
+}
+
+/** End the run when Codex has personal instructions: it sends them whole, and the scan never sees them. */
+function refuseInstructions() {
+  // Read as Codex reads it, from the environment it is given: an empty CODEX_HOME counts as none.
+  const set = process.env.CODEX_HOME;
+  const folder = set || join(homedir(), '.codex');
+  const found = ['AGENTS.md', 'AGENTS.override.md']
+    .filter((name) => existsSync(join(folder, name)))
+    // Named without the folder's own path, which holds the user name.
+    .map((name) => `${set ? '$CODEX_HOME' : '~/.codex'}/${name}`);
+  if (found.length > 0)
+    throw new DidNotRun(
+      'private-content',
+      `Codex would add ${found.join(' and ')} to its request, so nothing is sent`,
+    );
 }
 
 /** The private-content scan of the finished text: the pre-commit check never reads a commit message. */
@@ -1208,8 +1235,9 @@ function finished(run, claims, raw, store) {
     });
   const file = join(store, `${run.id}.md`);
   const noList = save(file, list);
-  // Not named in what is printed, which goes to whoever checks the claims.
-  const noRaw = save(join(store, `${run.id}.raw.md`), raw);
+  // Not named in what is printed, which goes to whoever checks the claims. Nor is it `.md`: the checker searches
+  // those for earlier findings, and this file says who wrote which.
+  const noRaw = save(join(store, `${run.id}.raw.txt`), raw);
   const noLine = unsaved(() => append(store, run));
   const failed = both
     ? ''
@@ -1260,7 +1288,7 @@ async function review(type, plan, store, isTest) {
   let claims; // set when the run finished
   let raw;
   try {
-    const held = heldRun(readLog(store));
+    const held = heldRun(readLog(store).entries);
     if (held)
       throw new DidNotRun(
         'held',
@@ -1270,6 +1298,7 @@ async function review(type, plan, store, isTest) {
     await checkVersion(codex, work);
     const text = plan.text();
     scan(text, work);
+    refuseInstructions();
     const answers = await ask(text, work, codex, run, store);
     claims = merge(answers.findings);
     raw = answers.raw;
@@ -1319,8 +1348,27 @@ function tally(sources, labels) {
 const tallyLine = ({ astra, claude, both }) =>
   `real or elsewhere: Astra alone ${astra}, Claude alone ${claude}, both ${both}`;
 
+/** Each labelled run's labels; a later line wins. */
+const labelsOf = (log) =>
+  new Map(log.filter((e) => e.kind === 'labels').map((e) => [e.id, e.labels]));
+const isLabelled = ({ id, sources }, labels) =>
+  sources.every((_, i) => labels.get(id)?.[i + 1] !== undefined);
+
+/** The items among `runs` that section 7 of the design counts: both read it, and every claim has a label. */
+const itemsIn = (runs, labels) =>
+  runs.filter(
+    (r) =>
+      r.state === 'ran' && r.claude.state === 'ran' && isLabelled(r, labels),
+  );
+const ITEMS_TO_DECIDE = 15; // for each kind, section 7
+
+/** A logged time as the owner reads a clock: Central, to the minute. */
+const central = (time) =>
+  `${new Date(time).toLocaleString('sv-SE', { timeZone: 'America/Chicago', dateStyle: 'short', timeStyle: 'short' })} CT`;
+
 function record(store, id, pairs) {
-  const run = readLog(store).find((e) => e.kind === 'run' && e.id === id);
+  const before = readLog(store).entries;
+  const run = before.find((e) => e.kind === 'run' && e.id === id);
   if (!run) usage(`no run ${id}`);
   if (run.state !== 'ran')
     usage(`run ${id} did not happen, so it has no claims`);
@@ -1343,18 +1391,31 @@ function record(store, id, pairs) {
     if (other === claim || !(other in labels) || sameAs(labels[other]))
       usage(`claim ${claim}: ${label} must name a claim with its own label`);
   }
+  const earlier = before.findLast((e) => e.kind === 'labels' && e.id === id);
   append(store, { kind: 'labels', id, labels });
+  const log = readLog(store).entries;
+  const sameType = log.filter(
+    (e) => e.kind === 'run' && e.type === run.type && !e.test,
+  );
+  const items = itemsIn(sameType, labelsOf(log)).length;
+  const due =
+    items >= ITEMS_TO_DECIDE ? ', so section 7 of the design applies' : '';
   const names = { astra: 'Astra', claude: 'Claude' };
   const rows = run.sources.map(
     (source, i) => `claim ${i + 1} (${names[source]}): ${labels[i + 1]}`,
   );
-  process.stdout.write(
-    `${[`recorded ${id}`, ...rows, tallyLine(tally(run.sources, labels))].join('\n')}\n`,
-  );
+  const lines = [
+    `recorded ${id}`,
+    earlier && `replaces the labels recorded at ${central(earlier.time)}`,
+    ...rows,
+    tallyLine(tally(run.sources, labels)),
+    `${run.type}: ${items} of ${ITEMS_TO_DECIDE} items${due}`,
+  ];
+  process.stdout.write(`${lines.filter(Boolean).join('\n')}\n`);
 }
 
 function clear(store, id) {
-  const log = readLog(store);
+  const log = readLog(store).entries;
   const used = log.some(
     (e) => e.kind === 'run' && e.id === id && e.reason === 'tool-use',
   );
@@ -1365,14 +1426,9 @@ function clear(store, id) {
 }
 
 function summary(store) {
-  const log = readLog(store);
+  const { entries: log, unread } = readLog(store);
   const runs = log.filter((e) => e.kind === 'run');
-  // Later lines win.
-  const labels = new Map(
-    log.filter((e) => e.kind === 'labels').map((e) => [e.id, e.labels]),
-  );
-  const labelled = ({ id, sources }) =>
-    sources.every((_, i) => labels.get(id)?.[i + 1] !== undefined);
+  const labels = labelsOf(log);
   const out = [];
   for (const isTest of [false, true])
     for (const type of ['doc', 'diff']) {
@@ -1382,7 +1438,7 @@ function summary(store) {
       const reasons = Object.entries(Object.groupBy(not, (r) => r.reason))
         .map(([reason, list]) => `${reason} ${list.length}`)
         .join(', ');
-      const items = ran.filter((r) => r.claude.state === 'ran' && labelled(r));
+      const items = itemsIn(ran, labels);
       const total = { astra: 0, claude: 0, both: 0 };
       for (const r of items)
         for (const [who, n] of Object.entries(
@@ -1397,8 +1453,9 @@ function summary(store) {
         `  ${tallyLine(total)}`,
       );
     }
-  const open = runs.filter((r) => r.state === 'ran' && !labelled(r));
+  const open = runs.filter((r) => r.state === 'ran' && !isLabelled(r, labels));
   out.push(`no labels yet: ${open.map((r) => r.id).join(' ') || 'none'}`);
+  if (unread > 0) out.push(`lines of the log that cannot be read: ${unread}`);
   process.stdout.write(`${out.join('\n')}\n`);
 }
 
