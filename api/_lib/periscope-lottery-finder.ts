@@ -161,23 +161,35 @@ async function fetchCandidates(
  * then fills its top 10 with zero-gex ties, lowest strike first. Those rows
  * also carry call_ratio = 0 where the strike had no volume gamma either. A
  * zero row is no reading, so the function returns null and neither gate fires
- * (owner decision, 2026-12-28). A zero passes both gates (call_ratio under the
- * put gate's CALL_RATIO_MAX, gex_dollars under the call gate's
- * GEX_DOLLARS_MAX), so it must not reach them. The function deliberately does
- * not fall back to the strike's last non-zero row: on history that would have
- * re-fired 261 of the 341 deleted put fires, on readings 2 to 30+ days old.
- * The zero row stays the strike's latest row, on later days too, until a later
- * ladder ranks that strike in its top 10 again. Until then the function
- * returns null and the strike does not fire.
+ * (owner decision, 2026-12-28). A zero passes both gates (a zero call_ratio
+ * through the put gate's `<= 0` branch, a zero gex_dollars by being under the
+ * call gate's GEX_DOLLARS_MAX), so it must not reach them. The function
+ * deliberately does not fall back to the strike's last non-zero row: on history
+ * that would have re-fired 261 of the 341 deleted put fires, on readings 2 to
+ * 30+ days old. The zero row stays the strike's latest row, on later days too,
+ * until a later ladder ranks that strike in its top 10 again. Until then the
+ * function returns null and the strike does not fire.
  *
- * Known gap, accepted by the owner on 2026-12-30: the live cron writes no rows
- * for an all-zero ladder (judgeLadder in api/_lib/strike-ladder.ts returns
- * all_zero, and api/cron/fetch-gex-0dte.ts returns before storing). The day's
- * first stored ladder writes no feature rows either (the snapshots.length < 2
- * check in fetch-gex-0dte.ts). On such a morning the strike's latest row is an
- * older one, and when that one is real the gates read it and can fire. This
- * must be closed with a ladder-level health check before the Periscope lottery
- * detectors are un-paused (isUwTunedRulePausedForDay in
+ * Known gap, accepted by the owner on 2026-12-30: the zero test only sees a
+ * zero row, and a broken ladder does not always leave one. The strike's latest
+ * row is then an older one, and when that one is real the gates read it and can
+ * fire. Four such cases:
+ *   (a) An all-zero ladder writes no rows: judgeLadder in
+ *       api/_lib/strike-ladder.ts returns all_zero, and
+ *       api/cron/fetch-gex-0dte.ts returns before storing.
+ *   (b) The day's first stored ladder writes no feature rows (the
+ *       snapshots.length < 2 check in fetch-gex-0dte.ts).
+ *   (c) A mostly-zero ladder (fewer than 10 strikes of non-zero gamma) writes
+ *       zero rows only for the zero-gex strikes pickUniverse uses to fill its
+ *       top 10, lowest strike first. Its other zero-gex strikes get no row.
+ *   (d) The 2026-12-28 cleanup deleted the 1,710 gex_target_features rows built
+ *       from the 35 mostly-zero and 23 all-zero ladders, so history has no zero
+ *       row for them either, and a re-run of the backfill reads older rows
+ *       there. Record: docs/superpowers/specs/
+ *       live-data-integrity-2026-11-06.md, P2.2's status note, "Widened zero
+ *       batch".
+ * This must be closed with a ladder-level health check before the Periscope
+ * lottery detectors are un-paused (isUwTunedRulePausedForDay in
  * src/utils/uw-tuned-pause.ts) or their backfill
  * (scripts/backfill-periscope-lottery-fires.ts) is re-run.
  *

@@ -10,8 +10,9 @@
  * on GEXBot data until GEXBot-specific rules exist. Nothing is deleted: the
  * code, the tables and the historical fires stay.
  *
- * Before the Periscope lottery filters are un-paused, close the all-zero-ladder
- * gap described at `fetchGexTarget` in api/_lib/periscope-lottery-finder.ts.
+ * Before the Periscope lottery filters are un-paused, close the broken-ladder
+ * gap (all-zero and mostly-zero ladders) described at `fetchGexTarget` in
+ * api/_lib/periscope-lottery-finder.ts.
  *
  * No runtime imports beyond periscope-source, so `api/` can pull it in under
  * Node's strict ESM resolver.
