@@ -108,7 +108,8 @@ def _title(lines: Sequence[_Line]) -> str:
 
 def email(result: RunResult, *, weekly: bool) -> tuple[str, str]:
     """The email's title and body, both "" when there is nothing to send: something new (or
-    opened and passed in this run), or in the `weekly` one anything still open."""
+    opened and passed in this run), or in the `weekly` one anything still open. An email that
+    goes out ends by naming the restarts that are stuck, which never send one themselves."""
     new = _lines(result.new, result.columns)
     new += [
         line._replace(text=f"{line.text}, passed since")
@@ -131,6 +132,8 @@ def email(result: RunResult, *, weekly: bool) -> tuple[str, str]:
         body.append(f"  … and {total - room} more in the report")
     if trial:
         body.append(f"On trial, in the report only: {trial}")
+    if result.stuck:
+        body.append(f"Restarts not finished: {', '.join(result.stuck)}")
 
     leading = new or still
     title = _title(leading) if leading else f"Stored values: {trial} findings on trial"

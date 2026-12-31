@@ -165,7 +165,7 @@ def multiple_of_the_etf() -> list[list[Finding]]:
     return [
         judge_ratio(
             {"SPX": (390, 4 if i < 40 else 390), "NDX": (390, 3 if i < 40 else 390)}, day(i)
-        )
+        ).findings
         for i in range(41)
     ]
 
@@ -174,7 +174,7 @@ def lottery_never_fires() -> list[list[Finding]]:
     """SPXW trades every day; from the 41st session the Lottery Finder never fires on it."""
     both = frozenset({"SPY", "SPXW"})
     days = [PairDay(day(i), both, both if i < 40 else frozenset({"SPY"}), both) for i in range(60)]
-    return [judge_pairs(days[max(0, i - 19) : i + 1]) for i in range(60)]
+    return [judge_pairs(days[max(0, i - 19) : i + 1]).findings for i in range(60)]
 
 
 def preopen_poll() -> list[list[Finding]]:
@@ -1926,7 +1926,7 @@ def test_a_size_held_back_makes_way_for_the_next_rule(ticker: str, rule: str) ->
 def test_one_etf_ratio_in_more_than_half_of_thirty_minutes(
     minutes: int, commonest: int, raised: bool
 ) -> None:
-    got = judge_ratio({"SPX": (minutes, commonest)}, day(3))
+    got = judge_ratio({"SPX": (minutes, commonest)}, day(3)).findings
 
     assert [finding.key for finding in got] == (
         [("index_candles_1m", "SPX", "close", ETF)] if raised else []
@@ -1934,7 +1934,7 @@ def test_one_etf_ratio_in_more_than_half_of_thirty_minutes(
 
 
 def test_the_note_of_the_etf_ratio_counts_minutes() -> None:
-    [finding] = judge_ratio({"SPX": (390, 388), "NDX": (390, 5)}, day(3))
+    [finding] = judge_ratio({"SPX": (390, 388), "NDX": (390, 5)}, day(3)).findings
 
     assert (finding.session, finding.note) == (
         day(3),
@@ -1955,7 +1955,7 @@ def pair_days(count: int = 20, **changes) -> list[PairDay]:
 def test_a_ticker_that_trades_every_day_and_never_fires_is_named_per_table() -> None:
     never = [frozenset({"AAA"})] * 20
 
-    got = judge_pairs(pair_days(lottery=never, silent_boom=never))
+    got = judge_pairs(pair_days(lottery=never, silent_boom=never)).findings
 
     assert [(f.table, f.group, f.column, f.rule, f.session, f.note) for f in got] == [
         ("lottery_finder_fires", "BBB", "", PAIRS, day(19), "trades on all 20 days and no fire"),
@@ -1966,20 +1966,22 @@ def test_a_ticker_that_trades_every_day_and_never_fires_is_named_per_table() -> 
 def test_a_ticker_that_fired_on_one_day_of_the_twenty_is_not_named() -> None:
     once = [frozenset({"AAA", "BBB"})] + [frozenset({"AAA"})] * 19
 
-    assert judge_pairs(pair_days(lottery=once, silent_boom=once)) == []
+    assert judge_pairs(pair_days(lottery=once, silent_boom=once)).findings == []
 
 
 def test_the_tickers_of_a_fire_table_are_named_in_order() -> None:
     tickers = [f"T{n:02d}" for n in range(12)]
     every = [frozenset(tickers)] * 20
 
-    got = judge_pairs(pair_days(traded=every, lottery=[frozenset()] * 20, silent_boom=every))
+    got = judge_pairs(
+        pair_days(traded=every, lottery=[frozenset()] * 20, silent_boom=every)
+    ).findings
 
     assert [finding.group for finding in got] == tickers
 
 
 def test_each_fire_table_is_judged_on_its_own() -> None:
-    got = judge_pairs(pair_days(lottery=[frozenset({"AAA"})] * 20))
+    got = judge_pairs(pair_days(lottery=[frozenset({"AAA"})] * 20)).findings
 
     assert [finding.table for finding in got] == ["lottery_finder_fires"]
 
@@ -1999,7 +2001,9 @@ def test_each_fire_table_is_judged_on_its_own() -> None:
     ],
 )
 def test_pairs_need_twenty_days_of_trades_and_no_fire(days: list[PairDay]) -> None:
-    assert not any(finding.table == "lottery_finder_fires" for finding in judge_pairs(days))
+    assert not any(
+        finding.table == "lottery_finder_fires" for finding in judge_pairs(days).findings
+    )
 
 
 def test_the_slow_rules_are_those_that_need_several_sessions() -> None:

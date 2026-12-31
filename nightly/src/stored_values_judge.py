@@ -8,6 +8,10 @@ rule that needs several sessions flag the first bad ones before they count as no
 that compares with normal runs once the list holds `MIN_HEALTHY` sessions it can use, and
 "usual" is their median.
 
+A judgment also says which rules it passed: each rule that ran on a series, had what it needs
+to give an answer and found nothing. A rule that was skipped, short of history or values, or
+hidden by an earlier one of its ladder is neither a finding nor passed, so it closes nothing.
+
 `judge_ratio` and `judge_pairs` judge the two named rules, from their own reads.
 
 Pure: nothing here reads or writes anything outside the history it is given. A note holds
@@ -114,6 +118,13 @@ class Finding:
         return (self.table, self.group, self.column, self.rule)
 
 
+class Judged(NamedTuple):
+    """What one judgment found, and the key of every rule that ran and found nothing."""
+
+    findings: list[Finding]
+    passed: set[tuple[str, str, str, str]]
+
+
 @dataclass
 class Entry[F]:
     session: date
@@ -156,8 +167,8 @@ class _Hit(NamedTuple):
 
 
 class _Check(NamedTuple):
-    """A rule that half of a table's groups must share. It could run on a series, and this is
-    what it found."""
+    """A rule that could run on a series, and what it found there. A rule that could not run
+    has no `_Check`."""
 
     hit: _Hit | None
     way: str = ""  # which way a `size` moved: "up" or "down"
@@ -239,6 +250,30 @@ def _gone_hits(table: Table, history: TableHistory) -> Iterator[tuple[str, _Hit]
             yield label, _Hit("gone", f"no rows (usually {usual:,.0f})")
 
 
+def _plain_passes(
+    table: Table, figures: SessionFigures, history: TableHistory
+) -> Iterator[tuple[str, Rule]]:
+    """(group label, rule) for each rule on a group or the whole table that tonight's rows
+    answer by themselves and that found nothing."""
+    total = sum(found.rows for found in figures.groups.values())
+    if total and not figures.empty_windows:
+        yield WHOLE, "no rows"
+    for label, found in figures.groups.items():
+        if label in table.must:
+            yield label, "no rows"
+        yield label, "gone"
+        if not found.wrong_day:
+            yield label, "wrong day"
+        if not found.outside:
+            yield label, "outside its window"
+    if (
+        table.kind == "events"
+        and table.silent
+        and any(entry.figures.rows for entry in history.groups[WHOLE].recent[-SILENT_SESSIONS:])
+    ):
+        yield WHOLE, "silent"
+
+
 def _silent_hits(table: Table, history: TableHistory) -> Iterator[tuple[str, _Hit]]:
     """An `events` table that usually has rows and has had none for `SILENT_SESSIONS`."""
     if table.kind != "events" or not table.silent:
@@ -295,17 +330,20 @@ def _group_checks(
 
 def _never_negative(
     table: Table, group: str, column: str, recent: Sequence[Entry[ColumnFigures]]
-) -> Iterator[_Hit]:
+) -> Iterator[tuple[Rule, _Check]]:
     """A column that must go negative sometimes, and hasn't lately."""
     if (group, column) not in table.signed and (WHOLE, column) not in table.signed:
         return
     last = [entry.figures for entry in recent[-NEGATIVE_SESSIONS:]]
-    if len(last) < NEGATIVE_SESSIONS or any(found.negative for found in last):
+    if len(last) < NEGATIVE_SESSIONS:
+        return
+    if any(found.negative for found in last):
+        yield "never negative", _Check(None)
         return
     values = sum(found.rows - found.empty for found in last)
-    if values >= NEGATIVE_MIN_ROWS:
+    if values >= NEGATIVE_MIN_ROWS:  # fewer can't say either way
         note = f"no negative value in {NEGATIVE_SESSIONS} sessions (values: {values})"
-        yield _Hit("never negative", note, NEGATIVE_SESSIONS)
+        yield "never negative", _Check(_Hit("never negative", note, NEGATIVE_SESSIONS))
 
 
 def _small(series: Series[ColumnFigures]) -> bool:
@@ -350,23 +388,27 @@ def _zero_note(found: ColumnFigures, healthy: Sequence[ColumnFigures], small: bo
     return None
 
 
-def _share_hits(
+def _share_check(
     rule: Rule,
     recent: Sequence[Entry[ColumnFigures]],
     note_of: Callable[[ColumnFigures], str | None],
     small: bool,
-) -> Iterator[_Hit]:
+) -> _Check:
     """`empty` or `zero`: tonight's session, or `SMALL_GROUP_RUN` running in a small column."""
     run = SMALL_GROUP_RUN if small else 1
     notes = [note_of(entry.figures) for entry in recent[-run:]]
-    if all(notes):
-        suffix = f" for {run} sessions" if small else ""
-        yield _Hit(rule, notes[-1] + suffix, run)
+    if not all(notes):
+        return _Check(None)
+    suffix = f" for {run} sessions" if small else ""
+    return _Check(_Hit(rule, notes[-1] + suffix, run))
 
 
-def _frozen(tonight: ColumnFigures, healthy: Sequence[ColumnFigures]) -> bool:
-    """One value all day in a column that moves in `NORMALLY` of the healthy sessions."""
-    if tonight.low != tonight.high or tonight.rows - tonight.empty < MIN_ROWS:
+def _frozen(tonight: ColumnFigures, healthy: Sequence[ColumnFigures]) -> bool | None:
+    """One value all day in a column that moves in `NORMALLY` of the healthy sessions. None
+    with too few values tonight to say."""
+    if tonight.rows - tonight.empty < MIN_ROWS:
+        return None
+    if tonight.low != tonight.high:
         return False
     moved = sum(past.low != past.high for past in healthy)  # a column with no `low` didn't
     return moved / len(healthy) >= NORMALLY
@@ -396,24 +438,28 @@ def _day_before(series: Series[ColumnFigures], session: date) -> ColumnFigures |
     return before.figures
 
 
-def _copied(series: Series[ColumnFigures], session: date, healthy: Sequence[ColumnFigures]) -> bool:
-    """The trading day before, stored again, in a column that normally changes."""
+def _copied(
+    series: Series[ColumnFigures], session: date, healthy: Sequence[ColumnFigures]
+) -> bool | None:
+    """The trading day before, stored again, in a column that normally changes. None with too
+    few values tonight, or no entry for that day, to say."""
     tonight = series.recent[-1].figures
-    if tonight.rows - tonight.empty < MIN_ROWS:
-        return False
     before = _day_before(series, session)
-    return before is not None and _same_values(tonight, before) and _normally_changes(healthy)
+    if before is None or tonight.rows - tonight.empty < MIN_ROWS:
+        return None
+    return _same_values(tonight, before) and _normally_changes(healthy)
 
 
-def _copied_hits(
+def _copied_checks(
     table: Table, history: TableHistory, columns: Sequence[tuple[str, str]], session: date
-) -> Iterator[tuple[str, _Hit]]:
-    """`copied` in a small group, one hit for the group: its columns that normally change,
+) -> Iterator[tuple[str, _Check]]:
+    """`copied` in a small group, one check for the group: its columns that normally change,
     `COPIED_COLUMNS` or more, all hold what they held the trading day before. A column with
-    no value in either session is left out."""
+    no value in either session is left out. A group with fewer columns to compare has none."""
     if table.kind == "events":
         return
     repeats: defaultdict[str, list[bool]] = defaultdict(list)
+    compared: Counter[str] = Counter()  # those with an entry for the day before
     for group, column in columns:
         series = history.columns[group, column]
         healthy = [entry.figures for entry in series.healthy]
@@ -424,9 +470,13 @@ def _copied_hits(
         if tonight.low is None and (before is None or before.low is None):
             continue
         repeats[group].append(before is not None and _same_values(tonight, before))
+        compared[group] += before is not None
     for group, same in repeats.items():
         if len(same) >= COPIED_COLUMNS and all(same):
-            yield group, _Hit("copied", f"same as the session before ({len(same)} columns)")
+            note = f"same as the session before ({len(same)} columns)"
+            yield group, _Check(_Hit("copied", note))
+        elif compared[group] >= COPIED_COLUMNS:
+            yield group, _Check(None)
 
 
 def _has_size(found: ColumnFigures) -> bool:
@@ -485,34 +535,43 @@ def _dead_form(last: Sequence[ColumnFigures], boolean: bool) -> str | None:
     return None
 
 
+def _answer(rule: Rule, holds: bool | None, note: str) -> Iterator[tuple[Rule, _Check]]:
+    """The check of a rule that either holds or doesn't; none when it could not say."""
+    if holds is not None:
+        yield rule, _Check(_Hit(rule, note) if holds else None)
+
+
 def _ladder(
     table: Table,
     series: Series[ColumnFigures],
     session: date,
     boolean: bool,
-    size: _Hit | None,
-) -> Iterator[_Hit]:
-    """The rules of which a column gets one finding a session, in the order they are tried.
-    `size` is worked out ahead, because most of a table's groups may have to move with it."""
+    size: _Check | None,
+) -> Iterator[tuple[Rule, _Check]]:
+    """The rules of which a column gets one finding a session, in the order they are tried,
+    each only when it has what it needs to answer. `size` is worked out ahead, because most
+    of a table's groups may have to move with it."""
     recent = series.recent
+    tonight = recent[-1].figures
     healthy = [entry.figures for entry in series.healthy]
     if len(healthy) >= MIN_HEALTHY:
         small = _small(series)
-        yield from _share_hits("empty", recent, partial(_empty_note, healthy=healthy), small)
+        yield "empty", _share_check("empty", recent, partial(_empty_note, healthy=healthy), small)
         zero_note = partial(_zero_note, healthy=healthy, small=small)
-        yield from _share_hits("zero", recent, zero_note, small)
+        zero = _share_check("zero", recent, zero_note, small)
+        if zero.hit or tonight.rows > tonight.empty:  # no value, no share of zeros
+            yield "zero", zero
         if table.kind != "events":
-            if _frozen(recent[-1].figures, healthy):
-                yield _Hit("frozen", "one value all day")
-            if not small and _copied(series, session, healthy):
-                yield _Hit("copied", "same as the session before")
-    if size:
-        yield size
+            yield from _answer("frozen", _frozen(tonight, healthy), "one value all day")
+            if not small:
+                copied = _copied(series, session, healthy)
+                yield from _answer("copied", copied, "same as the session before")
+    if size and (size.hit or _has_size(tonight)):
+        yield "size", size
     if len(recent) == RECENT_SESSIONS:
         form = _dead_form([entry.figures for entry in recent], boolean)
-        if form:
-            note = f"{form} for {RECENT_SESSIONS} sessions"
-            yield _Hit("dead column", note, RECENT_SESSIONS)
+        note = f"{form} for {RECENT_SESSIONS} sessions"
+        yield "dead column", _Check(_Hit("dead column", note, RECENT_SESSIONS) if form else None)
 
 
 # ---------------------------------------------------------------------------
@@ -543,15 +602,16 @@ def _standing(
     }
 
 
-def _shared_hits(
+def _shared_checks(
     table: Table,
     history: TableHistory,
     present: Sequence[str],
     columns: Sequence[tuple[str, str]],
     session: date,
-) -> dict[_CheckKey, _Hit]:
+) -> dict[_CheckKey, _Check]:
     """Tonight's `few rows`, `started late`, `stopped early` and `size`, which are all worked
-    out before any is reported, so no group's result depends on the order of the groups."""
+    out before any is reported, so no group's result depends on the order of the groups. A hit
+    that too few of the groups share does not stand: that series passed the rule."""
     checks: dict[_CheckKey, _Check] = {
         (label, "", rule): check
         for label in present
@@ -562,7 +622,8 @@ def _shared_hits(
             check = _size_check(history.columns[group, column])
             if check is not None:
                 checks[group, column, "size"] = check
-    return _standing(table.must, checks, len(present))
+    standing = _standing(table.must, checks, len(present))
+    return {key: _Check(standing.get(key)) for key in checks}
 
 
 def _flag_covered(history: TableHistory, label: str, dates: Container[date]) -> None:
@@ -596,14 +657,14 @@ def judge_session(
     exemptions: Exemptions,
     *,
     tape: bool = False,
-) -> list[Finding]:
+) -> Judged:
     """Push the session onto `history`, judge it, and flag what each finding counted.
 
-    `history` changes in place. An accepted finding is dropped before anything is flagged.
-    `tape` judges the table's `tape_columns` and nothing else; without it they are left out.
-    A tape column's session starts flagged when the run without `tape` flagged it for the
-    column's group or for the table, only while that session is still in `recent`: the tape
-    run has to come before `RECENT_SESSIONS` later sessions are judged.
+    `history` changes in place. An accepted finding is dropped before anything is flagged, and
+    its rule is not passed either. `tape` judges the table's `tape_columns` and nothing else;
+    without it they are left out. A tape column's session starts flagged when the run without
+    `tape` flagged it for the column's group or for the table, only while that session is still
+    in `recent`: the tape run has to come before `RECENT_SESSIONS` later sessions are judged.
     """
     session = figures.session
     early_close = session.isoformat() in EARLY_CLOSE_DATES
@@ -627,21 +688,26 @@ def judge_session(
             columns.append((label, column))
 
     present = [] if tape else list(figures.groups)  # a group is in the figures when it has rows
-    shared = _shared_hits(table, history, present, columns, session)
+    shared = _shared_checks(table, history, present, columns, session)
     findings: list[Finding] = []
+    passed: set[tuple[str, str, str, str]] = set()
 
-    def report(group: str, column: str, hits: Iterable[_Hit]) -> _Hit | None:
-        """Add the first of `hits` that isn't accepted to the findings, and return it."""
-        for hit in hits:
-            finding = Finding(table.name, group, column, hit.rule, session, hit.note)
+    def report(group: str, column: str, checks: Iterable[tuple[Rule, _Check]]) -> _Hit | None:
+        """Try the rules in order: note each that found nothing, and add the first hit that
+        isn't accepted to the findings and return it. The rules after it are not tried."""
+        for rule, check in checks:
+            if check.hit is None:
+                passed.add((table.name, group, column, rule))
+                continue
+            finding = Finding(table.name, group, column, rule, session, check.hit.note)
             if not exemptions.accepted(finding):
                 findings.append(finding)
-                return hit
+                return check.hit
         return None
 
     def report_group(label: str, hit: _Hit) -> bool:
         """Report a finding on a group or the whole table, and flag the sessions it counted."""
-        if not report(label, "", [hit]):
+        if not report(label, "", [(hit.rule, _Check(hit))]):
             return False
         own = history.groups.get(label)  # a `must` group never seen has no series
         if own is not None:
@@ -656,20 +722,37 @@ def judge_session(
             *_group_hits(() if named else table.must, figures, history),
             *(() if named else _gone_hits(table, history)),
             *_silent_hits(table, history),
-            *((label, hit) for (label, column, _), hit in shared.items() if not column),
-            *_copied_hits(table, history, columns, session),
         ]
         for label, hit in hits:
             report_group(label, hit)
+        checks = [
+            *(
+                (label, rule, check)
+                for (label, column, rule), check in shared.items()
+                if not column
+            ),
+            *(
+                (label, "copied", check)
+                for label, check in _copied_checks(table, history, columns, session)
+            ),
+        ]
+        for label, rule, check in checks:
+            if check.hit:
+                report_group(label, check.hit)
+            else:
+                passed.add((table.name, label, "", rule))
+        passed.update(
+            (table.name, label, "", rule) for label, rule in _plain_passes(table, figures, history)
+        )
 
     for group, column in columns:
         series = history.columns[group, column]
         size = shared.get((group, column, "size"))
-        for hits in (
+        for ladder in (
             _never_negative(table, group, column, series.recent),
             _ladder(table, series, session, column in figures.booleans, size),
         ):
-            hit = report(group, column, hits)
+            hit = report(group, column, ladder)
             if hit:
                 for entry in series.recent[-hit.sessions :]:
                     entry.flagged = True
@@ -678,7 +761,7 @@ def judge_session(
         history.tape_judged = session
     else:
         history.judged = session
-    return findings
+    return Judged(findings, passed)
 
 
 # ---------------------------------------------------------------------------
@@ -686,35 +769,45 @@ def judge_session(
 # ---------------------------------------------------------------------------
 
 
-def judge_ratio(ratios: Mapping[str, tuple[int, int]], session: date) -> list[Finding]:
+def judge_ratio(ratios: Mapping[str, tuple[int, int]], session: date) -> Judged:
     """An index stored as a multiple of its ETF: one ratio in more than half of the minutes
-    the two share. `ratios` is what `read_etf_ratio` returns."""
-    return [
-        Finding(
-            "index_candles_1m",
-            index,
-            "close",
-            "index is a multiple of its ETF",
-            session,
-            f"same ratio to its ETF in {commonest} of {minutes} minutes",
+    the two share. `ratios` is what `read_etf_ratio` returns. An index with fewer than
+    `MIN_SHARED_MINUTES` shared minutes, or none, is neither found nor passed."""
+    findings: list[Finding] = []
+    passed: set[tuple[str, str, str, str]] = set()
+    for index, (minutes, commonest) in sorted(ratios.items()):
+        if minutes < MIN_SHARED_MINUTES:
+            continue
+        note = f"same ratio to its ETF in {commonest} of {minutes} minutes"
+        finding = Finding(
+            "index_candles_1m", index, "close", "index is a multiple of its ETF", session, note
         )
-        for index, (minutes, commonest) in sorted(ratios.items())
-        if minutes >= MIN_SHARED_MINUTES and 2 * commonest > minutes
-    ]
+        if 2 * commonest > minutes:
+            findings.append(finding)
+        else:
+            passed.add(finding.key)
+    return Judged(findings, passed)
 
 
-def judge_pairs(days: Sequence[PairDay]) -> list[Finding]:
+def judge_pairs(days: Sequence[PairDay]) -> Judged:
     """A ticker that traded on every one of the last `PAIR_SESSIONS` days and set off no fire
-    on any, for each fire table on its own. `days` is oldest first."""
+    on any, for each fire table on its own. A ticker that set one off on any held day passes,
+    however few days are held; one that only missed a day of trades does not. `days` is oldest
+    first."""
+    fires = (
+        ("lottery_finder_fires", frozenset().union(*(day.lottery for day in days))),
+        ("silent_boom_alerts", frozenset().union(*(day.silent_boom for day in days))),
+    )
+    passed = {
+        (table, ticker, "", "input without output") for table, fired in fires for ticker in fired
+    }
     if len(days) != PAIR_SESSIONS:
-        return []
+        return Judged([], passed)
     traded = frozenset.intersection(*(day.traded for day in days))
     note = f"trades on all {PAIR_SESSIONS} days and no fire"
-    return [
+    findings = [
         Finding(table, ticker, "", "input without output", days[-1].session, note)
-        for table, fired in (
-            ("lottery_finder_fires", frozenset().union(*(day.lottery for day in days))),
-            ("silent_boom_alerts", frozenset().union(*(day.silent_boom for day in days))),
-        )
+        for table, fired in fires
         for ticker in sorted(traded - fired)
     ]
+    return Judged(findings, passed)

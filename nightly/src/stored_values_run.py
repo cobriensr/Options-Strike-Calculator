@@ -31,7 +31,6 @@ from stored_values_judge import (
     PAIR_SESSIONS,
     RECENT_SESSIONS,
     SLOW_RULES,
-    WHOLE,
     Finding,
     Series,
     TableHistory,
@@ -50,11 +49,6 @@ TRADES_AND_FIRES = "trades and fires"
 # The two named rules read these whatever tables a run is given.
 _INDEX = TABLES["index_candles_1m"]
 _TRADES = TABLES["ws_option_trades"]
-
-_RATIO_RULE = "index is a multiple of its ETF"
-_PAIRS_RULE = "input without output"
-# Closed by their own reads, not by a table's judged session.
-_NOT_A_SERIES = frozenset(("not checked", "unknown table", _RATIO_RULE, _PAIRS_RULE))
 
 _OUT_OF_TIME = "ran out of time"
 _LOST = "lost the database"
@@ -94,13 +88,15 @@ class RunResult:
     closed: tuple[OpenFinding, ...]
     on_trial: tuple[OpenFinding, ...]  # open, and kept out of the four above
     judged: Mapping[str, tuple[date, ...]]  # per table, the sessions judged in this run
-    columns: Mapping[str, int]  # per table, the different column names judged in this run
+    # Per table that a plain run judged, the different column names judged in this run.
+    columns: Mapping[str, int]
     stopped: Stopped
     failed: tuple[str, ...]  # tables with a read that failed
     left: tuple[str, ...]  # due tables left for next time
     seconds: Mapping[str, float]
     columns_without_history: int
     restarting: tuple[str, ...]  # restarts that are not finished, each with the reason
+    stuck: tuple[str, ...] = ()  # those of them that aren't waiting for their `since`, by name
 
 
 class _Session(NamedTuple):
@@ -320,38 +316,43 @@ class _Run:
         self.whole = set(TABLES) <= set(tables)
 
         self.findings: list[Finding] = []
-        self.closed: list[OpenFinding] = []
-        self.passed: list[OpenFinding] = []
-        self.born: set[Key] = set()  # open findings this run opened
+        self.born: set[Key] = set()  # findings this run opened, closed since or not
+        self.shut: dict[Key, OpenFinding] = {}  # closed in this run
         self.judged: defaultdict[str, set[date]] = defaultdict(set)
         self.columns: defaultdict[str, set[str]] = defaultdict(set)
+        self.plain: set[str] = set()  # tables a run without tape judged
         self.seconds: defaultdict[str, float] = defaultdict(float)
         self.failed: list[str] = []
         self.left: list[str] = []
         self.stopped: Stopped = ""
         # Restarts not finished, by key, and why.
         self.unfinished: dict[str, tuple[Restart, str]] = {}
+        self.waiting: dict[str, Restart] = {}  # those whose `since` has not been judged
+
+    def _listed(self, name: str) -> Table | None:
+        return self.tables.get(name) or TABLES.get(name)
 
     # -- open findings --------------------------------------------------------
 
     def _raise(self, finding: Finding) -> None:
+        """Open the finding, or move an open one on. One that this run closed is opened again
+        as it was, so a run holds each finding once."""
         if self.exemptions.accepted(finding):
             return
         self.findings.append(finding)
-        entry = self.state.open.get(finding.key)
+        key = finding.key
+        entry = self.state.open.get(key)
         if entry is None:
-            self.state.open[finding.key] = OpenFinding(finding, finding.session, finding.session)
-            self.born.add(finding.key)
-        elif finding.session >= entry.last:
+            entry = self.shut.pop(key, None)
+            if entry is None:
+                entry = OpenFinding(finding, finding.session, finding.session)
+                self.born.add(key)
+            self.state.open[key] = entry
+        if finding.session >= entry.last:
             entry.finding, entry.last = finding, finding.session
 
     def _close(self, key: Key) -> None:
-        entry = self.state.open.pop(key)
-        if key in self.born:
-            self.born.remove(key)
-            self.passed.append(entry)
-        else:
-            self.closed.append(entry)
+        self.shut[key] = self.state.open.pop(key)
 
     def _close_not_checked(self, table: str, group: str, session: date) -> None:
         """A read worked. One of an older session says nothing about a later failure."""
@@ -360,42 +361,21 @@ class _Run:
         if entry is not None and entry.last <= session:
             self._close(key)
 
-    def _close_rule(self, rule: str, raised: set[Key], session: date) -> None:
-        """A named rule ran for a later session and didn't raise the finding again."""
+    def _close_passed(self, passed: set[Key], session: date) -> None:
+        """Close the findings whose own rule ran for `session` and passed. One raised for a
+        later session stays open."""
         for key, entry in list(self.state.open.items()):
-            if entry.finding.rule == rule and key not in raised and entry.last < session:
-                self._close(key)
-
-    def _close_series(
-        self,
-        table: str,
-        session: date,
-        raised: set[Key],
-        groups: Container[str],
-        columns: Container[tuple[str, str]],
-        any_rows: bool,
-    ) -> None:
-        """Close the findings of the series this judgment had an entry for and didn't raise."""
-        for key, entry in list(self.state.open.items()):
-            finding = entry.finding
-            if finding.table != table or finding.rule in _NOT_A_SERIES:
-                continue
-            if key in raised or entry.last > session:
-                continue
-            if finding.column:
-                had = (finding.group, finding.column) in columns
-            elif finding.group == WHOLE:
-                had = any_rows
-            else:
-                had = finding.group in groups
-            if had:
+            if key in passed and entry.last <= session:
                 self._close(key)
 
     def _close_answered(self) -> None:
-        """What needs no query: an `Accept` covers it, or its table is no longer listed."""
+        """What needs no query: an `Accept` covers it or its table ignores the column, both
+        silent, or its table is no longer listed."""
         for key, entry in list(self.state.open.items()):
             finding = entry.finding
-            if self.exemptions.accepted(finding):
+            table = self._listed(finding.table)
+            ignored = table is not None and finding.column in table.ignore
+            if ignored or self.exemptions.accepted(finding):
                 del self.state.open[key]
             elif finding.rule != "unknown table" and finding.table not in TABLES:
                 self._close(key)
@@ -437,10 +417,10 @@ class _Run:
             silent = self.state.ratio_seed_through
             if silent is not None and session <= silent:
                 continue
-            found = judge_ratio(ratios, session)
-            for finding in found:
+            outcome = judge_ratio(ratios, session)
+            for finding in outcome.findings:
                 self._raise(finding)
-            self._close_rule(_RATIO_RULE, {finding.key for finding in found}, session)
+            self._close_passed(outcome.passed, session)
 
     def _pairs(self, sessions: list[date]) -> None:
         added = False
@@ -460,12 +440,10 @@ class _Run:
             added = True
         if not added:
             return
-        found = judge_pairs(self.state.pairs)
-        for finding in found:
+        outcome = judge_pairs(self.state.pairs)
+        for finding in outcome.findings:
             self._raise(finding)
-        if len(self.state.pairs) == PAIR_SESSIONS:  # with fewer days the rule can't run
-            raised = {finding.key for finding in found}
-            self._close_rule(_PAIRS_RULE, raised, self.state.pairs[-1].session)
+        self._close_passed(outcome.passed, self.state.pairs[-1].session)
 
     def _raise_not_checked(self, table: str, group: str, session: date, error: Exception) -> None:
         self._raise(Finding(table, group, "", "not checked", session, type(error).__name__))
@@ -496,6 +474,7 @@ class _Run:
                 history = self.state.tables.setdefault(name, TableHistory())
                 if history.judged is None:
                     history.seed_through = due.seed_through
+                self._drop_waiting(name, item.session, history)
                 if item.refilled:
                     refilled = True
                     _forget(history, item.session)
@@ -519,31 +498,28 @@ class _Run:
         tape: bool,
     ) -> None:
         judged, tape_judged = history.judged, history.tape_judged
-        found = judge_session(table, figures, history, self.exemptions, tape=tape)
+        outcome = judge_session(table, figures, history, self.exemptions, tape=tape)
         history.judged = _later(judged, history.judged)  # a refilled session can be older
         history.tape_judged = _later(tape_judged, history.tape_judged)
 
-        columns = {key for key in figures.columns if (key[1] in table.tape_columns) == tape}
         self.judged[table.name].add(item.session)
-        self.columns[table.name] |= {column for _, column in columns}
+        self.columns[table.name] |= {
+            column for _, column in figures.columns if (column in table.tape_columns) == tape
+        }
+        if not tape:
+            self.plain.add(table.name)
         silent = history.seed_through is not None and item.session <= history.seed_through
         if silent and not item.refilled:
             return
-        for finding in found:
+        for finding in outcome.findings:
             self._raise(finding)
-        self._close_series(
-            table.name,
-            item.session,
-            {finding.key for finding in found},
-            () if tape else figures.groups,  # a tape run judges no group
-            columns,
-            bool(figures.groups) and not tape,
-        )
+        self._close_passed(outcome.passed, item.session)
 
     # -- restarts -------------------------------------------------------------
 
     def _start_restarts(self) -> None:
-        """Drop what each new restart names, before anything is judged."""
+        """Drop what each new restart names, before anything is judged. One whose `since` is
+        after the last judged session waits: see `_drop_waiting`."""
         for restart in self.exemptions.restarts:
             key = _restart_key(restart)
             if key in self.state.restarts_done:
@@ -560,13 +536,25 @@ class _Run:
                 if history is None or history.judged is None:
                     self.unfinished[key] = (restart, "not judged yet")
                     continue
+                if restart.since > history.judged:
+                    self.waiting[key] = restart
+                    self.unfinished[key] = (restart, f"waits for {restart.since.isoformat()}")
+                    continue
                 _drop(restart, history)
-                # Nothing to read again: the rows are trimmed, or `since` is still to come.
-                if table.keeps is not None or restart.since > history.judged:
+                if table.keeps is not None:  # nothing to read again: the rows are trimmed
                     self.state.restarts_done.add(key)
                     continue
                 self.state.restarting[key] = TableHistory()
             self.unfinished[key] = (restart, "")
+
+    def _drop_waiting(self, table: str, session: date, history: TableHistory) -> None:
+        """Right before the first session from its `since` is judged, a waiting restart drops
+        its series and is done: there is nothing older to read again."""
+        for key, restart in list(self.waiting.items()):
+            if restart.table == table and session >= restart.since:
+                _drop(restart, history)
+                self.state.restarts_done.add(key)
+                del self.waiting[key], self.unfinished[key]
 
     def _rereads(self) -> list[tuple[str, Restart]]:
         """The restarts that have sessions to read again."""
@@ -604,7 +592,9 @@ class _Run:
 
     def _reread(self, key: str, restart: Restart, table: Table, names: frozenset[str]) -> None:
         """Judge the latest `SEED_SESSIONS` sessions since the restart into its own history,
-        silently, from where it stopped. Once there, its series replace the live ones."""
+        silently, from where it stopped. Once there, its series replace the live ones. Nothing
+        a re-read finds is reported: a problem that lasts is raised by the next night judged
+        against the rebuilt series."""
         history, rebuilt = self.state.tables[table.name], self.state.restarting[key]
         window = [
             day
@@ -718,7 +708,7 @@ class _Run:
     # -- what it hands back ---------------------------------------------------
 
     def _on_trial(self, finding: Finding) -> bool:
-        table = self.tables.get(finding.table) or TABLES.get(finding.table)
+        table = self._listed(finding.table)
         return table is not None and table.trial and finding.rule in SLOW_RULES
 
     def _without_history(self) -> int:
@@ -743,12 +733,14 @@ class _Run:
         return RunResult(
             findings=tuple(self.findings),
             new=shown([entry for entry in opened if not entry.mailed]),
-            passed=shown(self.passed),
+            passed=shown([entry for key, entry in self.shut.items() if key in self.born]),
             still_open=shown([entry for entry in opened if entry.mailed]),
-            closed=shown(self.closed),
+            closed=shown([entry for key, entry in self.shut.items() if key not in self.born]),
             on_trial=tuple(entry for entry in opened if self._on_trial(entry.finding)),
             judged={name: tuple(sorted(days)) for name, days in self.judged.items()},
-            columns={name: len(found) for name, found in self.columns.items()},
+            columns={
+                name: len(found) for name, found in self.columns.items() if name in self.plain
+            },
             stopped=self.stopped,
             failed=tuple(self.failed),
             left=tuple(self.left),
@@ -757,6 +749,11 @@ class _Run:
             restarting=tuple(
                 f"{_restart_name(restart)}: {reason}"
                 for restart, reason in self.unfinished.values()
+            ),
+            stuck=tuple(
+                _restart_name(restart)
+                for key, (restart, _) in self.unfinished.items()
+                if key not in self.waiting
             ),
         )
 

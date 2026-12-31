@@ -116,7 +116,19 @@ def judge_all(
     """Each night's findings, judged in order into one history."""
     history = TableHistory() if history is None else history
     exemptions = Exemptions() if exemptions is None else exemptions
-    return [judge_session(table, found, history, exemptions, tape=tape) for found in nights]
+    return [findings_of(table, found, history, exemptions, tape=tape) for found in nights]
+
+
+def findings_of(
+    table: Table,
+    figures: SessionFigures,
+    history: TableHistory,
+    exemptions: Exemptions,
+    *,
+    tape: bool = False,
+) -> list[Finding]:
+    """One night's findings."""
+    return judge_session(table, figures, history, exemptions, tape=tape).findings
 
 
 def names(findings: list[Finding]) -> list[tuple[str, str, str]]:

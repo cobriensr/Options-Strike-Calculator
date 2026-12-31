@@ -12,6 +12,8 @@ import pytest
 from psycopg2 import errors
 
 import stored_values_run as run
+import stored_values_text as text
+from calendar_nyse import trading_days
 from stored_values_accepted import Accept, Exemptions, Restart
 from stored_values_figures import (
     Column,
@@ -46,16 +48,19 @@ class Fake:
 
     def __init__(self, *tables: Table, columns=("price",), groups=("AAA",)):
         self.tables = {table.name: table for table in tables}
+        self.days = SESSIONS  # the calendar a session's index is read from
         self.group_labels = groups
         self.db: dict[str, tuple[Column, ...]] = {}
         for name, table in self.tables.items():
-            self.set_columns(name, *columns, *table.tape_columns)
+            named = ("close",) if name == "index_candles_1m" else ()  # the ratio rule's column
+            self.set_columns(name, *columns, *table.tape_columns, *named)
         self.edits: dict[str, list[tuple[Container[int], Edit]]] = {}
         self.queries: list[tuple] = []
         self.trimmed: set[tuple[str, int]] = set()
         self.fail: Callable[[str, int, object], BaseException | None] = lambda *_: None
         self.columns_error: BaseException | None = None
         self.ratios: dict[str, tuple[int, int]] = {}
+        self.ratios_on: dict[int, dict[str, tuple[int, int]]] = {}  # per session, over `ratios`
         self.traded: Callable[[int], tuple[set[str], set[str], set[str]]] = lambda _: (
             set(),
             set(),
@@ -79,10 +84,10 @@ class Fake:
         return dict(self.db)
 
     def has(self, table: Table, session: date) -> bool:
-        return (table.name, SESSIONS.index(session)) not in self.trimmed
+        return (table.name, self.days.index(session)) not in self.trimmed
 
     def session(self, table: Table, session: date, *, only=None) -> SessionFigures:
-        i = SESSIONS.index(session)
+        i = self.days.index(session)
         self.queries.append(("session", table.name, i, only))
         error = self.fail(table.name, i, only)
         if error:
@@ -102,14 +107,14 @@ class Fake:
         return replace(figures, columns=kept)
 
     def etf_ratio(self, session: date):
-        i = SESSIONS.index(session)
+        i = self.days.index(session)
         self.queries.append(("ratio", i))
         if i in self.ratio_errors:
             raise self.ratio_errors[i]
-        return dict(self.ratios)
+        return dict(self.ratios_on.get(i, self.ratios))
 
     def pairs(self, session: date) -> PairDay:
-        i = SESSIONS.index(session)
+        i = self.days.index(session)
         self.queries.append(("pairs", i))
         if i in self.pair_errors:
             raise self.pair_errors[i]
@@ -148,14 +153,15 @@ def check(monkeypatch):
                since=None, refilled=None):  # fmt: skip
         tables = listed or source.tables
         monkeypatch.setattr(run, "TABLES", tables)
+        on = source.days
         return run.run_check(
             source,
             state,
             Exemptions(accepts=tuple(accepted), restarts=tuple(restarts)),
-            last_session=day(last),
-            tape_days={day(i) for i in tape},
-            since=None if since is None else {name: day(i) for name, i in since.items()},
-            refilled=None if refilled is None else (day(refilled[0]), day(refilled[1])),
+            last_session=on[last],
+            tape_days={on[i] for i in tape},
+            since=None if since is None else {name: on[i] for name, i in since.items()},
+            refilled=None if refilled is None else (on[refilled[0]], on[refilled[1]]),
             tables=tables if only is None else only,
         )
 
@@ -175,6 +181,24 @@ def emptied(column: str = "price", label: str = "AAA") -> Edit:
 
 def resized(column: str = "price", label: str = "AAA") -> Edit:
     return lambda i, f: replace(f, columns={**f.columns, (label, column): col(i, size=100.0)})
+
+
+def nulled(column: str = "price", label: str = "AAA") -> Edit:
+    """`resized`, and most of the values gone."""
+    return lambda i, f: replace(
+        f, columns={**f.columns, (label, column): col(i, size=100.0, empty=200)}
+    )
+
+
+def stuck_at(column: str = "price", label: str = "AAA") -> Edit:
+    """`resized`, and one value all day."""
+    flat = {"low": 100.0, "high": 100.0, "total": 39000.0, "size": 100.0}
+    flat |= {"zero": 0, "negative": 0, "zero_moments": 0}
+    return lambda i, f: replace(f, columns={**f.columns, (label, column): col(i, **flat)})
+
+
+def thinned(label: str = "AAA") -> Edit:
+    return lambda i, f: replace(f, groups={**f.groups, label: rows(i, rows=100)})
 
 
 def without_group(label: str) -> Edit:
@@ -630,10 +654,13 @@ def test_raised_again_while_open_keeps_first_and_after_closing_is_a_new_one(chec
     check(source, state, 40)
     source.break_("made_up_a", {41, 42, 44}, wrong_day())
 
-    result = check(source, state, 44)
+    result = check(source, state, 43)
 
     assert [(e.first, e.last) for e in result.passed] == [(day(41), day(42))]
-    assert [(e.first, e.last) for e in result.new] == [(day(44), day(44))]
+
+    again = check(source, state, 44)
+
+    assert [(e.first, e.last) for e in again.new] == [(day(44), day(44))]
 
 
 def test_a_dropped_columns_finding_closes_and_a_vanished_groups_stays_open(check):
@@ -817,6 +844,236 @@ def test_an_unknown_table_is_the_same_finding_the_next_night(check):
     assert result.still_open[0].first == day(40)
 
 
+# -- closing on proof -----------------------------------------------------------------
+
+SIZE = ("made_up_a", "AAA", "price", "size")
+FEW = ("made_up_a", "AAA", "", "few rows")
+OCTOBER_ON = trading_days(date(2026, 10, 1), date(2026, 12, 4))
+HALF_DAY = OCTOBER_ON.index(date(2026, 11, 27))
+
+
+@pytest.mark.parametrize(
+    ("second_night", "hides"),
+    [
+        pytest.param(stuck_at(), "frozen", id="also frozen"),
+        pytest.param(nulled(), "empty", id="also mostly empty"),
+    ],
+)
+def test_a_size_finding_stays_open_while_an_earlier_rule_hides_it(check, second_night, hides):
+    source, state = Fake(A), run.State()
+    check(source, state, 40)
+    source.break_("made_up_a", only_session(41), resized())
+    source.break_("made_up_a", only_session(42), second_night)
+    assert keys(check(source, state, 41).new) == [SIZE]
+    state.open[SIZE].mailed = True
+
+    hidden = check(source, state, 42)
+
+    assert hidden.closed == ()
+    assert keys(hidden.still_open) == [SIZE]
+    assert keys(hidden.new) == [(*SIZE[:3], hides)]  # and `size` is not mailed again
+    assert keys(check(source, state, 43).closed) == sorted([SIZE, (*SIZE[:3], hides)])
+
+
+def test_a_size_finding_stays_open_over_an_early_close(check):
+    source, state = Fake(A), run.State()
+    source.days = OCTOBER_ON
+    check(source, state, HALF_DAY - 2)
+    source.break_("made_up_a", only_session(HALF_DAY - 1), resized())
+    assert keys(check(source, state, HALF_DAY - 1).new) == [SIZE]
+
+    assert check(source, state, HALF_DAY).closed == ()
+    assert SIZE in state.open
+
+    assert keys(check(source, state, HALF_DAY + 1).closed) == [SIZE]
+
+
+def test_few_rows_on_a_cme_table_stays_open_over_an_early_close(check):
+    source, state = Fake(made_up("made_up_a", cut="cme")), run.State()
+    source.days = OCTOBER_ON
+    check(source, state, HALF_DAY - 2)
+    source.break_("made_up_a", only_session(HALF_DAY - 1), thinned())
+    assert keys(check(source, state, HALF_DAY - 1).new) == [FEW]
+
+    assert check(source, state, HALF_DAY).closed == ()
+    assert FEW in state.open
+
+    assert keys(check(source, state, HALF_DAY + 1).closed) == [FEW]
+
+
+def test_few_rows_stays_open_while_a_restart_of_the_whole_table_rebuilds(check):
+    source, state = Fake(A), run.State()
+    check(source, state, 40)
+    source.break_("made_up_a", only_session(41), thinned())
+    assert keys(check(source, state, 41).new) == [FEW]
+    named = [restart("made_up_a", since=20)]
+
+    assert check(source, state, 42, restarts=named).closed == ()
+    assert FEW in state.open
+
+    assert keys(check(source, state, 43, restarts=named).closed) == [FEW]
+
+
+def test_a_seed_session_closes_nothing(check):
+    source, state = Fake(A), run.State()
+    source.fail = lambda _n, i, _o: RuntimeError() if i == 35 else None
+    check(source, state, 40)  # the seed stops at 34, short of its end at 39
+    source.fail = lambda *_: None
+    source.break_("made_up_a", {30}, emptied())
+    check(source, state, 34, refilled=(30, 30))  # a refilled session speaks, seed or not
+    assert EMPTY in state.open
+
+    result = check(source, state, 39)
+
+    assert source.reads()[-5:] == [35, 36, 37, 38, 39]
+    assert EMPTY not in keys(result.closed)
+    assert EMPTY in state.open
+
+
+def test_an_unknown_table_finding_outlasts_a_run_that_compares_no_tables(check):
+    source, state = Fake(A), run.State()
+    source.set_columns("made_up_unlisted")
+    key = ("made_up_unlisted", "", "", "unknown table")
+    check(source, state, 40)
+    assert key in state.open
+
+    result = check(source, state, 40)  # nothing due, so no column list is read
+
+    assert result.closed == ()
+    assert key in state.open
+
+
+def test_a_waiting_restart_is_taken_by_its_own_tables_session(check):
+    source, state = Fake(A, B), run.State()
+    check(source, state, 40)
+
+    check(source, state, 41, restarts=(restart("made_up_b", "price", since=41),))
+
+    untouched = sessions_of(state.tables["made_up_a"].columns["AAA", "price"])
+    assert len(untouched) > 2 and untouched[-2:] == [40, 41]
+    assert sessions_of(state.tables["made_up_b"].columns["AAA", "price"]) == [41]
+
+
+def test_a_read_of_an_older_session_leaves_a_later_failed_read_open(check):
+    source, state = Fake(A), run.State()
+    check(source, state, 40)
+    source.fail = lambda _n, i, _o: RuntimeError() if i == 41 else None
+    check(source, state, 41)
+
+    result = check(source, state, 40, refilled=(30, 30))  # only session 30 is read
+
+    assert source.reads()[-1] == 30
+    assert result.closed == () and result.passed == ()
+    assert NOT_CHECKED in state.open
+
+
+def test_a_finding_from_an_earlier_run_that_closes_twice_in_one_run_is_closed(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", {40, 42}, emptied())
+    check(source, state, 40)
+
+    result = check(source, state, 43)  # 41 passes, 42 raises it again, 43 passes
+
+    assert keys(result.closed) == [EMPTY]
+    assert result.passed == ()
+
+
+def test_closed_and_raised_again_inside_one_run_is_one_finding(check):
+    source, state = Fake(A), run.State()
+    check(source, state, 40)
+    source.break_("made_up_a", {41, 43}, emptied())
+
+    result = check(source, state, 44)
+
+    assert keys(result.passed) == [EMPTY]
+    assert (result.passed[0].first, result.passed[0].last) == (day(41), day(43))
+    assert result.new == () and result.closed == () and result.still_open == ()
+    assert len(text.finding_lines(result.passed, result.columns)) == 1
+
+
+def test_a_mailed_finding_closed_and_raised_again_in_one_run_stays_mailed(check):
+    source, state = Fake(A), run.State()
+    check(source, state, 40)
+    source.fail = lambda _n, i, _o: RuntimeError() if i == 41 else None
+    check(source, state, 41)
+    state.open[NOT_CHECKED].mailed = True
+    source.fail = lambda _n, i, _o: RuntimeError() if i == 42 else None
+
+    result = check(source, state, 42)  # 41 reads this time, and 42 does not
+
+    assert result.closed == () and result.new == () and result.passed == ()
+    assert keys(result.still_open) == [NOT_CHECKED]
+    entry = result.still_open[0]
+    assert (entry.first, entry.last, entry.mailed) == (day(41), day(42), True)
+
+
+def test_no_finding_is_in_two_lists_after_a_long_catch_up(check):
+    source = Fake(A, *NAMED, columns=("price", "volume"), groups=("AAA", "BBB"))
+    state = run.State()
+    check(source, state, 30)
+    flapping = (
+        (wrong_day("AAA"), 2),
+        (wrong_day("BBB"), 3),
+        (emptied("price"), 4),
+        (emptied("volume", "BBB"), 5),
+        (resized("volume"), 7),
+        (thinned("BBB"), 3),
+    )
+    for edit, every in flapping:
+        source.break_("made_up_a", {i for i in range(31, 61) if i % every == 0}, edit)
+    # The first run stops at 43, at its failed read: this one is open then and passes in the next.
+    source.break_("made_up_a", {43}, emptied("volume"))
+    source.ratios_on = {i: {"SPX": (390, 390 if i % 3 else 5)} for i in range(31, 61)}
+    source.traded = lambda i: ({"TSLA"}, {"TSLA"} if i % 25 == 0 else set(), set())
+    source.fail = lambda _n, i, _o: RuntimeError() if i == 44 else None
+    first = check(source, state, 45)
+    for entry in state.open.values():
+        entry.mailed = True
+    source.fail = lambda _n, i, _o: RuntimeError() if i == 58 else None
+
+    second = check(source, state, 60)
+
+    for result in (first, second):
+        lists = (result.new, result.passed, result.still_open, result.closed, result.on_trial)
+        listed = [entry.finding.key for one in lists for entry in one]
+        assert len(listed) == len(set(listed))
+        assert len(result.findings) > 2 * len({finding.key for finding in result.findings})
+    assert first.new and first.passed
+    assert second.still_open and second.closed
+
+
+# -- what the run layer drops ----------------------------------------------------------
+
+
+def test_a_column_its_table_now_ignores_closes_its_findings_silently(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(40), emptied())
+    check(source, state, 40)
+    assert EMPTY in state.open
+    source.queries.clear()
+
+    ignoring = {"made_up_a": replace(A, ignore={"price": "made up"})}
+    result = check(source, state, 40, listed=ignoring)
+
+    assert state.open == {} and source.queries == []
+    assert result.closed == () and result.passed == ()
+
+
+def test_a_tape_only_run_folds_no_table_by_the_columns_it_judged(check):
+    source = Fake(FIRES, columns=("price", "volume"), groups=("AAA", "BBB"))
+    state = run.State()
+    source.break_("made_up_fires", only_session(40), emptied("price", "AAA"))
+    source.break_("made_up_fires", only_session(40), emptied("volume", "BBB"))
+    check(source, state, 40, tape=range(40))  # 40 waits for its tape
+    assert len(state.open) == 2
+
+    result = check(source, state, 40, tape=range(41))
+
+    assert source.session_queries()[-1][3] == frozenset({"outcome"})
+    assert result.columns == {}
+    assert len(text.finding_lines(result.new, result.columns)) == 2
+
+
 # -- on trial -------------------------------------------------------------------------
 
 
@@ -973,6 +1230,7 @@ def test_a_failed_restart_read_is_named_and_is_no_finding(check):
     )
 
     assert result.restarting == ("made_up_a · price since 2026-03-30: RuntimeError",)
+    assert result.stuck == ("made_up_a · price since 2026-03-30",)
     assert result.failed == () and result.stopped == "" and result.findings == ()
     assert len(state.restarting) == 1 and len(state.restarts_done) == 1  # volume finished
 
@@ -1067,7 +1325,7 @@ def test_a_restart_from_the_last_judged_session_reads_it_again(check):
     assert sessions_of(state.tables["made_up_a"].columns["AAA", "price"]) == [40, 41]
 
 
-def test_a_restart_from_a_day_after_the_last_judged_one_is_done_at_once(check):
+def test_a_restart_from_the_session_about_to_be_judged_reads_nothing_again(check):
     source, state = Fake(A), run.State()
     check(source, state, 40)
     source.queries.clear()
@@ -1077,6 +1335,67 @@ def test_a_restart_from_a_day_after_the_last_judged_one_is_done_at_once(check):
     assert source.reads() == [41]
     assert sessions_of(state.tables["made_up_a"].columns["AAA", "price"]) == [41]
     assert state.restarting == {} and len(state.restarts_done) == 1
+
+
+def test_a_restart_from_the_last_session_of_a_lagging_table_waits_a_night(check):
+    table = made_up("made_up_late", lag=1)
+    source, state = Fake(table), run.State()
+    check(source, state, 40)  # judged up to 39
+    named = [restart("made_up_late", "price", since=41)]
+    source.queries.clear()
+
+    waiting = check(source, state, 41, restarts=named)  # 40 is the last it can judge
+
+    since = day(41).isoformat()
+    assert waiting.restarting == (f"made_up_late · price since {since}: waits for {since}",)
+    assert waiting.stuck == () and state.restarts_done == set()
+    series = state.tables["made_up_late"].columns["AAA", "price"]
+    assert sessions_of(series) == list(range(11, 41))
+
+    started = check(source, state, 42, restarts=named)
+
+    assert sessions_of(state.tables["made_up_late"].columns["AAA", "price"]) == [41]
+    assert started.restarting == () and len(state.restarts_done) == 1
+    assert source.reads() == [40, 41]  # nothing is read again
+
+
+def test_a_restart_drops_its_series_right_before_the_first_session_from_since(check):
+    source, state = two_by_two(check)
+    source.break_("made_up_a", only_session(41), emptied())
+
+    result = check(source, state, 44, restarts=[restart("made_up_a", "price", "AAA", since=42)])
+
+    columns = state.tables["made_up_a"].columns
+    assert sessions_of(columns["AAA", "price"]) == [42, 43, 44]
+    assert sessions_of(columns["BBB", "price"]) == list(range(15, 45))
+    assert source.reads() == [41, 42, 43, 44]
+    assert result.restarting == () and len(state.restarts_done) == 1
+    # 41 was judged against the old series, and the new one is too young to pass it.
+    assert keys(result.new) == [EMPTY]
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        pytest.param(A, id="a table that keeps its rows"),
+        pytest.param(replace(A, keeps=(3, "days", "04:00")), id="a trimmed one"),
+    ],
+)
+def test_a_restart_with_a_since_still_to_come_drops_nothing(check, table):
+    source, state = Fake(table), run.State()
+    check(source, state, 40)
+    named = [restart("made_up_a", "price", since=50)]
+
+    result = check(source, state, 41, restarts=named)
+
+    since = day(50).isoformat()
+    assert result.restarting == (f"made_up_a · price since {since}: waits for {since}",)
+    assert result.stuck == ()
+    assert sessions_of(state.tables["made_up_a"].columns["AAA", "price"]) == list(range(12, 42))
+    assert state.restarting == {} and state.restarts_done == set()
+    source.queries.clear()
+    check(source, state, 41, restarts=named)
+    assert source.queries == []  # a waiting restart has nothing to ask for
 
 
 def test_a_restart_of_a_name_that_is_not_checked_is_named(check):
@@ -1328,15 +1647,22 @@ def test_since_starts_the_named_rules_and_silences_nothing(check):
     assert [f.session for f in result.findings] == [day(38), day(39), day(40)]
 
 
-def test_a_ratio_finding_closes_on_a_later_session_without_it(check):
+@pytest.mark.parametrize(
+    "says_nothing",
+    [pytest.param({}, id="no ratios"), pytest.param({"SPX": (29, 29)}, id="too few minutes")],
+)
+def test_a_ratio_finding_closes_only_on_a_session_the_index_passes(check, says_nothing):
     source, state = Fake(A, *NAMED), run.State()
     source.ratios = {"SPX": (390, 390)}
     check(source, state, 40)
-    source.ratios = {}
+    source.ratios = says_nothing
 
-    result = check(source, state, 41)
+    assert check(source, state, 41).closed == ()
+    assert RATIO in state.open
 
-    assert keys(result.closed) == [RATIO]
+    source.ratios = {"SPX": (390, 5)}
+
+    assert keys(check(source, state, 42).closed) == [RATIO]
 
 
 def test_a_ticker_with_no_fires_is_found_on_the_twentieth_day_and_closes_when_it_fires(check):
@@ -1379,6 +1705,26 @@ def test_a_pairs_finding_stays_open_while_fewer_than_twenty_days_are_held(check)
 
     assert result.closed == ()
     assert len(state.open) == 2
+
+
+def test_a_pairs_finding_stays_open_over_a_day_without_trades(check):
+    source, state = Fake(A, *NAMED), run.State()
+    source.traded = lambda i: (
+        set() if i == 41 else {"TSLA"},
+        {"TSLA"} if i == 42 else set(),
+        set(),
+    )
+    lottery = ("lottery_finder_fires", "TSLA", "", "input without output")
+    boom = ("silent_boom_alerts", "TSLA", "", "input without output")
+    assert keys(check(source, state, 40).new) == [lottery, boom]
+
+    assert check(source, state, 41).closed == ()
+    assert len(state.open) == 2
+
+    fired = check(source, state, 42)
+
+    assert keys(fired.closed) == [lottery]
+    assert list(state.open) == [boom]
 
 
 def test_a_run_over_some_tables_runs_neither_named_rule_nor_unknown_table(check):

@@ -246,6 +246,21 @@ def test_only_trial_findings_make_a_weekly_email_and_no_other():
     )
 
 
+def test_an_email_that_goes_out_names_the_restarts_that_are_stuck():
+    stuck = ("made_up · price since 2026-12-01", "other since 2026-12-02")
+
+    _, body = text.email(result(new=singles(1), stuck=stuck), weekly=False)
+
+    assert body.endswith(
+        "\nRestarts not finished: made_up · price since 2026-12-01, other since 2026-12-02"
+    )
+    assert "Restarts" not in text.email(result(new=singles(1)), weekly=False)[1]
+
+
+def test_a_stuck_restart_alone_sends_nothing():
+    assert text.email(result(stuck=("made_up since 2026-12-01",)), weekly=True) == ("", "")
+
+
 def test_findings_already_mailed_go_out_only_in_the_weekly_one():
     still = (opened("made_up", "AAA", "price", mailed=True, since=date(2026, 12, 22)),)
 

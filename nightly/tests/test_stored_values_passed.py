@@ -1,0 +1,435 @@
+"""What a judgment of the stored-values check says it passed.
+
+A finding closes only when its own rule ran again on its own series and found nothing, so a rule
+that was hidden by an earlier one, skipped, or short of what it needs must not be in `passed`.
+All data is made up.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Container
+from dataclasses import replace
+from datetime import date
+
+import pytest
+
+from calendar_nyse import trading_days
+from stored_values_accepted import Accept, Exemptions
+from stored_values_figures import ColumnFigures, PairDay, SessionFigures
+from stored_values_judge import (
+    WHOLE,
+    Judged,
+    TableHistory,
+    judge_pairs,
+    judge_ratio,
+    judge_session,
+)
+from stored_values_tables import Table
+from tests._stored_values import (
+    ADDED,
+    FEED,
+    FIRES,
+    SIGNED,
+    col,
+    day,
+    empty_col,
+    names,
+    night,
+    one_column,
+    positive_col,
+    rows,
+    zero_col,
+)
+
+MUST = Table("made_up_must", "feed", ts="ts", group=("ticker",), must=("AAA",))
+CME = Table("made_up_futures", "feed", cut="cme", ts="ts", group=("ticker",))
+EVENTS = Table("made_up_events", "events", ts="ts", group=("ticker",))
+SMALL = Table("made_up_one_row", "daily", day="date")
+
+GROUP_RULES = {
+    "gone",
+    "wrong day",
+    "outside its window",
+    "few rows",
+    "started late",
+    "stopped early",
+}
+COLUMN_RULES = {"empty", "zero", "frozen", "copied", "size", "dead column"}
+ETF = "index is a multiple of its ETF"
+PAIRS = "input without output"
+
+
+def last(
+    table: Table,
+    nights: list[SessionFigures],
+    exemptions: Exemptions | None = None,
+    *,
+    history: TableHistory | None = None,
+    tape: bool = False,
+) -> Judged:
+    """The judgment of the last of `nights`, after the others."""
+    history = TableHistory() if history is None else history
+    exemptions = Exemptions() if exemptions is None else exemptions
+    return [judge_session(table, found, history, exemptions, tape=tape) for found in nights][-1]
+
+
+def passed_of(judged: Judged, group: str, column: str = "") -> set[str]:
+    """The rules that passed on one series."""
+    return {rule for _, g, c, rule in judged.passed if (g, c) == (group, column)}
+
+
+def healthy(count: int = 20) -> list[SessionFigures]:
+    return [night(i) for i in range(count)]
+
+
+def then(figures: ColumnFigures, count: int = 20) -> list[SessionFigures]:
+    """`count` healthy sessions, then one where the column is `figures`."""
+    return [*healthy(count), night(count, columns={("AAA", "price"): figures})]
+
+
+def accepting(table: Table, rule: str) -> Exemptions:
+    return Exemptions(accepts=(Accept(table.name, None, None, rule, "made up", ADDED),))
+
+
+# -- the column rules ------------------------------------------------------------------
+
+
+def test_a_healthy_night_passes_every_rule_that_could_run():
+    got = last(FEED, healthy(21))
+
+    assert got.findings == []
+    assert passed_of(got, "AAA", "price") == COLUMN_RULES
+    assert passed_of(got, "AAA") == GROUP_RULES
+    assert passed_of(got, WHOLE) == {"no rows"}
+    assert {key[0] for key in got.passed} == {"made_up_feed"}
+
+
+def test_a_comparing_rule_short_of_five_healthy_sessions_passes_nothing():
+    got = last(FEED, healthy(14))  # four healthy
+
+    assert passed_of(got, "AAA", "price") == {"dead column"}
+    assert passed_of(got, "AAA") == {"gone", "wrong day", "outside its window"}
+
+
+@pytest.mark.parametrize(
+    ("figures", "found", "passed"),
+    [
+        pytest.param(col(20, empty=200), "empty", set(), id="empty is first"),
+        pytest.param(
+            col(20, low=1.0, high=1.0, total=390.0), "frozen", {"empty", "zero"}, id="frozen"
+        ),
+        pytest.param(
+            col(20, size=100.0),
+            "size",
+            {"empty", "zero", "frozen", "copied"},
+            id="size leaves only the dead column untried",
+        ),
+    ],
+)
+def test_the_rules_after_the_ladders_first_finding_pass_nothing(figures, found, passed):
+    got = last(FEED, then(figures))
+
+    assert names(got.findings) == [("AAA", "price", found)]
+    assert passed_of(got, "AAA", "price") == passed
+
+
+def test_an_accepted_hit_is_in_neither_and_the_ladder_goes_on():
+    frozen = col(20, low=1.0, high=1.0, total=390.0)
+
+    got = last(FEED, then(frozen), accepting(FEED, "frozen"))
+
+    assert got.findings == []
+    assert passed_of(got, "AAA", "price") == COLUMN_RULES - {"frozen"}
+
+
+def test_a_column_with_no_value_answers_no_rule_about_values():
+    """`empty` is accepted, so the ladder goes on over a column with nothing to judge."""
+    got = last(FEED, then(empty_col(20)), accepting(FEED, "empty"))
+
+    assert got.findings == []
+    assert passed_of(got, "AAA", "price") == {"dead column"}
+
+
+@pytest.mark.parametrize(
+    ("values", "answered"),
+    [pytest.param(9, False, id="nine values"), pytest.param(10, True, id="ten values")],
+)
+def test_frozen_and_copied_pass_only_with_ten_values(values: int, answered: bool):
+    figures = col(20, rows=values, moments=values, zero=0, zero_moments=0)
+
+    got = last(FEED, then(figures))
+
+    expected = COLUMN_RULES if answered else COLUMN_RULES - {"frozen", "copied"}
+    assert passed_of(got, "AAA", "price") == expected
+
+
+def test_copied_passes_only_with_the_day_before():
+    got = last(FEED, [*healthy(20), night(21)])
+
+    assert passed_of(got, "AAA", "price") == COLUMN_RULES - {"copied"}
+
+
+@pytest.mark.parametrize(
+    ("figures", "passes"),
+    [
+        pytest.param(col(20), True, id="a size"),
+        pytest.param(col(20, size=None), False, id="no size"),
+        pytest.param(col(20, size=0.0), False, id="all zero in size"),
+    ],
+)
+def test_size_passes_only_a_night_that_has_a_size(figures: ColumnFigures, passes: bool):
+    got = last(FEED, then(figures))
+
+    assert ("size" in passed_of(got, "AAA", "price")) is passes
+
+
+def test_an_events_table_passes_no_rule_it_does_not_run():
+    got = last(EVENTS, healthy(21))
+
+    assert passed_of(got, "AAA", "price") == {"empty", "zero", "dead column"}
+
+
+@pytest.mark.parametrize(
+    ("count", "figures", "passes"),
+    [
+        pytest.param(9, col, False, id="nine sessions"),
+        pytest.param(10, col, True, id="ten sessions"),
+        pytest.param(10, zero_col, False, id="dead"),
+    ],
+)
+def test_dead_column_passes_with_ten_sessions_and_no_dead_form(count, figures, passes):
+    got = last(FEED, one_column(figures, count))
+
+    assert ("dead column" in passed_of(got, "AAA", "price")) is passes
+
+
+@pytest.mark.parametrize(
+    ("sessions", "passes"),
+    [
+        pytest.param([{"negative": 1}] + [{}] * 4, True, id="a negative among the five"),
+        pytest.param([{"negative": 1}] * 4, False, id="four sessions"),
+        pytest.param([{"rows": 9}] * 5, False, id="too few values to say"),
+        pytest.param([{}] * 5, False, id="found"),
+    ],
+)
+def test_never_negative_passes_on_a_negative_value_in_five_sessions(sessions, passes):
+    nights = [
+        night(i, columns={("AAA", "price"): positive_col(i, **changes)})
+        for i, changes in enumerate(sessions)
+    ]
+
+    got = last(SIGNED, nights)
+
+    assert ("never negative" in passed_of(got, "AAA", "price")) is passes
+
+
+def test_never_negative_passes_only_a_signed_column():
+    got = last(FEED, healthy(21))
+
+    assert "never negative" not in passed_of(got, "AAA", "price")
+
+
+def one_row(i: int, columns: tuple[str, ...] = ("spx", "vix", "atr")) -> SessionFigures:
+    """A one-row-a-day table: every column's value moves from day to day."""
+    held = {}
+    for n, name in enumerate(columns):
+        value = 20.0 * (n + 1) + i % 7
+        held["", name] = ColumnFigures(
+            rows=1, empty=0, low=value, high=value, total=value, size=value
+        )
+    group = rows(i, rows=1, moments=0, first_min=None, last_min=None)
+    return SessionFigures(day(i), {"": group}, held)
+
+
+@pytest.mark.parametrize(
+    ("columns", "judged", "passes"),
+    [
+        pytest.param(("spx", "vix", "atr"), range(26), True, id="three columns"),
+        pytest.param(("spx", "vix"), range(26), False, id="two columns"),
+        pytest.param(("spx", "vix", "atr"), [*range(25), 26], False, id="no day before"),
+    ],
+)
+def test_the_groups_copied_passes_with_three_columns_to_compare(
+    columns: tuple[str, ...], judged: Container[int], passes: bool
+):
+    got = last(SMALL, [one_row(i, columns) for i in judged])
+
+    assert ("copied" in passed_of(got, "")) is passes
+    assert "copied" not in passed_of(got, "", "spx")  # a small column has none of its own
+
+
+# -- the group and table rules ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("table", "figures", "whole", "group"),
+    [
+        pytest.param(MUST, night(0), True, True, id="rows"),
+        pytest.param(MUST, night(0, groups={}, columns={}), False, False, id="no rows"),
+        pytest.param(
+            MUST, night(0, groups={"BBB": rows(0)}, columns={}), True, False, id="must group gone"
+        ),
+        pytest.param(MUST, night(0, empty_windows=1), False, True, id="an empty sample window"),
+        pytest.param(FEED, night(0), True, False, id="not a must group"),
+    ],
+)
+def test_no_rows_passes_where_there_are_rows(table, figures, whole: bool, group: bool):
+    got = last(table, [figures])
+
+    assert ("no rows" in passed_of(got, WHOLE)) is whole
+    assert ("no rows" in passed_of(got, "AAA")) is group
+
+
+def test_gone_passes_a_group_that_has_rows_tonight():
+    both = night(0, groups={"AAA": rows(0), "BBB": rows(0)}, columns={})
+
+    got = last(FEED, [both, night(1)])
+
+    assert "gone" in passed_of(got, "AAA")
+    assert passed_of(got, "BBB") == set()
+
+
+@pytest.mark.parametrize(
+    ("changes", "lacks"),
+    [
+        pytest.param({"wrong_day": 1}, {"wrong day"}, id="wrong day"),
+        pytest.param({"outside": 1}, {"outside its window"}, id="outside"),
+        pytest.param({}, set(), id="neither"),
+    ],
+)
+def test_wrong_day_and_outside_pass_a_group_with_no_such_row(changes: dict, lacks: set):
+    got = last(FEED, [night(0, groups={"AAA": rows(0, **changes)})])
+
+    both = {"wrong day", "outside its window"}
+    assert passed_of(got, "AAA") & both == both - lacks
+
+
+@pytest.mark.parametrize(
+    ("table", "quiet", "passes"),
+    [
+        pytest.param(EVENTS, 0, True, id="rows tonight"),
+        pytest.param(EVENTS, 2, True, id="rows three sessions ago"),
+        pytest.param(EVENTS, 3, False, id="none in the last three"),
+        pytest.param(replace(EVENTS, silent=False), 0, False, id="turned off"),
+        pytest.param(FEED, 0, False, id="not an events table"),
+    ],
+)
+def test_silent_passes_with_rows_in_one_of_the_last_three(table, quiet: int, passes: bool):
+    nights = healthy(21) + [night(21 + i, groups={}, columns={}) for i in range(quiet)]
+
+    got = last(table, nights)
+
+    assert ("silent" in passed_of(got, WHOLE)) is passes
+
+
+EARLY = date(2026, 11, 27)  # closed at 13:00 ET
+
+
+def to_the_early_close() -> list[SessionFigures]:
+    """The sessions from October to the early close, all healthy for their length."""
+    days = trading_days(date(2026, 10, 1), EARLY)
+    half = rows(len(days) - 1, rows=210, moments=210, last_min=779)
+    column = col(len(days) - 1, rows=210, moments=210)
+    made = [night(i) for i in range(len(days) - 1)]
+    made.append(night(len(days) - 1, groups={"AAA": half}, columns={("AAA", "price"): column}))
+    return [replace(found, session=session) for found, session in zip(made, days, strict=True)]
+
+
+@pytest.mark.parametrize(
+    ("table", "group_rules"),
+    [
+        pytest.param(FEED, GROUP_RULES, id="a cash feed"),
+        pytest.param(CME, {"gone", "wrong day", "outside its window"}, id="a cme table"),
+    ],
+)
+def test_an_early_close_passes_only_what_still_runs(table: Table, group_rules: set):
+    got = last(table, to_the_early_close())
+
+    assert got.findings == []
+    assert passed_of(got, "AAA") == group_rules
+    assert passed_of(got, "AAA", "price") == COLUMN_RULES - {"size"}
+
+
+TICKERS = tuple(f"T{n:02d}" for n in range(12))
+
+
+def twelve(i: int, big: Container[str] = (), few: Container[str] = ()) -> SessionFigures:
+    groups = {t: rows(i, rows=100) if t in few else rows(i) for t in TICKERS}
+    columns = {(t, "price"): col(i, size=100.0 if t in big else 1.25) for t in TICKERS}
+    return night(i, groups=groups, columns=columns)
+
+
+@pytest.mark.parametrize(
+    ("moved", "passes"),
+    [pytest.param({"T00"}, True, id="one of twelve"), pytest.param(set(TICKERS), False, id="all")],
+)
+def test_a_hit_that_does_not_stand_passes(moved: set, passes: bool):
+    nights = [*(twelve(i) for i in range(20)), twelve(20, big=moved, few=moved)]
+
+    got = last(FEED, nights)
+
+    assert ("size" in passed_of(got, "T00", "price")) is passes
+    assert ("few rows" in passed_of(got, "T00")) is passes
+
+
+# -- the tape run ----------------------------------------------------------------------
+
+
+def fire(i: int) -> SessionFigures:
+    return night(i, columns={("AAA", "price"): col(i), ("AAA", "outcome"): col(i)})
+
+
+@pytest.mark.parametrize(("tape", "column"), [(False, "price"), (True, "outcome")])
+def test_each_run_of_a_fire_table_passes_its_own_columns_only(tape: bool, column: str):
+    history = TableHistory()
+    nights = [fire(i) for i in range(21)]
+    last(FIRES, nights, history=history)
+    last(FIRES, nights[:20], history=history, tape=True)
+
+    got = judge_session(FIRES, fire(20 if tape else 21), history, Exemptions(), tape=tape)
+
+    assert {key[2] for key in got.passed if key[2]} == {column}
+    assert any(not key[2] for key in got.passed) is not tape  # a tape run judges no group
+
+
+# -- the named rules -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("ratios", "passed", "found"),
+    [
+        pytest.param({"SPX": (390, 5)}, ["SPX"], [], id="passes"),
+        pytest.param({"SPX": (30, 15)}, ["SPX"], [], id="30 minutes, half of them"),
+        pytest.param({"SPX": (390, 388), "NDX": (390, 5)}, ["NDX"], ["SPX"], id="one of two"),
+        pytest.param({"SPX": (29, 5)}, [], [], id="too few minutes"),
+        pytest.param({}, [], [], id="no index at all"),
+    ],
+)
+def test_an_index_passes_with_thirty_shared_minutes_and_no_hit(ratios, passed, found):
+    got = judge_ratio(ratios, day(3))
+
+    assert got.passed == {("index_candles_1m", index, "close", ETF) for index in passed}
+    assert [finding.group for finding in got.findings] == found
+
+
+def test_a_ticker_passes_a_fire_table_by_firing_however_few_days_are_held():
+    both = frozenset({"AAA", "BBB"})
+    days = [PairDay(day(0), both, frozenset({"AAA"}), frozenset({"CCC"}))]
+
+    got = judge_pairs(days)
+
+    assert got.findings == []
+    assert got.passed == {
+        ("lottery_finder_fires", "AAA", "", PAIRS),
+        ("silent_boom_alerts", "CCC", "", PAIRS),  # it fired, though no trade was seen
+    }
+
+
+def test_a_ticker_that_did_not_fire_does_not_pass_by_not_trading():
+    days = [PairDay(day(i), frozenset({"AAA"}), frozenset(), frozenset()) for i in range(19)]
+    days.append(PairDay(day(19), frozenset(), frozenset(), frozenset()))
+
+    got = judge_pairs(days)
+
+    assert got.findings == []
+    assert got.passed == set()

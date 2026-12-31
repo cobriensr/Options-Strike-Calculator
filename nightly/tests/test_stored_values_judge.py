@@ -32,6 +32,7 @@ from tests._stored_values import (
     col,
     day,
     empty_col,
+    findings_of,
     flag_col,
     judge_all,
     marked,
@@ -174,7 +175,7 @@ def test_a_group_on_file_with_no_rows_gets_a_zero_row_entry_and_its_columns_none
 def test_the_session_is_noted_as_judged_and_the_seed_date_left_alone() -> None:
     history = TableHistory(seed_through=date(2026, 6, 30))
 
-    got = judge_session(FEED, night(0, groups={}, columns={}), history, Exemptions())
+    got = findings_of(FEED, night(0, groups={}, columns={}), history, Exemptions())
 
     assert names(got) == [("*", "", "no rows")]  # a later seed date silences nothing here
     assert (history.judged, history.tape_judged) == (day(0), None)
@@ -182,7 +183,7 @@ def test_the_session_is_noted_as_judged_and_the_seed_date_left_alone() -> None:
 
 
 def test_a_finding_carries_its_table_session_and_key() -> None:
-    [finding] = judge_session(
+    [finding] = findings_of(
         FEED, night(3, groups={"AAA": rows(3, wrong_day=2)}), TableHistory(), Exemptions()
     )
 
@@ -214,7 +215,7 @@ def test_no_rows(kind: str, present: tuple[str, ...], empty_windows: int, raised
         0, groups={group: rows(0) for group in present}, columns={}, empty_windows=empty_windows
     )
 
-    got = judge_session(table, figures, TableHistory(), Exemptions())
+    got = findings_of(table, figures, TableHistory(), Exemptions())
 
     assert names(got) == [(group, "", "no rows") for group in raised]
 
@@ -222,7 +223,7 @@ def test_no_rows(kind: str, present: tuple[str, ...], empty_windows: int, raised
 def test_an_events_table_with_no_rows_is_not_a_finding() -> None:
     table = Table("made_up_events", "events", ts="ts")
 
-    got = judge_session(table, night(0, groups={}, columns={}), TableHistory(), Exemptions())
+    got = findings_of(table, night(0, groups={}, columns={}), TableHistory(), Exemptions())
 
     assert got == []
 
@@ -230,7 +231,7 @@ def test_an_events_table_with_no_rows_is_not_a_finding() -> None:
 def test_a_must_group_is_not_named_when_the_whole_table_has_no_rows() -> None:
     table = Table("made_up_must", "feed", ts="ts", group=("ticker",), must=("SPX", "SPY"))
 
-    got = judge_session(table, night(0, groups={}, columns={}), TableHistory(), Exemptions())
+    got = findings_of(table, night(0, groups={}, columns={}), TableHistory(), Exemptions())
 
     assert names(got) == [("*", "", "no rows")]
 
@@ -255,7 +256,7 @@ def test_an_accepted_no_rows_of_the_table_does_not_hide_a_must_group(
     groups = {"SPY": rows(0), "QQQ": rows(0)}
     figures = night(0, groups=groups, columns={}, empty_windows=1)
 
-    got = judge_session(table, figures, TableHistory(), exemptions)
+    got = findings_of(table, figures, TableHistory(), exemptions)
 
     assert names(got) == [(group, "", "no rows") for group in raised]
 
@@ -264,7 +265,7 @@ def test_a_must_group_never_seen_is_named_and_gets_no_entry() -> None:
     table = Table("made_up_must", "feed", ts="ts", group=("ticker",), must=("SPX",))
     history = TableHistory()
 
-    got = judge_session(table, night(0), history, Exemptions())
+    got = findings_of(table, night(0), history, Exemptions())
 
     assert names(got) == [("SPX", "", "no rows")]
     assert set(history.groups) == {"AAA", "*"}
@@ -277,7 +278,7 @@ def test_a_must_group_never_seen_is_named_and_gets_no_entry() -> None:
 def test_the_note_of_no_rows(empty_windows: int, groups: dict, note: str) -> None:
     figures = night(0, groups=groups, columns={}, empty_windows=empty_windows)
 
-    [finding] = judge_session(FEED, figures, TableHistory(), Exemptions())
+    [finding] = findings_of(FEED, figures, TableHistory(), Exemptions())
 
     assert finding.note == note
 
@@ -299,7 +300,7 @@ def test_the_note_of_no_rows(empty_windows: int, groups: dict, note: str) -> Non
 def test_rows_on_the_wrong_day_or_outside_the_window(changes: dict, raised: list) -> None:
     groups = {"AAA": rows(0), "BBB": rows(0, **changes)}
 
-    got = judge_session(FEED, night(0, groups=groups), TableHistory(), Exemptions())
+    got = findings_of(FEED, night(0, groups=groups), TableHistory(), Exemptions())
 
     assert names(got) == [("BBB", "", rule) for rule in raised]
 
@@ -740,7 +741,7 @@ def test_the_tape_run_leaves_the_groups_alone() -> None:
     judge_session(FIRES, fire(0), history, Exemptions())
     bad = night(1, groups={"BBB": rows(1, wrong_day=1, outside=1)}, columns={}, empty_windows=1)
 
-    got = judge_session(FIRES, bad, history, Exemptions(), tape=True)
+    got = findings_of(FIRES, bad, history, Exemptions(), tape=True)
 
     assert got == []
     assert set(history.groups) == {"AAA", "*"}
@@ -770,7 +771,7 @@ def test_a_tape_column_is_flagged_when_its_group_was_that_session() -> None:
     table = TABLES["lottery_finder_fires"]
     bad = lottery(0, {"other": rows(0, wrong_day=5)})
     history = TableHistory()
-    plain = judge_session(table, bad, history, Exemptions())
+    plain = findings_of(table, bad, history, Exemptions())
 
     judge_session(table, bad, history, Exemptions(), tape=True)
 
