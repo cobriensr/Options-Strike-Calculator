@@ -78,6 +78,7 @@ The five cases most likely to bite that no spec sentence spells out, each pinned
    - a declared end on a session that has not closed: refused at start.
 
    (Task 5.)
+
 4. **A second `ok` forward run after the first.** It is listed, and flagged when its rows on the first run's set sessions differ from the first run's. It never replaces the first (Task 7).
 5. **The nightly step meets one malformed plan object, or an R2 outage.** Every other plan is still checked and the step ends `partial`; an outage fails the step loudly (Task 9).
 
@@ -96,16 +97,16 @@ The five cases most likely to bite that no spec sentence spells out, each pinned
 
 ## File map
 
-| File                                                                                                                                           | Task | Change                                                                                                                |
-| ---------------------------------------------------------------------------------------------------------------------------------------------- | ---- | --------------------------------------------------------------------------------------------------------------------- |
-| `ml/src/research_ledger/forward.py`, `ml/tests/test_research_ledger_forward.py`                                                                | 1    | create                                                                                                                |
-| `ml/src/research_ledger/verdict.py`, `ml/tests/test_research_ledger_verdict.py`                                                                | 2    | add `pick_candidates`, `ForwardVerdict` and `forward_verdict`                                                         |
-| `ml/src/research_ledger/plan.py`, `ml/src/research_ledger/fills.py`, `ml/tests/test_research_ledger_fills.py`, `ml/plans/_template.yaml`, `ml/plans/README.md` | 3    | six named fill checks; create `fills.py`                                                                              |
-| `ml/src/research_ledger/family.py`, `ml/src/research_ledger/records.py`, `ml/src/research_ledger/report.py`, their tests                       | 4    | move the counted-run code into `family`; add the forward clauses                                                      |
-| `ml/src/research_ledger/ledger.py`, `ml/tests/test_research_ledger_run.py` (or a new `test_research_ledger_forward_run.py`)                    | 5, 6 | forward mode: start, then finish                                                                                      |
-| `ml/src/research_ledger/report.py`, `ml/tests/test_research_ledger_report.py`                                                                  | 7    | forward runs and verdicts                                                                                             |
-| `ml/src/research_ledger/README.md`                                                                                                             | 8    | "Forward runs"; inputs in a frozen checkout                                                                           |
-| `nightly/src/research_forward_step.py`, `nightly/src/monitoring.py`, `nightly/src/pipeline.py`, `nightly/src/constants.py`, image and CI files, `nightly/README.md`, their tests | 9    | the `research-forward-check` step                                                                                     |
+| File                                                                                                                                                                             | Task | Change                                                           |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- | ---------------------------------------------------------------- |
+| `ml/src/research_ledger/forward.py`, `ml/tests/test_research_ledger_forward.py`                                                                                                  | 1    | create                                                           |
+| `ml/src/research_ledger/verdict.py`, `ml/tests/test_research_ledger_verdict.py`                                                                                                  | 2    | add `pick_candidates`, `ForwardVerdict` and `forward_verdict`    |
+| `ml/src/research_ledger/plan.py`, `ml/src/research_ledger/fills.py`, `ml/tests/test_research_ledger_fills.py`, `ml/plans/_template.yaml`, `ml/plans/README.md`                   | 3    | six named fill checks; create `fills.py`                         |
+| `ml/src/research_ledger/family.py`, `ml/src/research_ledger/records.py`, `ml/src/research_ledger/report.py`, their tests                                                         | 4    | move the counted-run code into `family`; add the forward clauses |
+| `ml/src/research_ledger/ledger.py`, `ml/tests/test_research_ledger_run.py` (or a new `test_research_ledger_forward_run.py`)                                                      | 5, 6 | forward mode: start, then finish                                 |
+| `ml/src/research_ledger/report.py`, `ml/tests/test_research_ledger_report.py`                                                                                                    | 7    | forward runs and verdicts                                        |
+| `ml/src/research_ledger/README.md`                                                                                                                                               | 8    | "Forward runs"; inputs in a frozen checkout                      |
+| `nightly/src/research_forward_step.py`, `nightly/src/monitoring.py`, `nightly/src/pipeline.py`, `nightly/src/constants.py`, image and CI files, `nightly/README.md`, their tests | 9    | the `research-forward-check` step                                |
 
 ## Shared interfaces
 
@@ -303,15 +304,14 @@ def forward_candidates(ledger_store, locked: LockedPlan, locked_at: datetime) ->
 
 - **`plan.FILL_CHECKS`** becomes six names, each with a one-line description: one per lottery outcome column, and one for outcomes final at the close. The old `lottery-fire-outcome-filled` goes: no plan can name it (F13).
 
-  | Name                             | Column                        | Settled when                   |
-  | -------------------------------- | ----------------------------- | ------------------------------ |
-  | `lottery-trail30-10-settled`     | `realized_trail30_10_pct`     | `outcome_tape_version >= 1`    |
-  | `lottery-hard30m-settled`        | `realized_hard30m_pct`        | `outcome_tape_version >= 1`    |
-  | `lottery-tier50-holdeod-settled` | `realized_tier50_holdeod_pct` | `outcome_tape_version >= 1`    |
-  | `lottery-eod-settled`            | `realized_eod_pct`            | `outcome_tape_version >= 1`    |
-  | `lottery-flow-inversion-settled` | `realized_flow_inversion_pct` | `inversion_version >= 2`       |
-  | `final-at-close`                 | none                          | the session has closed         |
-
+  | Name                             | Column                        | Settled when                |
+  | -------------------------------- | ----------------------------- | --------------------------- |
+  | `lottery-trail30-10-settled`     | `realized_trail30_10_pct`     | `outcome_tape_version >= 1` |
+  | `lottery-hard30m-settled`        | `realized_hard30m_pct`        | `outcome_tape_version >= 1` |
+  | `lottery-tier50-holdeod-settled` | `realized_tier50_holdeod_pct` | `outcome_tape_version >= 1` |
+  | `lottery-eod-settled`            | `realized_eod_pct`            | `outcome_tape_version >= 1` |
+  | `lottery-flow-inversion-settled` | `realized_flow_inversion_pct` | `inversion_version >= 2`    |
+  | `final-at-close`                 | none                          | the session has closed      |
   - **`final-at-close` (F17)** is for a study whose outcome is known at the 16:00 close, such as `pin-analysis` or `credit-spread-regime`. It runs no query.
     - The window rule (Task 5) already makes every session in a forward run closed, so the check never finds a pending session.
     - A missing session row still ends the run `error` (Task 6).
@@ -329,6 +329,7 @@ def forward_candidates(ledger_store, locked: LockedPlan, locked_at: datetime) ->
   - **Two more ways a stamp can come or go** (the README says both):
     - A hand-run Bot-EOD pass also writes `inversion_version = 2`, and the tape's flow pass then skips that fire. So for the flow column, "settled" means a final value was written, not always by the tape.
     - A re-landed tape day clears that day's `outcome_tape_version` (the `enrich_step` docstring), so a settled session can become pending again. The first `ok` run's rows stand regardless.
+
 - **`plan.check_policy`** also refuses, in `_check_verdict` after its own `min_n` key check, a plan whose `verdict.thresholds.min_n` is above `windows.forward.n_sessions`. In `_check_windows`, a plan missing `min_n` would raise `KeyError` before `_check_verdict` names it.
   - Why: a set usually completes at `n_sessions` sessions with trades, so such a candidate would almost always fail on too few observations.
   - It is the forward twin of the holdout check in `cli`: the one that says the holdout "could never have enough observations".
@@ -480,14 +481,27 @@ def forward_candidates(ledger_store, locked: LockedPlan, locked_at: datetime) ->
 5. **`finish.json`** gains `forward`, which is for display (verdicts recompute from `daily.parquet`):
 
    ```json
-   {"eligible_through": "<date>|null", "fill_check": "<name>",
-    "candidates": [{"name": "...", "state": "complete|growing|starved",
-                    "with_trades": 0, "trades": 0, "last_session": "<date>|null"}],
-    "pending": ["<date>"], "stuck": ["<date>"], "fill_error": "<type>|null"}
+   {
+     "eligible_through": "<date>|null",
+     "fill_check": "<name>",
+     "candidates": [
+       {
+         "name": "...",
+         "state": "complete|growing|starved",
+         "with_trades": 0,
+         "trades": 0,
+         "last_session": "<date>|null"
+       }
+     ],
+     "pending": ["<date>"],
+     "stuck": ["<date>"],
+     "fill_error": "<type>|null"
+   }
    ```
 
    - `eligible_through` is the last eligible session in the window, null when there is none. It is never the declared end itself, which may be a weekend or holiday.
    - `stuck` is `forward.stuck(pending, eligible)`, and each stuck session also prints one stderr line: `research-ledger: <date> has fires not settled <n> sessions after it closed (stuck)`.
+
 6. **`daily.parquet`** uploads for `incomplete` runs too, when the code check passed.
 
 - [ ] **Step 1: Write the failing tests:**
@@ -507,6 +521,7 @@ def forward_candidates(ledger_store, locked: LockedPlan, locked_at: datetime) ->
   - `test_the_forward_block_is_redacted_like_every_record`.
 
   Replace `fills.pending_sessions` by module path in every test.
+
 - [ ] **Step 2: Watch them fail.**
 - [ ] **Step 3: Implement** beside `_daily_gap` and `_mark_unconfirmed`, keeping "the first cause wins".
 - [ ] **Step 4: Run** the forward-run and run files, the image-import tests and `nightly/tests/test_image_layout.py` under `$NPY`, ruff and Pyright.
