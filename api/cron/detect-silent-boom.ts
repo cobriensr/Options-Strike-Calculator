@@ -12,10 +12,10 @@
  * Neon HTTP 64 MB response cap on busy days (Sentry
  * SENTRY-EMERALD-DESERT-5S, 2026-05-08).
  *
- * Cooldown across cron-tick boundaries: queries silent_boom_alerts
- * for prior fires on the same chain within the last 60 min and
- * passes that as `priorLastFireMs` to the detector. Same pattern as
- * detect-lottery-fires.ts.
+ * Cooldown across cron-tick boundaries: reads each chain's newest
+ * alert in silent_boom_alerts over the last PRIOR_FIRE_LOOKBACK_MIN
+ * minutes and passes it as `priorLastFireMs` to the detector, which
+ * applies the 60-min cooldown. Same pattern as detect-lottery-fires.ts.
  *
  * Spec: docs/superpowers/specs/silent-boom-detector-2026-05-08.md
  */
@@ -85,10 +85,14 @@ import { CASH_INDEX_ROOTS } from '../_lib/constants.js';
 // chains whose first trade arrives ≥6 min into the window.
 const SCAN_WINDOW_MIN = 35;
 
-// Cooldown lookback for the per-chain priorLastFireMs seed. Detector
-// cooldown is 60 min (12 buckets × 5min); we look back 70 min to
-// absorb clock skew between cron invocations.
-const PRIOR_FIRE_LOOKBACK_MIN = 70;
+// Cooldown lookback for the per-chain priorLastFireMs seed, in minutes: the
+// scan window plus the cooldown, so it reads every stored alert that can block
+// a bucket of the window. It has room to spare (a bucket fires only after four
+// earlier ones), and reading an older alert blocks nothing extra, because the
+// detector's own cooldown test still decides.
+const PRIOR_FIRE_LOOKBACK_MIN =
+  SCAN_WINDOW_MIN +
+  (SILENT_BOOM_SPEC_V1.cooldownBuckets * SILENT_BOOM_BUCKET_MS) / 60_000;
 
 type DbNumeric = string | number;
 type DbNullableNumeric = DbNumeric | null;

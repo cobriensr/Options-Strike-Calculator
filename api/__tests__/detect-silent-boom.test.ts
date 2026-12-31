@@ -1,7 +1,18 @@
 // @vitest-environment node
 
-import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import { PGlite } from '@electric-sql/pglite';
 import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
+import { applyMigration, neonOverPglite } from './pglite-migrations';
 import type { AnchorLegs, AnchorRequest } from '../_lib/anchor-legs.js';
 import type { SpreadLeg } from '../../src/types/spread-legs.js';
 import { MULTI_LEG_TRADE_CODES } from '../_lib/multileg-codes.js';
@@ -3997,6 +4008,93 @@ describe('detect-silent-boom handler', () => {
       });
       expect(logger.error).not.toHaveBeenCalled();
       expect(logger.warn).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('cooldown seed, on the real SQL', () => {
+    // The seed statement decides which stored alerts can block a new one, and
+    // a canned seed row would block whatever its time bound is. So these tests
+    // run the statement the cron sends.
+    let pg: PGlite;
+
+    beforeAll(async () => {
+      pg = new PGlite();
+      await applyMigration(pg, 134);
+    });
+
+    afterAll(async () => {
+      await pg.close();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const storeAlert = (chain: string, ticker: string, bucketIso: string) =>
+      pg.query(
+        `INSERT INTO silent_boom_alerts (
+           date, bucket_ct, option_chain_id, underlying_symbol, option_type,
+           strike, expiry, dte, spike_volume, baseline_volume, spike_ratio,
+           ask_pct, vol_oi, entry_price, open_interest
+         )
+         VALUES ($1, $2, $3, $4, 'C', 100, $1, 0, 2000, 100, 20, 1, 0.4, 0.5, 5000)`,
+        [GUARD.today, bucketIso, chain, ticker],
+      );
+
+    // Four quiet buckets, then a spike at 14:45Z (09:45 CT).
+    const chainStream = (chain: string, ticker: string) =>
+      ['14:25', '14:30', '14:35', '14:40', '14:45'].map((hhmm) =>
+        bucketRow(
+          chain,
+          ticker,
+          'C',
+          100,
+          GUARD.today,
+          `${GUARD.today}T${hhmm}:00Z`,
+          { size: hhmm === '14:45' ? 2000 : 100 },
+        ),
+      );
+
+    it('seeds an alert 70 minutes back and not one 100 minutes back, so a spike 55 minutes after the first is not stored again', async () => {
+      const inReach = 'MADE260507C00100000';
+      const outOfReach = 'FAKE260507C00100000';
+      // 08:50 CT and 08:20 CT, seen from a run at 10:00:16 CT.
+      await storeAlert(inReach, 'MADE', '2026-05-07T13:50:00Z');
+      await storeAlert(outOfReach, 'FAKE', '2026-05-07T13:20:00Z');
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-05-07T15:00:16Z'));
+
+      let seedText = '';
+      let seedRows: { option_chain_id: string; last_ms: string }[] = [];
+      mockSql
+        .mockResolvedValueOnce([
+          ...chainStream(inReach, 'MADE'),
+          ...chainStream(outOfReach, 'FAKE'),
+        ])
+        .mockImplementationOnce(
+          async (strings: TemplateStringsArray, ...params: unknown[]) => {
+            seedText = strings.join('?');
+            seedRows = (await neonOverPglite(pg)(
+              strings,
+              ...params,
+            )) as typeof seedRows;
+            return seedRows;
+          },
+        );
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      expect(seedText).toContain('MAX(bucket_ct)');
+      expect(
+        seedRows.map((r) => [r.option_chain_id, Number(r.last_ms)]),
+      ).toEqual([[inReach, Date.parse('2026-05-07T13:50:00Z')]]);
+      // Only the chain whose alert was out of reach fires.
+      expect(res._json).toMatchObject({
+        status: 'success',
+        priorSeeds: 1,
+        totalFires: 1,
+      });
     });
   });
 });
