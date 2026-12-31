@@ -325,13 +325,12 @@ WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped
       The `db insert path` line is keyed by table. The shared option-trade handler and its SPY, SPXW and QQQ
       subclasses all write `ws_option_trades` (`_TABLE` in `handlers/option_trades.py`; the subclasses are in
       `handlers/interval_ba.py`), so there is one line for that table, from whichever writes first.
-- [ ] **Step 6: Revert if the first flushes fail.**
-      `git revert --no-edit $(git log --format=%h <first P4 Step 3 commit>^..HEAD -- uw-stream/)`, then push.
-      `git log` lists newest first, which is the order `git revert` needs. The command reverts every branch
-      commit that touches `uw-stream/` and leaves the spec and plan commits, which touch other files. After the
-      rebase (Step 2), write the exact SHA list into this step and dry-run it once, in a scratch worktree, with
-      the uw-stream suite. Revert that list, not the range: a later `uw-stream/` commit from other work would
-      fall inside the range.
+- [ ] **Step 6: Revert if the first flushes fail.** After the rebase (Step 2), list the SHAs with
+      `git log --format=%h <rebased base>..<rebased tip> -- uw-stream/` (newest first), write the list into this
+      step, and dry-run the revert once, in a scratch worktree, with the uw-stream suite. To revert:
+      `git revert --no-commit <that list>`, then one commit, `revert(uw-stream): Return bulk inserts to VALUES`,
+      then push. The list leaves out the spec and plan commits, which touch other files. Use the recorded list,
+      not a range up to `HEAD`: a later `uw-stream/` commit from other work would fall inside such a range.
       Outside the window the pre-push hook refuses it; the override needs the owner's go (open question 1). Then tell
       the owner what failed.
 - [ ] **Step 7: Record** an "As built" note in the spec's "P4: step 3" with Edit: commits, deploy id, push time,
