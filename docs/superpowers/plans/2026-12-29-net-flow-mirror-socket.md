@@ -76,6 +76,11 @@ stops counting channels that another socket also holds.
   Quality Gate).
 - Build on `origin/main` only after the IV stream half (Thu 2026-12-31) and Tier 2b unit 3 (Wed
   2026-12-30) are pushed. Push in a uw-stream window, earliest Fri 2027-01-01 16:00 CT.
+  As built (2026-12-31 ~17:00 CT): IV, P4 step 3 and the same-millisecond fix are all on
+  `origin/main`, and the branch is rebased onto it. The push also waits for the same-millisecond
+  fix's first live flushes to pass (the Mon 2027-01-04 08:42 CT check), so it is Mon 16:00 CT at
+  the earliest and shadow starts the session after. The spec's §3 and "Equal amounts before
+  `live`" now carry that fix's two changes for this branch.
 - Review tier Strict, and an owner read of the whole branch before the push.
 
 ## Review Focus

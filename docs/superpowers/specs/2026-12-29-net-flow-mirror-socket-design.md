@@ -112,10 +112,13 @@ from booting.
 
 ### 3. Dropping the second copy (`NetFlowHandler.enqueue`)
 
-Each mirrored tick then arrives twice. `ON CONFLICT (ticker, ts) DO NOTHING` (`_CONFLICT_COLS`,
-index `ws_net_flow_per_ticker_cov_uq`, which migration 210 put in place of `ws_net_flow_per_ticker_uq`)
-would already keep one row. The handler drops the copy before its
-queue anyway, the way `OptionTradesHandler.enqueue` does, for two reasons:
+Each mirrored tick then arrives twice. The flush would already keep one row of an identical copy:
+since the same-millisecond fix (`docs/superpowers/specs/2026-12-30-net-flow-same-ms-ticks-design.md`,
+live 2026-12-31), `NetFlowHandler._flush` drops an exact repeat (same ticker, millisecond and four
+amounts as the columns store them) and counts it in `same_ms_repeats`, under
+`ON CONFLICT (ticker, ts) DO NOTHING` (`_CONFLICT_COLS`, index `ws_net_flow_per_ticker_cov_uq`). The
+handler drops the copy before its queue anyway, the way `OptionTradesHandler.enqueue` does, for two
+reasons:
 
 - `dupes_dropped` shows that both sockets deliver, and `single_copy` counts ticks only one socket
   delivered, live, with nothing to run by hand. Not every single is a save: a tick `conn8` missed
@@ -123,9 +126,11 @@ queue anyway, the way `OptionTradesHandler.enqueue` does, for two reasons:
 - The key is the whole tick: `ticker`; the time `_transform` stores (the first of `_TIME_KEYS`,
   `time`, `tape_time`, `timestamp`, that parses, so a renamed stamp doesn't collapse keys); and
   `net_call_prem`, `net_put_prem`, `net_call_vol`, `net_put_vol`. Only an identical copy is
-  dropped. Two different ticks stamped in the same millisecond still both reach the insert, where
-  `ON CONFLICT` keeps one, as it does today. That keeps the open collision question (Not in scope)
-  apart.
+  dropped. Two different ticks stamped in the same millisecond both reach the flush, which stores
+  the second one microseconds later (the same-millisecond fix). So does a `conn8` copy whose
+  amounts differ from `conn5`'s: in `live` it would be stored as a second tick and counted twice.
+  That is why `live` waits for shadow results showing the copies carry equal amounts ("Shadow,
+  then live", below).
 
 Only payloads whose `ticker` is in `settings.net_flow_mirror_tickers` (§2) are keyed: the tickers
 the layout actually mirrored, not the switch. Other tickers, or all four when the mirror was left
@@ -202,6 +207,14 @@ repair rewrites only short minutes. So the mirror ships in `shadow` (owner decis
   proves nothing either way: it is neither clean nor a failure. _My call:_ after 3 clean shadow
   sessions, the owner is asked (AskUserQuestion) whether to set `live`. That change is made in a
   uw-stream window.
+- **Equal amounts before `live`** (the same-millisecond fix's Rollout, 2026-12-30). In `live` a
+  `conn8` copy whose amounts differ from `conn5`'s is stored as a second tick (§3), so the `live`
+  question also needs the shadow results to show the copies carry equal amounts. A differing copy
+  shows in `shadow` as one `conn5`-only and one `conn8`-only single in the same interval; a
+  delivery gap raises one side only. _My call:_ the question carries, for the 3 clean sessions,
+  every judged interval with no `conn5` or `conn8` reconnect in which both `primary_only_interval`
+  and `mirror_only_interval` are above 0. `live` is recommended only when there are none; with any,
+  the owner decides with those intervals in front of them. No count or threshold in code changes.
 - In `shadow`, `conn8` never stamps the four channels (its frames for them don't reach the
   router), so §4 matters only once `live` is set. It ships anyway, in Phase B.
 
@@ -299,7 +312,7 @@ Review tier: Strict, and an owner read before the push. _My call:_ the change al
 
 - Boot "connecting to WS": `conn8` lists the four `net_flow:` channels; 9 sockets; no `net_flow
 mirror skipped` event.
-- In `shadow` (from Mon 01-04): "net_flow mirror shadow" lines show copies matched every interval
+- In `shadow` (from the first session after the push): "net_flow mirror shadow" lines show copies matched every interval
   in regular hours, `conn5`-only and `conn8`-only about 0 in intervals with no `conn5` or `conn8`
   reconnect, and no `net_flow copies do not match (shadow)` event. Rows and minutes are unchanged
   from today. After 3 clean shadow sessions, the owner is asked about `live`.
@@ -323,9 +336,10 @@ mirror skipped` event.
 ## Not in scope
 
 - The other 28 of 49 differing SPX minutes, which have no reconnect. One example is 2026-12-29
-  14:26 CT, where the websocket shows $2.83M more call premium than REST. A test is queued:
-  compare rows attempted (Railway `flush_rows`) with rows landed in Neon (`received_at`). If that
-  shows `ON CONFLICT (ticker, ts)` dropping different same-millisecond ticks, that is its own spec.
+  14:26 CT, where the websocket shows $2.83M more call premium than REST. The queued test (rows
+  attempted vs rows landed) pointed at `ON CONFLICT (ticker, ts)` dropping different
+  same-millisecond ticks; that got its own spec,
+  `docs/superpowers/specs/2026-12-30-net-flow-same-ms-ticks-design.md`, live 2026-12-31.
 - Mirroring the other 83 `net_flow` tickers. No `flow_data` row is built from them, and a full
   `conn5` mirror needs a 10th socket.
 - Drops of every socket at once, and drops where `conn8` is down too.
