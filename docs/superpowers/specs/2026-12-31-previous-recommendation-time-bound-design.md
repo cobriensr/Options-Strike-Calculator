@@ -48,7 +48,7 @@ For a call on date D at entry time T, where T is that call's entry time and `asO
    - The stored `mode` is the model's own label (`saveAnalysis` stores `analysis.mode ?? 'entry'`), and `analyze.ts` saves a response that failed the schema as it was parsed. So any call can be stored under the wrong mode.
    - **A mislabelled review** (stored as `entry` or `midday`): the time bound (rule 2) still keeps it away from a midday set earlier in the day. What's left is a call with no `asOf` (rule 4), or a later review, reading it.
    - **A mislabelled midday** (stored as `entry`): a re-run of that midday at its own minute sees a "different mode" row, so rule 2 lets it in, and the re-run is shown the run it repeats. That breaks the owner's "Only earlier runs".
-   - What it would take: no stored row lacks a label today (0 of 251 have no `mode` in `full_response`, checked 2026-12-31), but a wrong label can't be detected, because the call's own mode isn't stored. Open question 6 is whether to store it.
+   - What it would take: no stored row lacks a label today (0 of 251 have no `mode` in `full_response`, checked 2026-12-31), but a wrong label can't be detected, because the call's own mode isn't stored. Phase 1a stores it from now on (open question 6, settled by the owner); past rows stay as stored.
 2. **Bound.** When `asOf` is defined, a row is a candidate only if its own `entry_time` parses (`parseEntryTimeAsUtc(row.entry_time, D)`) and is earlier than `asOf`, or at the same minute with a different mode from the call's. So a midday at 9:05 may read the 9:05 entry, but not an earlier midday at 9:05, and a review may read anything up to its own minute. A re-run at the same entry time is never shown the run it repeats (open question 1, settled by the owner). A live retry may still be; see open question 4.
    - A row whose `entry_time` doesn't parse is skipped. Every stored row parses today (all are `H:MM AM|PM CT`), so this only guards against bad future rows.
    - "Doesn't parse" includes a throw. `parseEntryTimeAsUtc` returns `undefined` for a string its pattern rejects (`09:35`, `9:35 AM`, `13:00 CT`). But it throws `RangeError` for one the pattern accepts with an hour or minute out of range (`13:00 PM CT`, `9:75 AM CT`), because `toISOString()` runs on an invalid date. So the lookup parses each row inside its own guard, and one bad row can't make the whole read throw.
@@ -62,7 +62,7 @@ For a call on date D at entry time T, where T is that call's entry time and `asO
    - This path is close to unreachable, because the browser always sends an entry time in that format.
 5. **The browser's copy** (`context.previousRecommendation`) is used only when the server's read throws, and never in a backtest.
    - When the read returns nothing, the call gets no previous recommendation. The copy is the last analysis the tab received, whatever its date and time, so it can't be trusted to come from earlier the same day (both cases under "What happens today").
-   - Today the copy also fills in when the server finds nothing. So a live midday whose entry wasn't stored loses that fallback, for example when the entry's save failed (`analyze.ts` gives up after 3 attempts and still returns the analysis). Whether to accept that is open question 5.
+   - Today the copy also fills in when the server finds nothing. So a live midday whose entry wasn't stored loses that fallback, for example when the entry's save failed (`analyze.ts` gives up after 3 attempts and still returns the analysis). The owner accepted that loss (open question 5).
    - The copy on a failed read stays a known gap; Phase 2 narrows the doc bullet to it.
 
 The output format of `getPreviousRecommendation` doesn't change.
@@ -71,13 +71,14 @@ The output format of `getPreviousRecommendation` doesn't change.
 
 ### Phase 1a: the bounded lookup (3 files)
 
-It ships on its own. The new `asOf` parameter is optional, and nothing passes it until 1b. Until then, the one change is that the server's read never returns a review. On a date with nothing else stored, the browser's copy still fills in, as it does today, until 1b.
+It ships on its own. The new `asOf` parameter is optional, and nothing passes it until 1b. Until then, the read changes in one way: it never returns a review. On a date with nothing else stored, the browser's copy still fills in, as it does today, until 1b. The save changes too: new rows store the mode the call asked for (open question 6).
 
 - `api/_lib/db-analyses.ts`: `getPreviousRecommendation(date, currentMode, asOf?: string)`.
   - The SQL selects the date's `entry` and `midday` rows (columns as today), with `ORDER BY created_at DESC LIMIT 50`. 50 is a bound, not a tuning knob: the most entry and midday rows any one date holds is 9 (checked 2026-12-31).
   - Cutting by `created_at` can, on a date with 50 or more newer rows, drop the only row that qualifies: for example a 9:05 entry behind 50 re-runs of the 11:05 midday. That's accepted. A read that returns all 50 rows logs a warning, so a cut can be seen.
   - Rules 2–4 run in TypeScript with `parseEntryTimeAsUtc`, so one parser serves both the call and the rows. Each row is parsed inside its own guard (rule 2).
   - The mode check of rule 1 is repeated in TypeScript, so a mocked or stray `review` row is never picked.
+- `api/_lib/db-analyses.ts`, `saveAnalysis`: the stored `mode` is `context.mode` when it is `entry`, `midday` or `review`, else `analysis.mode ?? 'entry'` as today. Its `context` parameter type gains `mode?: unknown`; `analyze.ts` already passes the whole request context, so it doesn't change. `full_response` still holds the model's own label.
 - Tests (written first, watched to fail):
   - `api/__tests__/db-analyses.test.ts` (mocked SQL):
     - picks the latest earlier entry time over a newer `created_at`;
@@ -89,13 +90,14 @@ It ships on its own. The new `asOf` parameter is optional, and nothing passes it
     - never picks a `review` row handed back by the mock;
     - with no `asOf`, picks by `created_at`, and in review mode still prefers a midday;
     - review mode prefers a bounded midday, else an entry;
-    - logs the warning when 50 rows come back.
+    - logs the warning when 50 rows come back;
+    - `saveAnalysis` stores `context.mode` over a different model label, falls back to the model's label when `context.mode` is missing or not one of the three, and to `entry` when both are missing (assert the value bound to the `mode` column).
   - The real SQL against Postgres, as a new `describe` in the existing `api/__tests__/db-analyses-pglite.test.ts`, on the tables `initDb` builds. Seed one date with entry `9:05 AM CT`, two middays at `10:30 AM CT` with different `created_at`, midday `11:05 AM CT`, midday `1:00 PM CT` and review `3:00 PM CT`. Give the rows a `created_at` order unlike their time order, with the review newest. Write PM times this way; `13:00 PM CT` makes the parser throw. Then:
     - a midday at 11:05 reads the newer 10:30 midday, not the 11:05 midday it would be re-running (the tie-break on real `created_at` values);
     - a midday at 12:00 reads the 11:05 midday, not the 1:00 PM one or the review;
     - a review at 3:00 PM reads the 1:00 PM midday;
     - the SQL's mode filter: seed 50 more reviews on the date, each newer than every entry and midday. A midday with no `asOf` reads the newest entry or midday. Without the filter, `LIMIT 50` returns only reviews, the TypeScript check drops them all, and the read comes back empty.
-  - `api/__tests__/db.test.ts` stays as it is. Its `getPreviousRecommendation` block passes no `asOf`, and every mocked row is an entry or a midday, so it should pass unchanged; it runs in the gate.
+  - `api/__tests__/db.test.ts` stays as it is. Its `getPreviousRecommendation` block passes no `asOf`, and every mocked row is an entry or a midday. Its `saveAnalysis` block passes no `context.mode` and checks only the call count. So it should pass unchanged; it runs in the gate.
 
 ### Phase 1b: the call site (5 files)
 
@@ -121,7 +123,7 @@ It ships on its own. The new `asOf` parameter is optional, and nothing passes it
 - `docs/AI_SYSTEMS.md`, "Known gaps":
   - Remove the bullet "the previous recommendation is read in backtests too …" from "Affects backtests and calls set to an earlier time".
   - Add the gap that's left under "Affects live answers". When the read fails on a live call, the browser's last analysis is used instead, and it can come from later that day or another day, such as yesterday's review in a tab left open overnight.
-  - If open question 4 is accepted, add under "Affects live answers" that a live retry may be shown its own first attempt.
+  - Add under "Affects live answers" that a live retry may be shown its own first attempt (open question 4, accepted by the owner).
 - `docs/case-studies/ai-engineering.md`, "What's still open": remove the clause "a midday call's previous recommendation can be a review written after the close;". A replay is a backtest, and rule 5 never uses the copy there.
 - `docs/FEATURES.md`: the line "Previous recommendation (for mid-day/review continuity …)" says the `lastAnalysisRef` fallback serves "first-run or backtest scenarios". It should say the fallback is used only when the server's read fails, and never in a backtest.
 
@@ -143,7 +145,7 @@ None. There's no migration, env var or new endpoint. The `analyses` columns used
    - A retry after "Server connection dropped" reads its own first attempt. `analyze.ts` calls `saveAnalysis` before it writes the response, and `useChartAnalysis` treats a dropped stream as `retryable`. Today's lookup does the same, because the newest `created_at` is that first attempt.
 2. **A live call with no usable entry time:** today's order, minus reviews (rule 4). The alternative, no previous recommendation, would drop continuity on a live call for a parsing slip.
 3. **The pglite test:** included. Two of its cases need real Postgres. The 50 extra reviews make the SQL's mode filter decide the answer, which the TypeScript mode check would otherwise hide. The two 10:30 middays run the tie-break on the `created_at` values the driver really returns.
-4. **A live retry (OWNER).** The same-minute rule stops a re-run only when it carries the same entry time.
+4. **A live retry: settled by the owner 2026-12-31, "Accept and document".** The same-minute rule stops a re-run only when it carries the same entry time.
    - **How a retry gets a new time.** During a session, `useAutoFill` moves the time to the clock, rounded down to 5 minutes, every 60 s unless the owner set it by hand. `useChartAnalysis` builds a fresh payload for each attempt, and an attempt can take minutes (`PER_ATTEMPT_TIMEOUT = 800_000`).
    - **What follows.** A live midday sent as `10:30 AM CT` is saved, then its stream drops. The retry goes out as `10:40 AM CT` and is shown the 10:30 run as earlier today, just as it would be today.
    - **The reverse.** Two separate live middays inside one 5-minute step share an entry time, so the second isn't shown the first.
@@ -151,11 +153,11 @@ None. There's no migration, env var or new endpoint. The `analyses` columns used
      - **Accept it and say so in AI_SYSTEMS.md.** The first attempt is not later data, only an anchor.
      - **Have the browser keep attempt 1's `entryTime` across its retries.** That touches `useChartAnalysis.ts`, which is out of scope, and mixes an old time with fresh market data.
    - Default pick: accept it.
-5. **A live midday with no stored entry (OWNER).** Rule 5 drops the browser's copy when the server finds nothing. A live midday whose entry wasn't saved then gets no previous recommendation, where today it gets the tab's last analysis. That copy is usually the morning's entry, but it can be yesterday's review or a later analysis. Two ways to settle it:
+5. **A live midday with no stored entry: settled by the owner 2026-12-31, "Accept the loss".** Rule 5 drops the browser's copy when the server finds nothing. A live midday whose entry wasn't saved then gets no previous recommendation, where today it gets the tab's last analysis. That copy is usually the morning's entry, but it can be yesterday's review or a later analysis. Two ways to settle it:
    - **Accept the loss.** No leak, but occasional lost continuity on a live trade.
    - **Keep the copy on a live call when the server finds nothing.** Continuity stays, and so does the cross-day leak.
    - Default pick: accept the loss.
-6. **A midday stored under the wrong mode (OWNER).** Rule 1 explains how a midday can be stored as `entry`. A re-run at its minute is then shown it, which breaks "Only earlier runs". No stored row lacks its label, but a wrong label can't be seen. Two ways to settle it:
+6. **A midday stored under the wrong mode: settled by the owner 2026-12-31, "Store the call's own mode".** Rule 1 explains how a midday can be stored as `entry`. A re-run at its minute is then shown it, which breaks "Only earlier runs". No stored row lacks its label, but a wrong label can't be seen. Two ways to settle it:
    - **Store the call's own mode.** `saveAnalysis` stores `context.mode` when it is `entry`, `midday` or `review`, and the model's label otherwise. This closes the gap for new rows; past rows stay as stored. `context.mode` isn't checked against the three values today (`analyzeBodySchema` is a loose record), hence the fallback. The cost: everything that reads `analyses.mode` then sees the requested mode, not the model's. That's in Phase 1a: `db-analyses.ts` and `db-analyses.test.ts`, no new file.
    - **Accept it and say so.** Nothing is built, and the gap stays as rare as a wrong label.
    - Default pick: store the call's own mode.
