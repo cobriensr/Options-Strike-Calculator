@@ -705,6 +705,7 @@ ON CONFLICT …`: the same text for every batch size, so asyncpg caches it, and 
   | the same, PGlite                                          | 3 statements, 0.49 s               | 0.73 s (slower)            |
 
   The wide batch was slower as unnest only on PGlite, which runs as WebAssembly; on 17.12 it was faster.
+  (One run; the Task 3 probe below found it slower on 17.12.)
   `ORDER BY u.uw_unnest_ord` adds no sort. `EXPLAIN ANALYZE` of the 5,000-row statement shows Insert, then
   Subquery Scan, then Function Scan, with no Sort node on either server, so the planner already knows a
   `WITH ORDINALITY` scan comes out in that order. The sort cannot spill past `work_mem`, and the rows still
@@ -736,8 +737,21 @@ against Task 1's DDL. The SQL was read from asyncpg's query logger.
   On 17.12 the wide 5,000-row batch was slower as unnest: in every run of the probe (1.03 to 1.21 s
   against 0.72 to 0.95 s) and in every run of a second script that alternated which form went first. Task
   1 found it faster in one run of the hand-built statement. Building the statement in Python is 34 ms of
-  the 1,093 ms, and the server's `EXPLAIN ANALYZE` execution time is 77 ms; where the rest goes was not
-  traced. At 500 rows, nearer the live flush sizes above, unnest was faster.
+  the 1,093 ms, and the server's `EXPLAIN ANALYZE` execution time is 77 ms. A trace on the same machine
+  that night found the rest. About 800 ms is asyncpg encoding the arrays, about 150 ms is Docker
+  Desktop's loopback carrying the 6.2 MB message, and about 97 ms is Postgres (Bind, Execute and
+  `COMMIT`). Past 64 KB, asyncpg grows a buffer to the size it needs plus 1 KB
+  (`WriteBuffer._reallocate`), and `array_encode` writes every item into one buffer, so a text array of
+  1 KB items reallocates once per item. Past about 1 MB the Windows heap moves the block about once in
+  five, so the cost grows with the square of the size. `VALUES` pays the same cost, but in three smaller
+  messages. A replay of the growth rule on `python:3.12-slim`, uw-stream's base image, took 20 ms for
+  5,000 items against 758 ms on Windows, so Railway should not pay it. That is inferred from the replay,
+  not measured with asyncpg on Linux. On this machine, turning jit off, the plan mode, the `ORDER BY`
+  and a reworded text changed nothing beyond noise. Slices of 500 or 1,000 rows in one transaction took
+  the batch to about 195 ms. Other programs held the CPU near 100% throughout, so differences under
+  about 200 ms are noise. The branch adds no cap on rows per statement: live flushes are about 500 rows,
+  and the largest drain is `BACKLOG_BATCH_MAX` (5,000) rows. At 500 rows, nearer the live flush sizes
+  above, unnest was faster.
   PGlite, two runs, was noisy: the bars took 0.61 to 1.53 s as unnest against 1.11 to 3.34 s, and the
   wide batch 0.85 to 1.00 s against 0.62 to 1.19 s.
 
