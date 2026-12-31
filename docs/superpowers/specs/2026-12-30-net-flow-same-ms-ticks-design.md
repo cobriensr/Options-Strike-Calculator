@@ -151,6 +151,14 @@ No reader changes.
 - **Two edges, no bug:**
   - `scripts/_lib/fire-flow-correction.ts` sums websocket rows `WHERE ts <= fire_at`, so a tick shifted to the fire's own millisecond plus k µs falls outside. `flowAtFireTime` compares millisecond-truncated JS Dates and counts it. In that one-millisecond case the correction script and the detect cron disagree by that one tick.
   - The Neon driver parses `timestamptz` into a JS Date, which has no microseconds, so `api/net-flow-history.ts` can emit two points with the same ISO `ts`. The client's `dedupAscending` keeps the last point per second, which is the right one.
+- **A reader still being designed: the lottery streaming detector.** Its spec
+  (`docs/superpowers/specs/2026-12-29-lottery-streaming-detector-design.md`) re-reads `ws_net_flow_per_ticker` with
+  a 60 s overlap and merges rows "by their key", and its plan has not chosen the key.
+  - A key of (ticker, ts) read as a JS Date would merge a shifted row into its neighbour, because the Neon driver
+    drops microseconds. The kept tick would then drop out of the detector's sums.
+  - So the key must tell two rows of one millisecond apart: the row `id`, or `ts` read as text with microseconds.
+  - The plan hands this to that work before this fix ships (plan Task 5, Step 0). Found by the plan's review,
+    2026-12-30.
 - **One more exception to rule (a) of `rollups.ready`.**
   - Rule (a) assumes the handler stores ticks in order within one daemon generation. A flush's first insert now commits later ticks before its second insert writes an earlier, shifted one.
   - So a backlog flush spanning more than `SETTLE_S` (5 s) past a label's cutoff can let the rollup freeze that label without the shifted tick, if it reads between the two inserts. Today that tick is lost for good, so this is no worse.
