@@ -23,9 +23,13 @@ DIR holds:
 The figure files and the history hold stored values (lowest, highest, sums), so DIR belongs
 under `docs/tmp/` and is never committed. Nothing else holds one.
 
+Neon trims some tables. A session whose rows are gone is judged from its file, and passed over
+when it has none. One with a damaged file, or one made by other SQL, is passed over too, and the
+run says which.
+
 Exit codes: 0 done, findings or not; 1 a read or write failed; 2 bad arguments or settings, or
-a file `--judge-only` lacks; 3 out of time, run the same command again. An error is its class
-name only, because its message can carry a host.
+a file `--judge-only` lacks for rows Neon still holds; 3 out of time, run the same command
+again. An error is its class name only, because its message can carry a host.
 
 Spec: docs/superpowers/specs/2026-12-29-stored-values-check-design.md
 """
@@ -104,6 +108,7 @@ HISTORY_PREFIX = "research/stored-values/history/"
 DEFAULT_ENV_FILE = Path(__file__).resolve().parents[2] / ".env.local"
 
 _AGAIN = "run the same command again"
+_PAIR_TABLE = "ws_option_trades"  # the trimmed table behind the rule of trades and fires
 
 
 def _now() -> datetime:
@@ -116,6 +121,10 @@ class NoSavedFiguresError(Exception):
 
 class RefusedError(Exception):
     """Bad arguments or settings: the message is printed and the exit code is 2."""
+
+
+class RowsGoneError(Exception):
+    """Neon trimmed a session's rows between `has` and the end of its read."""
 
 
 # ---------------------------------------------------------------------------
@@ -135,8 +144,8 @@ class SavedSource:
     """A `Source` over `folder`. It answers from the files, and reads through `live` what they
     lack and saves it. Without `live` it opens nothing, and `missing` names what had no file.
 
-    It also keeps what the run's files need (`timings`, `mostly_empty`) and prints a progress
-    line for each table and named rule; `finish` prints the last one.
+    It also keeps what the run's files need (`timings`, `mostly_empty`, `left_out_lines`) and
+    prints a progress line for each table and named rule; `finish` prints the last one.
     """
 
     def __init__(self, folder: Path, live: Source | None) -> None:
@@ -144,6 +153,8 @@ class SavedSource:
         self._live = live
         self._columns: Mapping[str, tuple[Column, ...]] | None = None
         self.missing: set[str] = set()
+        # By table or rule: sessions with an unusable file, whose rows Neon no longer holds.
+        self._left_out: defaultdict[str, set[date]] = defaultdict(set)
         self.timings: defaultdict[str, dict[str, dict[str, float]]] = defaultdict(dict)
         self._counts: defaultdict[tuple[str, str], list[int]] = defaultdict(lambda: [0, 0, 0])
         self._sessions: defaultdict[tuple[str, str], set[date]] = defaultdict(set)
@@ -163,7 +174,16 @@ class SavedSource:
         return self._columns
 
     def has(self, table: Table, session: date) -> bool:
-        return self._in_neon(table, session) or self._saved(table, session) is not None
+        if self._in_neon(table, session) or self._saved(table, session) is not None:
+            return True
+        self._leave_out(table.name, table.name, session)
+        # The rule of trades and fires loses the day with the trades. Say so for it too when an
+        # unusable file is why: its own, or the trades'.
+        if table.name == _PAIR_TABLE and (
+            self._saved_pairs(session) is None or self._path(table.name, session).exists()
+        ):
+            self._leave_out(TRADES_AND_FIRES, "pairs", session)
+        return False
 
     def session(
         self, table: Table, session: date, *, only: Container[str] | None = None
@@ -183,6 +203,8 @@ class SavedSource:
             began = monotonic()
             figures = self._live.session(table, session, only=read)
             saved = SavedFigures(figures, read, monotonic() - began)
+            if not self._in_neon(table, session):  # trimmed since `has`: it may hold none
+                raise RowsGoneError(table.name)
             save_figures(saved, sql_hash(table, columns), self._path(table.name, session))
             self._from_neon += 1
         return self._give(table, saved, wanted)
@@ -198,11 +220,10 @@ class SavedSource:
         )
 
     def pairs(self, session: date) -> PairDay:
-        trades = TABLES["ws_option_trades"]
-        path = self._path("pairs", session)
-        if not self._in_neon(trades, session) and not _usable(load_pairs, path, sql_hash("pairs")):
+        if not self._in_neon(TABLES[_PAIR_TABLE], session) and self._saved_pairs(session) is None:
             # A saved file of the table made the day count, but its trades are gone from Neon:
             # a read now would hold none, and must not be saved as what the day held.
+            self._leave_out(TRADES_AND_FIRES, "pairs", session)
             return PairDay(session, frozenset(), frozenset(), frozenset())
         return self._rule(
             TRADES_AND_FIRES,
@@ -234,6 +255,24 @@ class SavedSource:
                     f"{len(self._sessions[table, column])} sessions"
                 )
         return lines
+
+    def left_out_lines(self) -> list[str]:
+        """A line for each table or rule that was judged without sessions it has a file of."""
+        return [
+            f"{name}: judged without {len(days)} of its sessions "
+            f"({', '.join(day.isoformat() for day in sorted(days))}): their files are damaged "
+            "or were made by other SQL, and their rows are gone from Neon"
+            for name, days in sorted(self._left_out.items())
+        ]
+
+    def _leave_out(self, name: str, kind: str, session: date) -> None:
+        """Note a session without usable figures: one with a file, as that file is unusable.
+        One without any is the ordinary trimmed session."""
+        if self._path(kind, session).exists():
+            self._left_out[name].add(session)
+
+    def _saved_pairs(self, session: date) -> tuple[PairDay, float] | None:
+        return _usable(load_pairs, self._path("pairs", session), sql_hash("pairs"))
 
     def _progress(self, name: str) -> None:
         if name != self._name:
@@ -381,6 +420,9 @@ def _settings(
     for name in [*args.table, *(name for name, _ in args.sessions)]:
         if name not in TABLES:
             raise RefusedError(f"{name} is not a checked table")
+    for name, _ in args.sessions:
+        if args.table and name not in args.table:
+            raise RefusedError(f"--sessions {name}: --table leaves it out")
     latest = last_completed_session(now)
     last = args.to or (saved[2] if saved else latest)
     if last > latest:
@@ -449,9 +491,11 @@ def _database_url() -> str:
 
 
 def _judge(source: SavedSource, settings: RunSettings) -> tuple[State, RunResult]:
+    # The tables Neon trims are read first: their rows can go while the run reads.
+    trimmed_first = sorted(TABLES.items(), key=lambda item: item[1].keeps is None)
     tables = {
         name: table
-        for name, table in TABLES.items()
+        for name, table in trimmed_first
         if not settings.tables or name in settings.tables
     }
     since = dict.fromkeys([*tables, ETF_RATIO, TRADES_AND_FIRES], settings.first)
@@ -501,7 +545,11 @@ def _write_files(
     _write_json(out / "timings.json", source.timings)
     listed = "\n".join(f"- {line}" for line in source.mostly_empty()) or "none"
     report = f"{report_markdown(result, last)}\n## Columns more than half empty or zero\n\n"
-    (out / "report.md").write_text(f"{report}{listed}\n", encoding="utf-8")
+    report += f"{listed}\n"
+    if left_out := source.left_out_lines():
+        report += "\n## Sessions judged without their files\n\n"
+        report += "".join(f"- {line}\n" for line in left_out)
+    (out / "report.md").write_text(report, encoding="utf-8")
 
 
 def _exit_code(result: RunResult) -> int:
@@ -554,9 +602,10 @@ def _run(args: argparse.Namespace) -> int:
             open_db, _database_url(), statement_timeout_ms=STATEMENT_TIMEOUT_MS, read_only=True
         )
         live = NeonSource(connect, stop_at=stop_at)
-    args.out.mkdir(parents=True, exist_ok=True)
-    if saved is None:
-        _write_json(run_file, settings.to_json())
+        # Before the first read. A run that only judges writes nothing until it has a result.
+        args.out.mkdir(parents=True, exist_ok=True)
+        if saved is None:
+            _write_json(run_file, settings.to_json())
 
     source = SavedSource(args.out / "figures", live)
     try:
@@ -568,6 +617,8 @@ def _run(args: argparse.Namespace) -> int:
         raise _lacking(source) from None
     finally:
         source.finish()
+        for line in source.left_out_lines():
+            print(line)
         if live is not None:
             live.close()
     if source.missing:

@@ -1622,9 +1622,14 @@ PYTHONPATH=src:../scripts:../ml/src python -m stored_values_cli --out ../docs/tm
   allows market hours (it refuses only 18:00 to 05:00 CT, when Neon sleeps), but a long read
   beside the live writers is not the plan. It starts no query in the last 2 minutes before
   `--until` (CT), which is 18:00 unless you give an earlier one.
+- **Trimmed tables.** Neon drops rows of a few tables, some of them between 06:00 and 07:15
+  CT, so a run reads those tables first. A session whose rows go while it is being read is not
+  saved: its table is `not checked`, the run ends with `1`, and the same command again passes
+  that session over.
 - **Exit code `3` is normal on a first run**: the time ran out before the reading did. Run
   the same command again, and it reads only what is missing. `0` is done, findings or not;
-  `1` a read or a write failed; `2` bad arguments or settings, or a file `--judge-only` lacks.
+  `1` a read or a write failed; `2` bad arguments or settings, or a file `--judge-only` lacks
+  for rows Neon still holds.
 - **The folder.** Keep `--out` under `docs/tmp/` and never commit it: the files under
   `figures/` and `history.json.gz` hold stored values (lowest, highest, sums). `report.md`,
   `findings.json`, `timings.json` and what it prints hold names, counts, shares, ratios and
@@ -1637,9 +1642,17 @@ PYTHONPATH=src:../scripts:../ml/src python -m stored_values_cli --out ../docs/tm
   `--env-file`. It takes `DATABASE_URL_UNPOOLED`, or else `DATABASE_URL`.
 - `--table NAME …` checks only those tables, and leaves out the two named rules (an index
   against its ETF, trades against fires) and the check for unlisted tables. `--sessions NAME=N`
-  goes back only N sessions for that table and keeps all three.
+  goes back only N sessions for that table and keeps all three; with `--table`, it may name
+  only a table listed there.
 - `--judge-only` judges the saved figures again and opens no connection, at any hour: use it
-  after changing a threshold. A missing or out-of-date file stops it, naming the table.
+  after changing a threshold. For a session whose rows Neon still holds, a missing, damaged or
+  out-of-date file stops it (`2`), naming the table.
+- **A session whose rows Neon has trimmed** is judged from its file, in both modes. With no
+  file it is passed over, which is normal. With a damaged one, or one made by other SQL, it is
+  passed over too, and the run prints the table and the dates and lists them in `report.md`:
+  no later run can bring those rows back.
+- **A saved read is made again when its SQL changes**, not when the Python that combines the
+  rows does. After such a change, use a new `--out`.
 - `--publish` uploads the history to `research/stored-values/history/{date}.json.gz` after a
   run that judged every due session. It needs the whole nightly environment (`load_settings`).
   It refuses when a history is already in R2 or with `--table` or `--refilled`, and uploads

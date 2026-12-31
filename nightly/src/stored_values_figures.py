@@ -588,7 +588,10 @@ _HASHED_SESSION = date(2026, 6, 1)
 def sql_hash(read: Table | Literal["etf_ratio", "pairs"], columns: Sequence[Column] = ()) -> str:
     """The hash of the SQL of one read, so that a saved read is made again once it changes: of
     a table's session with all of `columns`, or of a named rule. It covers every parameter that
-    the session's date doesn't set."""
+    the session's date doesn't set.
+
+    It covers the SQL only, not what Python then does with the rows: after a change in how they
+    are combined, a saved read still counts, so a run needs a new `--out`."""
     if read == "etf_ratio":
         statements = [_etf_ratio_sql(_HASHED_SESSION)]
     elif read == "pairs":

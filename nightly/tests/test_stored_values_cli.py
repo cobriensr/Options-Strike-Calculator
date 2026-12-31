@@ -96,6 +96,8 @@ class Neon:
         self.calls.append((table.name, session))
         self.asked[table.name, session] = frozenset(only)
         self._took(conn, table.name)
+        if not figures.readable(table, session, self.clock.now):  # the trim has run
+            return SessionFigures(session, {}, {}, 0, frozenset())
         wanted = figures.wanted_columns(table, columns, only)
         return SessionFigures(
             session,
@@ -141,6 +143,7 @@ class Store:
         self.listed = 0
         self.fail: Exception | None = None
         self.appears: str | None = None  # a key that is there from the second listing on
+        self.fail_upload: Exception | None = None
 
     def list(self, prefix: str) -> dict[str, int]:
         if self.fail:
@@ -150,6 +153,8 @@ class Store:
         return {key: 1 for key in keys if key.startswith(prefix)}
 
     def put_file(self, key: str, path: Path) -> int:
+        if self.fail_upload:
+            raise self.fail_upload
         self.uploaded[key] = path.read_bytes()
         return len(self.uploaded[key])
 
@@ -454,6 +459,7 @@ def test_a_damaged_run_file_exits_2(rig, capsys):
         (("--table", "nope"), "nope"),
         (("--sessions", "nope=3"), "nope"),
         (("--sessions", f"{TABLE}=1000"), "holiday table"),
+        (("--table", TABLE, "--sessions", f"{FIRES}=3"), f"--sessions {FIRES}: --table"),
     ],
 )
 def test_bad_dates_and_names_exit_2_before_anything_is_opened(rig, capsys, args, said):
@@ -624,6 +630,13 @@ def test_a_table_whose_columns_changed_is_read_again(rig):
     assert rig.neon.sessions(TABLE) == [date(2026, 6, 26), END]
 
 
+def test_judge_only_on_a_new_folder_writes_nothing_there(rig):
+    assert rig.one("--judge-only", "--from", "2026-06-25") == 2
+
+    assert not rig.out.exists()
+    assert rig.one("--from", "2026-06-26") == 0  # so the refused run pinned no dates
+
+
 def test_judge_only_names_a_table_without_a_file_and_writes_nothing(rig, capsys):
     assert rig.one("--from", "2026-06-25") == 0
     rig.figures_file(TABLE, date(2026, 6, 26)).unlink()
@@ -677,6 +690,127 @@ def test_the_named_rules_are_saved_and_judged_again_from_their_files(rig):
     assert rig("--judge-only") == 0
 
     assert rig.neon.opened == []
+
+
+# ---------------------------------------------------------------------------
+# Rows that Neon trims
+# ---------------------------------------------------------------------------
+
+TRIMMED = "gexbot_snapshots"  # the rows of END go on Wednesday 2026-07-01, 07:15 CT
+LEFT_OUT = (
+    "judged without 1 of its sessions (2026-06-29): their files are damaged or were made by "
+    "other SQL, and their rows are gone from Neon"
+)
+
+
+def break_the_file(rig, monkeypatch, how: str) -> None:
+    """Make the saved read of `TRIMMED` for END unusable."""
+    if how == "damaged":
+        rig.figures_file(TRIMMED, END).write_bytes(b"not gzip")
+    else:
+        changed = TABLES | {TRIMMED: replace(TABLES[TRIMMED], where="price > 0")}
+        monkeypatch.setattr(cli, "TABLES", changed)
+
+
+def test_the_tables_neon_trims_are_read_first(rig):
+    rig.clock.now = datetime(2026, 6, 30, 5, 0, tzinfo=CT)  # before any of END's rows go
+
+    assert rig("--from", "2026-06-29") == 0
+
+    read = [name for name, _ in rig.neon.calls if name in TABLES]
+    trimmed = [name for name, table in TABLES.items() if table.keeps]
+    assert read[: len(trimmed)] == trimmed
+
+
+def test_rows_trimmed_while_they_are_read_are_never_saved(rig):
+    rig.clock.now = datetime(2026, 7, 1, 7, 12, tzinfo=CT)
+    rig.neon.minutes = 2  # the column list is read by 07:14, the session by 07:16
+    args = ("--table", TRIMMED, "--from", "2026-06-29", "--to", "2026-06-29")
+
+    assert rig(*args) == 1
+
+    assert not rig.figures_file(TRIMMED, END).exists()
+    found = rig.json("findings.json")["findings"]
+    assert [(f["rule"], f["note"]) for f in found] == [("not checked", "RowsGoneError")]
+    rig.neon.calls.clear()
+    assert rig(*args) == 0
+    assert rig.neon.sessions(TRIMMED) == []
+    assert rig.json("findings.json")["findings"] == []
+
+
+@pytest.mark.parametrize("how", ["damaged", "other SQL"])
+@pytest.mark.parametrize("mode", [("--judge-only",), ()], ids=["judge-only", "live"])
+def test_an_unusable_file_of_rows_that_are_gone_is_listed(rig, monkeypatch, capsys, how, mode):
+    args = ("--table", TRIMMED, "--from", "2026-06-29")
+    assert rig(*args) == 0
+    break_the_file(rig, monkeypatch, how)
+    rig.clock.now = NOW + timedelta(days=7)
+    rig.neon.calls.clear()
+    capsys.readouterr()
+
+    assert rig(*args, *mode) == 0
+
+    assert f"{TRIMMED}: {LEFT_OUT}" in capsys.readouterr().out.splitlines()
+    assert f"## Sessions judged without their files\n\n- {TRIMMED}: {LEFT_OUT}\n" in rig.report()
+    assert rig.neon.sessions(TRIMMED) == []
+
+
+def test_the_sessions_left_out_are_printed_when_the_run_is_refused_too(rig, monkeypatch, capsys):
+    args = ("--table", TRIMMED, TABLE, "--from", "2026-06-29")
+    assert rig(*args) == 0
+    break_the_file(rig, monkeypatch, "damaged")
+    rig.figures_file(TABLE, END).unlink()  # Neon still holds these rows
+    rig.clock.now = NOW + timedelta(days=7)
+    capsys.readouterr()
+
+    assert rig(*args, "--judge-only") == 2
+
+    assert f"{TRIMMED}: {LEFT_OUT}" in capsys.readouterr().out.splitlines()
+
+
+def end_of_the_trades(rig, how: str, name: str) -> None:
+    """Damage or remove one of the two saved reads that END's trades and fires rest on."""
+    path = rig.figures_file(name, END)
+    if how == "damaged":
+        path.write_bytes(b"not gzip")
+    elif how == "missing":
+        path.unlink()
+
+
+@pytest.mark.parametrize(
+    ("pairs_file", "table_file", "listed"),
+    [
+        # The rule's line, then the table's.
+        pytest.param("damaged", "usable", (True, False), id="pairs unusable"),
+        pytest.param("damaged", "damaged", (True, True), id="both unusable"),
+        pytest.param("damaged", "missing", (True, False), id="pairs unusable, no table"),
+        pytest.param("usable", "damaged", (True, True), id="table unusable"),
+        pytest.param("usable", "missing", (False, False), id="nothing unusable"),
+    ],
+)
+@pytest.mark.parametrize("mode", [("--judge-only",), ()], ids=["judge-only", "live"])
+def test_the_rule_says_which_days_an_unusable_file_cost_it(
+    rig, capsys, pairs_file, table_file, listed, mode
+):
+    assert rig("--from", "2026-06-29") == 0
+    end_of_the_trades(rig, pairs_file, "pairs")
+    end_of_the_trades(rig, table_file, "ws_option_trades")
+    rig.clock.now = NOW + timedelta(days=7)
+    capsys.readouterr()
+
+    assert rig(*mode) == 0
+
+    said = capsys.readouterr().out.splitlines()
+    rule, table = f"trades and fires: {LEFT_OUT}", f"ws_option_trades: {LEFT_OUT}"
+    assert (rule in said, table in said) == listed
+
+
+def test_a_trimmed_session_with_no_file_is_passed_over_without_a_line(rig, capsys):
+    assert rig("--table", TRIMMED, "--from", "2026-06-25") == 0  # 25 and 26 are gone by now
+
+    assert rig.neon.sessions(TRIMMED) == [END]
+    assert "judged without" not in capsys.readouterr().out
+    assert "judged without" not in rig.report()
 
 
 # ---------------------------------------------------------------------------
@@ -970,6 +1104,28 @@ def test_a_run_without_a_restart_prints_no_restart_line(rig, capsys):
     assert rig.one("--from", "2026-06-26") == 0
 
     assert "restarts not finished" not in capsys.readouterr().out
+
+
+def test_a_failed_upload_exits_1_and_says_nothing_was_published(rig, capsys):
+    rig.store.fail_upload = EndpointConnectionError(endpoint_url="https://made-up-host.invalid")
+
+    assert rig("--publish", "--from", "2026-06-26") == 1
+
+    said = capsys.readouterr()
+    assert "error: EndpointConnectionError" in said.err
+    assert "published" not in said.out + said.err
+    assert "made-up-host" not in said.out + said.err
+    assert said.out.splitlines()[-1] == "run the same command again"
+
+
+@pytest.mark.parametrize("name", [TABLE, "pairs", "etf_ratio"])
+def test_a_saved_read_that_cannot_be_written_exits_1(rig, name):
+    (rig.out / "figures").mkdir(parents=True)
+    (rig.out / "figures" / name).write_text("in the way", encoding="utf-8")
+
+    assert rig("--from", "2026-06-26") == 1
+
+    assert "not checked (FileExistsError)" in rig.report()
 
 
 def test_an_r2_error_exits_1_before_anything_is_read(rig, capsys):
