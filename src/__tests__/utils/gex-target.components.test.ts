@@ -644,7 +644,7 @@ describe('clarity', () => {
   // volume): no reading. The neutral 0.5 zeroes the composite's clarity term,
   // so the row can neither raise nor lower a score. Negative values are the
   // most common kind in the stored history.
-  it.each([1.5, 4, 199, -1.5, -4, -199])(
+  it.each([1.0001, 1.5, 4, 199, -1.0001, -1.5, -4, -199])(
     'returns the neutral 0.5 when callRatio is %s (an old-scale row)',
     (callRatio) => {
       expect(clarity(makeFeatures({ callRatio }))).toBe(0.5);

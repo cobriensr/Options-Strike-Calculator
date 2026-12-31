@@ -349,7 +349,8 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
 
   it('fires on 4/23 7105 charm (57x reproduction)', async () => {
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
-    // gex_target for 7105 — call_ratio < 1.5 required
+    // gex_target for 7105 — the call_ratio must pass the gate: from -1 to 0,
+    // or above 1/1.5 and at most 1
     mockSql.mockResolvedValueOnce([
       { gex_dollars: '500000000', call_ratio: '0.8' },
     ]);
@@ -413,7 +414,10 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
   // call_ratio is the call share of gamma volume, -1..+1. A value larger than
   // 1 in size is a row on the old scale: no reading.
   it.each([
+    ['-199', false], // old scale
     ['-4', false], // old scale
+    ['-1.5', false], // old scale
+    ['-1.0001', false], // just past the largest size a new value has
     ['-1', true], // puts only
     ['-0.5', true],
     ['0', true], // balanced, or no flow
@@ -421,6 +425,8 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
     [String(2 / 3), false], // exactly 5 to 1: the tuned cutoff
     ['0.7', true], // more than 5 to 1
     ['1', true], // calls only
+    ['1.0001', false], // just past the largest size a new value has
+    ['1.5', false], // old scale: the tuned rule refused an old 1.5
     ['4', false], // old scale
     ['199', false], // old scale
     [null, false],
