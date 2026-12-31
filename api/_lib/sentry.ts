@@ -8,9 +8,15 @@
 import * as Sentry from '@sentry/node';
 import type { Event } from '@sentry/node';
 import { optionalEnv } from './env.js';
+import { PARSE_BODY_WITHHELD, redactErrorText } from './redact-error.js';
 import { uw429Kind } from './uw-429-kind.js';
 
 const FILTERED = '[Filtered]';
+
+// How deep the string walk goes. The SDK normalizes extra, contexts and
+// breadcrumb data to 3 levels, and the deepest field it builds itself (a stack
+// frame's variable) is 8 down. Anything nested further is filtered whole.
+const MAX_WALK_DEPTH = 10;
 
 // The two cookie headers, matched by exact name: `cookie-policy` is a
 // different header.
@@ -241,7 +247,46 @@ function scrubQueryString(request: NonNullable<Event['request']>): void {
   }
 }
 
-/** Scrub credentials from the request, extra and tags of any event type. */
+/**
+ * Pass every string under `node` through `redactErrorText`, in place. An
+ * Upstash request body or a Schwab token can sit in any of them: exception
+ * values, the message, extra, contexts, breadcrumbs, tags.
+ */
+function redactStrings(node: object, depth: number): void {
+  const record = node as Record<string, unknown>;
+  for (const [key, value] of Object.entries(record)) {
+    // The SDK's own bookkeeping holds live Scope objects and is never sent.
+    if (depth === 0 && key === 'sdkProcessingMetadata') continue;
+    if (typeof value === 'string') {
+      const redacted = redactErrorText(value);
+      if (redacted !== value) record[key] = redacted;
+    } else if (typeof value === 'object' && value !== null) {
+      if (depth < MAX_WALK_DEPTH) redactStrings(value, depth + 1);
+      else record[key] = FILTERED;
+    }
+  }
+}
+
+/**
+ * A failed Upstash parse quotes what it failed on: its own message holds the
+ * reply's first 200 characters, and the `SyntaxError` behind it can quote it
+ * too. Neither has a shape to redact by, so both values are replaced whole.
+ */
+function withholdParseBodies(event: Event): void {
+  const values = event.exception?.values;
+  if (!values?.some(({ type }) => type === 'UpstashJSONParseError')) return;
+  for (const exception of values) {
+    const { type } = exception;
+    if (type === 'UpstashJSONParseError' || type === 'SyntaxError') {
+      exception.value = PARSE_BODY_WITHHELD;
+    }
+  }
+}
+
+/**
+ * Scrub credentials from the request, extra and tags of any event type, and
+ * Upstash request bodies and Schwab tokens from every string in it.
+ */
 function scrubEvent(event: Event): void {
   const { request } = event;
   if (request) {
@@ -258,6 +303,8 @@ function scrubEvent(event: Event): void {
   }
   filterKeys(event.extra, isSecretNamedKey);
   filterKeys(event.tags, isSecretNamedKey);
+  withholdParseBodies(event);
+  redactStrings(event, 0);
 }
 
 Sentry.init({

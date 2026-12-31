@@ -8,7 +8,13 @@
  * metrics are emitted with the right attributes.
  */
 
+import { Redis } from '@upstash/redis';
 import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
+
+// The suite-wide mock blocks the client's request method. The token redaction
+// tests drive the real one against a stubbed fetch (see `blockRedisRequests`
+// in db-guard.ts).
+vi.mock('@upstash/redis', (importOriginal) => importOriginal());
 
 // vi.hoisted runs before vi.mock hoisting — safe to reference in factory
 const {
@@ -1828,5 +1834,191 @@ describe('query-string secret redaction', () => {
         expected,
       );
     });
+  });
+});
+
+// =============================================================
+// Upstash request bodies and Schwab tokens, anywhere in an event
+// Spec: docs/superpowers/specs/2026-12-31-schwab-token-log-leak.md, Phase A.
+// Every token is made up.
+// =============================================================
+
+describe('Sentry.init token redaction', () => {
+  const beforeSend = initOptions?.beforeSend;
+  const beforeSendTransaction = initOptions?.beforeSendTransaction;
+
+  const ACCESS = 'made-up-access-0001';
+  const REFRESH = 'made-up-refresh-0002';
+  const PARSE_WITHHELD = 'Upstash response was not valid JSON (body withheld)';
+  // The escaped form a record takes inside a request body.
+  const ESCAPED = `\\"accessToken\\":\\"${ACCESS}\\",\\"refreshToken\\":\\"${REFRESH}\\"`;
+  const CLEAN =
+    '\\"accessToken\\":\\"[Filtered]\\",\\"refreshToken\\":\\"[Filtered]\\"';
+
+  const expectNoToken = (event: unknown): void => {
+    expect(JSON.stringify(event)).not.toContain(ACCESS);
+    expect(JSON.stringify(event)).not.toContain(REFRESH);
+  };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps both tokens of a real UpstashError out of the event', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ error: 'ERR fake' }), { status: 400 }),
+      ),
+    );
+    const redis = new Redis({
+      url: 'https://upstash.invalid',
+      token: 'made-up',
+      retry: { retries: 0 },
+      enableTelemetry: false,
+    });
+    const err = await redis
+      .set('schwab:tokens', { accessToken: ACCESS, refreshToken: REFRESH })
+      .then(
+        () => Promise.reject(new Error('the call succeeded')),
+        (thrown: unknown) => thrown as Error,
+      );
+    expect(err.message).toContain(ACCESS);
+
+    const result = beforeSend!({
+      exception: { values: [{ type: err.name, value: err.message }] },
+    });
+
+    expectNoToken(result);
+    expect(result).toEqual({
+      exception: { values: [{ type: 'UpstashError', value: 'ERR fake' }] },
+    });
+  });
+
+  it('filters an escaped token in an exception value with no marker', () => {
+    const result = beforeSend!({
+      exception: { values: [{ type: 'Error', value: `batch ${ESCAPED}` }] },
+    });
+
+    expect(result).toEqual({
+      exception: { values: [{ type: 'Error', value: `batch ${CLEAN}` }] },
+    });
+  });
+
+  it('withholds an UpstashJSONParseError value and every SyntaxError value', () => {
+    const result = beforeSend!({
+      exception: {
+        values: [
+          // A JSON.parse message quotes the text it failed on.
+          { type: 'SyntaxError', value: `Unexpected token, "${ACCESS}"` },
+          {
+            type: 'UpstashJSONParseError',
+            value: `Unable to parse response body: ${REFRESH}`,
+          },
+          { type: 'Error', value: 'Token store read failed' },
+        ],
+      },
+    });
+
+    expect(result).toEqual({
+      exception: {
+        values: [
+          { type: 'SyntaxError', value: PARSE_WITHHELD },
+          { type: 'UpstashJSONParseError', value: PARSE_WITHHELD },
+          { type: 'Error', value: 'Token store read failed' },
+        ],
+      },
+    });
+  });
+
+  it('keeps a SyntaxError value when no Upstash parse failed', () => {
+    const event = () => ({
+      exception: {
+        values: [{ type: 'SyntaxError', value: 'Unexpected end of input' }],
+      },
+    });
+
+    expect(beforeSend!(event())).toEqual(event());
+  });
+
+  it.each([
+    ['beforeSend', beforeSend],
+    ['beforeSendTransaction', beforeSendTransaction],
+  ])(
+    '%s filters every string in the event: extra, contexts, breadcrumbs',
+    (_name, hook) => {
+      const event = (tokens: string) => ({
+        message: `batch ${tokens}`,
+        // An Error in `extra` reaches the hook as `{ message, stack }`.
+        extra: {
+          message: `batch ${tokens}`,
+          nested: { err: { stack: `Error: ${tokens}\n    at x (x.js:1:1)` } },
+          list: [`batch ${tokens}`, 7, null],
+        },
+        contexts: { state: { last: tokens } },
+        breadcrumbs: [{ message: tokens, data: { body: tokens } }],
+        tags: { detail: tokens },
+      });
+
+      const result = hook!(event(ESCAPED));
+
+      expectNoToken(result);
+      expect(result).toEqual(event(CLEAN));
+    },
+  );
+
+  it('cuts the request body from a string in extra', () => {
+    const result = beforeSend!({
+      extra: { message: `ERR fake, command was: [["set","k","${ESCAPED}"]]` },
+    });
+
+    expect(result).toEqual({ extra: { message: 'ERR fake' } });
+  });
+
+  it('returns an event with no token unchanged', () => {
+    const event = () => ({
+      message: 'cron failed',
+      exception: {
+        values: [
+          {
+            type: 'Error',
+            value: 'connection lost',
+            stacktrace: {
+              frames: [{ filename: 'a.ts', lineno: 3, in_app: true }],
+            },
+          },
+        ],
+      },
+      extra: { rows: 4, note: 'ok', empty: null },
+      breadcrumbs: [{ message: 'fetch', data: { status_code: 500 } }],
+    });
+
+    expect(beforeSend!(event())).toEqual(event());
+  });
+
+  it("leaves the SDK's own processing metadata alone", () => {
+    // It holds live Scope objects and is dropped before the event is sent.
+    const sdkProcessingMetadata = { capturedSpanScope: { last: ESCAPED } };
+
+    beforeSendTransaction!({ sdkProcessingMetadata });
+
+    expect(sdkProcessingMetadata.capturedSpanScope.last).toBe(ESCAPED);
+  });
+
+  it('filters whole what is nested past the depth it walks', () => {
+    let deep: Obj = { value: ESCAPED };
+    for (let level = 0; level < 20; level++) deep = { deep };
+
+    expectNoToken(beforeSend!({ extra: deep }));
+  });
+
+  it('ends on an event that refers back to itself', () => {
+    const extra: Obj = { detail: ESCAPED };
+    extra.self = extra;
+
+    const result = beforeSend!({ extra }) as { extra: Obj };
+
+    expect(result.extra.detail).toBe(CLEAN);
   });
 });
