@@ -766,6 +766,13 @@ Yes. Ruled 2026-12-23: `db.py` writes `ws_option_trades`, which feeds Take-It, s
 writes is an owner read at the Strict tier. Step 2 (Task 8) went through it, and the owner approved
 it on 2026-12-23. Step 3, if it is built, is one too.
 
+Step 3 went through it on 2026-12-31 (`db.py` at `f0a5bfce8..515d0f707`). The owner approved it, for the
+Mon 2027-01-04 16:00–16:45 CT window, and settled the plan's open questions:
+
+- If the first live flushes fail, a go to set `UW_STREAM_PUSH_WINDOW_OK` for the one revert commit only.
+- No fallback to `VALUES`.
+- The table shape is kept for the life of the process, with no time limit.
+
 ### P4: files
 
 - Step 2: `uw-stream/src/db.py`, `uw-stream/tests/test_db_bulk.py`, a new scan test
