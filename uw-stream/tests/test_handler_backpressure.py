@@ -85,8 +85,12 @@ async def test_block_policy_drops_after_timeout_when_queue_full(monkeypatch):
     """Regression for C1: ``block`` policy must NOT freeze the receive
     task when no consumer is draining the queue. After
     BLOCK_PUT_TIMEOUT_S the payload is dropped and the counter ticks.
+
+    The 5 s guard only ends a frozen put; it does not time a working one,
+    so a busy machine has a wide margin over the 20 ms timeout. The
+    recorded ``wait_for`` timeout shows the put was given the patched value.
     """
-    import time
+    import asyncio
 
     from config import settings
     from handlers import base as base_mod
@@ -96,19 +100,26 @@ async def test_block_policy_drops_after_timeout_when_queue_full(monkeypatch):
     monkeypatch.setattr(settings, "ws_queue_size", 1)
     monkeypatch.setattr(settings, "ws_backpressure_policy", "block")
     monkeypatch.setattr(base_mod, "BLOCK_PUT_TIMEOUT_S", 0.02)
+    # Record the timeout the block branch gives ``wait_for``. This replaces
+    # ``asyncio.wait_for`` everywhere, so the guard below calls the real one.
+    real_wait_for = asyncio.wait_for
+    given: list[float | None] = []
+
+    async def recording_wait_for(aw, timeout):
+        given.append(timeout)
+        return await real_wait_for(aw, timeout)
+
+    monkeypatch.setattr(base_mod.asyncio, "wait_for", recording_wait_for)
 
     h = _CountingHandler()
     await h.enqueue({"seq": 0})  # fills the queue
     assert state.handler(h.name).drop_count == 0
 
-    started = time.monotonic()
-    await h.enqueue({"seq": 1})  # must time out and drop
-    elapsed = time.monotonic() - started
+    # Must time out and drop. A frozen put raises TimeoutError here.
+    await real_wait_for(h.enqueue({"seq": 1}), timeout=5.0)
 
     assert state.handler(h.name).drop_count == 1
-    # 100ms ceiling — well below the 20s WS ping timeout, well above the
-    # 20ms put timeout configured above so no flakiness on slow runners.
-    assert elapsed < 0.1, f"block-put waited {elapsed:.3f}s — too long"
+    assert given == [0.02]
 
 
 @pytest.mark.asyncio
