@@ -21,17 +21,18 @@
  * (50-80 ms each on Windows) or command-line length limit. The per-file calls
  * left name a file, not a pathspec.
  *
- * Node builtins and ./git-run.mjs only, at load time: `prettier` is loaded
- * with import() when there is something to format, so a docs-only commit pays
- * for Node and one git call, and a checkout with no node_modules fails inside
- * the CLI's try (the hook runs in worktrees that have none).
+ * Node builtins, ./git-run.mjs and ./prettier-text.mjs only, at load time:
+ * `prettier` is loaded with import() when there is something to format, so a
+ * docs-only commit pays for Node and one git call, and a checkout with no
+ * node_modules fails inside the CLI's try (the hook runs in worktrees that have
+ * none).
  */
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { git } from './git-run.mjs';
+import { EXTENSIONS, prettierText } from './prettier-text.mjs';
 
-/** The extensions of Prettier's glob in `review:steps` (package.json). */
-export const EXTENSIONS = ['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx'];
+export { EXTENSIONS };
 
 const EXTENSION_SUFFIXES = new Set(EXTENSIONS.map((ext) => `.${ext}`));
 
@@ -154,25 +155,14 @@ function workingCopyIs(abs, text) {
  * @param {string} mode Index mode.
  * @param {Set<string>} unstaged Names whose working copy differs from the index.
  * @param {typeof import('prettier')} prettier
- * @param {string[]} ignorePath
  * @returns {Promise<boolean>}
  */
-async function formatCandidate(
-  cwd,
-  name,
-  mode,
-  unstaged,
-  prettier,
-  ignorePath,
-) {
+async function formatCandidate(cwd, name, mode, unstaged, prettier) {
   const abs = path.join(cwd, name);
-  if ((await prettier.getFileInfo(abs, { ignorePath })).ignored) return false;
-
   const text = git(['-C', cwd, 'cat-file', 'blob', `:${name}`], process.env);
-  // .editorconfig too, as the Prettier CLI reads it.
-  const config = await prettier.resolveConfig(abs, { editorconfig: true });
-  const output = await prettier.format(text, { ...config, filepath: abs });
-  if (output === text) return false;
+  const output = await prettierText({ prettier, root: cwd, name, text });
+  // Null is a file Prettier ignores.
+  if (output === null || output === text) return false;
 
   const oid = git(['-C', cwd, 'hash-object', '-w', '--stdin'], process.env, {
     input: output,
@@ -228,16 +218,10 @@ export async function formatStaged(cwd) {
     splitNul(git(['-C', cwd, 'diff', '--name-only', '-z'], process.env)),
   );
   const prettier = await import('prettier');
-  const ignorePath = [
-    path.join(cwd, '.gitignore'),
-    path.join(cwd, '.prettierignore'),
-  ];
 
   for (const [name, mode] of candidates) {
     try {
-      if (
-        await formatCandidate(cwd, name, mode, unstaged, prettier, ignorePath)
-      ) {
+      if (await formatCandidate(cwd, name, mode, unstaged, prettier)) {
         result.formatted.push(name);
       }
     } catch (err) {
