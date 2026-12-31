@@ -246,6 +246,17 @@ def fetch_gex_target(strike: float, ts: pd.Timestamp) -> dict:
             'call_ratio': float(df.iloc[0]['call_ratio'])}
 
 
+def passes_call_ratio_gate(ratio: pd.Series) -> pd.Series:
+    """The `call_ratio < 1.5` filter, on the stored call share (-1..+1).
+
+    The filter was tuned on gross gamma volume over net. The stored ratio is
+    now its reciprocal, so the same rows pass at <= 0 or > 1/1.5. A value
+    larger than 1 in size is a row still on the old scale, and a missing one
+    is no reading: both are refused.
+    """
+    return (ratio.abs() <= 1) & ((ratio <= 0) | (ratio > 1 / 1.5))
+
+
 def oos_run() -> tuple[pd.DataFrame, pd.DataFrame]:
     I_rows: list[dict] = []
     L_rows: list[dict] = []
@@ -428,14 +439,14 @@ def main():
         print('\nI OOS filter combinations (R_120m):')
         report_filter('baseline (v2: deep_neg + strike_dist>=15)', I_oos)
         report_filter('v3: + gex_dollars < 1e9', I_oos[I_oos['gex_dollars'] < 1e9])
-        report_filter('v3: + call_ratio < 1.5',
-                      I_oos[I_oos['call_ratio'] < 1.5] if 'call_ratio' in I_oos.columns else pd.DataFrame())
+        report_filter('v3: + call_ratio <= 0 or > 1/1.5',
+                      I_oos[passes_call_ratio_gate(I_oos['call_ratio'])] if 'call_ratio' in I_oos.columns else pd.DataFrame())
 
     if not L_oos.empty:
         print('\nL OOS filter combinations (R_180m):')
         report_filter('baseline (v2: + strike_dist>=10)', L_oos, R_col='R_180m')
-        report_filter('v3: + call_ratio < 1.5',
-                      L_oos[L_oos['call_ratio'] < 1.5] if 'call_ratio' in L_oos.columns else pd.DataFrame(), R_col='R_180m')
+        report_filter('v3: + call_ratio <= 0 or > 1/1.5',
+                      L_oos[passes_call_ratio_gate(L_oos['call_ratio'])] if 'call_ratio' in L_oos.columns else pd.DataFrame(), R_col='R_180m')
         report_filter('v3 alt: + entry_px <= 1.0',
                       L_oos[L_oos['entry_px'] <= 1.0], R_col='R_180m')
 
