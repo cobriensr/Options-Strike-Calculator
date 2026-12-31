@@ -1,9 +1,12 @@
-"""Tests for market_calendar: the trade window the all-copies-silent alert runs in (Task 7).
+"""Tests for market_calendar: the trade window the all-copies-silent alert runs in (Task 7),
+and the futures feed window the reconnect storm alert runs in.
 
 ``in_trade_window`` says when option trades must be flowing: a trading day, from
 09:31 ET up to one minute before the close (16:00 ET, 13:00 on an early-close
-day). The holiday data is a copy of ``src/data/marketHours.ts``, and the parity
-test below reads that file, so an edit to one calendar without the other fails here.
+day). ``feed_window_start`` says when the futures session around an instant opened,
+or that no futures feed is expected. The holiday data is a copy of
+``src/data/marketHours.ts``, and the parity test below reads that file, so an edit to
+one calendar without the other fails here.
 """
 
 from __future__ import annotations
@@ -17,15 +20,18 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+import futures_front_month
 import market_calendar
 from market_calendar import (
     EARLY_CLOSE_DATES,
     MARKET_CLOSED_DATES,
+    feed_window_start,
     in_trade_window,
     session_bounds,
 )
 
 _ET = ZoneInfo("America/New_York")
+_CT = ZoneInfo("America/Chicago")
 # uw-stream/tests/test_market_calendar.py -> the repo root is two levels up.
 _MARKET_HOURS_TS = Path(__file__).resolve().parents[2] / "src" / "data" / "marketHours.ts"
 
@@ -256,6 +262,93 @@ def test_session_bounds_a_date_in_both_lists_counts_as_closed(monkeypatch):
 
     assert "2026-11-26" in MARKET_CLOSED_DATES
     assert session_bounds(date(2026, 11, 26)) is None
+
+
+# --- the futures feed window -------------------------------------------------------
+
+
+def _ct(year: int, month: int, day: int, hour: int, minute: int = 0, second: int = 0) -> datetime:
+    """A Chicago wall-clock time, as the UTC instant the caller passes in."""
+    return datetime(year, month, day, hour, minute, second, tzinfo=_CT).astimezone(UTC)
+
+
+@pytest.mark.parametrize(
+    "now",
+    [
+        pytest.param(_ct(2026, 12, 26, 12, 0), id="saturday"),
+        pytest.param(_ct(2027, 1, 3, 12, 0), id="sunday-noon"),
+        pytest.param(_ct(2026, 12, 29, 16, 30), id="the-daily-break"),
+        pytest.param(_ct(2026, 12, 31, 20, 0), id="the-evening-before-a-closed-trade-date"),
+        pytest.param(_ct(2027, 1, 8, 16, 30), id="friday-after-the-close"),
+        pytest.param(_ct(2027, 1, 8, 17, 30), id="friday-evening"),
+        pytest.param(_ct(2026, 12, 24, 14, 0), id="half-day-afternoon"),
+        pytest.param(_ct(2027, 3, 14, 16, 30), id="dst-sunday-before-the-open"),
+    ],
+)
+def test_no_feed_is_expected(now):
+    assert feed_window_start(now) is None
+
+
+@pytest.mark.parametrize(
+    ("now", "opened"),
+    [
+        pytest.param(_ct(2027, 1, 3, 17, 30), _ct(2027, 1, 3, 17, 0), id="sunday-after-the-open"),
+        pytest.param(_ct(2026, 12, 29, 10, 0), _ct(2026, 12, 28, 17, 0), id="tuesday-morning"),
+        # 17:00 CDT is 22:00Z. Clocks went forward at 02:00 that morning.
+        pytest.param(
+            _ct(2027, 3, 14, 17, 30),
+            datetime(2027, 3, 14, 22, 0, tzinfo=UTC),
+            id="dst-sunday-after-the-open",
+        ),
+        # The edges: the open is inside, the close is not.
+        pytest.param(_ct(2026, 12, 29, 17, 0), _ct(2026, 12, 29, 17, 0), id="at-the-open"),
+        pytest.param(_ct(2026, 12, 29, 15, 59, 59), _ct(2026, 12, 28, 17, 0), id="before-close"),
+        pytest.param(_ct(2026, 12, 24, 12, 14, 59), _ct(2026, 12, 23, 17, 0), id="before-halt"),
+    ],
+)
+def test_the_feed_window_opened_at(now, opened):
+    start = feed_window_start(now)
+
+    assert start == opened
+    assert start.utcoffset() == timedelta(0)
+
+
+@pytest.mark.parametrize(
+    "now",
+    [
+        pytest.param(_ct(2026, 12, 29, 16, 0), id="at-the-close"),
+        pytest.param(_ct(2026, 12, 24, 12, 15), id="at-the-half-day-halt"),
+        pytest.param(_ct(2027, 1, 3, 16, 59, 59), id="before-the-sunday-open"),
+    ],
+)
+def test_the_feed_window_is_shut_at_its_edges(now):
+    assert feed_window_start(now) is None
+
+
+def test_feed_window_start_rejects_a_naive_datetime():
+    # A naive value would be read as the machine's local time.
+    with pytest.raises(ValueError, match="timezone-aware"):
+        feed_window_start(datetime(2026, 12, 29, 10, 0))
+
+
+def test_the_trade_date_agrees_with_the_front_month_rule():
+    """``_trade_date`` is a second copy of ``futures_front_month.trade_date``: this module
+    is standard library only and cannot import it."""
+    spans = [
+        (datetime(2026, 12, 20, tzinfo=UTC), datetime(2027, 1, 11, tzinfo=UTC)),
+        # The whole Chicago day of the spring-forward.
+        (datetime(2027, 3, 14, tzinfo=UTC), datetime(2027, 3, 16, tzinfo=UTC)),
+    ]
+    checked = 0
+    for start, end in spans:
+        instant = start
+        while instant < end:
+            expected = futures_front_month.trade_date(instant)
+            assert market_calendar._trade_date(instant) == expected, instant
+            instant += timedelta(hours=1)
+            checked += 1
+
+    assert checked == (22 + 2) * 24
 
 
 # --- the data ----------------------------------------------------------------------

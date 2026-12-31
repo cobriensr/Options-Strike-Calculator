@@ -1,10 +1,11 @@
-"""The trading session, and the window in which option trades must be flowing.
+"""The trading session, the window in which option trades must be flowing, and the
+window in which a futures feed is expected.
 
 ``session_bounds`` gives the regular session of one date: the 09:30 ET open and the
 close, as UTC instants, or None on a weekend or a closure. The close is 16:00 ET, or
-13:00 ET on an early-close day. It is the one place the calendar rules live, and it
-is for the rollups that sum a day's ticks, which need to know where a session begins
-and ends.
+13:00 ET on an early-close day. It is the one place the regular session's rules live,
+and it is for the rollups that sum a day's ticks, which need to know where a session
+begins and ends.
 
 ``stuck_sockets`` alerts when every copy of a trade feed has gone silent (pipeline
 diagnostics, Task 7). That is only an alarm inside the hours when trades arrive, so
@@ -14,12 +15,20 @@ close. Both margins are deliberate: the minute after the open lets trading start
 the minute before the close stays clear of the equity options' 16:00 close, after
 which the shard that carries them has no trades.
 
+The reconnect storm alert (``connector``) asks ``feed_window_start``, so it pages only
+while the CME equity futures session is on, and counts only reconnects since that
+session opened. The session of a trade date runs from 17:00 CT on the evening before
+it to 16:00 CT on it, 12:15 CT on a date in ``EARLY_CLOSE_DATES``. A date in
+``MARKET_CLOSED_DATES`` has none, though CME runs a short session on some NYSE
+holidays (MLK Day, for one): a storm then is logged and pages nobody. The design
+accepts that.
+
 The two collections are a copy of ``src/data/marketHours.ts`` (the daemon has no
 other calendar and no way to read the TypeScript at runtime).
 ``tests/test_market_calendar.py`` reads that file and fails when the copies
 differ, so an edit to one has to go to the other. A holiday that is in neither
-list reads as a trading day, and the alert would fire once for it: the TS file's
-own test forces a yearly update, and the parity test carries it here.
+list reads as a trading day, and the silent-feed alert would fire once for it: the TS
+file's own test forces a yearly update, and the parity test carries it here.
 
 Pure: no I/O, no state. A date in both lists counts as closed, as ``isHalfDay``
 treats it in TypeScript.
@@ -33,6 +42,15 @@ from types import MappingProxyType
 from zoneinfo import ZoneInfo
 
 _ET = ZoneInfo("America/New_York")
+_CT = ZoneInfo("America/Chicago")
+
+# The futures session of a trade date, in CT wall clock time: it opens on the evening
+# before, and closes on the date itself, earlier on a half day.
+_FUTURES_OPEN_CT = time(17, 0)
+_FUTURES_CLOSE_CT = time(16, 0)
+_FUTURES_EARLY_CLOSE_CT = time(12, 15)
+# A session opens at 17:00 CT, so seven hours on puts all of it on its trade date.
+_TRADE_DATE_OFFSET = timedelta(hours=7)
 
 # The regular session opens at this ET time.
 _SESSION_OPEN_ET = time(9, 30)
@@ -143,3 +161,39 @@ def in_trade_window(now_utc: datetime) -> bool:
         return False
     open_utc, close_utc = bounds
     return open_utc + _OPEN_LEAD <= et < close_utc - _CLOSE_MARGIN
+
+
+def _trade_date(now_utc: datetime) -> date:
+    """The CME trade date of ``now_utc``: the CT date of the instant plus seven hours.
+
+    The same rule as ``futures_front_month.trade_date``, which this module cannot
+    import: scripts load it by path, so it stays standard library only. A test holds
+    the two equal.
+    """
+    return (now_utc.astimezone(UTC) + _TRADE_DATE_OFFSET).astimezone(_CT).date()
+
+
+def feed_window_start(now_utc: datetime) -> datetime | None:
+    """When the futures session around ``now_utc`` opened, or None when none is on.
+
+    The session of trade date D runs from 17:00 CT on D - 1 up to, not including,
+    16:00 CT on D, or 12:15 CT when D is in ``EARLY_CLOSE_DATES``. None between
+    sessions (the daily break, the weekend) and for a D that is a weekend day or in
+    ``MARKET_CLOSED_DATES``. The open is UTC-aware, built from the Chicago wall
+    clock, so daylight saving needs no handling here.
+
+    Raises ValueError for a naive datetime, which would otherwise be read as the
+    machine's local time.
+    """
+    if now_utc.tzinfo is None:
+        raise ValueError(f"feed_window_start needs a timezone-aware datetime, got {now_utc!r}")
+    day = _trade_date(now_utc)
+    iso = day.isoformat()
+    if day.weekday() >= 5 or iso in MARKET_CLOSED_DATES:
+        return None
+    close = _FUTURES_EARLY_CLOSE_CT if iso in EARLY_CLOSE_DATES else _FUTURES_CLOSE_CT
+    open_ct = datetime.combine(day - timedelta(days=1), _FUTURES_OPEN_CT, tzinfo=_CT)
+    close_ct = datetime.combine(day, close, tzinfo=_CT)
+    if not open_ct <= now_utc < close_ct:
+        return None
+    return open_ct.astimezone(UTC)
