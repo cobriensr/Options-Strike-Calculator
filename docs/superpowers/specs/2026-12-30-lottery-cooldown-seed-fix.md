@@ -12,7 +12,7 @@
 **Goal:** the fire cron's cooldown seed reads every stored fire that can block a tick in its slice, so the 10–12-minute gap stops writing repeat fires.
 
 - This closes the gap the live cron has had since 2026-11-06. Since that day every live repeat has the gap's pattern (below).
-- It does not make a repeat impossible. Two runs that overlap, or a print that lands late, could still give one. A guard in the cron reports any that are left.
+- It does not make a repeat impossible. Of the cron's own runs, two that overlap can still write one: one reads its seed before the other's INSERT commits. A late print can leave a stored fire that complete data wouldn't give, but not a second fire, since a seeded cooldown also blocks every tick before the seed. A manual replay or backfill writing today's rows could also trip the guard, which reports any repeat that is left.
 
 ## What happens today
 
@@ -123,7 +123,7 @@ Phase 1 has four parts. They are committed separately and pushed together: part 
   - "What happens today" cites `PRIOR_FIRE_LOOKBACK_MIN = 10`;
   - it says the cron never writes a fire within 5 minutes of a stored one;
   - owner question 1's default says there are never two alerts inside one cooldown.
-- The first two are corrected in place. The third is the text of a decided owner question: its wording stays, and a dated correction note follows it. Each names this spec and says "rare, not never", naming what is left (overlapping runs, a late print).
+- The first two are corrected in place. The third is the text of a decided owner question: its wording stays, and a dated correction note follows it. Each names this spec and says "rare, not never", naming what is left (overlapping runs).
 
 ### Push and landing
 
@@ -196,3 +196,4 @@ The production counts split the stored repeats into four groups.
 
 - The streaming service's own cooldown rule (Plan B).
 - Wave-2's matching rule. After the fix, wave-2 still matches same-chain fires 5–60 minutes later, as it is meant to; only the repeats inside 5 minutes stop.
+- The old outage-replay scripts with hard-coded past dates (`scripts/replay-silent-boom-2026-05-18.ts` and `-2026-05-20.ts` at 70 minutes, `scripts/replay-lottery-fires-2026-05-18.ts` at 10). `ws_option_trades` keeps 2 days, so a rerun reads nothing. The newest Silent Boom replay, `scripts/replay-silent-boom-2026-06-10.ts`, is fixed here, since it is the likely template for the next outage. The lottery 06-10 and `-corrected` replays seed from an in-memory map with no age limit, so they don't have the gap.
