@@ -214,7 +214,9 @@ Single asyncio process:
    per column, so its text is the same for every batch size. Each table's
    column types are read from `pg_catalog` on its first write and kept for
    the process, and read again after a write to that table fails with a
-   Postgres error that is not transient. A table with an array column
+   Postgres error that is not transient. After a migration changes the type
+   of a column uw-stream writes, redeploy uw-stream in its push window, so
+   the new type is read. A table with an array column
    (`interval_ba_alerts`, `interval_ba_live_settings`) keeps multi-row
    `VALUES`, chunked when a batch passes the parameter limit, as does a
    write to a column whose type is not a built-in scalar. The first write to
