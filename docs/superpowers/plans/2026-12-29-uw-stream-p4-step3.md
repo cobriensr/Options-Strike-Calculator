@@ -318,11 +318,20 @@ WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped
       `shape_reject` or `db transient error` lines, Sentry quiet. 17:00–19:15 CT: `futures_trades` flushes (each
       minute until 18:00, then the first held night slot at 19:00, `NIGHT_START_HOUR_CT` in `night_window.py`) and
       `futures_blocks` when it writes, each with its `db insert path` line. 08:30–08:45 CT next morning:
-      `option_trades` (and the SPY, SPXW, QQQ subclasses), flow-alerts, net_flow, gex_strike_expiry and
+      `option_trades`, flow-alerts, net_flow, gex_strike_expiry and
       off_lit_trades flush, each with `path="unnest"`; `interval_ba_live_settings` (written once per process, on the first Interval B/A flush,
       `_record_live_settings_once` in `interval_ba.py`) and
       `interval_ba_alerts` (only when an alert fires) with `path="values"` when they write.
-- [ ] **Step 6: Revert if the first flushes fail.** `git revert --no-edit <Task 2 sha> <Task 3 sha>`, then push.
+      The `db insert path` line is keyed by table. The shared option-trade handler and its SPY, SPXW and QQQ
+      subclasses all write `ws_option_trades` (`_TABLE` in `handlers/option_trades.py`; the subclasses are in
+      `handlers/interval_ba.py`), so there is one line for that table, from whichever writes first.
+- [ ] **Step 6: Revert if the first flushes fail.**
+      `git revert --no-edit $(git log --format=%h <first P4 Step 3 commit>^..HEAD -- uw-stream/)`, then push.
+      `git log` lists newest first, which is the order `git revert` needs. The command reverts every branch
+      commit that touches `uw-stream/` and leaves the spec and plan commits, which touch other files. After the
+      rebase (Step 2), write the exact SHA list into this step and dry-run it once, in a scratch worktree, with
+      the uw-stream suite. Revert that list, not the range: a later `uw-stream/` commit from other work would
+      fall inside the range.
       Outside the window the pre-push hook refuses it; the override needs the owner's go (open question 1). Then tell
       the owner what failed.
 - [ ] **Step 7: Record** an "As built" note in the spec's "P4: step 3" with Edit: commits, deploy id, push time,
@@ -332,6 +341,10 @@ WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped
 
 - [ ] **Step 1:** On the first full session after the push, repeat Task 9's measurement (Tier 2 plan, Task 7
       method: 390 minute lines, 08:30–14:59 CT, per-handler mean, max and share).
+      Add any flush of 2,000 or more rows (a drain after a hold) that happens in the window, with its flush
+      time: a minute line whose `batch_max` is 2,000 or more shows one, and that line's `flush_max_s`, the
+      minute's longest flush, is its time or an upper bound on it (for `futures_trades`, `batch_max` counts
+      prints, not the bars written). This checks the no-cap ruling's Linux inference.
 - [ ] **Step 2:** Record "P4: as measured after Step 3" in the spec with Edit: the table, the bar, and the change
       against the 12-28 and 12-29 tables. P4 closes. If `option_trades` is still over the bar, bring the numbers to
       the owner; no further step is planned.
