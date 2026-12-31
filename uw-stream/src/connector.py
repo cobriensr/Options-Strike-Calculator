@@ -83,16 +83,16 @@ _RECONNECT_STORM_THRESHOLD = 5
 # Why an hour. The test is a count over the trailing 60 minutes (less, just after
 # a feed window opens: below) against the threshold. Once a burst crosses it, it
 # stays crossed until the burst ages out of that hour, and every reconnect in
-# between tests
-# true again. On 2026-11-12 (6 shards, threshold 30) the count held from 17:32
-# to 18:05 UTC at about one reconnect a minute, peaking at 55, and with no
-# window that sent 30 events for one incident. A window as long as the count's
-# horizon makes the alert follow the evidence: every reconnect behind an alert
-# is older than the window when it ends, so a second alert needs a threshold's
-# worth of NEW reconnects in the hour after the first. A storm still going when
-# the window ends alerts again on its next reconnect while a feed is expected;
-# one that has stopped does not. A shorter window would alert again on
-# reconnects the first alert had already counted.
+# between tests true again. On 2026-11-12 (6 shards, threshold 30) the count
+# held from 17:32 to 18:05 UTC at about one reconnect a minute, peaking at 55,
+# and with no window that sent 30 events for one incident. A window as long as
+# the count's horizon makes the alert follow the evidence: every reconnect
+# behind an alert is older than the window when it ends, so a second alert needs
+# a threshold's worth of NEW reconnects in the hour after the first. A storm
+# still going when the window ends alerts again on its next reconnect that finds
+# the count at the threshold while a feed is expected; one that has stopped does
+# not. A shorter window would alert again on reconnects the first alert had
+# already counted.
 #
 # What it costs: a separate incident that starts inside the hour of an earlier
 # alert is not announced on its own. Its drops still log one line each and
