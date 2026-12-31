@@ -21,7 +21,7 @@ import { getCTTime } from '../../src/utils/timezone.js';
 export const LOTTERY_SPEC_V4 = {
   /** Fraction of OI traded in the rolling 5-min window. */
   volToOiWindowMin: 0.05,
-  /** Cumulative-since-open vol/OI floor — chain context. */
+  /** Cumulative vol/OI floor: over the batch in `slice`, over the day in `streaming`. */
   volToOiCumMin: 0.1,
   /** Minimum mean implied volatility in the window. */
   ivMin: 0.35,
