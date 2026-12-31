@@ -566,109 +566,103 @@ export default withCronInstrumentation(
     const pass2StartedAt = performance.now();
     for (const prepared of preparedFires) {
       const { rec, score, cumNcpAtFire, cumNppAtFire } = prepared;
-      {
-        const macro = await fetchFireMacro(scoringCtx, rec);
-        const rangePosAtTrigger = await fetchFireRangePos(scoringCtx, rec);
+      const macro = await fetchFireMacro(scoringCtx, rec);
+      const rangePosAtTrigger = await fetchFireRangePos(scoringCtx, rec);
 
-        // This fire's anchor from the batched lookup above: null when it had
-        // no anchor print or the lookup failed. spread_legs stores the
-        // SpreadLeg objects as returned (camelCase keys), serialised for jsonb.
-        const anchor = anchors.byKey.get(anchorKey(rec)) ?? null;
-        const spreadLegsJson =
-          anchor?.spreadLegs == null ? null : JSON.stringify(anchor.spreadLegs);
+      // This fire's anchor from the batched lookup above: null when it had
+      // no anchor print or the lookup failed. spread_legs stores the
+      // SpreadLeg objects as returned (camelCase keys), serialised for jsonb.
+      const anchor = anchors.byKey.get(anchorKey(rec)) ?? null;
+      const spreadLegsJson =
+        anchor?.spreadLegs == null ? null : JSON.stringify(anchor.spreadLegs);
 
-        // V2.2 Phase C.4 cluster bonus: count distinct other tier1 tickers
-        // that fired within ±5 min of this fire across the WHOLE cron tick
-        // (symmetric pre-pass set), then apply the tiered bonus. The bonus
-        // is stored separately from `score` so audits can attribute the
-        // delta to clustering. Applies even to fires that hit ON CONFLICT
-        // — the idempotent re-run sees the same cluster window.
-        const clusterSize = computeClusterSize(
-          allCofireEntries,
-          rec.underlyingSymbol,
-          rec.triggerTimeCt.getTime(),
-          active.weights.cutoffs.t1,
-        );
-        const clusterBonus = applyClusterBonus(clusterSize);
+      // V2.2 Phase C.4 cluster bonus: count distinct other tier1 tickers
+      // that fired within ±5 min of this fire across the WHOLE cron tick
+      // (symmetric pre-pass set), then apply the tiered bonus. The bonus
+      // is stored separately from `score` so audits can attribute the
+      // delta to clustering. Applies even to fires that hit ON CONFLICT
+      // — the idempotent re-run sees the same cluster window.
+      const clusterSize = computeClusterSize(
+        allCofireEntries,
+        rec.underlyingSymbol,
+        rec.triggerTimeCt.getTime(),
+        active.weights.cutoffs.t1,
+      );
+      const clusterBonus = applyClusterBonus(clusterSize);
 
-        const {
-          directionGated,
-          takeitProb,
-          takeitVersion,
-          takeitFeaturesJson,
-        } = scoreFireTakeit(scoringCtx, prepared, macro);
-        const gexSnapshot = await fetchFireGexbot(scoringCtx, rec);
+      const { directionGated, takeitProb, takeitVersion, takeitFeaturesJson } =
+        scoreFireTakeit(scoringCtx, prepared, macro);
+      const gexSnapshot = await fetchFireGexbot(scoringCtx, rec);
 
-        const insertStartedAt = performance.now();
-        const result = (await withDbRetry(
-          () => db`
-          INSERT INTO lottery_finder_fires (
-            date, trigger_time_ct, entry_time_ct, option_chain_id,
-            underlying_symbol, option_type, strike, expiry, dte,
-            trigger_vol_to_oi_window, trigger_vol_to_oi_cum,
-            trigger_iv, trigger_delta, trigger_ask_pct,
-            trigger_window_size, trigger_window_prints,
-            entry_price, open_interest, spot_at_first, spot_at_trigger,
-            alert_seq, minutes_since_prev_fire,
-            flow_quad, tod, mode,
-            reload_tagged, cheap_call_pm_tagged,
-            burst_ratio_vs_prev, entry_drop_pct_vs_prev,
-            mkt_tide_ncp, mkt_tide_npp, mkt_tide_diff, mkt_tide_otm_diff,
-            spx_flow_diff, spy_etf_diff, qqq_etf_diff, zero_dte_diff,
-            spx_spot_gamma_oi, spx_spot_gamma_vol, spx_spot_charm_oi, spx_spot_vanna_oi,
-            gex_strike_call_minus_put, gex_strike_call_ask_minus_bid,
-            gex_strike_put_ask_minus_bid, gex_strike_actual_strike,
-            score, direction_gated, range_pos_at_trigger,
-            cum_ncp_at_fire, cum_npp_at_fire,
-            takeit_prob, takeit_model_version, takeit_features,
-            gamma_at_trigger, cluster_bonus,
-            gex_one_cvroflow, gex_net_put_dex, gex_one_dexoflow, gex_one_gexoflow,
-            gex_zcvr, gex_zero_gamma, gex_spot, gex_captured_at,
-            anchor_ws_trade_id, anchor_trade_code, anchor_leg_kind,
-            spread_shape, spread_legs, score_version
-          ) VALUES (
-            ${rec.date}::date, ${rec.triggerTimeCt.toISOString()}, ${rec.entryTimeCt.toISOString()},
-            ${rec.optionChainId}, ${rec.underlyingSymbol}, ${rec.optionType},
-            ${rec.strike}, ${rec.expiry}::date, ${rec.dte},
-            ${rec.triggerVolToOiWindow}, ${rec.triggerVolToOiCum},
-            ${rec.triggerIv}, ${rec.triggerDelta}, ${rec.triggerAskPct},
-            ${rec.triggerWindowSize}, ${rec.triggerWindowPrints},
-            ${rec.entryPrice}, ${rec.openInterest}, ${rec.spotAtFirst}, ${rec.spotAtTrigger},
-            ${rec.alertSeq}, ${rec.minutesSincePrevFire},
-            ${rec.flowQuad}, ${rec.tod}, ${rec.mode},
-            ${rec.reloadTagged}, ${rec.cheapCallPmTagged},
-            ${rec.burstRatioVsPrev}, ${rec.entryDropPctVsPrev},
-            ${macro.mkt_tide_ncp}, ${macro.mkt_tide_npp}, ${macro.mkt_tide_diff}, ${macro.mkt_tide_otm_diff},
-            ${macro.spx_flow_diff}, ${macro.spy_etf_diff}, ${macro.qqq_etf_diff}, ${macro.zero_dte_diff},
-            ${macro.spx_spot_gamma_oi}, ${macro.spx_spot_gamma_vol}, ${macro.spx_spot_charm_oi}, ${macro.spx_spot_vanna_oi},
-            ${macro.gex_strike_call_minus_put}, ${macro.gex_strike_call_ask_minus_bid},
-            ${macro.gex_strike_put_ask_minus_bid}, ${macro.gex_strike_actual_strike},
-            ${score}, ${directionGated}, ${rangePosAtTrigger},
-            ${cumNcpAtFire}, ${cumNppAtFire},
-            ${takeitProb}, ${takeitVersion}, ${takeitFeaturesJson}::jsonb,
-            ${rec.triggerGamma}, ${clusterBonus},
-            ${gexSnapshot?.oneCvroflow ?? null},
-            ${gexSnapshot?.netPutDex ?? null},
-            ${gexSnapshot?.oneDexoflow ?? null},
-            ${gexSnapshot?.oneGexoflow ?? null},
-            ${gexSnapshot?.zcvr ?? null},
-            ${gexSnapshot?.zeroGamma ?? null},
-            ${gexSnapshot?.spot ?? null},
-            ${gexSnapshot?.capturedAt.toISOString() ?? null},
-            ${anchor?.anchorWsTradeId ?? null}, ${anchor?.anchorTradeCode ?? null},
-            ${anchor?.legKind ?? null}, ${anchor?.spreadShape ?? null},
-            ${spreadLegsJson}::jsonb, ${active.version}
-          )
-          ON CONFLICT (option_chain_id, trigger_time_ct) DO NOTHING
-          RETURNING id
-        `,
-          2,
-          10_000,
-        )) as { id: number }[];
-        stageMs.insert += msSince(insertStartedAt);
-        if (result.length > 0) {
-          counters.inserted += 1;
-        }
+      const insertStartedAt = performance.now();
+      const result = (await withDbRetry(
+        () => db`
+        INSERT INTO lottery_finder_fires (
+          date, trigger_time_ct, entry_time_ct, option_chain_id,
+          underlying_symbol, option_type, strike, expiry, dte,
+          trigger_vol_to_oi_window, trigger_vol_to_oi_cum,
+          trigger_iv, trigger_delta, trigger_ask_pct,
+          trigger_window_size, trigger_window_prints,
+          entry_price, open_interest, spot_at_first, spot_at_trigger,
+          alert_seq, minutes_since_prev_fire,
+          flow_quad, tod, mode,
+          reload_tagged, cheap_call_pm_tagged,
+          burst_ratio_vs_prev, entry_drop_pct_vs_prev,
+          mkt_tide_ncp, mkt_tide_npp, mkt_tide_diff, mkt_tide_otm_diff,
+          spx_flow_diff, spy_etf_diff, qqq_etf_diff, zero_dte_diff,
+          spx_spot_gamma_oi, spx_spot_gamma_vol, spx_spot_charm_oi, spx_spot_vanna_oi,
+          gex_strike_call_minus_put, gex_strike_call_ask_minus_bid,
+          gex_strike_put_ask_minus_bid, gex_strike_actual_strike,
+          score, direction_gated, range_pos_at_trigger,
+          cum_ncp_at_fire, cum_npp_at_fire,
+          takeit_prob, takeit_model_version, takeit_features,
+          gamma_at_trigger, cluster_bonus,
+          gex_one_cvroflow, gex_net_put_dex, gex_one_dexoflow, gex_one_gexoflow,
+          gex_zcvr, gex_zero_gamma, gex_spot, gex_captured_at,
+          anchor_ws_trade_id, anchor_trade_code, anchor_leg_kind,
+          spread_shape, spread_legs, score_version
+        ) VALUES (
+          ${rec.date}::date, ${rec.triggerTimeCt.toISOString()}, ${rec.entryTimeCt.toISOString()},
+          ${rec.optionChainId}, ${rec.underlyingSymbol}, ${rec.optionType},
+          ${rec.strike}, ${rec.expiry}::date, ${rec.dte},
+          ${rec.triggerVolToOiWindow}, ${rec.triggerVolToOiCum},
+          ${rec.triggerIv}, ${rec.triggerDelta}, ${rec.triggerAskPct},
+          ${rec.triggerWindowSize}, ${rec.triggerWindowPrints},
+          ${rec.entryPrice}, ${rec.openInterest}, ${rec.spotAtFirst}, ${rec.spotAtTrigger},
+          ${rec.alertSeq}, ${rec.minutesSincePrevFire},
+          ${rec.flowQuad}, ${rec.tod}, ${rec.mode},
+          ${rec.reloadTagged}, ${rec.cheapCallPmTagged},
+          ${rec.burstRatioVsPrev}, ${rec.entryDropPctVsPrev},
+          ${macro.mkt_tide_ncp}, ${macro.mkt_tide_npp}, ${macro.mkt_tide_diff}, ${macro.mkt_tide_otm_diff},
+          ${macro.spx_flow_diff}, ${macro.spy_etf_diff}, ${macro.qqq_etf_diff}, ${macro.zero_dte_diff},
+          ${macro.spx_spot_gamma_oi}, ${macro.spx_spot_gamma_vol}, ${macro.spx_spot_charm_oi}, ${macro.spx_spot_vanna_oi},
+          ${macro.gex_strike_call_minus_put}, ${macro.gex_strike_call_ask_minus_bid},
+          ${macro.gex_strike_put_ask_minus_bid}, ${macro.gex_strike_actual_strike},
+          ${score}, ${directionGated}, ${rangePosAtTrigger},
+          ${cumNcpAtFire}, ${cumNppAtFire},
+          ${takeitProb}, ${takeitVersion}, ${takeitFeaturesJson}::jsonb,
+          ${rec.triggerGamma}, ${clusterBonus},
+          ${gexSnapshot?.oneCvroflow ?? null},
+          ${gexSnapshot?.netPutDex ?? null},
+          ${gexSnapshot?.oneDexoflow ?? null},
+          ${gexSnapshot?.oneGexoflow ?? null},
+          ${gexSnapshot?.zcvr ?? null},
+          ${gexSnapshot?.zeroGamma ?? null},
+          ${gexSnapshot?.spot ?? null},
+          ${gexSnapshot?.capturedAt.toISOString() ?? null},
+          ${anchor?.anchorWsTradeId ?? null}, ${anchor?.anchorTradeCode ?? null},
+          ${anchor?.legKind ?? null}, ${anchor?.spreadShape ?? null},
+          ${spreadLegsJson}::jsonb, ${active.version}
+        )
+        ON CONFLICT (option_chain_id, trigger_time_ct) DO NOTHING
+        RETURNING id
+      `,
+        2,
+        10_000,
+      )) as { id: number }[];
+      stageMs.insert += msSince(insertStartedAt);
+      if (result.length > 0) {
+        counters.inserted += 1;
       }
     }
     stageMs.pass2 = msSince(pass2StartedAt);
