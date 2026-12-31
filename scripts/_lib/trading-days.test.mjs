@@ -43,7 +43,8 @@ function weekdayBefore(dateStr) {
 
 /**
  * Consecutive dates are one day apart, or three when the later one is a Monday.
- * A skipped weekday or a Saturday label breaks that.
+ * A skipped weekday breaks that. A Saturday straight after its Friday does not,
+ * so callers also check the weekday range.
  */
 function expectNoSkippedWeekday(dates) {
   for (let i = 1; i < dates.length; i += 1) {
@@ -78,6 +79,10 @@ describe('getTradingDays', () => {
   });
 
   it('never returns a date after today in CT', () => {
+    // Pinned, so CT midnight cannot fall between the two clock reads. Monday
+    // 23:59:59 CDT: tomorrow is a weekday, so a list running a day long shows.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-06-09T04:59:59Z'));
     const today = ctDateStr();
     for (const d of getTradingDays(20)) expect(d <= today).toBe(true);
   });
