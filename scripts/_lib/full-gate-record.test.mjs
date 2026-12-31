@@ -455,13 +455,31 @@ describe('recordFullGate', () => {
     expect(seals()).toEqual([]);
   });
 
-  it('throws, and records nothing, when Prettier cannot parse what the gate started from', async () => {
+  it('throws, and records nothing, when Prettier cannot parse what the gate started from, naming the file', async () => {
     write(repo, 'vite.config.ts', 'export default {;\n');
 
     const gate = fullGate(() => write(repo, 'vite.config.ts', ORIGIN_CONFIG));
 
-    await expect(gate).rejects.toThrow(SyntaxError);
+    await expect(gate).rejects.toMatchObject({
+      message: expect.stringMatching(/^vite\.config\.ts: \S/),
+      cause: expect.any(SyntaxError),
+    });
     expect(seals()).toEqual([]);
+  });
+
+  it('takes the paths on the line from the sealed tree, not from the working copy as it is now', async () => {
+    const startTree = workingTree();
+    const tree = workingTree();
+    // package.json goes back to origin/main's content after the tree was taken,
+    // so the changed files listed now do not hold it.
+    write(repo, 'package.json', ORIGIN_PACKAGE);
+
+    const result = await recordFullGate({ tree, plan: FULL_PLAN, startTree });
+
+    expect(result).toEqual(recorded(tree));
+    expect(seals()).toEqual([
+      expect.objectContaining({ paths: ['notes.txt', 'package.json'] }),
+    ]);
   });
 
   it('loads with no node_modules, and needs Prettier only for a code file that changed during the run', () => {

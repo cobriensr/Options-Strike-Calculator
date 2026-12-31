@@ -34,7 +34,7 @@ import {
 /** The record's file name inside the git common dir. */
 export const FULL_SEALS_FILE = 'gate-full-seals.jsonl';
 
-/** The most lines the record keeps: about a week of full gates. */
+/** The most lines the record keeps. */
 export const MAX_FULL_SEALS = 100;
 
 /**
@@ -140,7 +140,8 @@ function textIn(tree, file) {
  * Whether `file`, which differs between the two trees, holds at the end what
  * Prettier makes of what it held at the start. No other difference counts as
  * that: a file the chain's Prettier does not read, one it ignores, and one
- * that is new or gone.
+ * that is new or gone. Throws, naming the file, when Prettier cannot parse
+ * what it held at the start.
  *
  * @param {{ root: string, file: string, startTree: string, tree: string }} change
  * @returns {Promise<boolean>}
@@ -151,13 +152,45 @@ async function onlyPrettierChanged({ root, file, startTree, tree }) {
   const after = textIn(tree, file);
   if (before === null || after === null) return false;
   const prettier = await import('prettier');
-  const formatted = await prettierText({
-    prettier,
-    root,
-    name: file,
-    text: before,
-  });
-  return formatted === after;
+  try {
+    const formatted = await prettierText({
+      prettier,
+      root,
+      name: file,
+      text: before,
+    });
+    return formatted === after;
+  } catch (err) {
+    // Prettier's message names no file, and the gate's line quotes it.
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`${file}: ${message}`, { cause: err });
+  }
+}
+
+/**
+ * The `global` and `unknown` paths that differ between `from` and `to`, each a
+ * commit or a tree.
+ *
+ * @param {string} from
+ * @param {string} to
+ * @returns {string[]}
+ */
+function fullGatePaths(from, to) {
+  return git(
+    [
+      'diff',
+      '--name-only',
+      '--no-renames',
+      '--no-relative',
+      '-z',
+      from,
+      to,
+      '--',
+    ],
+    process.env,
+  )
+    .split('\0')
+    .filter((file) => file !== '' && needsFullGate(file));
 }
 
 /**
@@ -169,23 +202,8 @@ async function onlyPrettierChanged({ root, file, startTree, tree }) {
  * @returns {Promise<string[]>}
  */
 async function editedBetween({ root, startTree, tree }) {
-  const differing = git(
-    [
-      'diff',
-      '--name-only',
-      '--no-renames',
-      '--no-relative',
-      '-z',
-      startTree,
-      tree,
-      '--',
-    ],
-    process.env,
-  )
-    .split('\0')
-    .filter((file) => file !== '' && needsFullGate(file));
   const edited = [];
-  for (const file of differing) {
+  for (const file of fullGatePaths(startTree, tree)) {
     if (!(await onlyPrettierChanged({ root, file, startTree, tree }))) {
       edited.push(file);
     }
@@ -228,7 +246,9 @@ export async function recordFullGate({ tree, plan, startTree }) {
     tree,
     sealedAt: new Date().toISOString(),
     worktree,
-    paths: changes.paths.filter(needsFullGate),
+    // From the sealed tree, not the changed files as they are now: an edit
+    // undone since the seal is in the tree all the same.
+    paths: fullGatePaths(changes.mergeBase, tree),
   });
   return {
     recorded: true,

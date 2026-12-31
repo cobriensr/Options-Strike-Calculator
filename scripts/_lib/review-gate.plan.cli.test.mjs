@@ -766,7 +766,7 @@ describe('review-gate run', () => {
       expect(records()).toEqual([]);
     });
 
-    it('keeps the line to one line when the error it quotes has many', () => {
+    it('keeps the line to one line, naming the file, when the error it quotes has many', () => {
       const { env } = partialChain(
         repo,
         'node scripts/review-gate.mjs clear && ' +
@@ -781,7 +781,7 @@ describe('review-gate run', () => {
       expect(result.stderr).toBe('');
       expect(result.status).toBe(0);
       expect(result.stdout).toMatch(
-        /review-gate: this full gate is NOT on record for the push: [^\n]+\(1:\d+\)\. Run `npm run review -- --full` again before you push a file that needs one\.\n$/,
+        /review-gate: this full gate is NOT on record for the push: vite\.config\.ts: [^\n]+\(1:\d+\)\. Run `npm run review -- --full` again before you push a file that needs one\.\n$/,
       );
       expect(records()).toEqual([]);
     });
