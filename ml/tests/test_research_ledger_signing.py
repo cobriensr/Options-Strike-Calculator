@@ -362,10 +362,15 @@ def test_sign_gives_ssh_keygen_no_agent_to_reach(monkeypatch, tmp_path):
         env = kwargs.get("env")
         assert env is not None, "ssh-keygen got the caller's environment"
         socket = env["SSH_AUTH_SOCK"]
-        assert env == {**os.environ, "SSH_AUTH_SOCK": socket}
+        # Names only: a failing dict comparison would print the shell's values.
+        expected = {**os.environ, "SSH_AUTH_SOCK": socket}
+        names = env.keys() | expected.keys()
+        changed = sorted(name for name in names if env.get(name) != expected.get(name))
+        assert not changed
         assert env["MADE_UP_VARIABLE"] == "made-up value"
         assert socket and socket != callers_socket
-        # In `sign`'s own folder, where nobody else can put a listener, and never made.
+        # In `sign`'s own new folder, so no listener can already be waiting there,
+        # and the path is never made.
         assert Path(socket).parent == Path(argv[-1]).parent
         assert not Path(socket).exists()
 
@@ -381,9 +386,12 @@ def _agent_tools() -> list[str] | None:
 
     None for Windows's own build: its agent is a service, and it can't use Git's.
     """
-    tools = [shutil.which(name) for name in ("ssh-keygen", "ssh-agent", "ssh-add")]
-    if None in tools:
-        return None
+    tools: list[str] = []
+    for name in ("ssh-keygen", "ssh-agent", "ssh-add"):
+        found = shutil.which(name)
+        if found is None:
+            return None
+        tools.append(found)
     folders = {Path(tool).parent for tool in tools}
     if len(folders) != 1:
         return None
@@ -399,6 +407,7 @@ _AGENT_TOOLS = _agent_tools()
     reason="needs ssh-keygen, ssh-agent and ssh-add of one build other than Windows's",
 )
 def test_sign_ignores_an_agent_that_holds_the_key(monkeypatch):
+    assert _AGENT_TOOLS is not None  # the skip above; this tells the type checker
     ssh_keygen, ssh_agent, ssh_add = _AGENT_TOOLS
     # Not `tmp_path`: a Unix socket's path is capped at about 100 bytes.
     with tempfile.TemporaryDirectory() as folder:
