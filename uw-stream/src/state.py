@@ -97,7 +97,8 @@ class HandlerMetrics:
 
     ``lost_rows`` counts the rows of every flush that ultimately failed
     (``_flush`` raised once the db retries were spent), so a dedup skip
-    never counts. With ``drop_count`` it is the total the handler lost.
+    never counts. With ``drop_count`` it is the total the handler lost,
+    except ``net_flow``'s ``same_ms_lost``, below.
     When a handler that sets ``isolate_bad_rows`` splits a batch that failed
     on bad rows, only the rows the split dropped or left unresolved count
     here; the rows its halves wrote count in ``write_count``. A night-hold

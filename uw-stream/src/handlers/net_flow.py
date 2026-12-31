@@ -433,7 +433,8 @@ class NetFlowHandler(Handler):
                 "reason": why,
                 "lost": len(rows),
                 "ticker": rows[0][_TICKER_INDEX],
-                "tick_ts": rows[0][_TS_INDEX].isoformat(),
+                # Its millisecond: after the last round ``rows[0]`` carries the slot tried.
+                "tick_ts": _ms_floor(rows[0][_TS_INDEX]).isoformat(),
             },
         )
 

@@ -1241,6 +1241,7 @@ async def test_a_row_that_loses_its_slot_three_times_is_lost_and_reported(
     _, event = sentry_alerts.events[0]
     assert event["level"] == "error"
     assert event["tags"] == {"component": "net_flow", "kind": "same_ms_lost"}
+    assert event["context"]["tick_ts"] == _MS.isoformat()  # the tick's ms, not the last slot tried
     assert handler.flushed_through == _MS  # a lost row does not hold the mark back
 
 
@@ -1276,6 +1277,8 @@ async def test_no_free_slot_is_lost_and_reported(handler, fake_db, counts, sentr
     assert len(fake_db.stored) == 1000
     assert _same_ms(counts()) == (0, 0, 1)
     assert sentry_alerts.kinds == ["same_ms_lost"]
+    _, event = sentry_alerts.events[0]
+    assert event["context"]["tick_ts"] == _MS.isoformat()
 
 
 async def test_the_read_has_the_pinned_shape_and_chunks_at_500_pairs(handler, fake_db):
