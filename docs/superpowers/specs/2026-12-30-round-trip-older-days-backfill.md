@@ -206,6 +206,27 @@ What the counts say about the gates (upper bounds, since coverage is not yet kno
 - **Friday or holiday eve:** 05-22, 05-29, 06-05, 06-18 (the day before Juneteenth), 07-10, 07-17, 09-11, 09-18 and 09-25. The last three are the cron comment's "1,946 lottery + 137 silent-boom rows in 30 days" (580 + 759 + 607; 34 + 54 + 49).
 - **Other:** 05-18 (all 1,795), 05-19, 05-20, 05-21, 05-26, 06-10, 06-12 (1,853 of its 2,278 before 14:00 CT), 06-26 (5,376 of 5,381), 06-29, 07-01 (5,422 of 5,438) and 07-02 (all 5,823). Their causes have not been looked into.
 
+## Phase 2 results (2026-12-31, 05:13–05:25 CT, read-only)
+
+Run at 54e5b683e with the Phase 0 picks as `--reference-dates`. The logs are in the main checkout's `docs/tmp/round-trip-backfill-2026-12-30/phase2/`. Each `--validate` took 21–38 s and each dry run 8–11 s. Every tape, target and reference alike, ran to 15:59:58–15:59:59 CT. Every valued fire and alert, on the targets and on their references, is covered (0 skipped), and no reference has a NULL in a unit it judges. No run printed "--apply would refuse".
+
+| Date | Worst part (a) unit | Part (b) | Day check | V5 | Lottery targets (non-zero deduct) | SB targets (non-zero) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 10-02 | 14:00 100% (1,089) | 334/334 100% | 99.96%, gated | 566/566 | 573 (193) | 35 (0) |
+| 10-09 | 14:00 99.87% (1,489) | 498/500 99.60% | 99.88%, gated | 483/483 | 551 (219) | 39 (1) |
+| 10-16 | 10:00 99.03% (1,343) | 2,673/2,696 99.15% | 28/28, reported | 343/343 | 4,973 (1,550) | 43 (2) |
+| 10-20 | 09:00 98.98% (1,562) | 2,222/2,251 98.71% | 2/3, reported | 287/287 | 3,690 (1,239) | 64 (3) |
+| 10-21 | 09:00 98.98% (1,562) | 2,222/2,250 98.76% | 0/0, reported | 287/287 | 3,336 (969) | 44 (0) |
+| 10-22 | 09:00 98.98% (1,562) | 2,070/2,098 98.67% | 99.92%, gated | 312/312 | 4,240 (1,317) | 16 (0) |
+
+- **Totals.** 17,363 lottery targets and 241 Silent Boom targets, all covered, none skipped. 5,487 lottery fires and 6 alerts get a non-zero deduct. That count is an upper bound on `combined_score` changes, since `GREATEST(0, …)` can hold a score at 0.
+- **The dry runs** need no `--reference-dates`: `parse_args` takes them only with `--validate` or `--apply`.
+- **V5.** Each reference day put alerts into every date's pool, from 105 (10-12) to 235 (10-05). So the open point about a per-reference-day V5 minimum does not bite on these dates.
+- **Hand check** (05:18–05:22 CT). A `verifier` agent wrote its own code from `evaluate-round-trip.ts`, uw-stream's `_derive_side` and `_transform`, and the specs. It was barred from the script and its logs. It matched both rows exactly:
+  - 10-20 lottery 1037437 (`CRWV261023C00056000`, trigger 08:31:03.598 CT, dte 3): ask 90, bid 441, total 626, net −0.560703, deduct −3.
+  - 10-20 Silent Boom 76616 (`SPY261020P00765000`, bucket 14:20 CT, dte 0): ask 10,137, bid 20,091, total 30,513, net −0.326222, deduct −2. The tape's spike bucket is 5,498, which equals `spike_volume`.
+  - It raised one point: if print times kept microseconds, the trigger print (08:31:03.598053, 50 on the ask) would fall inside the window, giving net −0.445 and a deduct of −2. Settled: a `TABLESAMPLE` of 1,410 live `ws_option_trades` prints (12-29/12-30) has none with sub-millisecond digits, so the live stream stores milliseconds. The October reference agreement (≥ 98.98% in every unit) fits the same rule.
+
 ## Thresholds
 
 - `JUDGE_MIN = 100` covered valued lottery fires per judged unit.
