@@ -26,6 +26,10 @@ Phase 0 counts the other NULL days by cause. They go to the owner as a separate 
 - **The definition.** The parent's "The cron's definition, reproduced exactly", its tape rules (keep canceled prints, `price > 0 AND size > 0`, side from `_derive_side`, millisecond truncation), and its write shape (`IS NULL` guard, 500-row batches, one transaction per date). The definition has not changed since before 10-01. `WINDOW_MIN`, `SCORE_DEDUCT_DTE_MAX`, `BRACKETS` and the `NOT canceled` filter read the same at `b6223c20a` (the file's last version before 10-01) and at HEAD.
 - **The source.** R2 holds a Full Tape for every trading day from 2026-01-02 (listed 12-30 23:40 CT). All six days above are present, at 1.0–1.4 GB each.
 - **Coverage, backups and undo.** The parent's coverage test for lottery fires, `before.csv` / `after.csv` with exclusive create in the main checkout's `docs/tmp/round-trip-backfill-2026-12-30/`, and undo by hand.
+  - *Owner decision, 2026-12-31 ~01:05 CT, from the Strict code review:* on the `fulltape` route, when the tape runs to its normal end (its last print is at or after 15:59 CT on `--date`), a window that runs past the last print counts as covered, and is summed over the prints that exist, as the cron did.
+  - Why: the tape's last prints are at about 15:59 CT (16:00–16:59 ET holds the post-close prints; `nightly/README.md`, and the 10-28 nightly design's count). So under the parent's rule, every fire after about 15:00 CT reads "window runs past the source", and its date is refused.
+  - A tape that ends earlier still skips. The `export` route is unchanged.
+- **V5 on a date with no Silent Boom target** (recorded from the code review): printed, not gated. Such a date writes no Silent Boom row, so V5 has nothing to protect there.
 - **The bar's shape.** The two-part bar the owner chose for V2. At least 95% of deducts must be equal. At least 90% of the cron's non-zero deducts must be reproduced, at the same value.
 
 ## What is new
