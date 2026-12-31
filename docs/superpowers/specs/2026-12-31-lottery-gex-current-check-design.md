@@ -16,11 +16,12 @@ This spec leaves that alone, except for rows from a bad ladder ("The strike rule
 After the first review (about 15:50 CT):
 
 1. **A strike row from a mostly-zero ladder gives no fire** ("No fire on such a row"). A mostly-zero ladder has fewer than 10 non-zero `oi` rows. This extends the 2026-12-28 "No fire" on a zero row.
-2. **A bad newest ladder falls back to the last good one** ("Fall back for every bad ladder"), if that one is under 5 minutes old. A bad ladder is one that is missing, all-zero, mostly-zero or without feature rows.
+2. **A bad newest ladder falls back to the last good one** ("Fall back for every bad ladder"), if that one is at most 5 minutes (300 s) old. A bad ladder is one that is missing, all-zero, mostly-zero or without feature rows.
 
 After the second review (about 16:55 CT):
 
-3. **No backfill re-run over the 2026-12-28 delete span** ("Warn, don't re-run"). A re-run over 2026-05-01 – 07-17 would re-create fires the owner deleted. `fetchGexTarget`'s docblock and this spec say so; no code enforces it.
+3. **No backfill re-run over the 2026-12-28 delete span** ("Warn, don't re-run"). Both GEX rules pass on those days, so a re-run over 2026-05-01 – 07-17 could re-create fires the owner deleted. `fetchGexTarget`'s docblock and this spec say so; no code enforces it.
+   - The risk is smaller than first stated (plan review, 2026-12-31). All 341 deleted fires are put fires, and the put filter refuses a fire with no entry price. `ws_option_trades` keeps 2 days (`WS_OPTION_TRADES_RETENTION_DAYS`); its oldest row was 2026-12-29 when read at 17:20 CT. So a re-run re-creates none today. It could only if those days' trades were ever restored.
 4. **A strike row the bad newest ladder wrote gives no fire** ("No fire"), even when G, the last good ladder, has a row for the strike. Decision 1 applies as written.
 
 ## Why
@@ -135,7 +136,7 @@ type GexReadingCheck =
 | (a) all-zero ladder, not stored | Falls back to G while it is under 300 s old; past that, `good_ladder_too_old` |
 | (b) the day's first ladder (it writes no feature rows) | Not good. Until the second ladder's rows land, about a minute later, `no_good_ladder_today` |
 | (c) mostly-zero ladder | As the newest ladder: falls back to G, as (a). Its own rows: the strike rule, no fire, for as long as they are their strikes' latest rows |
-| (d) the 2026-12-28 deletes | **Not closed for the strike's own row.** Owner decision 3: no backfill re-run over these days. The deleted zero rows are gone, so the strike's latest row is its older real row from a good ladder, and both rules pass. A backfill re-run over 2026-05-01 – 07-17 can re-create fires the owner deleted. The feed check is unaffected: G is the good ladder before the deleted ones, current or too old by age |
+| (d) the 2026-12-28 deletes | **Not closed for the strike's own row.** Owner decision 3: no backfill re-run over these days. The deleted zero rows are gone, so the strike's latest row is its older real row from a good ladder, and both rules pass. A backfill re-run over 2026-05-01 – 07-17 could re-create fires the owner deleted, if those days' option trades were ever restored (today `ws_option_trades` keeps 2 days, so the put filter finds no entry price). The feed check is unaffected: G is the good ladder before the deleted ones, current or too old by age |
 | (e) no ladder stored (empty, stale, outside window, spot, request, payload, insert) | As (a) |
 | (f) ladder stored, no feature rows (history read throws, write fails, repeated timestamp after a failed write) | As (a) |
 
@@ -242,14 +243,14 @@ A one-off script, `docs/tmp/lottery-gex-current-2026-12-31/report.ts` (untracked
 
 - **Refused fires:** by reason, day and fire type, with their outcomes. The figures in "What history shows" came from SQL; this run checks that the built code agrees.
 - **What the rules don't cover** (from the "Goal" section): for each fire, the row timestamp `fetchGexTarget` returns, against G. Report the share of fires whose row isn't at G, and how old those rows are, by fire type.
-- **The deleted fires:** run both rules at each of the 341 put fires deleted on 2026-12-28. The local backup is `docs/tmp/p22-dryrun-2026-12-27/2026-12-28-zero-batch-periscope_lottery_fires.parquet`, covering 28 days, 2026-05-01 to 07-17, and 72 of the fires fall in the backfill's default range. Count how many a backfill re-run would re-create (the size of the risk owner decision 3 accepts).
+- **The deleted fires:** run both rules at each of the 341 put fires deleted on 2026-12-28. The local backup is `docs/tmp/p22-dryrun-2026-12-27/2026-12-28-zero-batch-periscope_lottery_fires.parquet`, covering 28 days, 2026-05-01 to 07-17. 70 of them fall before `PERISCOPE_GEXBOT_CUTOVER`, the backfill's default reach (72 by expiry date; two are on the cutover day after 17:20 UTC). Count how many pass both GEX rules, the size of the risk owner decision 3 guards against. A re-run also needs those days' trades, which are gone.
 - **A cross-check:** compare each fire's stored `gex_dollars` and `call_ratio` with the row the lookup returns now.
   - Use a relative tolerance of 1e-5: `periscope_lottery_fires.call_ratio` is REAL, the features' is NUMERIC, and both were converted on 2026-12-31.
   - A mismatch beyond that means the tables changed after the fire.
   - Recomputing can't see a write that landed seconds after a live fire, so the report is a view of today's tables, not of what each detector saw.
 - **Every era:** it reads fires straight from the table, so it covers GEXBot-era days the backfill skips by default.
 - **When to run it:** about 28,000 reads. Run it on a weekday from 15:15 to 18:00 CT, or on a weekend from 05:00 to 18:00 CT. Neon sleeps from 18:00 to 05:00 CT, and the session hours are for live crons.
-- **Cost first:** `gex_target_features` has no index on `strike` (only `(date, timestamp)`, `(mode, is_target)` and `math_version`). So EXPLAIN the strike lookup on production before the run. If one lookup is slow, group the fires by strike and read each strike's rows once.
+- **Cost first:** `gex_target_features` has no index on `strike` (`(date, timestamp)`, the unique `(date, timestamp, mode, strike, math_version)` and `math_version`; migration 58 dropped `(mode, is_target)`). So EXPLAIN the strike lookup on production before the run. If one lookup is slow, group the fires by strike and read each strike's rows once.
 
 What happens to the refused fires is open question 2.
 
