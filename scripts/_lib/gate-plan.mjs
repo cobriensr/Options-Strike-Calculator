@@ -767,10 +767,11 @@ export const RULES = Object.freeze(
         'api/__tests__/day-analog-builder.test.ts',
         'api/__tests__/futures-contracts.test.ts',
         'api/__tests__/lottery-score-weights-v2.test.ts',
+        'api/__tests__/lottery-streaming-parity.test.ts',
         'api/__tests__/net-flow-labels.test.ts',
         'api/__tests__/takeit-backfill-mapper.test.ts',
       ],
-      why: 'each of these reads a fixture from this folder with readFileSync (the spec names four; net-flow-labels reads net-flow-label-grid.json)',
+      why: 'each of these reads a fixture from this folder with readFileSync (the spec names four; net-flow-labels reads net-flow-label-grid.json, and lottery-streaming-parity reads lottery-streaming-parity.json)',
     },
     // vercel-build-file-set reads the files the Vercel build compiles and the
     // ones .vercelignore strips: src/, api/ and e2e/, index.html, .vercelignore.

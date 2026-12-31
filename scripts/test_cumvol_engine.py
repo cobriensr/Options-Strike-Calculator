@@ -960,7 +960,7 @@ def _morning_chain(**over) -> ChainDay:
 
 
 def _ts_const(source: str, name: str) -> int:
-    match = re.search(rf'const {name} = (\d+);', source)
+    match = re.search(rf'const {name} = (\d[\d_]*);', source)
     assert match, name
     return int(match.group(1))
 
@@ -1004,6 +1004,13 @@ def test_the_lookback_changes_on_the_fix_day():
     assert engine.prior_fire_lookback_ms(date(2026, 12, 30)) == 600_000
     assert engine.prior_fire_lookback_ms(date(2026, 12, 31)) == 720_000
     assert engine.prior_fire_lookback_ms(date(2027, 1, 4)) == 720_000
+
+
+def test_scan_constants_are_lives():
+    tick_scan = (REPO_ROOT / 'api' / '_lib' / 'lottery-tick-scan.ts').read_text(encoding='utf-8')
+    detector = (REPO_ROOT / 'api' / '_lib' / 'lottery-finder.ts').read_text(encoding='utf-8')
+    assert SCAN_OFFSET_MS == _ts_const(tick_scan, 'SCAN_OFFSET_MS') == 16_000
+    assert SCAN_WINDOW_MS == _ts_const(detector, 'SCAN_WINDOW_MIN') * 60_000 == 420_000
 
 
 def test_ticks_for_builds_one_slice_of_detector_ticks():
