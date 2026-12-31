@@ -39,6 +39,7 @@ import {
 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { ignoredPaths } from '../../scripts/_lib/ignored-adds.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCANNER = join(HERE, '../../scripts/_lib/private-content.mjs');
@@ -194,6 +195,27 @@ function filesAt(root, commit) {
 }
 
 const show = (root, commit, path) => git(root, ['show', `${commit}:${path}`]);
+
+const IGNORED = 'ignored by git';
+
+/**
+ * `filesAt` for the commit under review, with `ignored`: the names that its own `.gitignore` files match. Such a file
+ * was committed against the rules, as an `.env.local` added with `git add -f` is, so nothing of it is ever sent. Both
+ * kinds of run read through this, and it throws when it can't be sure. `changed` adds the names the commit has lost.
+ */
+function reviewedFiles(root, head, changed = []) {
+  const tree = filesAt(root, head);
+  const names = [...tree.keys(), ...changed.flatMap((file) => file.paths)];
+  const found = ignoredPaths(head, names, process.env).map((file) => file.path);
+  const ignored = new Set(found);
+  // To git a name is a folder too: where a change swaps a file for a folder, the file's diff holds what is in it.
+  const holds = (name) =>
+    ignored.has(name) || found.some((path) => path.startsWith(`${name}/`));
+  // Either name of a rename counts.
+  for (const { paths } of changed)
+    if (paths.some(holds)) for (const name of paths) ignored.add(name);
+  return Object.assign(tree, { ignored });
+}
 
 /** The files a range changed. `paths` holds both names of a rename. */
 function changedFiles(root, base, head) {
@@ -415,6 +437,7 @@ const promptOf = (kind) =>
 
 /** A file's text, or why it stays out. */
 function textOf(root, head, tree, path) {
+  if (tree.ignored.has(path)) return { why: IGNORED };
   if (bigData(path, tree.get(path))) return { why: OVER_BYTES };
   const text = show(root, head, path);
   return text.includes('\0') ? { why: 'binary' } : { text };
@@ -445,14 +468,16 @@ function importedFile(root, head, tree, path) {
   return { path, why: 'does not fit', blocks: [() => whole(path, text)] };
 }
 
-function diffText(root, base, head, changed) {
-  const tree = filesAt(root, head);
+function diffText(root, base, head, tree, changed) {
   const before = filesAt(root, base);
+  // An ignored file is listed and nothing more: no diff, no text, and its imports are not followed. A diff comes from
+  // `patch`, not `textOf`, so only `open` may be handed to it.
+  const held = changed.filter((f) => tree.ignored.has(f.path));
+  const open = changed.filter((f) => !tree.ignored.has(f.path));
   // Its diff would hold the old size as well as the new.
   const big = ({ path, paths }) =>
     bigData(path, Math.max(tree.get(path) ?? 0, before.get(paths[0]) ?? 0));
-  const of = (kind) =>
-    changed.filter((f) => !big(f) && kindOf(f.path) === kind);
+  const of = (kind) => open.filter((f) => !big(f) && kindOf(f.path) === kind);
   const after = (files) => files.filter((f) => tree.has(f.path));
   const source = of('source');
 
@@ -478,7 +503,8 @@ function diffText(root, base, head, changed) {
       why: 'its diff does not fit',
       blocks: [() => `\n${patch(root, base, head, file)}`],
     }));
-  const given = new Set(source.map((f) => f.path));
+  // What is in already, or listed already.
+  const given = new Set([...source, ...held].map((f) => f.path));
   // The source files' imports only: what a test imports says little about what the change does.
   const imported = importsOf(
     root,
@@ -492,7 +518,10 @@ function diffText(root, base, head, changed) {
     [
       {
         title: '',
-        files: changed.filter(big).map((f) => leftOut(f.path, OVER_BYTES)),
+        files: [
+          ...held.map((f) => leftOut(f.path, IGNORED)),
+          ...open.filter(big).map((f) => leftOut(f.path, OVER_BYTES)),
+        ],
       },
       {
         title: 'Changed source files, after the change',
@@ -595,10 +624,15 @@ function namedFile(root, head, tree, names, { path, matches }) {
 }
 
 function docText(root, head, docPath, tree) {
-  const doc = show(root, head, docPath);
-  const rules = tree.has('CLAUDE.md')
-    ? `\n# The project's rules: CLAUDE.md\n\n${show(root, head, 'CLAUDE.md')}`
-    : '';
+  const doc = show(root, head, docPath); // an ignored doc was refused when the run was planned
+  // CLAUDE.md goes in unasked, and is read as any other file is.
+  const claude = tree.has('CLAUDE.md')
+    ? textOf(root, head, tree, 'CLAUDE.md')
+    : {};
+  const rules =
+    claude.text === undefined
+      ? ''
+      : `\n# The project's rules: CLAUDE.md\n\n${claude.text}`;
   const mentioned = mentions(doc);
   const rank = ({ path }) => KINDS.indexOf(kindOf(path));
   const names = namesIn(mentioned, tree);
@@ -607,9 +641,12 @@ function docText(root, head, docPath, tree) {
     [
       {
         title: 'Files the document names',
-        files: namedFiles(mentioned, docPath, tree)
-          .toSorted((a, b) => rank(a) - rank(b))
-          .map((file) => namedFile(root, head, tree, names, file)),
+        files: [
+          ...(claude.why ? [leftOut('CLAUDE.md', claude.why)] : []),
+          ...namedFiles(mentioned, docPath, tree)
+            .toSorted((a, b) => rank(a) - rank(b))
+            .map((file) => namedFile(root, head, tree, names, file)),
+        ],
       },
     ],
   );
@@ -636,10 +673,13 @@ function planDiff(root, { base, head = 'HEAD' }) {
     usage('tracked files have uncommitted changes: commit them first');
   const changed = changedFiles(root, from, to);
   if (changed.length === 0) usage(`nothing to review from ${from} to ${to}`);
+  const tree = reviewedFiles(root, to, changed);
+  if (changed.every((file) => tree.ignored.has(file.path)))
+    usage(`nothing to review: git ignores every file from ${from} to ${to}`);
   return {
     target: git(root, ['branch', '--show-current']).trim() || 'detached',
     commits: { base: from, head: to },
-    text: () => diffText(root, from, to, changed),
+    text: () => diffText(root, from, to, tree, changed),
   };
 }
 
@@ -661,13 +701,15 @@ function planDoc(root, arg) {
     usage(`not committed: ${arg}`);
   }
   const head = commitOf(root, 'HEAD');
-  const tree = filesAt(root, head);
+  const tree = reviewedFiles(root, head);
   // Only the doc's own edits count: the main checkout is shared, and another session's don't matter.
   if (
     !tree.has(path) ||
     git(root, ['status', '--porcelain', '--', path]) !== ''
   )
     usage(`not committed, or has uncommitted edits: ${arg}`);
+  if (tree.ignored.has(path))
+    usage(`git ignores it, so it is not sent: ${arg}`);
   return {
     target: path,
     commits: { head },
