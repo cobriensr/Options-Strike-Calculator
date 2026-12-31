@@ -23,12 +23,10 @@
  * again. There is no same-session bound: a strike that was not in the day's
  * top 10 reads an earlier day's row, as the thresholds were tuned.
  *
- * Known gap, accepted by the owner on 2026-12-30: a strike can be left with no
- * zero row, so its older row answers. That happens after an all-zero ladder or
- * the day's first stored ladder (no feature rows), for a zero-gex strike that a
- * mostly-zero ladder leaves out of its top 10, and in history, where the
- * 2026-12-28 cleanup deleted the broken ladders' rows. See fetchGexTarget for
- * what must close it, and when.
+ * Known gap, accepted by the owner on 2026-12-30: apart from that tuned case,
+ * whenever no feature rows are written, or none for this strike, the older row
+ * answers too, and when it is real the gates can fire on it. See fetchGexTarget
+ * for the examples, and for what must close it, and when.
  *
  * pglite is real Postgres in WASM. Only the Neon driver is replaced, with a
  * Neon-shaped tagged template. gex_target_features, periscope_snapshots,

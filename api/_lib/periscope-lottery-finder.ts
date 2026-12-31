@@ -171,14 +171,15 @@ async function fetchCandidates(
  * function returns null and the strike does not fire.
  *
  * Known gap, accepted by the owner on 2026-12-30: the zero test only sees a
- * zero row, and a broken ladder does not always leave one. The strike's latest
- * row is then an older one, and when that one is real the gates read it and can
- * fire. Four such cases:
- *   (a) An all-zero ladder writes no rows: judgeLadder in
- *       api/_lib/strike-ladder.ts returns all_zero, and
- *       api/cron/fetch-gex-0dte.ts returns before storing.
+ * zero row. Whenever no feature rows are written, or none for this strike, the
+ * strike's latest row is an older one, and when that row is real the gates read
+ * it and can fire. (A healthy ladder that ranks the strike outside its top 10
+ * does the same, but that is the tuned any-day lookup above, not the gap.)
+ * Examples (the writer is api/cron/fetch-gex-0dte.ts):
+ *   (a) An all-zero ladder: judgeLadder in api/_lib/strike-ladder.ts returns
+ *       all_zero, and the cron returns before storing.
  *   (b) The day's first stored ladder writes no feature rows (the
- *       snapshots.length < 2 check in fetch-gex-0dte.ts).
+ *       snapshots.length < 2 check).
  *   (c) A mostly-zero ladder (fewer than 10 strikes of non-zero gamma) writes
  *       zero rows only for the zero-gex strikes pickUniverse uses to fill its
  *       top 10, lowest strike first. Its other zero-gex strikes get no row.
@@ -188,6 +189,15 @@ async function fetchCandidates(
  *       there. Record: docs/superpowers/specs/
  *       live-data-integrity-2026-11-06.md, P2.2's status note, "Widened zero
  *       batch".
+ *   (e) A run that stores no ladder at all: judgeLadder's empty, stale and
+ *       outside_window verdicts, a missing or stale spot (fetchUwSpot returns
+ *       null, or the run is stale_spot), a failed request, a malformed payload,
+ *       or a failed insert (storeStrikes rethrows).
+ *   (f) A run that stores the ladder but no feature rows: loadSnapshotHistory
+ *       throws, writeFeatureRows returns failed: true, the qcRows quality-check
+ *       SELECT throws before the feature write, or the run repeats an
+ *       already-stored UW timestamp (result.stored === 0) after the earlier
+ *       run's feature write failed.
  * This must be closed with a ladder-level health check before the Periscope
  * lottery detectors are un-paused (isUwTunedRulePausedForDay in
  * src/utils/uw-tuned-pause.ts) or their backfill
