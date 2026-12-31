@@ -55,11 +55,11 @@ const MADE_UP = 'f'.repeat(40);
 /** A refusal's first line, and what it adds when it lists files of the push. */
 const REFUSED = 'full-gate-push: push to main refused.';
 const UNTESTED =
-  ' These files need a full gate, and no recorded one ran on them as they are pushed:';
+  " These files still need a full gate, run on all of the push's gate and config files together:";
 const ALSO_RAN =
   "The closest full gate also ran with these, which the push doesn't have that way. Before the next one, commit them, take them out, or, if they came from main, rebase onto origin/main:";
 const WAY_OUT =
-  'Run `npm run review -- --full`, then push again. A clean `git revert` of a commit on main needs no gate.';
+  'Run `npm run review -- --full`, then push again. A clean `git revert` of a commit on main needs no gate, unless the push has a merge commit: then rebase onto origin/main first.';
 
 /** A package.json whose `version` and `zod` lines sit far apart. */
 const PACKAGE = [
@@ -344,7 +344,12 @@ describe('the record', () => {
       'package-lock.json': '{ "two": 1 }\n',
     });
 
-    expect(runMain([pushLine(tip, base)]).code).toBe(1);
+    // A recorded gate did run on package.json as it is pushed, so the refusal
+    // says what is missing: one gate over both files.
+    expect(runMain([pushLine(tip, base)])).toEqual({
+      code: 1,
+      output: [`${REFUSED}${UNTESTED}`, '  package.json', WAY_OUT].join('\n'),
+    });
   });
 
   it('refuses a gate file edited in a later commit than the gate saw', () => {
@@ -589,6 +594,79 @@ describe('a clean revert', () => {
     });
     gated(gate, ['vite.config.ts']);
     expect(runMain([pushLine(tip, c1)])).toEqual(PASSES);
+  });
+});
+
+describe("a revert in a push that is not a straight line on the remote's main", () => {
+  /** A commit on main that bumps package.json's version. */
+  const bumped = (on = base, version = '1.0.1') =>
+    commitOn(repo, on, { 'package.json': pkg(version) });
+
+  /** Refused, with package.json as the one file that needs a gate. */
+  const REFUSED_FOR_PACKAGE = {
+    code: 1,
+    output: [`${REFUSED}${UNTESTED}`, '  package.json', WAY_OUT].join('\n'),
+  };
+
+  it('is not exempt when a merge of main keeps the reverted file over what main did to it since', () => {
+    const c1 = bumped();
+    const reverted = revertOn(c1, c1);
+    const c2 = commitOn(repo, c1, {
+      'package.json': pkg('1.0.2'),
+      'package-lock.json': '{ "after": "the revert" }\n',
+    });
+    // The merge takes main's lockfile and keeps the branch's package.json, so
+    // it differs from its first parent in the lockfile alone.
+    git(repo, 'checkout', '-q', '--detach', reverted);
+    git(repo, 'merge', '-q', '--no-ff', '-X', 'ours', '-m', 'merge main', c2);
+    const tip = git(repo, 'rev-parse', 'HEAD');
+
+    expect(runMain([pushLine(tip, c2)])).toEqual(REFUSED_FOR_PACKAGE);
+  });
+
+  it("is not exempt in a force push that drops a commit of the remote's main on the same file", () => {
+    const c1 = bumped();
+    const theirs = commitOn(repo, c1, {
+      'package.json': pkg('1.0.1', '4.1.0'),
+    });
+
+    expect(runMain([pushLine(revertOn(c1, c1), theirs)])).toEqual(
+      REFUSED_FOR_PACKAGE,
+    );
+  });
+
+  it('is not exempt on a remote with no main, when the push is not on top of origin/main', () => {
+    const c1 = bumped();
+    const theirs = commitOn(repo, c1, {
+      'package.json': pkg('1.0.1', '4.1.0'),
+    });
+    git(repo, 'update-ref', 'refs/remotes/origin/main', theirs);
+
+    expect(runMain([pushLine(revertOn(c1, c1), ZERO)])).toEqual(
+      REFUSED_FOR_PACKAGE,
+    );
+  });
+
+  it('is not exempt behind a clean merge of main that touches no gate file the push changes', () => {
+    const c1 = bumped();
+    const reverted = revertOn(c1, c1);
+    const c2 = commitOn(repo, c1, { 'api/x.ts': 'main moved on\n' });
+    const tip = mergeOn(repo, reverted, c2);
+
+    expect(runMain([pushLine(tip, c2)])).toEqual(REFUSED_FOR_PACKAGE);
+  });
+
+  it('is exempt once rebased instead of merged, after main edited another part of the file', () => {
+    const c1 = bumped();
+    const reverted = revertOn(c1, c1);
+    const c2 = commitOn(repo, c1, { 'package.json': pkg('1.0.1', '4.1.0') });
+    const merged = mergeOn(repo, reverted, c2);
+    git(repo, 'checkout', '-q', '--detach', reverted);
+    git(repo, 'rebase', '-q', c2);
+    const rebased = git(repo, 'rev-parse', 'HEAD');
+
+    expect(runMain([pushLine(merged, c2)])).toEqual(REFUSED_FOR_PACKAGE);
+    expect(runMain([pushLine(rebased, c2)])).toEqual(PASSES);
   });
 });
 

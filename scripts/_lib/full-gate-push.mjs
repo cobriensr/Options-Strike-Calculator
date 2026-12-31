@@ -13,7 +13,8 @@
  *    fork from origin/main when the remote has none) and the pushed commit.
  *    Not what each commit touched: a merge that leaves a file as the remote has
  *    it changes nothing. A file that only clean reverts of commits on main
- *    changed needs no gate, so that undoing a shipped change never waits.
+ *    changed needs no gate, so that undoing a shipped change never waits, in a
+ *    push that is a straight line on top of the remote's main.
  * 2. Whether one record covers them: each of those paths, and each path the
  *    record lists (what the gate ran with), holds in the pushed tree what it
  *    holds in the record's. Trees and not commit ids, so a rebase or a
@@ -47,11 +48,11 @@ const REVERT_LINE = /^This reverts commit ([0-9a-f]{40})\b/gm;
 /** The refusal's first line, and what it adds when it lists files of the push. */
 const REFUSED = 'full-gate-push: push to main refused.';
 const UNTESTED =
-  ' These files need a full gate, and no recorded one ran on them as they are pushed:';
+  " These files still need a full gate, run on all of the push's gate and config files together:";
 const ALSO_RAN =
   "The closest full gate also ran with these, which the push doesn't have that way. Before the next one, commit them, take them out, or, if they came from main, rebase onto origin/main:";
 const WAY_OUT =
-  'Run `npm run review -- --full`, then push again. A clean `git revert` of a commit on main needs no gate.';
+  'Run `npm run review -- --full`, then push again. A clean `git revert` of a commit on main needs no gate, unless the push has a merge commit: then rebase onto origin/main first.';
 
 /**
  * A git call for which exit 1 is an answer too: its status and stdout. Any
@@ -66,6 +67,18 @@ function answerOf(args, env) {
     throw new GitError(args, stderr.trim() || `exit code ${status}`);
   }
   return { status, stdout };
+}
+
+/**
+ * Whether `ancestor` is `commit` or behind it.
+ *
+ * @param {string} ancestor
+ * @param {string} commit
+ * @param {NodeJS.ProcessEnv} env
+ */
+function isAncestor(ancestor, commit, env) {
+  const args = [AS_PUSHED, 'merge-base', '--is-ancestor', ancestor, commit];
+  return answerOf(args, env).status === 0;
 }
 
 /**
@@ -113,8 +126,7 @@ function isRevertable(target, remote, env) {
   if (!hasCommit(target, env)) return false;
   const [commit] = commitsOf(`${target}^!`, env);
   if (commit.parents.length !== 1 || commit.reverted.length > 0) return false;
-  const args = [AS_PUSHED, 'merge-base', '--is-ancestor', target, remote];
-  return answerOf(args, env).status === 0;
+  return isAncestor(target, remote, env);
 }
 
 /**
@@ -124,13 +136,13 @@ function isRevertable(target, remote, env) {
  * the base. Unclean is a path that conflicts in that merge, or that `commit`
  * holds differently from its result.
  *
- * @param {ReturnType<typeof commitsOf>[number]} commit
+ * @param {ReturnType<typeof commitsOf>[number]} commit One with one parent.
  * @param {string} remote
  * @param {NodeJS.ProcessEnv} env
  * @returns {Set<string> | null}
  */
-function uncleanPaths({ hash, parents, reverted }, remote, env) {
-  if (reverted.length !== 1 || parents.length !== 1) return null;
+function uncleanPaths({ hash, reverted }, remote, env) {
+  if (reverted.length !== 1) return null;
   const [target] = reverted;
   if (!isRevertable(target, remote, env)) return null;
   // With -z and --name-only: the result's tree id, then the conflicted paths.
@@ -153,10 +165,14 @@ function uncleanPaths({ hash, parents, reverted }, remote, env) {
 }
 
 /**
- * Those of `needed` that only clean reverts changed: at least one commit of the
- * push changes the path against its first parent, and every such commit undoes
- * a commit of the remote's main there as git would. A path no commit of the
- * push changes (a force push that drops a commit) is not one of them.
+ * Those of `needed` that only clean reverts changed. There is no such path
+ * unless the push is a straight line on top of the remote's main: the remote's
+ * main is behind the pushed commit, and no pushed commit is a merge. There
+ * every change to a path is one commit's, against its one parent, so checking
+ * each commit that changes it checks all of the change: each has to undo a
+ * commit of the remote's main there as git would. Off that line a change can
+ * be in no commit of its own, such as a merge keeping one side, or a force
+ * push dropping a commit of the remote's main.
  *
  * @param {string[]} needed
  * @param {{ localOid: string, remote: string }} push
@@ -166,6 +182,8 @@ function uncleanPaths({ hash, parents, reverted }, remote, env) {
 function revertedPaths(needed, { localOid, remote }, env) {
   const commits = commitsOf(`${remote}..${localOid}`, env);
   if (commits.every((commit) => commit.reverted.length === 0)) return new Set();
+  if (commits.some((commit) => commit.parents.length > 1)) return new Set();
+  if (!isAncestor(remote, localOid, env)) return new Set();
   const wanted = new Set(needed);
   const undone = new Set();
   const edited = new Set();

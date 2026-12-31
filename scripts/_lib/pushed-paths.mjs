@@ -30,8 +30,8 @@ const NEW_BRANCH_BASE = 'origin/main';
 /**
  * Added to a guard's refusal when `pushedPaths` says a pushed commit is a
  * merge: rebasing leaves only the branch's own commits, which drops what a
- * merge of main brought in. Here, beside `hasMerge`, so both guards say it the
- * same way.
+ * merge of main brought in. Here, beside `hasMerge`, so both window guards say
+ * it the same way.
  */
 export const REBASE_ADVICE =
   'If these paths came in through a merge of main, rebase onto origin/main instead of merging, and push again.';

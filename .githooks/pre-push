@@ -11,7 +11,8 @@
 #   full gate: a change to a file only a full review checks (a gate or config
 #     file, or a path in no area), unless one recorded `npm run review -- --full`
 #     ran on every such file as it is pushed. A clean `git revert` of a commit
-#     on main needs none. It has no override.
+#     on main needs none, in a push that is a straight line on top of main: no
+#     merge commit, and none of main's commits dropped. It has no override.
 # Overrides for one push of the two window guards, each only with the owner's
 # go for that push:
 #   NIGHTLY_PUSH_WINDOW_OK=1 git push
