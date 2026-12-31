@@ -584,8 +584,8 @@ _JSON_CAST_TYPES: Final = ("json", "jsonb")
 # inside an array parameter as a sub-array and ``unnest`` flattens it, so ``[x]``
 # would be written as ``x`` (``_is_sub_array_iterable`` in its ``array.pyx``). It
 # takes a tuple and a mapping as single values, but they are refused too: neither
-# belongs in a scalar column. A ``VALUES`` parameter of a text or number column
-# refuses all of these.
+# belongs in a scalar column. A ``VALUES`` parameter of a text column refuses all of
+# these.
 _SINGLE_VALUE_ITERABLES: Final = (str, bytes, bytearray, memoryview)
 
 
