@@ -11,7 +11,10 @@ that compares with normal runs once the list holds `MIN_HEALTHY` sessions it can
 A judgment also says which rules it passed: each rule that ran on a series, had what it needs
 to give an answer and found nothing. A rule that was skipped, short of history or values, or
 hidden by an earlier one of its ladder is neither a finding nor passed, so it closes nothing.
-Nor is `size` passed by a value past every healthy session that it could not raise.
+Nor is one that found nothing only because of a floor or a shortened day (`_Check.proves`),
+or `size` by a value past every healthy session that it could not raise. While a finding is
+open, `bar_healthy` keeps its series' sessions off the healthy list, so that what is wrong
+does not become usual.
 
 `judge_ratio` and `judge_pairs` judge the two named rules, from their own reads.
 
@@ -102,6 +105,10 @@ SLOW_RULES: frozenset[Rule] = frozenset(  # the rules that need several sessions
         "copied",
         "size",
     )
+)
+
+_NO_SERIES_RULES: frozenset[Rule] = frozenset(  # their group and column name no session series
+    ("not checked", "unknown table", "index is a multiple of its ETF", "input without output")
 )
 
 
@@ -256,9 +263,11 @@ def _plain_passes(
     table: Table, figures: SessionFigures, history: TableHistory
 ) -> Iterator[tuple[str, Rule]]:
     """(group label, rule) for each rule on a group or the whole table that tonight's rows
-    answer by themselves and that found nothing."""
+    answer by themselves and that found nothing. A sampled table does not pass `no rows` as a
+    whole on an early close: a window after the close was not looked at."""
     total = sum(found.rows for found in figures.groups.values())
-    if total and not figures.empty_windows:
+    looked = not (table.sampled and _closed_early(figures.session))
+    if total and not figures.empty_windows and looked:
         yield WHOLE, "no rows"
     for label, found in figures.groups.items():
         yield label, "no rows"  # off `must` too: a finding from when it was on has to close
@@ -292,9 +301,10 @@ def _group_checks(
     table: Table, series: Series[GroupRows], session: date
 ) -> Iterator[tuple[Rule, _Check]]:
     """`few rows`, `started late` and `stopped early` for a group with rows tonight. On an
-    early close the usual rows and last minute shrink with the cash session, and `cme` tables
-    are left alone. A time note rounds its minutes up, so it never names the minutes that are
-    still allowed."""
+    early close the usual rows and last minute shrink with the cash session, so finding
+    nothing then is no proof for `few rows` or `stopped early`, and `cme` tables are left
+    alone. A time note rounds its minutes up, so it never names the minutes that are still
+    allowed."""
     closed = _closed_early(session)
     if table.kind == "events" or table.sampled or (table.cut == "cme" and closed):
         return
@@ -306,7 +316,7 @@ def _group_checks(
         length = CASH_CLOSE_MIN_ET - CASH_OPEN_MIN_ET
         few = tonight.rows < usual * (length - closed) / length * FEW_ROWS_SHARE
         note = f"{tonight.rows:,} rows (usually {usual:,.0f})"
-        yield "few rows", _Check(_Hit("few rows", note) if few else None)
+        yield "few rows", _Check(_Hit("few rows", note) if few else None, proves=few or not closed)
     if table.kind != "feed":
         return
 
@@ -320,8 +330,9 @@ def _group_checks(
     if last is not None and tonight.last_min is not None:
         early = last - closed - tonight.last_min
         note = f"last row {math.ceil(early)} min earlier than usual"
-        hit = _Hit("stopped early", note) if early > TIME_DRIFT_MINUTES else None
-        yield "stopped early", _Check(hit)
+        stopped = early > TIME_DRIFT_MINUTES
+        hit = _Hit("stopped early", note) if stopped else None
+        yield "stopped early", _Check(hit, proves=stopped or not closed)
 
 
 # ---------------------------------------------------------------------------
@@ -369,24 +380,42 @@ def _empty_note(found: ColumnFigures, healthy: Sequence[ColumnFigures]) -> str |
     return _share_note(share, median(shares), "empty") if _jumped(share, shares) else None
 
 
+def _moment_forms(
+    found: ColumnFigures, healthy: Sequence[ColumnFigures], small: bool
+) -> Iterator[Callable[[float], bool]]:
+    """`zero`'s forms on all-zero moments that hold for `found` but for their floor on rows per
+    moment, each as that floor: the share of all-zero moments, and a single all-zero moment
+    where none was before."""
+    timed = [past for past in healthy if past.moments]
+    if not found.moments or len(timed) < MIN_HEALTHY:
+        return
+    of_moments = [past.zero_moments / past.moments for past in timed]
+    if _jumped(found.zero_moments / found.moments, of_moments):
+        yield lambda per_moment: per_moment > 1
+    if not small and found.zero_moments and not any(of_moments):
+        yield lambda per_moment: per_moment >= MIN_ROWS
+
+
 def _zero_note(found: ColumnFigures, healthy: Sequence[ColumnFigures], small: bool) -> str | None:
-    """The first of `zero`'s forms that holds for `found`: the share of rows, the share of
-    all-zero moments, or a single all-zero moment where none was before."""
+    """The first of `zero`'s forms that holds for `found`: the share of rows, then those on
+    all-zero moments."""
     shares = [past.zero / past.rows for past in healthy]
     share = found.zero / found.rows
     if _jumped(share, shares):
         return _share_note(share, median(shares), "zero")
-    timed = [past for past in healthy if past.moments]
-    if not found.moments or len(timed) < MIN_HEALTHY:
-        return None
-    note = f"zero on every row at {found.zero_moments} of {found.moments} moments"
-    per_moment = found.rows / found.moments
-    of_moments = [past.zero_moments / past.moments for past in timed]
-    if per_moment > 1 and _jumped(found.zero_moments / found.moments, of_moments):
-        return note
-    if not small and per_moment >= MIN_ROWS and found.zero_moments and not any(of_moments):
-        return note
+    if any(floor(found.rows / found.moments) for floor in _moment_forms(found, healthy, small)):
+        return f"zero on every row at {found.zero_moments} of {found.moments} moments"
     return None
+
+
+def _zero_held_back(found: ColumnFigures, healthy: Sequence[ColumnFigures], small: bool) -> bool:
+    """Whether only its rows per moment keep a form on all-zero moments off `found`, in a
+    column that usually has enough of them. One that never has can still pass `zero`."""
+    usual = _usual(past.rows / past.moments for past in healthy if past.moments)
+    return any(
+        floor(usual) and not floor(found.rows / found.moments)
+        for floor in _moment_forms(found, healthy, small)
+    )
 
 
 def _share_check(
@@ -395,11 +424,12 @@ def _share_check(
     note_of: Callable[[ColumnFigures], str | None],
     small: bool,
 ) -> _Check:
-    """`empty` or `zero`: tonight's session, or `SMALL_GROUP_RUN` running in a small column."""
+    """`empty` or `zero`: tonight's session, or `SMALL_GROUP_RUN` running in a small column.
+    A night that holds, short of the whole run, proves nothing."""
     run = SMALL_GROUP_RUN if small else 1
     notes = [note_of(entry.figures) for entry in recent[-run:]]
     if not all(notes):
-        return _Check(None)
+        return _Check(None, proves=notes[-1] is None)
     suffix = f" for {run} sessions" if small else ""
     return _Check(_Hit(rule, notes[-1] + suffix, run))
 
@@ -553,7 +583,9 @@ def _ladder(
 ) -> Iterator[tuple[Rule, _Check]]:
     """The rules of which a column gets one finding a session, in the order they are tried,
     each only when it has what it needs to answer. `size` is worked out ahead, because most
-    of a table's groups may have to move with it."""
+    of a table's groups may have to move with it. `zero` is not passed while only its floor on
+    rows per moment holds it back, nor `dead column` while the nights that hold values still
+    hold a dead form, a rare flag or not."""
     recent = series.recent
     tonight = recent[-1].figures
     healthy = [entry.figures for entry in series.healthy]
@@ -562,6 +594,8 @@ def _ladder(
         yield "empty", _share_check("empty", recent, partial(_empty_note, healthy=healthy), small)
         zero_note = partial(_zero_note, healthy=healthy, small=small)
         zero = _share_check("zero", recent, zero_note, small)
+        if not zero.hit and _zero_held_back(tonight, healthy, small):
+            zero = _Check(None, proves=False)
         if zero.hit or tonight.rows > tonight.empty:  # no value, no share of zeros
             yield "zero", zero
         if table.kind != "events":
@@ -572,9 +606,12 @@ def _ladder(
     if size and (size.hit or _has_size(tonight)):
         yield "size", size
     if len(recent) == RECENT_SESSIONS:
-        form = _dead_form([entry.figures for entry in recent], boolean)
+        window = [entry.figures for entry in recent]
+        form = _dead_form(window, boolean)
         note = f"{form} for {RECENT_SESSIONS} sessions"
-        yield "dead column", _Check(_Hit("dead column", note, RECENT_SESSIONS) if form else None)
+        hit = _Hit("dead column", note, RECENT_SESSIONS) if form else None
+        held = _dead_form([found for found in window if found.rows > found.empty], False)
+        yield "dead column", _Check(hit, proves=held is None)
 
 
 # ---------------------------------------------------------------------------
@@ -629,18 +666,53 @@ def _shared_checks(
     return {key: _Check(standing.get(key), proves=check.proves) for key, check in checks.items()}
 
 
-def _flag_covered(history: TableHistory, label: str, dates: Container[date]) -> None:
-    """Flag the entries of `dates` in every series a finding on `label` covers: the group and
-    its columns, or every series for `WHOLE`. By date, not by count: a column has no entry for
-    a session its group had no rows in."""
-    covered = [
-        *(series for group, series in history.groups.items() if label in (group, WHOLE)),
-        *(series for (group, _), series in history.columns.items() if label in (group, WHOLE)),
+def _covered(history: TableHistory, group: str, column: str = "") -> list[Series]:
+    """The series a finding covers: a column's own, or with no column the group's and those of
+    its columns. `WHOLE` as the group means every group."""
+    if column:
+        return [
+            series
+            for (label, name), series in history.columns.items()
+            if name == column and group in (label, WHOLE)
+        ]
+    return [
+        *(series for label, series in history.groups.items() if group in (label, WHOLE)),
+        *(series for (label, _), series in history.columns.items() if group in (label, WHOLE)),
     ]
-    for series in covered:
-        for entry in series.recent:
-            if entry.session in dates:
-                entry.flagged = True
+
+
+def _flag(series: Series, dates: Container[date]) -> None:
+    for entry in series.recent:
+        if entry.session in dates:
+            entry.flagged = True
+
+
+def _flag_covered(history: TableHistory, label: str, dates: Container[date]) -> None:
+    """Flag the entries of `dates` in every series a finding on the group `label` covers. By
+    date, not by count: a column has no entry for a session its group had no rows in."""
+    for series in _covered(history, label):
+        _flag(series, dates)
+
+
+def _comparable(rule: Rule, found: GroupRows | ColumnFigures) -> bool:
+    """Whether `rule` can take a usual from a healthy entry: `size` needs a size, and a
+    group's own entry needs rows."""
+    if isinstance(found, GroupRows):
+        return found.rows > 0
+    return rule != "size" or _has_size(found)
+
+
+def bar_healthy(history: TableHistory, finding: Finding, session: date) -> None:
+    """Flag `session` in every series the open `finding` covers, so that what is still wrong
+    never becomes usual and closes it. A series with fewer than `MIN_HEALTHY` healthy entries
+    the rule can compare with goes on taking them: a restart can leave a series like that,
+    and then its finding could never close."""
+    if finding.rule in _NO_SERIES_RULES:
+        return
+    for series in _covered(history, finding.group, finding.column):
+        usable = sum(_comparable(finding.rule, entry.figures) for entry in series.healthy)
+        if usable >= MIN_HEALTHY:
+            _flag(series, (session,))
 
 
 def _session_flagged(history: TableHistory, label: str, session: date) -> bool:
@@ -743,7 +815,7 @@ def judge_session(
         for label, rule, check in checks:
             if check.hit:
                 report_group(label, check.hit)
-            else:
+            elif check.proves:
                 passed.add((table.name, label, "", rule))
         passed.update(
             (table.name, label, "", rule) for label, rule in _plain_passes(table, figures, history)

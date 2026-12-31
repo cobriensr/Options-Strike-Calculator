@@ -17,6 +17,7 @@ from calendar_nyse import trading_days
 from stored_values_accepted import Accept, Exemptions, Restart
 from stored_values_figures import (
     Column,
+    ColumnFigures,
     ConnectionLost,
     GroupRows,
     OutOfTime,
@@ -24,8 +25,18 @@ from stored_values_figures import (
     SessionFigures,
     TableTooSlow,
 )
+from stored_values_judge import Finding
 from stored_values_tables import Table
-from tests._stored_values import ADDED, SESSIONS, col, day, empty_col, rows
+from tests._stored_values import (
+    ADDED,
+    SESSIONS,
+    col,
+    day,
+    empty_col,
+    marked,
+    rows,
+    zero_col,
+)
 
 Edit = Callable[[int, SessionFigures], SessionFigures]
 
@@ -1990,3 +2001,239 @@ def test_seconds_per_table_include_its_restart(check, monkeypatch):
     result = check(source, state, 41, restarts=[restart("made_up_a", "price", since=20)])
 
     assert result.seconds == {"made_up_a": 2.0}
+
+
+# -- a night that proves nothing -------------------------------------------------------
+
+ZERO = ("made_up_a", "AAA", "price", "zero")
+FROZEN = ("made_up_a", "AAA", "price", "frozen")
+DEAD = ("made_up_a", "AAA", "price", "dead column")
+
+
+def priced(figures: Callable[[int], ColumnFigures]) -> Edit:
+    """AAA's price column as `figures` makes it."""
+    return lambda i, f: replace(f, columns={**f.columns, ("AAA", "price"): figures(i)})
+
+
+def ten_a_moment(i: int, **changes) -> ColumnFigures:
+    """A healthy column with ten rows at each moment and no moment that is all zero."""
+    return col(i, **{"rows": 3900, "zero_moments": 0} | changes)
+
+
+def flat(i: int, **changes) -> ColumnFigures:
+    """One value all day, its sum new each day."""
+    stuck = {"zero": 0, "negative": 0, "zero_moments": 0, "low": 1.0, "high": 1.0}
+    return col(i, **stuck | {"total": float(i)} | changes)
+
+
+def stays_open(check, source, state, key, sessions) -> None:
+    """A run for each of `sessions` leaves `key` open, and has nothing new to mail."""
+    state.open[key].mailed = True
+    for i in sessions:
+        result = check(source, state, i)
+        assert key in keys(result.still_open), i
+
+
+def test_a_zero_finding_stays_open_though_a_thin_night_misses_it(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(0), priced(ten_a_moment))
+    source.break_("made_up_a", from_(41), priced(lambda i: ten_a_moment(i, zero_moments=1)))
+    thin = {"rows": 300, "moments": 39, "zero_moments": 1}
+    source.break_("made_up_a", only_session(45), priced(lambda i: ten_a_moment(i, **thin)))
+    check(source, state, 40)
+    assert keys(check(source, state, 41).new) == [ZERO]
+
+    stays_open(check, source, state, ZERO, range(42, 76))
+
+
+@pytest.mark.parametrize(
+    ("usual", "fault", "thin"),
+    [
+        pytest.param(
+            {},
+            {"zero_moments": 1},
+            {"rows": 300, "moments": 39, "zero_moments": 1},
+            id="one all-zero moment",
+        ),
+        pytest.param(
+            {"zero_moments": 1},
+            {"zero_moments": 200},
+            {"rows": 39, "negative": 4, "moments": 39, "zero_moments": 20},
+            id="the share of moments",
+        ),
+    ],
+)
+def test_a_thin_night_that_still_has_the_zero_moments_closes_nothing(check, usual, fault, thin):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(0), priced(lambda i: ten_a_moment(i, **usual)))
+    source.break_("made_up_a", {41, 43}, priced(lambda i: ten_a_moment(i, **usual | fault)))
+    source.break_("made_up_a", only_session(42), priced(lambda i: ten_a_moment(i, **usual | thin)))
+    check(source, state, 40)
+    assert keys(check(source, state, 41).new) == [ZERO]
+
+    stays_open(check, source, state, ZERO, (42, 43))
+
+    assert keys(check(source, state, 44).closed) == [ZERO]
+
+
+def test_a_frozen_finding_stays_open_through_thin_stuck_nights(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(41), priced(flat))
+    source.break_("made_up_a", {42, 43, 44}, priced(lambda i: flat(i, rows=8, moments=8)))
+    check(source, state, 40)
+    assert keys(check(source, state, 41).new) == [FROZEN]
+
+    # Were those three healthy, `frozen` would switch itself off 10 sessions later.
+    stays_open(check, source, state, FROZEN, range(42, 61))
+
+
+def test_the_night_that_closes_a_finding_can_become_healthy(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", only_session(41), resized())
+    check(source, state, 40)
+    check(source, state, 41)
+    assert keys(check(source, state, 42).closed) == [SIZE]
+
+    check(source, state, 53)
+
+    healthy = state.tables["made_up_a"].columns["AAA", "price"].healthy
+    found = [SESSIONS.index(entry.session) for entry in healthy]
+    assert 41 not in found and 42 in found
+
+
+def test_only_the_findings_own_table_is_barred_and_only_from_when_it_was_raised(check):
+    source, state = Fake(A, B), run.State()
+    check(source, state, 40)
+    finding = Finding("made_up_a", "AAA", "", "silent", day(43), "")  # never passes on a feed
+    state.open[finding.key] = run.OpenFinding(finding, day(43), day(43))
+
+    check(source, state, 43)
+
+    assert marked(state.tables["made_up_a"])["AAA", "price"] == [43]
+    assert marked(state.tables["made_up_b"])["AAA", "price"] == []
+
+
+def test_a_tape_run_keeps_its_session_off_the_healthy_list_too(check):
+    source, state = Fake(FIRES), run.State()
+    check(source, state, 40, tape=range(41))
+    finding = Finding("made_up_fires", "AAA", "outcome", "never negative", day(40), "")
+    state.open[finding.key] = run.OpenFinding(finding, day(40), day(40))  # unsigned: no pass
+
+    check(source, state, 41, tape=range(42))
+
+    assert marked(state.tables["made_up_fires"])["AAA", "outcome"] == [41]
+
+
+@pytest.mark.parametrize(
+    "since", [pytest.param(41, id="re-read at once"), pytest.param(46, id="waits for its date")]
+)
+@pytest.mark.parametrize(
+    ("edit", "key", "column"),
+    [
+        pytest.param(resized(), SIZE, "price", id="a column"),
+        pytest.param(thinned(), FEW, None, id="the whole table"),
+    ],
+)
+def test_a_finding_left_open_over_a_restart_can_still_close(check, edit, key, column, since):
+    # The restarted series has no history, and the finding can only close once it has some.
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(41), edit)  # for good, which the restart then says
+    check(source, state, 40)
+    check(source, state, 44)
+    assert key in state.open
+    named = [restart("made_up_a", column, since=since)]
+
+    for i in range(45, 71):
+        check(source, state, i, restarts=named)
+
+    assert key not in state.open
+
+
+def test_the_nights_of_an_accepted_finding_become_healthy(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(41), resized())
+    accepted = [accept("made_up_a", "size", "price")]
+    check(source, state, 40, accepted=accepted)
+
+    check(source, state, 55, accepted=accepted)
+
+    healthy = state.tables["made_up_a"].columns["AAA", "price"].healthy
+    assert [SESSIONS.index(entry.session) for entry in healthy][-5:] == [41, 42, 43, 44, 45]
+
+
+@pytest.mark.parametrize(
+    ("changes", "sessions", "key"),
+    [
+        pytest.param(
+            {"last_min": 810},  # 13:30 ET
+            range(HALF_DAY - 2, HALF_DAY + 2),
+            ("made_up_a", "AAA", "", "stopped early"),
+            id="rows stop at 13:30 ET every day",
+        ),
+        pytest.param(
+            {"rows": 156}, range(HALF_DAY - 1, HALF_DAY + 2), FEW, id="two fifths of the rows"
+        ),
+    ],
+)
+def test_a_fault_that_a_shortened_day_hides_stays_open(check, changes, sessions, key):
+    source, state = Fake(A), run.State()
+    source.days = OCTOBER_ON
+
+    def short(i, f):
+        return replace(f, groups={"AAA": rows(i, **changes)})
+
+    source.break_("made_up_a", sessions, short)
+    check(source, state, sessions[0] - 1)
+    assert keys(check(source, state, sessions[0]).new) == [key]
+
+    stays_open(check, source, state, key, sessions[1:])
+
+
+def test_an_empty_sample_window_stays_open_over_an_early_close(check):
+    source, state = Fake(made_up("made_up_a", sampled=True)), run.State()
+    source.days = OCTOBER_ON
+    source.break_("made_up_a", {HALF_DAY - 1}, lambda i, f: replace(f, empty_windows=1))
+    check(source, state, HALF_DAY - 2)
+    key = ("made_up_a", "*", "", "no rows")
+    assert keys(check(source, state, HALF_DAY - 1).new) == [key]
+
+    assert check(source, state, HALF_DAY).closed == ()
+    assert key in state.open
+
+    assert keys(check(source, state, HALF_DAY + 1).closed) == [key]
+
+
+def test_a_dead_column_stays_open_over_an_all_empty_night(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", range(41), priced(zero_col))
+    source.break_("made_up_a", only_session(41), emptied())
+    assert keys(check(source, state, 40).new) == [DEAD]
+
+    stays_open(check, source, state, DEAD, (41,))
+
+    def one_value_back(i):
+        return replace(zero_col(i), zero=389, high=5.0, total=5.0)
+
+    source.break_("made_up_a", only_session(42), priced(one_value_back))
+    assert keys(check(source, state, 42).closed) == [DEAD]
+
+
+def test_a_true_false_column_stuck_false_stays_open_over_thin_nights(check):
+    source, state = Fake(A), run.State()
+
+    def boolean(i, f):
+        return replace(f, booleans=frozenset(("price",)))
+
+    source.break_("made_up_a", from_(0), boolean)
+    source.break_("made_up_a", range(47), priced(zero_col))
+
+    def thin(i):
+        return replace(zero_col(i), rows=8, zero=8, moments=8, zero_moments=8)
+
+    source.break_("made_up_a", range(41, 47), priced(thin))
+    assert keys(check(source, state, 40).new) == [DEAD]
+
+    # Six nights of 8 rows: under `MIN_ROWS` at the median, where a rare flag is not judged.
+    stays_open(check, source, state, DEAD, range(41, 47))
+
+    assert keys(check(source, state, 47).closed) == [DEAD]

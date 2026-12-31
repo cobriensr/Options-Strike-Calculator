@@ -15,11 +15,13 @@ import pytest
 
 from calendar_nyse import trading_days
 from stored_values_accepted import Accept, Exemptions
-from stored_values_figures import ColumnFigures, PairDay, SessionFigures
+from stored_values_figures import ColumnFigures, GroupRows, PairDay, SessionFigures
 from stored_values_judge import (
     WHOLE,
+    Finding,
     Judged,
     TableHistory,
+    bar_healthy,
     judge_pairs,
     judge_ratio,
     judge_session,
@@ -33,6 +35,7 @@ from tests._stored_values import (
     col,
     day,
     empty_col,
+    marked,
     names,
     night,
     one_column,
@@ -368,7 +371,8 @@ def to_the_early_close() -> list[SessionFigures]:
 @pytest.mark.parametrize(
     ("table", "group_rules"),
     [
-        pytest.param(FEED, GROUP_RULES, id="a cash feed"),
+        # A shortened day is no proof of `few rows` or of when the rows stopped.
+        pytest.param(FEED, GROUP_RULES - {"few rows", "stopped early"}, id="a cash feed"),
         pytest.param(CME, {"no rows", "gone", "wrong day", "outside its window"}, id="a cme table"),
     ],
 )
@@ -377,7 +381,190 @@ def test_an_early_close_passes_only_what_still_runs(table: Table, group_rules: s
 
     assert got.findings == []
     assert passed_of(got, "AAA") == group_rules
+    assert passed_of(got, WHOLE) == {"no rows"}
     assert passed_of(got, "AAA", "price") == COLUMN_RULES - {"size"}
+
+
+@pytest.mark.parametrize(
+    ("nights", "whole"),
+    [
+        pytest.param(to_the_early_close, set(), id="early close"),
+        pytest.param(healthy, {"no rows"}, id="full day"),
+    ],
+)
+def test_a_sampled_table_passes_no_rows_only_on_a_full_day(nights, whole: set):
+    # Its 13:00 CT window starts after an early close, so it was not looked at.
+    got = last(replace(FEED, name="made_up_sampled", sampled=True), nights())
+
+    assert got.findings == []
+    assert passed_of(got, WHOLE) == whole
+
+
+# -- a night that proves nothing -------------------------------------------------------
+
+
+def ten_a_moment(i: int, **changes) -> ColumnFigures:
+    """A healthy column with ten rows at each moment and no moment that is all zero."""
+    return col(i, **{"rows": 3900, "zero_moments": 0} | changes)
+
+
+def judged_against(usual: dict, tonight: dict) -> Judged:
+    """Twenty nights of `ten_a_moment` changed by `usual`, then one changed by `tonight`."""
+    nights = one_column(lambda i: ten_a_moment(i, **usual), 20)
+    found = ten_a_moment(20, **(usual | tonight))
+    return last(FEED, [*nights, night(20, columns={("AAA", "price"): found})])
+
+
+@pytest.mark.parametrize(
+    ("usual", "tonight", "passes"),
+    [
+        pytest.param(
+            {},
+            {"rows": 300, "moments": 39, "zero_moments": 1},
+            False,
+            id="one all-zero moment, under ten rows at each",
+        ),
+        pytest.param(
+            {},
+            {"rows": 300, "moments": 39},
+            True,
+            id="under ten rows at each, and no all-zero moment",
+        ),
+        pytest.param(
+            {"rows": 1950},
+            {"rows": 300, "moments": 39, "zero_moments": 1},
+            True,
+            id="a column that is always under ten rows",
+        ),
+        pytest.param(
+            {"zero_moments": 1},
+            {"rows": 39, "negative": 4, "moments": 39, "zero_moments": 20},
+            False,
+            id="half the moments all zero, one row at each",
+        ),
+        pytest.param(
+            {"rows": 390, "zero_moments": 1},
+            {"zero_moments": 200},
+            True,
+            id="a column that is always one row",
+        ),
+    ],
+)
+def test_a_moments_form_held_by_its_floor_does_not_pass_zero(usual, tonight, passes: bool):
+    got = judged_against(usual, tonight)
+
+    assert got.findings == []
+    assert ("zero" in passed_of(got, "AAA", "price")) is passes
+
+
+@pytest.mark.parametrize("rule", ["empty", "zero"])
+@pytest.mark.parametrize(
+    ("count", "passes"), [pytest.param(4, False, id="holds"), pytest.param(0, True, id="well")]
+)
+def test_a_small_column_passes_a_share_rule_only_on_a_night_where_it_does_not_hold(
+    rule: str, count: int, passes: bool
+):
+    # A small column needs three such nights for a finding; one is still no proof it is well.
+    few = {"rows": 8, "negative": 1, "moments": 8, "zero_moments": 0}
+    nights = one_column(lambda i: col(i, zero=0, **few), 20)
+    found = col(20, **{"zero": 0} | few | {rule: count})
+
+    got = last(FEED, [*nights, night(20, columns={("AAA", "price"): found})])
+
+    assert got.findings == []
+    assert (rule in passed_of(got, "AAA", "price")) is passes
+
+
+# -- what an open finding keeps off the healthy list -----------------------------------
+
+
+def two_by_two(i: int) -> SessionFigures:
+    groups = {label: rows(i) for label in ("AAA", "BBB")}
+    columns = {(label, name): col(i) for label in groups for name in ("price", "volume")}
+    return night(i, groups=groups, columns=columns)
+
+
+def judged_nights(count: int = 21) -> TableHistory:
+    """`count` healthy sessions: the last ten are recent, the ones before them healthy."""
+    history = TableHistory()
+    last(FEED, [two_by_two(i) for i in range(count)], history=history)
+    return history
+
+
+def barred(
+    history: TableHistory,
+    group: str = "AAA",
+    column: str = "",
+    rule: str = "few rows",
+    session: int = 20,
+) -> set[tuple[str, str]]:
+    """The series with a flagged entry once an open finding has barred `session`."""
+    bar_healthy(history, Finding(FEED.name, group, column, rule, day(0), ""), day(session))
+    return {key for key, flagged in marked(history).items() if flagged}
+
+
+@pytest.mark.parametrize(
+    ("group", "column", "rule", "covered"),
+    [
+        pytest.param("AAA", "price", "zero", {("AAA", "price")}, id="a column"),
+        pytest.param(
+            WHOLE, "price", "zero", {("AAA", "price"), ("BBB", "price")}, id="in every group"
+        ),
+        pytest.param(
+            "AAA",
+            "",
+            "few rows",
+            {("AAA", ""), ("AAA", "price"), ("AAA", "volume")},
+            id="a group",
+        ),
+        pytest.param(
+            WHOLE,
+            "",
+            "no rows",
+            {(group, name) for group in ("AAA", "BBB") for name in ("", "price", "volume")}
+            | {(WHOLE, "")},
+            id="the whole table",
+        ),
+    ],
+)
+def test_an_open_finding_bars_one_session_of_every_series_it_covers(group, column, rule, covered):
+    history = judged_nights()
+
+    assert barred(history, group, column, rule) == covered
+    assert {at for flagged in marked(history).values() for at in flagged} == {20}
+
+
+@pytest.mark.parametrize(
+    ("column", "rule"),
+    [("", "not checked"), ("", "unknown table"), ("price", ETF), ("", PAIRS)],
+)
+def test_a_finding_with_no_session_series_bars_nothing(column: str, rule: str):
+    assert barred(judged_nights(), "AAA", column, rule) == set()
+
+
+@pytest.mark.parametrize(
+    ("count", "bars"),
+    [pytest.param(14, False, id="four healthy"), pytest.param(15, True, id="five healthy")],
+)
+def test_a_series_short_of_healthy_nights_goes_on_taking_them(count: int, bars: bool):
+    got = barred(judged_nights(count), "AAA", "price", "zero", session=count - 1)
+
+    assert bool(got) is bars
+
+
+def test_size_counts_only_the_healthy_nights_that_have_a_size():
+    history = judged_nights(15)
+    history.columns["AAA", "price"].healthy[0].figures = zero_col(0)
+
+    assert barred(history, "AAA", "price", "size", session=14) == set()
+    assert barred(history, "AAA", "price", "zero", session=14) == {("AAA", "price")}
+
+
+def test_a_group_counts_only_the_healthy_nights_with_rows():
+    history = judged_nights(15)
+    history.groups["AAA"].healthy[0].figures = GroupRows(rows=0)
+
+    assert ("AAA", "") not in barred(history, session=14)
 
 
 TICKERS = tuple(f"T{n:02d}" for n in range(12))
@@ -400,6 +587,24 @@ def test_a_hit_that_does_not_stand_passes(moved: set, passes: bool):
 
     assert ("size" in passed_of(got, "T00", "price")) is passes
     assert ("few rows" in passed_of(got, "T00")) is passes
+
+
+@pytest.mark.parametrize(
+    ("rule", "changes"), [("few rows", {"rows": 20}), ("stopped early", {"last_min": 700})]
+)
+def test_a_hit_that_does_not_stand_passes_on_an_early_close_too(rule: str, changes: dict):
+    days = [found.session for found in to_the_early_close()]
+    short = {"rows": 210, "moments": 210, "last_min": 779}
+    at = len(days) - 1
+    groups = {t: rows(at, **short | (changes if t == "T00" else {})) for t in TICKERS}
+    columns = {(t, "price"): col(at, rows=210, moments=210) for t in TICKERS}
+    made = [*(twelve(i) for i in range(at)), night(at, groups=groups, columns=columns)]
+
+    got = last(FEED, [replace(found, session=on) for found, on in zip(made, days, strict=True)])
+
+    assert got.findings == []
+    assert rule in passed_of(got, "T00")
+    assert rule not in passed_of(got, "T01")  # found nothing on the shortened day
 
 
 # -- the tape run ----------------------------------------------------------------------

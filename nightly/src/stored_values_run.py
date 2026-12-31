@@ -35,6 +35,7 @@ from stored_values_judge import (
     Finding,
     Series,
     TableHistory,
+    bar_healthy,
     judge_pairs,
     judge_ratio,
     judge_session,
@@ -535,11 +536,14 @@ class _Run:
         if not tape:
             self.plain.add(table.name)
         silent = history.seed_through is not None and item.session <= history.seed_through
-        if silent and not item.refilled:
-            return
-        for finding in outcome.findings:
-            self._raise(finding)
-        self._close_passed(outcome.passed, item.session)
+        if not silent or item.refilled:
+            for finding in outcome.findings:
+                self._raise(finding)
+            self._close_passed(outcome.passed, item.session)
+        # After the closing, so the night that closes a finding can be healthy.
+        for entry in self.state.open.values():
+            if entry.finding.table == table.name and item.session >= entry.first:
+                bar_healthy(history, entry.finding, item.session)
 
     # -- restarts -------------------------------------------------------------
 
