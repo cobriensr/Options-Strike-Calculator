@@ -18,7 +18,9 @@ An observation is a day with at least one trade. Its return is
 threshold. A day with no trades is not an observation.
 
 `historical_verdict` judges the candidates on the plan's holdout sessions and
-corrects for how many candidates were tried (`survivors`).
+corrects for how many candidates were tried (`survivors`). `pick_candidates`
+chooses which of them go forward, and `forward_verdict` judges one of those on
+the sessions after the lock (`forward.select_set`).
 
 This module imports numpy at the top, and scipy and statsmodels inside the functions
 that use them. No module the nightly image runs imports it, so the image never needs
@@ -37,10 +39,12 @@ from typing import Any, Literal
 
 import numpy as np
 
-from . import constants, ledger
+from . import constants, forward, ledger
 from .store import LedgerError
 
-HISTORICAL_ALPHA = 0.05  # the level when one candidate is judged with no correction
+# The level when one candidate is judged with no correction, and the loosest one a
+# forward verdict takes.
+HISTORICAL_ALPHA = 0.05
 BH_DEFAULT_Q = 0.10  # the false discovery rate when a plan names `bh` without a q
 BOOTSTRAP_RESAMPLES = 10_000
 
@@ -70,9 +74,9 @@ class DailyFileInvalid(LedgerError):
 
 
 class DailyIncomplete(LedgerError):
-    """The daily file does not cover what the plan names: a holdout session or a
-    variant is missing from it, or it holds a variant that is neither a candidate
-    nor a rival."""
+    """The daily file does not cover what the plan names: a holdout or forward
+    session or a variant is missing from it, its forward set is not complete, or a
+    historical verdict finds a variant that is neither a candidate nor a rival."""
 
 
 @dataclass(frozen=True)
@@ -274,6 +278,20 @@ def _by_date(days: Sequence[Day], variant: str) -> dict[dt.date, Day]:
             )
         found[day.date] = day
     return found
+
+
+def _on_sessions(
+    days: Mapping[str, Sequence[Day]], variant: str, sessions: Sequence[dt.date]
+) -> tuple[Day, ...]:
+    """The variant's day on each of `sessions`, in that order. Raises
+    `DailyIncomplete` for the first session it has no row for."""
+    rows = _by_date(days.get(variant, ()), variant)
+    for session in sessions:
+        if session not in rows:
+            raise DailyIncomplete(
+                f"variant {variant!r} has no row for the session {session.isoformat()}"
+            )
+    return tuple(rows[session] for session in sessions)
 
 
 def _returns_by_date(days: Mapping[dt.date, Day], variant: str) -> dict[dt.date, float]:
@@ -505,6 +523,11 @@ def _block_bootstrap_p(
 # ── correcting for the candidates tried ─────────────────────────────────────
 
 
+def _counted_p(result: RuleResult) -> float:
+    """The p a correction or a ranking uses: 1.0 for a result below its minimum n."""
+    return result.p_value if result.enough_n else 1.0
+
+
 def _corrected(
     results: Sequence[RuleResult], correction: Correction
 ) -> tuple[dict[str, float], frozenset[str]]:
@@ -529,7 +552,7 @@ def _corrected(
     if not results:
         return {}, frozenset()
     m = len(results)
-    p_values = [result.p_value if result.enough_n else 1.0 for result in results]
+    p_values = [_counted_p(result) for result in results]
     if method == "none":
         adjusted = p_values
         passed = [p <= HISTORICAL_ALPHA for p in p_values]
@@ -638,15 +661,7 @@ def historical_verdict(
             f"the daily file holds variant {unnamed[0]!r}, "
             "which is neither a candidate nor a rival"
         )
-    holdout: dict[str, tuple[Day, ...]] = {}
-    for name in named:
-        rows = _by_date(days.get(name, ()), name)
-        for session in sessions:
-            if session not in rows:
-                raise DailyIncomplete(
-                    f"variant {name!r} has no row for the session {session.isoformat()}"
-                )
-        holdout[name] = tuple(rows[session] for session in sessions)
+    holdout = {name: _on_sessions(days, name, sessions) for name in named}
     results = tuple(
         evaluate(
             rule,
@@ -665,4 +680,110 @@ def historical_verdict(
         label = "pass" if survived else "fail"
     return HistoricalVerdict(
         label, results, survived, len(results), adjusted, correction, len(sessions)
+    )
+
+
+# ── the forward verdict ─────────────────────────────────────────────────────
+
+
+def pick_candidates(
+    result: HistoricalVerdict, recorded: Sequence[str], k: int
+) -> tuple[str, ...]:
+    """The candidates that go to the forward test.
+
+    `recorded` names the candidates the counted run recorded, and `k`, at least 1,
+    is how many go forward. With a holdout, `recorded` must be the variants of
+    `result.results`, each once. They are ranked by historical p, a result below
+    its minimum n as p = 1.0 and ties by name, and the best `k` are returned, best
+    first, or all of them when there are fewer. With no holdout (`result.label` is
+    `n/a`) there is no p to rank by, so all of `recorded` is returned as given.
+    """
+    if k < 1:
+        raise LedgerError("k must be at least 1")
+    if result.label == "n/a":
+        return tuple(recorded)
+    repeated = _first_repeat(recorded)
+    if repeated is not None:
+        raise LedgerError(f"variant {repeated!r} is recorded twice")
+    unmatched = sorted({one.variant for one in result.results} ^ set(recorded))
+    if unmatched:
+        raise LedgerError(
+            f"variant {unmatched[0]!r} is in only one of the recorded candidates "
+            "and the historical results"
+        )
+    ranked = sorted(result.results, key=lambda one: (_counted_p(one), one.variant))
+    return tuple(one.variant for one in ranked[:k])
+
+
+@dataclass(frozen=True)
+class ForwardVerdict:
+    """The verdict on one candidate's forward set."""
+
+    variant: str
+    label: Literal["pass", "fail", "inconclusive"]
+    state: Literal["complete", "starved"]
+    sessions: tuple[dt.date, ...]  # the set, in order
+    result: RuleResult | None  # None when starved
+    alpha: float
+
+
+def forward_verdict(
+    days: Mapping[str, Sequence[Day]],
+    *,
+    rule: str,
+    thresholds: Mapping[str, Any],
+    hit_threshold_pct: float,
+    candidate: str,
+    rivals: Sequence[str],
+    eligible: Sequence[dt.date],
+    n_sessions: int,
+    min_trades: int,
+    alpha: float,
+    seed: int,
+) -> ForwardVerdict:
+    """The verdict on one candidate: `rule` on its forward set, at level `alpha`.
+
+    `eligible` is the consecutive sessions after the lock, ascending. The candidate
+    and every rival need a day for each of them, also past the end of the set, or
+    `DailyIncomplete` names the variant and the first session it lacks. Rows on
+    other dates, and variants in `days` that are neither, are ignored.
+
+    The candidate's own trade counts fix the set (`forward.select_set`), and the
+    rule sees only the rows of its sessions, the rivals' too. A set that is not yet
+    complete raises `DailyIncomplete`. A starved one runs no rule and is
+    `inconclusive`. Otherwise the label is `pass` when the result has its minimum n
+    and p <= `alpha`, else `fail`.
+    """
+    if not 0.0 < alpha <= HISTORICAL_ALPHA:
+        raise LedgerError(f"alpha must be above 0 and at most {HISTORICAL_ALPHA}")
+    rows = {name: _on_sessions(days, name, eligible) for name in (candidate, *rivals)}
+    chosen = forward.select_set(
+        [(day.date, day.n_trades) for day in rows[candidate]],
+        n_sessions=n_sessions,
+        min_trades=min_trades,
+    )
+    if chosen.state == "growing":
+        raise DailyIncomplete("the forward set is not complete")
+    if chosen.state == "starved":
+        return ForwardVerdict(
+            candidate, "inconclusive", "starved", chosen.sessions, None, alpha
+        )
+    # The set is the first of the eligible sessions, so of each variant's rows too.
+    in_set = {name: own[: len(chosen.sessions)] for name, own in rows.items()}
+    result = evaluate(
+        rule,
+        thresholds,
+        in_set,
+        candidate,
+        hit_threshold_pct=hit_threshold_pct,
+        seed=seed,
+    )
+    passed = result.enough_n and result.p_value <= alpha
+    return ForwardVerdict(
+        candidate,
+        "pass" if passed else "fail",
+        "complete",
+        chosen.sessions,
+        result,
+        alpha,
     )

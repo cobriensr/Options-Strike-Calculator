@@ -32,10 +32,13 @@ from research_ledger.verdict import (
     DailyFileInvalid,
     DailyIncomplete,
     Day,
+    ForwardVerdict,
     RuleResult,
     adjusted_p,
     evaluate,
+    forward_verdict,
     historical_verdict,
+    pick_candidates,
     read_daily,
     survivors,
 )
@@ -819,6 +822,255 @@ def test_repeated_names_and_uncorrected_pairs_are_refused() -> None:
     with pytest.raises(LedgerError, match="not none"):
         verdict_for(days, candidates=["a", "b"], correction=NONE)
     assert verdict_for({"a": days["a"]}, correction=NONE).label == "pass"
+
+
+# ── the forward candidates ──────────────────────────────────────────────────
+
+
+def judged(*results: RuleResult) -> verdict.HistoricalVerdict:
+    """A historical verdict on a holdout that holds these results."""
+    return verdict.HistoricalVerdict(
+        "fail", results, frozenset(), len(results), {}, BH, 30
+    )
+
+
+def test_pick_candidates_takes_the_smallest_p_and_breaks_ties_by_name() -> None:
+    found = judged(
+        result("d", 0.20), result("c", 0.03), result("a", 0.03), result("b", 0.01)
+    )
+
+    assert pick_candidates(found, ["c", "d", "b", "a"], 2) == ("b", "a")
+
+
+def test_pick_candidates_ranks_a_result_below_min_n_last() -> None:
+    thin = result("a", 0.001, enough_n=False)
+
+    assert pick_candidates(judged(thin, result("b", 0.5)), ["a", "b"], 1) == ("b",)
+    # It ranks as p = 1.0, so against a full result at 1.0 the name decides.
+    assert pick_candidates(judged(result("b", 1.0), thin), ["b", "a"], 1) == ("a",)
+
+
+def test_pick_candidates_with_no_holdout_takes_every_recorded_candidate() -> None:
+    no_holdout = verdict_for({"a": series(hits(29, 30))}, holdout=None)
+
+    assert pick_candidates(no_holdout, ["c", "a", "b"], 1) == ("c", "a", "b")
+
+
+def test_pick_candidates_returns_all_when_fewer_than_k_were_recorded() -> None:
+    found = judged(result("a", 0.5), result("b", 0.1))
+
+    assert pick_candidates(found, ["a", "b"], 3) == ("b", "a")
+
+
+def test_pick_candidates_refuses_k_below_one_or_a_recorded_list_that_is_not_the_results() -> (
+    None
+):
+    found = judged(result("a", 0.01), result("b", 0.02))
+    no_holdout = verdict_for({"a": series(hits(29, 30))}, holdout=None)
+
+    for k in (0, -1):
+        for historical in (found, no_holdout):
+            with pytest.raises(LedgerError, match="k must be at least 1"):
+                pick_candidates(historical, ["a", "b"], k)
+    with pytest.raises(LedgerError, match="variant 'b' is in only one of"):
+        pick_candidates(found, ["a"], 1)  # a result that was not recorded
+    with pytest.raises(LedgerError, match="variant 'c' is in only one of"):
+        pick_candidates(found, ["a", "b", "c"], 1)  # recorded, with no result
+    with pytest.raises(LedgerError, match="variant 'a' is recorded twice"):
+        pick_candidates(found, ["a", "a", "b"], 1)
+
+
+# ── the forward verdict ─────────────────────────────────────────────────────
+
+ELIGIBLE = [session(i) for i in range(40)]
+STRONG = {"a": series(hits(34, 40))}  # 34 hits in 40 sessions, one trade each
+
+
+def judge_forward(
+    days: dict[str, tuple[Day, ...]],
+    *,
+    rule: str = "rate_above",
+    thresholds: dict[str, Any] | None = None,
+    rivals: list[str] | None = None,
+    eligible: list[date] = ELIGIBLE,
+    n_sessions: int = 40,
+    min_trades: int = 30,
+    hit: float = 0.0,
+    alpha: float = 0.05,
+) -> ForwardVerdict:
+    return forward_verdict(
+        days,
+        rule=rule,
+        thresholds=thresholds or {"min_rate": 0.5, "min_n": 40},
+        hit_threshold_pct=hit,
+        candidate="a",
+        rivals=[] if rivals is None else rivals,
+        eligible=eligible,
+        n_sessions=n_sessions,
+        min_trades=min_trades,
+        alpha=alpha,
+        seed=5,
+    )
+
+
+def test_forward_verdict_passes_on_a_strong_series_at_the_family_alpha() -> None:
+    found = judge_forward(STRONG)
+
+    assert found.variant == "a"
+    assert found.label == "pass"
+    assert found.state == "complete"
+    assert found.sessions == tuple(ELIGIBLE)
+    assert found.alpha == 0.05
+    assert found.result is not None
+    assert found.result.variant == "a"
+    assert found.result.n == 40
+    assert found.result.numbers["k"] == 34
+    assert found.result.p_value == pytest.approx(4_598_479 / 2**40)  # about 4.2e-6
+    assert judge_forward(STRONG, hit=2.0).label == "fail"  # no day returns 2%
+
+
+def test_the_same_series_fails_at_a_smaller_alpha() -> None:
+    found = judge_forward(STRONG, alpha=1e-6)
+
+    assert found.label == "fail"
+    assert found.alpha == 1e-6
+    assert found.result is not None
+    assert found.result.p_value > 1e-6
+    assert judge_forward(STRONG, alpha=found.result.p_value).label == "pass"
+
+
+def test_a_result_below_min_n_fails_at_any_p() -> None:
+    found = judge_forward(STRONG, thresholds={"min_rate": 0.5, "min_n": 41})
+
+    assert found.result is not None
+    assert found.result.enough_n is False
+    assert found.result.p_value < 0.05
+    assert found.label == "fail"
+
+
+def test_forward_verdict_uses_only_the_set_sessions() -> None:
+    """Rows from before the first eligible session and after the set's last one
+    change nothing."""
+    eligible = [session(i) for i in range(5, 55)]
+    inside = series(hits(34, 40), first=5)
+    padded = series([-50.0] * 5) + inside + series([-50.0] * 10, first=45)
+
+    found = judge_forward({"a": padded}, eligible=eligible)
+
+    assert found.sessions == tuple(eligible[:40])
+    assert found == judge_forward({"a": inside}, eligible=eligible[:40])
+
+
+def test_forward_verdict_ignores_the_other_variants_of_the_run() -> None:
+    """A forward run holds every candidate; each is judged without the others."""
+    among = {**STRONG, "other": series([-50.0] * 3)}  # rows missing too
+
+    assert judge_forward(among) == judge_forward(STRONG)
+    with pytest.raises(LedgerError, match="rival 'other' is not a variant"):
+        judge_forward(
+            {**STRONG, "other": STRONG["a"]},
+            rule="beats_rival",
+            thresholds={**RIVAL, "rival": "other"},  # not one of the rivals given
+        )
+
+
+def test_a_starved_set_is_inconclusive() -> None:
+    # 3 sessions with trades in 25, where the set needs 10, so it starves at 20.
+    returns = [1.0 if i < 3 else None for i in range(25)]
+    eligible = [session(i) for i in range(25)]
+
+    found = judge_forward(
+        {"a": series(returns)},
+        thresholds={"min_rate": 0.5, "min_n": 1},
+        eligible=eligible,
+        n_sessions=10,
+        min_trades=3,
+    )
+
+    assert found == ForwardVerdict(
+        "a", "inconclusive", "starved", tuple(eligible[:20]), None, 0.05
+    )
+
+
+def test_a_growing_set_raises_daily_incomplete() -> None:
+    short = {"a": series(hits(34, 39))}
+    not_complete = "^the forward set is not complete$"
+
+    for eligible in (ELIGIBLE[:39], []):
+        with pytest.raises(DailyIncomplete, match=not_complete):
+            judge_forward(short, eligible=eligible)
+    # Enough sessions, but one trade short of the floor.
+    with pytest.raises(DailyIncomplete, match=not_complete):
+        judge_forward(STRONG, min_trades=41)
+
+
+def test_a_missing_session_row_raises_daily_incomplete_naming_it() -> None:
+    eligible = [session(i) for i in range(50)]
+    full = series(hits(34, 50))
+    gaps = tuple(day for day in full if day.date not in (session(7), session(12)))
+    against_r: dict[str, Any] = {
+        "rule": "beats_rival",
+        "thresholds": {**RIVAL, "rival": "r"},
+        "rivals": ["r"],
+        "eligible": eligible,
+    }
+
+    with pytest.raises(DailyIncomplete) as caught:
+        judge_forward({"a": gaps}, eligible=eligible)
+
+    assert "'a'" in str(caught.value)
+    assert session(7).isoformat() in str(caught.value)  # the first one missing
+    assert session(12).isoformat() not in str(caught.value)
+    # A rival is held to every eligible session too, also one after the set ends.
+    late_gap = tuple(day for day in series([0.0] * 50) if day.date != session(45))
+    with pytest.raises(DailyIncomplete, match=r"'r'.*" + session(45).isoformat()):
+        judge_forward({"a": full, "r": late_gap}, **against_r)
+    # A variant with no rows at all lacks the first eligible session.
+    with pytest.raises(DailyIncomplete, match=r"'r'.*" + session(0).isoformat()):
+        judge_forward({"a": full}, **against_r)
+
+
+def test_beats_rival_reads_the_rival_on_the_candidates_set() -> None:
+    """The candidate sits out 5 sessions, so its set is 45 long; the rival trades
+    every session and would fill a set of its own in 40."""
+    eligible = [session(i) for i in range(50)]
+    sat_out = {2, 7, 11, 19, 23}
+    days = {
+        "a": series([None if i in sat_out else 1.0 for i in range(45)] + [-50.0] * 5),
+        "r": series([0.25] * 45) + series([50.0] * 5, first=45),
+    }
+
+    found = judge_forward(
+        days,
+        rule="beats_rival",
+        thresholds={**RIVAL, "rival": "r"},
+        rivals=["r"],
+        eligible=eligible,
+    )
+
+    assert found.sessions == tuple(eligible[:45])
+    assert found.result is not None
+    assert found.result.rule == "beats_rival"
+    assert found.result.n == 45
+    # 40 sessions at +0.75 over the rival, and 5 sat out at -0.25.
+    assert found.result.numbers["mean_difference"] == pytest.approx(28.75 / 45)
+    assert found.result.numbers["rival"] == "r"
+    assert found.result.numbers["seed"] == 5
+    assert found.label == "pass"
+
+
+@pytest.mark.parametrize("alpha", [0.0, -0.05, 0.0500001, 1.0, math.nan])
+def test_alpha_out_of_range_is_refused(alpha: float) -> None:
+    with pytest.raises(LedgerError, match="alpha"):
+        judge_forward(STRONG, alpha=alpha)
+    # Also for a set that would run no rule.
+    with pytest.raises(LedgerError, match="alpha"):
+        judge_forward(
+            {"a": series([None] * 20)},
+            eligible=[session(i) for i in range(20)],
+            n_sessions=10,
+            alpha=alpha,
+        )
 
 
 # ── reading the daily file ──────────────────────────────────────────────────
