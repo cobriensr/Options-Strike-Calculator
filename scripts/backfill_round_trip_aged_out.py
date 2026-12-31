@@ -27,6 +27,8 @@ Modes:
 --reference-dates (fulltape) names the two days around --date. A target hour with
 fewer than JUDGE_MIN covered valued fires of its own is judged pooled with theirs.
 Each lies from REFERENCE_FIRST to REFERENCE_LAST and is not one of TARGET_DAYS.
+A date with a Silent Boom target needs them: V5 pools their alerts with its own,
+so without them it cannot be judged and the whole date is refused (exit 12).
 
 A source covers a window that ends by its last print. A tape with a print at or
 after 15:59 CT on the tape's own date ran to the close, and covers a later end
@@ -45,7 +47,7 @@ Exit codes: 0 done (a missed bar under --validate is reported, not an error),
   9   a reference day has too few fires in an hour it judges
   10  a Silent Boom target is not covered
   11  the Silent Boom check (V5) misses
-  12  too few Silent Boom alerts for V5
+  12  V5 cannot be judged: too few Silent Boom alerts, or no reference days
   13  a reference day is outside the window
   14  a reference day is one of the target days
   15  the reference days are not one before --date and one after
@@ -864,7 +866,8 @@ def _check_day(own: list[tuple], refusals: list[Refusal]) -> None:
 def _check_v5(day: DayData, references: list[DayData], refusals: list[Refusal]) -> None:
     """V5: the tape route against the cron on the valued Silent Boom alerts of the
     date and its reference days, pooled, in any hour. It gates only a date with a
-    Silent Boom target: another date has no Silent Boom row to write."""
+    Silent Boom target: another date has no Silent Boom row to write. Such a date
+    cannot be judged without the reference days."""
     print(
         "V5: the fulltape route against the cron's stored values on Silent Boom alerts"
     )
@@ -887,6 +890,14 @@ def _check_v5(day: DayData, references: list[DayData], refusals: list[Refusal]) 
     )
     if not any(a.is_target for a in day.alerts):
         print(f'{line} -> reported: no Silent Boom target')
+        return
+    if not references:
+        print(f'{line} -> FAIL: no reference days')
+        message = (
+            'V5 cannot be judged: it pools the two reference days, and '
+            '--reference-dates names none'
+        )
+        refusals.append(Refusal(message, EXIT_V5_FEW))
         return
     enough = result.fires >= SB_JUDGE_MIN
     passed = enough and _at_least(result.deducts, result.fires, V2_MIN_DEDUCT_PCT)

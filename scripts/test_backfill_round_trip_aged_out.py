@@ -1411,8 +1411,9 @@ def test_a_silent_boom_alert_after_1500_ct_is_judged_and_written(harness, capsys
     valued, sb_prints = sb_day([CLEAN_SAME] * 30, at=ct(14, 10), first_id=5000)
     db = harness.db(fires, [*valued, alert(bucket=ct(15, 5))])
     late = target_prints(OTHER_CHAIN, ct(15, 5))
-    harness.tape([*prints, *sb_prints, *late, closing_print()])
-    assert harness.run('--source', 'fulltape', '--apply') == 0
+    own_tape = [*prints, *sb_prints, *late, closing_print()]
+    harness.tapes({DAY: own_tape, REF_BEFORE: [], REF_AFTER: []})
+    assert older_run(harness, '--apply') == 0
     assert db.alert_rows[1]['round_trip_score_deduct'] == -3
     out = capsys.readouterr().out
     assert '14:00 CT hour: valued fires 100, covered 100, skipped 0' in out
@@ -1699,6 +1700,28 @@ def test_v5_pools_the_days_own_valued_alerts(harness, capsys):
     out = capsys.readouterr().out
     assert f'{DAY}: valued alerts 10, covered 10, skipped 0' in out
     assert 'covered valued alerts 30' in out
+
+
+@pytest.mark.parametrize(('mode', 'code'), [('--apply', 12), ('--validate', 0)])
+def test_a_silent_boom_target_needs_the_reference_days_for_v5(
+    harness, capsys, mode, code
+):
+    """The date passes every other bar alone, and so would V5 on its own 30 alerts.
+    V5 pools the reference days too, so without them it cannot be judged."""
+    fires, prints = tape_day([DOCKED_SAME] * 100)
+    valued, sb_prints = sb_day([CLEAN_SAME] * 30, first_id=5000)
+    db = harness.db([*fires, fire(id=1)], [*valued, alert()])
+    late = [*target_prints(CHAIN, T0), *target_prints(OTHER_CHAIN, T0)]
+    harness.tape([*prints, *sb_prints, *late])
+    assert harness.run('--source', 'fulltape', mode) == code
+    captured = capsys.readouterr()
+    assert 'covered valued alerts 30' in captured.out
+    reason = 'V5 cannot be judged: it pools the two reference days'
+    if code:
+        assert reason in captured.err
+    else:
+        assert f'--apply would refuse (exit 12): {reason}' in captured.out
+    assert_wrote_nothing(harness, db)
 
 
 def test_v5_does_not_gate_a_date_with_no_silent_boom_target(harness, capsys):
