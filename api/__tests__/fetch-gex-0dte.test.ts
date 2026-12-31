@@ -143,8 +143,8 @@ describe('fetch-gex-0dte handler', () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
-    // Default tagged-template response covers the post-insert data-quality
-    // SELECT (handler lines ~181-198) which reads { total, nonzero }.
+    // Default tagged-template response covers the post-insert `qcRows`
+    // data-quality SELECT, which reads { total, nonzero }.
     mockSql.mockResolvedValue([{ total: 0, nonzero: 0 }]);
     mockSql.transaction = mockTransaction;
     mockSql.query = mockQuery;

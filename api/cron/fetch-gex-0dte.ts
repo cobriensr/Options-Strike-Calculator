@@ -343,8 +343,9 @@ export default withCronInstrumentation(
     );
 
     // Data quality check. It only reads, so its failure must not cost the run
-    // the feature write below: nothing re-writes those rows later. It is
-    // captured here, and the run reports `partial`.
+    // the feature write below: nothing re-writes those rows automatically,
+    // only a hand run of scripts/backfill-gex-target-features.ts does. A
+    // failure is captured here, and the run reports `partial`.
     let qualityCheckFailed = false;
     if (result.stored > 10) {
       try {
