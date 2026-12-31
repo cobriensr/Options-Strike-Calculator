@@ -1,6 +1,6 @@
 # net_flow: keep a second tick that shares its millisecond (design)
 
-Date: 2026-12-30. Status: reviewed twice (spec-reviewer, both "revise", all settled); for the owner's approval.
+Date: 2026-12-30. Status: APPROVED by the owner 2026-12-30 ~23:25 CT ("Approve, write the plan"), after two spec reviews.
 
 **Goal:** stop uw-stream from discarding a `net_flow` tick that has the same ticker and millisecond as a different tick, while still dropping exact repeats.
 
@@ -30,6 +30,7 @@ The evidence is timing only. The skip counts cover all tickers, so nothing yet p
    - Rejected: "C: measure first". It ships the counts only, then picks.
 3. 2026-12-30 ~23:07 CT, "No backfill": the ticks lost before the fix stay lost (open question 1). Rejected: "Correct from REST" and "Check the Full Tape first".
 4. 2026-12-30 ~23:07 CT, "3 sessions": B2 goes back to the owner after 3 sessions in a row, after the ship, in which SPX's websocket matches REST in every non-reset minute (open question 2). Rejected: 5 sessions and 1 session.
+5. 2026-12-30 ~23:25 CT, "Approve, write the plan": the design is approved, the plan is written next, and coding starts once P4 step 3 is on `origin/main`. Rejected: "Approve, build first" (before P4 step 3) and "Hold".
 
 ## Goals, non-goals, anti-goals
 
