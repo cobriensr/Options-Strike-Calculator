@@ -137,7 +137,7 @@ Bounds on the code:
   - So it is bounded by the joined tickers (R1). `_report` is synchronous on the event loop, so nothing writes the dict while it is read and cleared.
 - **What a repeat means:** `same_ms_repeats` counts UW resends and our own re-runs alike.
   - A hold retry, a split's sub-call or a chunk replayed after a lost reply counts each landed row of its batch as a repeat, up to `BACKLOG_BATCH_MAX` (5,000) at once.
-  - The post-ship check therefore leaves out the minutes with a held or split `net_flow` flush, which both log.
+  - The post-ship check therefore leaves out the minutes with a held, split, retried or failed `net_flow` flush, which all log, and the minute after each: a retry counts its repeats when it returns, which can be past the minute boundary.
   - A replayed chunk logs too: `_with_db_retry` warns `db transient error; retrying` with `label=bulk_insert_returning_keys:ws_net_flow_per_ticker`, so the check leaves those minutes out as well. It needs a Neon blip mid-commit, so it is rare, and its signature (a whole flush's rows as repeats in one minute) stands out against a resend's one or two.
 - **No alert on the counts** (open question 3). A lost row already sends a Sentry error. Whether a Sentry rule emails the owner on `component=net_flow` errors is unchecked, and the plan checks it.
 

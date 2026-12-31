@@ -412,11 +412,17 @@ decisions 1–5). Read "The rule" and "How" before any task: the plan does not r
     microseconds.
 - [ ] **Step 1: Whole-branch review.** A `code-reviewer` on the branch against the spec, Strict tier. Fix rounds
       until it returns `pass`.
-- [ ] **Step 2: The read's plan on prod**, read-only, between 05:00 and 18:00 CT. Run `EXPLAIN` of
-      `_SAME_MS_READ_SQL` with three real (ticker, millisecond) pairs. It must show one index-only scan on
-      `ws_net_flow_per_ticker_cov_uq` per pair, and that index is valid. Where a read-only session allows it,
-      also check the generic plan: `PREPARE`, `SET plan_cache_mode = force_generic_plan`, then
-      `EXPLAIN EXECUTE`. A different plan stops the push.
+- [ ] **Step 2: The read's plan on prod**, read-only, between 05:00 and 18:00 CT.
+  - Run `EXPLAIN (ANALYZE, BUFFERS)` of `_SAME_MS_READ_SQL` with 500 real (ticker, millisecond) pairs, the chunk
+    cap. Run `EXPLAIN (GENERIC_PLAN)` of its `$1`/`$2` text too (PostgreSQL 16 and later). Check that
+    `ws_net_flow_per_ticker_cov_uq` is valid (`pg_index.indisvalid`).
+  - Pass, in both plans: a nested loop over `unnest` that probes an index once per pair, with both `ts` bounds
+    in the `Index Cond` (a `Memoize` between is fine). The expected probe is an index-only scan on
+    `ws_net_flow_per_ticker_cov_uq` with `ticker` in the `Index Cond` too. A probe on
+    `ws_net_flow_per_ticker_ts_idx` with `Filter: ticker = k.ticker` also passes, since it reads one
+    millisecond across all tickers.
+  - Stop the push on: any `Seq Scan` of the table; a hash or merge join that takes the whole table; either `ts`
+    bound under `Filter` instead of `Index Cond`; or, under `ANALYZE`, more than about 100 ms for the 500 pairs.
 - [ ] **Step 3: Alert routing.** Checked 2026-12-30 ~23:55 CT, read-only:
   - `rate_limited_log.error` tags the event `component=<scope>`, `kind=<kind>`, at error level, so a lost row is
     `component=net_flow`, `kind=same_ms_lost`.
