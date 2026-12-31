@@ -11,10 +11,17 @@ The check covers the feed, plus one rule for the strike. Otherwise the strike's 
 
 This spec leaves that alone, except for rows from a bad ladder ("The strike rule" below).
 
-## Owner decisions (2026-12-31, about 15:50 CT)
+## Owner decisions (2026-12-31)
+
+After the first review (about 15:50 CT):
 
 1. **A strike row from a mostly-zero ladder gives no fire** ("No fire on such a row"). A mostly-zero ladder has fewer than 10 non-zero `oi` rows. This extends the 2026-12-28 "No fire" on a zero row.
 2. **A bad newest ladder falls back to the last good one** ("Fall back for every bad ladder"), if that one is under 5 minutes old. A bad ladder is one that is missing, all-zero, mostly-zero or without feature rows.
+
+After the second review (about 16:55 CT):
+
+3. **No backfill re-run over the 2026-12-28 delete span** ("Warn, don't re-run"). A re-run over 2026-05-01 – 07-17 would re-create fires the owner deleted. `fetchGexTarget`'s docblock and this spec say so; no code enforces it.
+4. **A strike row the bad newest ladder wrote gives no fire** ("No fire"), even when G, the last good ladder, has a row for the strike. Decision 1 applies as written.
 
 ## Why
 
@@ -112,7 +119,7 @@ type GexReadingCheck =
 - The case it closes: a ladder with 4 non-zero strikes is stored at 09:31 and writes a real-looking row for 7100. Healthy ladders after it never rank 7100. A call fire at 7100 at 10:40 has a current feed. Today `fetchGexTarget` returns the 09:31 row, which passes the gate, so it fires. Every later fire at 7100 would read the same row, on later days too, until 7100 is ranked again. Under the rule, none of them fires.
 - **The read:** the same lookup as today (strike, `mode = 'oi'`, `timestamp <= fireTime`, newest first, any day), plus a count of the non-zero `oi` rows at the row's own `date` and `timestamp`. Under 10: null.
 - **The zero rule stays, as a guard.** Today a zero `oi` row only exists in a ladder with fewer than 10 non-zero strikes, because `pickUniverse` adds zero rows only to fill a top 10, so the count already refuses it. The explicit `gex_dollars === 0` check stays anyway: it costs nothing, and it still holds if a second `math_version` ever doubles the count (open question 4). Its mutant is equivalent today, and the mutant list names it as such.
-- **No fallback here** (pending owner question 8). As with the 2026-12-28 zero rule, a bad row gives no fire. The lookup doesn't step back to an older row for the strike.
+- **No fallback here** (owner decision 4). As with the 2026-12-28 zero rule, a bad row gives no fire. The lookup doesn't step back to an older row for the strike.
 - **A discriminated return.** `fetchGexTarget` (already exported) returns one of:
   - `{ kind: 'row', gexDollars, callRatio, rowTs }`;
   - `{ kind: 'none' }`, when the strike has no row;
@@ -128,7 +135,7 @@ type GexReadingCheck =
 | (a) all-zero ladder, not stored | Falls back to G while it is under 300 s old; past that, `good_ladder_too_old` |
 | (b) the day's first ladder (it writes no feature rows) | Not good. Until the second ladder's rows land, about a minute later, `no_good_ladder_today` |
 | (c) mostly-zero ladder | As the newest ladder: falls back to G, as (a). Its own rows: the strike rule, no fire, for as long as they are their strikes' latest rows |
-| (d) the 2026-12-28 deletes | **Not closed for the strike's own row** (owner question 7). The deleted zero rows are gone, so the strike's latest row is its older real row from a good ladder, and both rules pass. A backfill re-run over 2026-05-01 – 07-17 can re-create fires the owner deleted. The feed check is unaffected: G is the good ladder before the deleted ones, current or too old by age |
+| (d) the 2026-12-28 deletes | **Not closed for the strike's own row.** Owner decision 3: no backfill re-run over these days. The deleted zero rows are gone, so the strike's latest row is its older real row from a good ladder, and both rules pass. A backfill re-run over 2026-05-01 – 07-17 can re-create fires the owner deleted. The feed check is unaffected: G is the good ladder before the deleted ones, current or too old by age |
 | (e) no ladder stored (empty, stale, outside window, spot, request, payload, insert) | As (a) |
 | (f) ladder stored, no feature rows (history read throws, write fails, repeated timestamp after a failed write) | As (a) |
 
@@ -162,7 +169,7 @@ The writer's own failures stay reported by the writer: `fetch-gex-0dte`'s status
 
 ### Docs that change with it
 
-- **`fetchGexTarget`'s docblock.** The "Known gap" section becomes "Closed by checkGexReadingCurrent and the strike rule", with the table above in short form. The "This must be closed before …" paragraph narrows to what stays open: row (d), a backfill re-run over the 2026-12-28 delete span (as owner question 7 settles it). The un-pause stays an owner decision.
+- **`fetchGexTarget`'s docblock.** The "Known gap" section becomes "Closed by checkGexReadingCurrent and the strike rule", with the table above in short form. The "This must be closed before …" paragraph narrows to what stays open: row (d), a backfill re-run over the 2026-12-28 delete span (owner decision 3: a warning not to re-run those days). The un-pause stays an owner decision.
 - **The note in `src/utils/uw-tuned-pause.ts`** that points to `fetchGexTarget`.
 - **`scripts/refine_spy_qqq_and_oos.py`'s `fetch_gex_target`** is a research copy with neither rule, and stays one. Its docstring gets one line saying so.
 
@@ -235,7 +242,7 @@ A one-off script, `docs/tmp/lottery-gex-current-2026-12-31/report.ts` (untracked
 
 - **Refused fires:** by reason, day and fire type, with their outcomes. The figures in "What history shows" came from SQL; this run checks that the built code agrees.
 - **What the rules don't cover** (from the "Goal" section): for each fire, the row timestamp `fetchGexTarget` returns, against G. Report the share of fires whose row isn't at G, and how old those rows are, by fire type.
-- **The deleted fires:** run both rules at each of the 341 put fires deleted on 2026-12-28. The local backup is `docs/tmp/p22-dryrun-2026-12-27/2026-12-28-zero-batch-periscope_lottery_fires.parquet`, covering 28 days, 2026-05-01 to 07-17, and 72 of the fires fall in the backfill's default range. Count how many a backfill re-run would re-create (owner question 7).
+- **The deleted fires:** run both rules at each of the 341 put fires deleted on 2026-12-28. The local backup is `docs/tmp/p22-dryrun-2026-12-27/2026-12-28-zero-batch-periscope_lottery_fires.parquet`, covering 28 days, 2026-05-01 to 07-17, and 72 of the fires fall in the backfill's default range. Count how many a backfill re-run would re-create (the size of the risk owner decision 3 accepts).
 - **A cross-check:** compare each fire's stored `gex_dollars` and `call_ratio` with the row the lookup returns now.
   - Use a relative tolerance of 1e-5: `periscope_lottery_fires.call_ratio` is REAL, the features' is NUMERIC, and both were converted on 2026-12-31.
   - A mismatch beyond that means the tables changed after the fire.
@@ -264,23 +271,9 @@ What happens to the refused fires is open question 2.
 3. **Record which ladder a fire used** (`gex_ladder_ts` on `periscope_lottery_fires`). Default: **no**. It needs a migration, which is an owner read; the Phase 2 report recomputes it from history.
 4. **`math_version`.** Default: **match `fetchGexTarget`** (no filter). If a second version is ever written, the lookup and both counts must filter on the live version together.
 5. **Cron metadata.** Default: **log and metric only**. Putting `gexCheck` in each detector's run metadata (Axiom `meta`) would change the four detectors' return type from a fire list.
-6. **The backfill's missing pause check** (`scripts/backfill-periscope-lottery-fires.ts` never calls `isUwTunedRulePausedForDay`). Default: **out of scope**. The pause is about GEXBot-era Periscope data, which `--include-gexbot` already gates. The rules make a re-run safe on GEX except over the 2026-12-28 delete span (owner question 7).
+6. **The backfill's missing pause check** (`scripts/backfill-periscope-lottery-fires.ts` never calls `isUwTunedRulePausedForDay`). Default: **out of scope**. The pause is about GEXBot-era Periscope data, which `--include-gexbot` already gates. The rules make a re-run safe on GEX except over the 2026-12-28 delete span (owner decision 3).
 
-Two questions for the owner, from the second review:
-
-7. **A backfill re-run over the 2026-12-28 delete span.**
-   - The case: on 12-28 the owner deleted 341 put fires (2026-05-01 to 07-17, 28 days) together with the zero rows they read. On a re-run, each such strike's latest row is now an older real row from a good ladder. Where the slot is current, both rules pass and the fire comes back. The backfill inserts with `ON CONFLICT DO NOTHING` and has no list of deleted keys. 72 of the 341 are in its default range; `--include-gexbot` reaches the rest.
-   - On 12-28 the step-back to the strike's last non-zero row "would have re-fired 261 of the 341", on readings 2 to 30+ days old (`fetchGexTarget`'s docblock). Phase 2 counts the number under both rules.
-   - Options:
-     - (a) **Keep a warning; don't re-run those days (default).** The docblock and this spec say a backfill re-run must not cover 2026-05-01 – 07-17. No code changes; live fires aren't affected, because live bad ladders now stay stored.
-     - (b) **Exclude the deleted keys.** The backfill skips the 341 keys, read at run time from the 12-28 backup (the local `docs/tmp/p22-dryrun-2026-12-27/2026-12-28-zero-batch-periscope_lottery_fires.parquet`; whether an R2 copy exists is unverified). A script change; nothing is copied into the repo.
-     - (c) **Let them re-fire** on the any-day reading.
-8. **A strike the bad newest ladder wrote.**
-   - The case: 10:00:00 is a good ladder, with 7000 at −8e8. At 10:01:00 a ladder with 4 non-zero strikes writes its own 7000 row. A put candidate at 7000 at 10:01:30 has G = 10:00, 90 s old, so the slot is current. But 7000's latest row sits in the bad ladder, so the strike rule gives no fire.
-   - Had the 10:01 ladder been all-zero (not stored), 7000's latest row would be G's and it would fire. So the two kinds of bad ladder still differ here.
-   - Options:
-     - (a) **No fire, as written now (default).** It follows decision 1's words: the row came from a mostly-zero ladder. Since 2026-12-29 no such ladder has been stored, so the case is rare.
-     - (b) **Use G's row.** When the strike's latest row is from a bad ladder newer than G, read the strike's row at G. If G has none, no fire. It never steps back past G, so no reading is older than 300 s, unlike the step-back the owner refused on 12-28.
+The second review's two owner questions are settled as owner decisions 3 and 4.
 
 ## Constants
 
