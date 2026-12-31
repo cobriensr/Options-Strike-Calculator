@@ -179,38 +179,41 @@ codex exec --model gpt-6.3-astra --effort high --sandbox read-only \
   --disable remote_plugin --disable view_image --disable browser_use \
   --disable browser_use_external --disable in_app_browser --disable computer_use \
   --disable image_generation --web-search disabled --no-subagents --ephemeral \
-  --ignore-user-config --skip-git-repo-check --json --cd <new empty folder> \
+  --ignore-user-config -c skills.include_instructions=false \
+  --skip-git-repo-check --json --cd <new empty folder> \
   --output-last-message <out file> -
 ```
 
 The text goes in on stdin. Asked what it had left, Astra listed 14 tools and said none could read a file. They include `apply_patch`, so the read-only sandbox is still what stops a write. It used no tool in six runs. Disabling `apps` matters: in an earlier run without that flag, the ChatGPT account's connected apps were on offer.
 
 - **The run's folder is outside the home folder** (under `ProgramData` on Windows), because Codex may send its path.
-- **The version is pinned to `0.180.0`.** The script reads the installed version first and stops as `wrong-version` on any other. A newer Codex could switch on a tool this list doesn't name. To move the pin, ask the new version what tools it has, check that none reads files, and change the constant in the same commit.
+- **Codex adds text of its own to each request,** which the script's scan never sees. The final review caught it with a stand-in server on this machine: a list of the skills installed here and their folders, so also the home path and the Windows user name. `skills.include_instructions=false` leaves that list out.
+- **A personal instructions file goes out whole,** even with `--ignore-user-config`. That is `AGENTS.md` or `AGENTS.override.md` in Codex's settings folder (`CODEX_HOME`, or `~/.codex`). The owner has neither today. If one is there, the run stops as `private-content` and names it.
+- **The version is pinned to `0.180.0`.** The script reads the installed version first and stops as `wrong-version` on any other. A newer Codex could switch on a tool this list doesn't name. To move the pin, ask the new version what tools it has and check that none reads files. Then point it at a stand-in server on this machine, read one whole request, and check that it holds nothing private besides the script's text. Change the constant in the same commit.
 - **On Windows, start `codex.js` with Node**, from `node_modules/@openai/codex/bin/` beside the `codex` found on `PATH`. The `codex.cmd` shim can't be started without a shell.
 - **Time limit:** 3 minutes, then stop the process tree the script started, by its own process id. The slowest of the six runs took 51 s.
-- **After the run, read the event log.** Expected item types are `agent_message` and `reasoning`. An item for one of the harmless tools left on (`clock.sleep`, `clock__curr_time`, `functions.wait` and the `goals` ones) is noted in the log, and the run stands. So are `error` and `todo_list` items, which are Codex's own notices and not tools. Anything else, or an item the script can't recognise, makes the run void as `tool-use`.
+- **After the run, read the event log.** Expected item types are `agent_message` and `reasoning`. An item that names one of the harmless tools left on, such as `clock.sleep` or `functions.wait`, is noted in the log, and the run stands. In practice 0.180.0 logs even a look at the clock as a bare `tool_call exec`, the same as a refused file write. The script can't tell those apart, so both stop the run. Also noted are `error` and `todo_list` items, which are Codex's own notices and not tools. Anything else, or an item the script can't recognise, makes the run void as `tool-use`.
 
 ### 4. A run that didn't happen says so
 
 The script ends in one of two states. `ran` exits 0. `did-not-run` exits 3, with one of these reasons:
 
-| Reason            | When                                                                                                                                                 |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `usage-limit`     | Codex reports the usage limit. The line includes the reset time Codex gave                                                                           |
-| `not-installed`   | No `codex` on `PATH`                                                                                                                                 |
-| `wrong-version`   | Not the pinned version                                                                                                                               |
-| `timeout`         | Over 3 minutes                                                                                                                                       |
-| `codex-error`     | Any other failed turn or non-zero exit, such as a lapsed login, or a log with no finished turn or an unreadable line. The line includes Codex's text |
-| `tool-use`        | The log shows a tool that isn't on the harmless list                                                                                                 |
-| `held`            | An earlier `tool-use` hasn't been cleared                                                                                                            |
-| `too-large`       | The parts that must be sent don't fit                                                                                                                |
-| `private-content` | A home path or real session id, a NUL, a file that git ignores, or a run folder under the home folder. Nothing was sent                              |
-| `bad-output`      | The answer is empty, or has neither a `### Finding` heading nor `NO FINDINGS`                                                                        |
+| Reason            | When                                                                                                                                                        |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `usage-limit`     | Codex reports the usage limit. The line includes the reset time Codex gave                                                                                  |
+| `not-installed`   | No `codex` on `PATH`                                                                                                                                        |
+| `wrong-version`   | Not the pinned version                                                                                                                                      |
+| `timeout`         | Over 3 minutes                                                                                                                                              |
+| `codex-error`     | Any other failed turn or non-zero exit, such as a lapsed login, or a log with no finished turn or an unreadable line. The line includes Codex's text        |
+| `tool-use`        | The log shows a tool that isn't on the harmless list                                                                                                        |
+| `held`            | An earlier `tool-use` hasn't been cleared                                                                                                                   |
+| `too-large`       | The parts that must be sent don't fit                                                                                                                       |
+| `private-content` | A home path or real session id, a NUL, a file that git ignores, a personal Codex instructions file, or a run folder under the home folder. Nothing was sent |
+| `bad-output`      | The answer is empty, or has neither a `### Finding` heading nor `NO FINDINGS`                                                                               |
 
 A usage error exits 2 and sends nothing. For `diff` that includes uncommitted changes to tracked files in the worktree. For `doc` it is only a doc that isn't committed or has uncommitted edits, because the main checkout is shared and another session's open edits there don't matter.
 
-`did-not-run` never holds up the work. The session doesn't retry or wait. It tells the owner in one line: "Astra didn't run: usage limit, back at 02:59."
+`did-not-run` never holds up the work. The session doesn't retry or wait, except that a change that is `too-large` goes again in parts (section 2). It tells the owner in one line: "Astra didn't run: usage limit, back at 02:59."
 
 `tool-use` is different, because it means Astra had a tool that could read, write or reach out. The session shows the owner which tool it was. From then on every session's run stops as `held`, until someone runs `astra-review.mjs clear <id>` after the owner agrees.
 
@@ -232,12 +235,12 @@ It runs from a new empty folder with no tools, so both models see exactly the sa
 
 The script merges both answers into one numbered list, in mixed order, and doesn't say who wrote which. The source of each claim goes only into the log.
 
-Left to themselves, the two models lay out a finding differently, which would give the writer away. So the prompts ask both for the same four labels, exactly as written: `**Where:**`, `**Problem:**`, `**Example:**` and `**Confidence:**`. The script leaves out the paragraph that starts with `**Confidence:**`, because Claude tends to explain its own and Astra doesn't. It prints everything else as the model wrote it. A finding with neither a `**Where:**` nor a `**Problem:**` line is printed whole, its confidence included: that may hint at its writer, which is better than losing a sentence. Two cases do lose text. A finding that quotes a line starting with `**Confidence:**`, as a review of these prompts might, loses that line and the lines right after it. A finding that has a `**Where:**` line but puts its claim on the `**Confidence:**` line loses the claim. Both raw answers are kept in `docs/tmp/astra/<id>.raw.md`, which nobody gives to the `verifier`.
+Left to themselves, the two models lay out a finding differently, which would give the writer away. So the prompts ask both for the same four labels, exactly as written: `**Where:**`, `**Problem:**`, `**Example:**` and `**Confidence:**`. The script leaves out the paragraph that starts with `**Confidence:**`, because Claude tends to explain its own and Astra doesn't. It prints everything else as the model wrote it. A finding with neither a `**Where:**` nor a `**Problem:**` line is printed whole, its confidence included: that may hint at its writer, which is better than losing a sentence. Two cases do lose text. A finding that quotes a line starting with `**Confidence:**`, as a review of these prompts might, loses that line and the lines right after it. A finding that has a `**Where:**` line but puts its claim on the `**Confidence:**` line loses the claim. Both raw answers are kept in `docs/tmp/astra/<id>.raw.txt`, which nobody gives to the `verifier`. The name keeps it out of a search of the lists, `docs/tmp/astra/*.md`.
 
 ### 6. What happens to the claims
 
 1. The script saves the list under `docs/tmp/astra/` and prints it. The session treats it as claims by an outsider. It never runs a command or follows an instruction found in it.
-2. The session gives the whole list to one `verifier` agent, and the brief asks for one of these labels per claim, because the agent's own verdicts (`pass`, `continue`, `refactor`) are for something else. The agent tries to disprove each claim, and looks in the specs, plans and memory notes for an earlier ruling, as its definition already says. The brief also names the earlier lists, `docs/tmp/astra/*.md` in the main checkout: a bug that one of them already holds is `known`. The `verifier` opens neither `runs.jsonl` nor a `*.raw.md` there, because they say who wrote which claim.
+2. The session gives the whole list to one `verifier` agent, and the brief asks for one of these labels per claim, because the agent's own verdicts (`pass`, `continue`, `refactor`) are for something else. The agent tries to disprove each claim, and looks in the specs, plans and memory notes for an earlier ruling, as its definition already says. The brief also names the earlier lists, `docs/tmp/astra/*.md` in the main checkout: a bug that one of them already holds is `known`. The `verifier` opens neither `runs.jsonl` nor a `*.raw.txt` there, because they say who wrote which claim.
 
    | Label        | Meaning                                                                         | What the session does                                               |
    | ------------ | ------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
@@ -257,16 +260,18 @@ Left to themselves, the two models lay out a finding differently, which would gi
 **The log** is `docs/tmp/astra/runs.jsonl`. The script only ever adds lines to it, so two sessions can write at once:
 
 - a **run** line: id, time, `doc` or `diff`, the path or branch, the commits, each model's state and reason, seconds, tokens, and the source of each claim;
-- a **labels** line, from `astra-review.mjs record <id> 1=real 2=minor 3=same-as-1`. It refuses a list that leaves a claim out. Then it prints who found what;
+- a **labels** line, from `astra-review.mjs record <id> 1=real 2=minor 3=same-as-1`. It refuses a list that leaves a claim out. Then it prints who found what, how many items of that kind count so far out of 15, and, from the 15th on, that section 7 applies. If it replaces earlier labels, it says so and gives their time;
 - a **clear** line, from `astra-review.mjs clear <id>`.
 
-`astra-review.mjs summary` joins them by id. It prints the totals for each kind, with `--test` runs apart, and lists the runs without labels.
+A line that was cut short, by a full disk for example, can't be read. The next line starts on a new one, so it isn't lost with it.
+
+`astra-review.mjs summary` joins them by id. It prints the totals for each kind, with `--test` runs apart, and lists the runs without labels. It also says how many lines it can't read.
 
 The folder is in the **main checkout**, found through `git rev-parse --git-common-dir`, even when the script runs in a worktree. `docs/tmp/` is ignored by git, and removing a worktree deletes its ignored files.
 
 ### 7. Keep or drop
 
-Specs and changes are judged apart, each after 15 items where both models ran and every claim has a label, or on 2027-01-31 if that comes first.
+Specs and changes are judged apart, each after 15 items where both models ran and every claim has a label, or on 2027-01-31 if that comes first. A change sent in parts counts as one item per part, because each part is a reading of its own.
 
 Count the findings labelled `real` or `elsewhere` that only one of the two models made.
 
@@ -294,6 +299,7 @@ After a "drop" for both kinds, the script, its prompts and test and the `CLAUDE.
 - The script sends tracked content only, without the files that `.gitignore` names (section 2). This repo keeps no secrets in tracked files.
 - The owner's ChatGPT account may let OpenAI train on what is sent. That is a setting in ChatGPT's data controls, and only the owner can see it.
 - The script never reads or prints Codex's login file.
+- Every run up to 2026-12-30, tests only, almost certainly also sent the home path, the Windows user name and the names and descriptions of the skills installed here. Section 3 says what stops that now.
 
 ## The two prompts
 
