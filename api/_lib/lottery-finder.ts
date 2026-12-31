@@ -798,8 +798,9 @@ export function createChainDetector(
       // `streaming` applies the study loader's size and price filters; the
       // caller has dropped canceled and repeated prints.
       if (streaming != null && !(tick.size > 0 && tick.price > 0)) return [];
-      // Resolve before evaluating: this print is the entry of the fire before
-      // it, and whether a waiting fire stands decides this print's cooldown.
+      // Resolve before evaluating. A waiting fire takes this print as its entry,
+      // and a provisional one does inside the cap. Whether a waiting fire stands
+      // decides this print's cooldown.
       const events =
         provisional == null ? settle(tick) : replaceEntry(provisional, tick);
       cumVol += tick.size;
