@@ -29,7 +29,8 @@ Reference WS payload (from UW docs):
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 
 import db
 from handlers.base import Handler
@@ -57,6 +58,103 @@ _TS_INDEX = _COLUMNS.index("ts")
 # The spellings UW has used for the tick's time, in the order they are tried:
 # `_transform` stamps the row from the first one that parses.
 _TIME_KEYS = ("time", "tape_time", "timestamp")
+
+# The same-millisecond rule, which `_flush` does not apply yet
+# (docs/superpowers/specs/2026-12-30-net-flow-same-ms-ticks-design.md): a second, different
+# tick of a (ticker, millisecond) is stored k µs after it, and an exact repeat is dropped.
+_TICKER_INDEX = _COLUMNS.index("ticker")
+_NCP_INDEX = _COLUMNS.index("net_call_prem")
+_NCV_INDEX = _COLUMNS.index("net_call_vol")
+_NPP_INDEX = _COLUMNS.index("net_put_prem")
+_NPV_INDEX = _COLUMNS.index("net_put_vol")
+# A slot is the millisecond plus k µs, k from 0 to 999, so it stays inside the millisecond.
+_SLOTS_PER_MS = 1000
+# The most (ticker, millisecond) pairs one read of the stored rows asks for.
+_READ_PAIRS_MAX = 500
+# The most insert rounds a row that keeps losing its slot gets.
+_PLACE_ROUNDS = 3
+# The scale of the NUMERIC(18, 2) premium columns.
+_CENT = Decimal("0.01")
+
+Amounts = tuple[Decimal, int, Decimal, int]  # ncp, ncv, npp, npv, as stored
+
+
+def _ms_floor(ts: datetime) -> datetime:
+    """``ts`` cut to its millisecond."""
+    return ts.replace(microsecond=ts.microsecond - ts.microsecond % 1000)
+
+
+def _stored_premium(premium: Decimal) -> Decimal:
+    """``premium`` as Postgres stores it: two places, a tie rounded away from zero."""
+    return premium.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+def _amounts(row: tuple) -> Amounts:
+    """A row's four amounts as stored, so a sent value equals its stored copy."""
+    return (
+        _stored_premium(row[_NCP_INDEX]),
+        int(row[_NCV_INDEX]),
+        _stored_premium(row[_NPP_INDEX]),
+        int(row[_NPV_INDEX]),
+    )
+
+
+def _with_ts(row: tuple, ts: datetime) -> tuple:
+    """A new row that differs from ``row`` only in ``ts``."""
+    return (*row[:_TS_INDEX], ts, *row[_TS_INDEX + 1 :])
+
+
+def _group(rows: list[tuple]) -> tuple[list[tuple], list[tuple], list[tuple]]:
+    """(leads at slot 0, followers, in-flush repeats), each in flush order."""
+    leads: list[tuple] = []
+    followers: list[tuple] = []
+    repeats: list[tuple] = []
+    # (ticker, millisecond) → the amounts of its lead and followers.
+    groups: dict[tuple[str, datetime], set[Amounts]] = {}
+    for row in rows:
+        ts = row[_TS_INDEX]
+        ms = _ms_floor(ts)
+        amounts = _amounts(row)
+        group = groups.get((row[_TICKER_INDEX], ms))
+        if group is None:
+            groups[row[_TICKER_INDEX], ms] = {amounts}
+            leads.append(row if ts == ms else _with_ts(row, ms))
+        elif amounts in group:
+            repeats.append(row)
+        else:
+            group.add(amounts)
+            followers.append(row)
+    return leads, followers, repeats
+
+
+def _place(
+    pending: list[tuple],
+    stored: list[tuple[str, datetime, Amounts]],
+) -> tuple[list[tuple], list[tuple], list[tuple]]:
+    """(placed rows with their new ts, repeats, rows with no free slot), each in flush order.
+
+    ``pending`` must hold no two rows of one (ticker, millisecond) with equal amounts
+    (``_group`` drops those), so only a stored row can make one a repeat.
+    """
+    held = {(ticker, _ms_floor(ts), amounts) for ticker, ts, amounts in stored}
+    taken = {(ticker, ts) for ticker, ts, _ in stored}
+    placed: list[tuple] = []
+    repeats: list[tuple] = []
+    no_slot: list[tuple] = []
+    for row in pending:
+        ticker = row[_TICKER_INDEX]
+        ms = _ms_floor(row[_TS_INDEX])
+        if (ticker, ms, _amounts(row)) in held:
+            repeats.append(row)
+            continue
+        slots = (ms + timedelta(microseconds=k) for k in range(_SLOTS_PER_MS))
+        slot = next((at for at in slots if (ticker, at) not in taken), None)
+        if slot is None:
+            no_slot.append(row)
+            continue
+        taken.add((ticker, slot))
+        placed.append(_with_ts(row, slot))
+    return placed, repeats, no_slot
 
 
 class NetFlowHandler(Handler):

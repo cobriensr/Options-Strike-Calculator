@@ -1,13 +1,15 @@
-"""Unit tests for NetFlowHandler: ``_transform`` and the ``flushed_through`` write mark.
+"""Unit tests for NetFlowHandler: ``_transform``, the ``flushed_through`` write mark and the placement rule.
 
 The DB write itself is mocked at the ``db`` module (its real behavior is
 covered by test_db_bulk.py and by parity-soak during the Net Flow rollout).
 These tests verify the payload-to-row mapping, type coercion and rejection
-logic at the handler boundary, and when ``_flush`` moves the write mark.
+logic at the handler boundary, when ``_flush`` moves the write mark, and where
+the same-millisecond rule (pure functions) puts a row.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -27,6 +29,7 @@ from conftest import (
     largest_in_numeric_column,
     past_the_numeric_column,
 )
+from handlers import net_flow
 from handlers.net_flow import _COLUMNS, NetFlowHandler
 from logger_setup import JsonFormatter, rate_limited_log
 from state import state
@@ -655,19 +658,32 @@ _T_OLDEST = datetime(2026, 12, 11, 14, 30, 0, tzinfo=UTC)
 _T_LATER = datetime(2026, 12, 11, 14, 35, 0, tzinfo=UTC)
 
 
-def _row(ts: datetime, ticker: str = "SPY") -> tuple:
-    """A row in ``_COLUMNS`` order with ``ts`` where the ts column sits."""
-    values: dict[str, object] = {
-        "ticker": ticker,
-        "ts": ts,
-        "net_call_prem": Decimal("1716.00"),
-        "net_call_vol": 6,
-        "net_put_prem": Decimal("1990.00"),
-        "net_put_vol": 17,
-        "raw_payload": {},
-    }
-    assert set(values) == set(_COLUMNS)
-    return tuple(values[name] for name in _COLUMNS)
+def _row(
+    ts: datetime,
+    ticker: str = "SPY",
+    *,
+    ncp: str = "1716.00",
+    ncv: int = 6,
+    npp: str = "1990.00",
+    npv: int = 17,
+) -> tuple:
+    """The row ``_transform`` builds for a made-up frame stamped ``ts``.
+
+    ``ts`` goes in as ISO-8601, so its microseconds survive. ``_transform`` rejects a
+    stamp more than 5 minutes ahead of the real clock.
+    """
+    row = NetFlowHandler()._transform(
+        {
+            "ticker": ticker,
+            "time": ts.isoformat(),
+            "net_call_prem": ncp,
+            "net_call_vol": ncv,
+            "net_put_prem": npp,
+            "net_put_vol": npv,
+        }
+    )
+    assert row is not None
+    return row
 
 
 @pytest.fixture
@@ -839,3 +855,187 @@ async def test_flushed_through_is_unchanged_through_safe_flush_when_the_write_fa
 
     capture.assert_called_once()
     assert handler.flushed_through is None
+
+
+# --- the same-millisecond rule (docs/superpowers/specs/2026-12-30-net-flow-same-ms-ticks-design.md) ---
+
+# A made-up stamp on a whole millisecond: .003000.
+_MS = datetime(2026, 12, 11, 14, 31, 2, 3000, tzinfo=UTC)
+_TS = _COLUMNS.index("ts")
+
+
+def _us(microseconds: int) -> datetime:
+    """``_MS`` plus this many microseconds: slot k is ``_us(k)``, ``_us(1000)`` the next ms."""
+    return _MS + timedelta(microseconds=microseconds)
+
+
+def _stored(
+    ts: datetime,
+    ticker: str = "SPY",
+    *,
+    ncp: str = "1716.00",
+    ncv: int = 6,
+    npp: str = "1990.00",
+    npv: int = 17,
+) -> tuple:
+    """A stored row as ``_place`` takes it, (ticker, ts, amounts), with ``_row``'s defaults."""
+    return (ticker, ts, (Decimal(ncp), ncv, Decimal(npp), npv))
+
+
+def _but_ts(row: tuple) -> tuple:
+    return row[:_TS] + row[_TS + 1 :]
+
+
+def _ids(items: list) -> list[int]:
+    return [id(item) for item in items]
+
+
+def test_ms_floor_drops_sub_millisecond_microseconds():
+    assert net_flow._ms_floor(_us(456)) == _MS
+    assert net_flow._ms_floor(_us(999)) == _MS
+    assert net_flow._ms_floor(_MS) == _MS
+
+
+def test_amounts_quantize_ties_away_from_zero():
+    # What the NUMERIC(18, 2) columns would store for what UW sent.
+    ncp, _, npp, _ = net_flow._amounts(_row(_MS, ncp="1716.005", npp="-1716.005"))
+    assert (str(ncp), str(npp)) == ("1716.01", "-1716.01")
+
+    ncp, _, npp, _ = net_flow._amounts(_row(_MS, ncp="-1716.005", npp="1716"))
+    assert (str(ncp), str(npp)) == ("-1716.01", "1716.00")
+
+
+def test_amounts_are_found_by_column_name():
+    row = _row(_MS, ncp="11.00", ncv=22, npp="33.00", npv=44)
+
+    assert net_flow._amounts(row) == (Decimal("11.00"), 22, Decimal("33.00"), 44)
+
+
+def test_group_drops_an_equal_amount_twin_as_an_in_flush_repeat():
+    lead = _row(_MS)
+    lead_twin = _row(_us(456))  # another stamp inside the same millisecond
+    follower = _row(_MS, ncp="2000.01")
+    follower_twin = _row(_MS, ncp="2000.005")  # stored as 2000.01
+
+    leads, followers, repeats = net_flow._group([lead, lead_twin, follower, follower_twin])
+
+    assert _ids(leads) == _ids([lead])
+    assert _ids(followers) == _ids([follower])
+    assert _ids(repeats) == _ids([lead_twin, follower_twin])
+
+
+def test_group_keeps_differing_same_ms_rows_as_a_lead_and_a_follower():
+    first = _row(_MS)
+    second = _row(_MS, npv=18)
+    other_ticker = _row(_MS, "QQQ")  # equal amounts, another ticker
+    next_ms = _row(_us(1000))  # equal amounts, the next millisecond
+
+    leads, followers, repeats = net_flow._group([first, second, other_ticker, next_ms])
+
+    assert _ids(leads) == _ids([first, other_ticker, next_ms])
+    assert _ids(followers) == _ids([second])
+    assert repeats == []
+
+
+def test_group_moves_a_sub_ms_lead_to_slot_0_and_keeps_an_on_ms_lead_as_the_same_object():
+    sub_ms_lead = _row(_us(456))
+    on_ms_lead = _row(_MS, "QQQ")
+    sub_ms_follower = _row(_us(789), ncv=7)
+
+    leads, followers, _ = net_flow._group([sub_ms_lead, on_ms_lead, sub_ms_follower])
+
+    moved, kept = leads
+    assert moved[_TS] == _MS
+    assert _but_ts(moved) == _but_ts(sub_ms_lead)
+    assert kept is on_ms_lead
+    assert _ids(followers) == _ids([sub_ms_follower])  # ``_place`` gives it its stamp
+
+
+def test_place_takes_the_lowest_free_slot_past_taken_ones():
+    stored = [
+        _stored(_us(0), ncv=1),
+        _stored(_us(1), ncv=2),
+        _stored(_us(3), ncv=3),
+        _stored(_us(2), "QQQ"),  # another ticker's row leaves SPY's slot free
+    ]
+    pending = [_row(_MS, ncv=4), _row(_MS, ncv=5)]
+
+    placed, repeats, no_slot = net_flow._place(pending, stored)
+
+    assert [row[_TS] for row in placed] == [_us(2), _us(4)]
+    assert [_but_ts(row) for row in placed] == [_but_ts(row) for row in pending]
+    assert (repeats, no_slot) == ([], [])
+
+
+def test_place_finds_a_stored_equal_amount_row_at_any_slot_as_a_repeat():
+    # Stored at slot 7; resent with a third decimal that stores as the same.
+    stored = [_stored(_us(7), ncp="1716.01")]
+    resend = _row(_us(456), ncp="1716.005")
+
+    placed, repeats, no_slot = net_flow._place([resend], stored)
+
+    assert _ids(repeats) == _ids([resend])
+    assert (placed, no_slot) == ([], [])
+
+
+def test_place_does_not_take_another_tickers_or_milliseconds_row_for_a_repeat():
+    stored = [_stored(_MS, "QQQ"), _stored(_us(1000))]  # equal amounts, both
+
+    placed, repeats, _ = net_flow._place([_row(_MS)], stored)
+
+    assert [row[_TS] for row in placed] == [_MS]
+    assert repeats == []
+
+
+def test_place_gives_a_sub_ms_row_a_slot_of_its_own_millisecond():
+    placed, _, _ = net_flow._place([_row(_us(456), ncv=7)], [_stored(_MS)])
+
+    assert [row[_TS] for row in placed] == [_us(1)]
+
+
+def test_place_resend_burst():
+    # Spec, "How" step 2: B is stored at slot 0; a flush then brings A, and B again.
+    b_stored = _stored(_MS, "SPX", ncv=8)
+    a = _row(_MS, "SPX")
+    b_again = _row(_MS, "SPX", ncv=8)
+
+    placed, repeats, no_slot = net_flow._place([a, b_again], [b_stored])
+
+    assert [row[_TS] for row in placed] == [_us(1)]
+    assert _but_ts(placed[0]) == _but_ts(a)
+    assert _ids(repeats) == _ids([b_again])
+    assert no_slot == []
+
+
+def test_place_uses_slot_999_and_no_slot_past_it():
+    stored = [_stored(_us(k), ncv=100 + k) for k in range(999)]
+    first = _row(_MS, ncv=1)
+    second = _row(_MS, ncv=2)
+
+    placed, _, no_slot = net_flow._place([first, second], stored)
+
+    assert [row[_TS] for row in placed] == [_us(999)]
+    assert _ids(no_slot) == _ids([second])
+
+
+def test_place_with_all_1000_slots_taken_returns_the_row_as_no_slot():
+    stored = [_stored(_us(k), ncv=100 + k) for k in range(1000)]
+    row = _row(_MS)
+
+    placed, repeats, no_slot = net_flow._place([row], stored)
+
+    assert _ids(no_slot) == _ids([row])
+    assert (placed, repeats) == ([], [])
+
+
+def test_functions_leave_their_inputs_unchanged():
+    rows = [_row(_us(456)), _row(_us(456)), _row(_MS, ncv=7), _row(_MS, "QQQ")]
+    stored = [_stored(_MS), _stored(_us(1), ncv=9)]
+    before = copy.deepcopy((rows, stored))
+    ids = (_ids(rows), _ids(stored))
+
+    net_flow._group(rows)
+    net_flow._place(rows, stored)
+
+    assert (rows, stored) == before
+    assert (_ids(rows), _ids(stored)) == ids
