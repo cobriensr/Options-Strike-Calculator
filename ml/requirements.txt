@@ -21,7 +21,7 @@ pillow==13.0.0
 pluggy==1.6.0
 polars>=1.20
 psycopg2-binary==2.9.13
-pyarrow==23.0.1
+pyarrow==26.0.1
 Pygments==2.20.0
 pyparsing==3.3.3
 pytest==9.0.3

@@ -59,7 +59,7 @@ polars-runtime-32==2.2.0
     # via polars
 psycopg2-binary==2.9.13
     # via -r requirements.in
-pyarrow==23.0.1
+pyarrow==26.0.1
     # via -r requirements.in
 pydantic==2.14.4
     # via

@@ -10,7 +10,9 @@ tzdata>=2024.1
 # ml/requirements.txt pin those scripts are tested on; pyarrow is pandas' parquet engine.
 pandas>=3.0.2,<3.1
 numpy>=2.4.4,<2.5
-pyarrow>=23.0.1,<24
+# 26.0.1 is the first release with the patched Brotli decoder (GHSA-9v8h-qqgm-4m35). 27 writes
+# V2 Parquet data pages by default, so moving to it is its own change.
+pyarrow>=26.0.1,<27
 psycopg2-binary>=2.9.13,<2.10
 # The research reports (phase 3). DuckDB is the ml pin: 2.0 binds ns timestamps differently
 # (TIMESTAMPTZ_NS), so it stays below 1.6. matplotlib draws the whale-plot and drift PNGs,
