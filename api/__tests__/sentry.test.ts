@@ -1839,7 +1839,6 @@ describe('query-string secret redaction', () => {
 
 // =============================================================
 // Upstash request bodies and Schwab tokens, anywhere in an event
-// Spec: docs/superpowers/specs/2026-12-31-schwab-token-log-leak.md, Phase A.
 // Every token is made up.
 // =============================================================
 

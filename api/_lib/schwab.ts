@@ -32,6 +32,7 @@ import logger from './logger.js';
 import { Sentry, metrics } from './sentry.js';
 import { requireEnvGroup } from './env.js';
 import { TIMEOUTS } from './constants.js';
+import { redactError } from './redact-error.js';
 import { redactUpstreamBody } from './redact-upstream-body.js';
 import { secretEquals } from './secret-compare.js';
 // The Redis singleton lives in the neutral lower-layer `redis.ts` so this
@@ -956,8 +957,11 @@ async function resolveAccessToken(
       'getAccessToken: token store read failed',
     );
     Sentry.captureException(read.error);
-    const reason =
-      read.error instanceof Error ? read.error.message : String(read.error);
+    // Redacted here, at the source: this message reaches HTTP clients and,
+    // through cron metadata, Axiom, past the logger's and Sentry's redaction.
+    // A reply Upstash could not parse quotes the stored record.
+    const safe = redactError(read.error);
+    const reason = safe instanceof Error ? safe.message : String(safe);
     return {
       error: {
         type: 'token_error',

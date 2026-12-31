@@ -2,6 +2,7 @@
 
 import { createHash } from 'node:crypto';
 
+import type { Redis } from '@upstash/redis';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { _resetEnvCache } from '../_lib/env.js';
 import { TIMEOUTS } from '../_lib/constants.js';
@@ -218,6 +219,46 @@ function lockReleases() {
 function evalAnswers(tokenResult: number, lockResult = 1) {
   mockRedisEval.mockImplementation((_script: string, keys: string[]) =>
     Promise.resolve(keys[0] === 'schwab:tokens' ? tokenResult : lockResult),
+  );
+}
+
+/** Made-up tokens for the errors that carry token text. */
+const LEAK_ACCESS = 'made-up-access-0101';
+const LEAK_REFRESH = 'made-up-refresh-0202';
+const LEAK_RECORD = {
+  accessToken: LEAK_ACCESS,
+  refreshToken: LEAK_REFRESH,
+  expiresAt: 1,
+  refreshExpiresAt: 2,
+};
+
+/**
+ * What the real `@upstash/redis` client throws for `call` when `fetch` answers
+ * `status` with `body`, so the message comes from the package's own code. This
+ * file mocks the package, so the real client comes from `vi.importActual`; the
+ * suite's request block is not on it, because this file's mock replaces the
+ * one in setup.ts. The stubbed `fetch` reaches no host.
+ */
+async function upstashFailure(
+  status: number,
+  body: string,
+  call: (client: Redis) => Promise<unknown>,
+): Promise<Error> {
+  const actual =
+    await vi.importActual<typeof import('@upstash/redis')>('@upstash/redis');
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => new Response(body, { status })),
+  );
+  const client = new actual.Redis({
+    url: 'https://upstash.invalid',
+    token: 'made-up',
+    retry: { retries: 0 },
+    enableTelemetry: false,
+  });
+  return call(client).then(
+    () => Promise.reject(new Error('the Upstash call succeeded')),
+    (err: unknown) => err as Error,
   );
 }
 
@@ -547,6 +588,51 @@ describe('schwab', () => {
       });
       expect(mockSentry.captureException).toHaveBeenCalledWith('upstash down');
     });
+
+    // The message goes to HTTP clients and, through cron metadata, to Axiom,
+    // past the logger's and Sentry's redaction.
+    it.each([
+      [
+        'an UpstashError whose message holds a token write',
+        () =>
+          upstashFailure(400, JSON.stringify({ error: 'ERR fake' }), (client) =>
+            client.set('schwab:tokens', LEAK_RECORD),
+          ),
+        'Token store read failed: ERR fake',
+      ],
+      [
+        'an UpstashJSONParseError that quotes the stored record',
+        () =>
+          upstashFailure(
+            200,
+            // A 2xx reply cut off mid-record.
+            `[{"result":${JSON.stringify(JSON.stringify(LEAK_RECORD)).slice(0, -12)}`,
+            (client) => client.get('schwab:tokens'),
+          ),
+        'Token store read failed: Upstash response was not valid JSON (body withheld)',
+      ],
+    ])(
+      'keeps the tokens out of the message when the read rejects with %s',
+      async (_name, fail, message) => {
+        process.env.SCHWAB_CLIENT_ID = 'id';
+        process.env.SCHWAB_CLIENT_SECRET = 'secret';
+        const readErr = await fail();
+        // The package's own message carries a token: without this the rest
+        // would pass on any error.
+        expect(readErr.message).toContain(LEAK_ACCESS);
+        // A day forward, so a token warmed by an earlier test cannot mask it.
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(Date.now() + DAY_MS);
+        mockRedisGet.mockRejectedValue(readErr);
+
+        const result = await getAccessToken();
+
+        expect(result).toEqual({ error: { type: 'token_error', message } });
+        const text = JSON.stringify(result);
+        expect(text).not.toContain(LEAK_ACCESS);
+        expect(text).not.toContain(LEAK_REFRESH);
+      },
+    );
 
     it('reports an absent token key as expired_refresh even with a warm in-memory token', async () => {
       process.env.SCHWAB_CLIENT_ID = 'id';

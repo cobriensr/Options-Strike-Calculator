@@ -57,6 +57,10 @@
       "reason": "legacy .mjs helper that backs up, deletes and restores rebuilt rows; port to TypeScript per owner preference 2026-11-13"
     },
     {
+      "file": "scripts/_lib/schwab-local.mjs",
+      "reason": "legacy .mjs helper that refreshes the Schwab token record in Upstash; imports api/ redactError to keep tokens out of its errors; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
       "file": "scripts/backfill-analysis-embeddings.mjs",
       "reason": "legacy .mjs backfill that updates embeddings on the analyses table; port to TypeScript per owner preference 2026-11-13"
     },

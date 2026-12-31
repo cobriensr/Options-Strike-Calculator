@@ -14,9 +14,14 @@
  * overwrites a re-login and never resurrects a cleared record, but it does not
  * take the crons' refresh lock.
  *
- * Failures throw a SchwabAuthError (the scripts used to process.exit(1) here),
- * so a caller can turn them into failed days instead of ending the process.
+ * A missing, lapsed, refused or unusable token throws a SchwabAuthError (the
+ * scripts used to process.exit(1) here), so a caller can turn it into failed
+ * days instead of ending the process. Other failures throw as they came, except
+ * a failed Upstash call, which rethrows the client's own error with any request
+ * body and Schwab token taken out (upstashCall).
  */
+
+import { redactError } from '../../api/_lib/redact-error.ts';
 
 export const SCHWAB_BASE = 'https://api.schwabapi.com/marketdata/v1';
 const TOKEN_URL = 'https://api.schwabapi.com/v1/oauth/token';
@@ -143,6 +148,23 @@ export function readSchwabEnv() {
 // ── Token ──────────────────────────────────────────────────
 
 /**
+ * `call`'s result, or its failure rethrown through redactError
+ * (api/_lib/redact-error.ts). Upstash puts a
+ * failed request's body in its error message, so a refused refresh write
+ * quotes both new tokens, and a reply that won't parse quotes the stored
+ * record. Callers print that message or keep it as a failed day's detail.
+ * An error with nothing to redact is rethrown as itself; a redacted one is a
+ * copy of the same class, never wrapping the original as its cause.
+ */
+async function upstashCall(call) {
+  try {
+    return await call();
+  } catch (err) {
+    throw redactError(err);
+  }
+}
+
+/**
  * A Schwab access token: the stored one while it has more than a minute left,
  * else a refresh (written back with the compare-and-set). `redis` is an
  * Upstash client; `clientId` and `clientSecret` are the Schwab app's.
@@ -152,7 +174,7 @@ export function readSchwabEnv() {
  * cleared mid-refresh and the one now stored is no good.
  */
 export async function getSchwabAccessToken(redis, { clientId, clientSecret }) {
-  const stored = await redis.get(KV_KEY);
+  const stored = await upstashCall(() => redis.get(KV_KEY));
   if (!stored) {
     throw new SchwabAuthError(
       'No Schwab tokens in Redis. Run /api/auth/init to authenticate first.',
@@ -221,19 +243,21 @@ export async function getSchwabAccessToken(redis, { clientId, clientSecret }) {
     Math.floor((newTokens.refreshExpiresAt - now + 86_400_000) / 1000),
     3600,
   );
-  const written = await redis.eval(
-    STORE_REFRESHED_LUA,
-    [KV_KEY],
-    [
-      `"refreshToken":${JSON.stringify(stored.refreshToken)}`,
-      JSON.stringify(newTokens),
-      String(ttlSec),
-    ],
+  const written = await upstashCall(() =>
+    redis.eval(
+      STORE_REFRESHED_LUA,
+      [KV_KEY],
+      [
+        `"refreshToken":${JSON.stringify(stored.refreshToken)}`,
+        JSON.stringify(newTokens),
+        String(ttlSec),
+      ],
+    ),
   );
   if (written !== 1) {
     // The record changed under us (a re-login, or a clear). Use what is
     // stored now if it's valid; otherwise stop rather than overwrite it.
-    const current = await redis.get(KV_KEY);
+    const current = await upstashCall(() => redis.get(KV_KEY));
     if (current && Date.now() < current.expiresAt - BUFFER_MS) {
       console.log(
         '  Token record changed during refresh (re-login?); using the stored token.',

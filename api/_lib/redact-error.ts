@@ -2,11 +2,12 @@
  * Keeps Upstash request bodies and Schwab tokens out of logs and Sentry.
  *
  * `@upstash/redis` puts the request body in the message of the error it throws
- * on a non-2xx reply, and a token write's body holds both Schwab tokens. See
- * docs/superpowers/specs/2026-12-31-schwab-token-log-leak.md.
+ * on a non-2xx reply, and a token write's body holds both Schwab tokens.
  *
  * Pure, with no imports, so the logger, the Sentry scrubber and any error path
- * can share it.
+ * can share it. Keep it free of runtime imports: scripts/_lib/schwab-local.mjs
+ * imports this file under plain Node, which strips its types but finds no
+ * `.ts` source behind an `api/` import's `.js` path.
  */
 
 const FILTERED = '[Filtered]';

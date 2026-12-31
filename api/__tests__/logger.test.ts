@@ -3,8 +3,7 @@
 /**
  * Tests for logger.ts, on what pino writes to stdout. Vercel drains every
  * runtime log line to Axiom and Sentry Logs, past Sentry's scrubber, so the
- * logger's two hooks are the only guard for them. Spec:
- * docs/superpowers/specs/2026-12-31-schwab-token-log-leak.md, Phase A.
+ * logger's two hooks are the only guard for them.
  *
  * Every token is made up.
  */

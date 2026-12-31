@@ -1,7 +1,11 @@
 // @vitest-environment node
 
+import { inspect } from 'node:util';
+
+import { Redis } from '@upstash/redis';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { classifyFailure } from './backfill-cli.mjs';
 import {
   SCHWAB_BASE,
   SchwabAuthError,
@@ -10,6 +14,11 @@ import {
   redactBody,
   schwabCronsBusyRefusal,
 } from './schwab-local.mjs';
+
+// The suite-wide mock blocks the client's request method. The Upstash-failure
+// tests drive the real one against a stubbed fetch to get the package's own
+// errors (see `blockRedisRequests` in src/__tests__/db-guard.ts).
+vi.mock('@upstash/redis', (importOriginal) => importOriginal());
 
 const CREDS = { clientId: 'client-id', clientSecret: 'client-secret' };
 const NOW = Date.parse('2026-11-06T12:00:00Z');
@@ -414,4 +423,178 @@ describe('getSchwabAccessToken', () => {
       expect(redis.eval).not.toHaveBeenCalled();
     },
   );
+});
+
+// ── Upstash failures ───────────────────────────────────────
+
+describe('getSchwabAccessToken on an Upstash failure', () => {
+  const ACCESS = 'made-up-access-0303';
+  const REFRESH = 'made-up-refresh-0404';
+  const LEAKED = {
+    accessToken: ACCESS,
+    refreshToken: REFRESH,
+    expiresAt: 1,
+    refreshExpiresAt: 2,
+  };
+
+  /**
+   * What the real client throws for `call` when fetch answers `status` with
+   * `body`, so the message comes from the package's own code. The stubbed
+   * fetch reaches no host.
+   */
+  async function upstashFailure(status, body, call) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(body, { status })),
+    );
+    const client = new Redis({
+      url: 'https://upstash.invalid',
+      token: 'made-up',
+      retry: { retries: 0 },
+      enableTelemetry: false,
+    });
+    return call(client).then(
+      () => Promise.reject(new Error('the Upstash call succeeded')),
+      (err) => err,
+    );
+  }
+
+  /** A refused refresh write: the package puts its body, both tokens, in the message. */
+  const refusedWrite = () =>
+    upstashFailure(400, JSON.stringify({ error: 'ERR fake' }), (client) =>
+      client.eval(
+        'return 1',
+        ['schwab:tokens'],
+        [
+          `"refreshToken":${JSON.stringify(REFRESH)}`,
+          JSON.stringify(LEAKED),
+          '100',
+        ],
+      ),
+    );
+
+  /** A 2xx reply to a read, cut off mid-record: the package quotes it. */
+  const unparsedRead = () =>
+    upstashFailure(
+      200,
+      `[{"result":${JSON.stringify(JSON.stringify(LEAKED)).slice(0, -12)}`,
+      (client) => client.get('schwab:tokens'),
+    );
+
+  /**
+   * A client whose call at `site` rejects with `err`: `get` (the first read),
+   * `eval` (the refresh write) or `re-read` (the read after a compare-and-set
+   * that found a different record). Past the first read, the stored record is
+   * stale and Schwab answers the refresh.
+   */
+  function failingAt(site, err) {
+    if (site === 'get') {
+      return { get: vi.fn(() => Promise.reject(err)), eval: vi.fn() };
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        tokenResponse({ access_token: 'fresh-access', expires_in: 1800 }),
+      ),
+    );
+    const stale = record({ expiresAt: NOW - 1 });
+    if (site === 'eval') {
+      return {
+        get: vi.fn(async () => stale),
+        eval: vi.fn(() => Promise.reject(err)),
+      };
+    }
+    return {
+      get: vi.fn().mockResolvedValueOnce(stale).mockRejectedValueOnce(err),
+      eval: vi.fn(async () => 2),
+    };
+  }
+
+  /** What getSchwabAccessToken throws when the call at `site` rejects with `err`. */
+  async function thrownAt(site, err) {
+    atTime('2026-11-06T12:00:00Z');
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const redis = failingAt(site, err);
+    const thrown = await getSchwabAccessToken(redis, CREDS).catch((e) => e);
+    // The failure came from the call at `site`, not from an earlier step.
+    expect(redis.get).toHaveBeenCalledTimes(site === 're-read' ? 2 : 1);
+    expect(redis.eval).toHaveBeenCalledTimes(site === 'get' ? 0 : 1);
+    return thrown;
+  }
+
+  // A read is handed a write's error too: the wrapper at each call site is
+  // under test, not which errors Upstash sends to which command.
+  it.each([
+    ['the first read fails', 'get', refusedWrite, 'ERR fake'],
+    ['the refresh write fails', 'eval', refusedWrite, 'ERR fake'],
+    ['the re-read fails', 're-read', refusedWrite, 'ERR fake'],
+    [
+      'the first read gets a reply it cannot parse',
+      'get',
+      unparsedRead,
+      'Upstash response was not valid JSON (body withheld)',
+    ],
+    [
+      'the re-read gets a reply it cannot parse',
+      're-read',
+      unparsedRead,
+      'Upstash response was not valid JSON (body withheld)',
+    ],
+  ])(
+    'throws no token when %s, and keeps the class',
+    async (_label, site, fail, message) => {
+      const raw = await fail();
+      // The package's own message carries a token: without this the rest
+      // would pass on any error.
+      expect(raw.message).toContain(ACCESS);
+
+      const thrown = await thrownAt(site, raw);
+
+      for (const text of [
+        thrown.message,
+        thrown.stack,
+        inspect(thrown.cause, { depth: 8 }),
+        inspect(thrown, { depth: 8 }),
+      ]) {
+        expect(text).not.toContain(ACCESS);
+        expect(text).not.toContain(REFRESH);
+      }
+      expect(thrown.message).toBe(message);
+      expect(thrown).not.toBe(raw);
+      expect(thrown).toBeInstanceOf(raw.constructor);
+      expect(thrown.constructor.name).toBe(raw.constructor.name);
+      expect(thrown.name).toBe(raw.name);
+    },
+  );
+
+  it.each([['get'], ['eval'], ['re-read']])(
+    'rethrows an error with nothing to redact at %s as the very same object',
+    async (site) => {
+      const down = new TypeError('fetch failed', {
+        cause: new Error('connect ECONNRESET'),
+      });
+
+      expect(await thrownAt(site, down)).toBe(down);
+    },
+  );
+
+  // The one failure label the wrapper changes (spec, item 5). classifyFailure,
+  // which the candle backfill runs on this function's errors, finds a network
+  // code in the message text, and a withheld reply has none left.
+  it('sorts a withheld reply as other, even when its body named a network code', async () => {
+    const raw = await upstashFailure(
+      502,
+      '<html>upstream ETIMEDOUT</html>',
+      (client) => client.get('schwab:tokens'),
+    );
+    // Unredacted, the quoted body made it a network failure.
+    expect(classifyFailure(raw).kind).toBe('network');
+
+    const thrown = await thrownAt('get', raw);
+
+    expect(classifyFailure(thrown)).toEqual({
+      kind: 'other',
+      detail: 'Upstash response was not valid JSON (body withheld)',
+    });
+  });
 });

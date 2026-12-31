@@ -2,8 +2,7 @@
 
 /**
  * Tests for redact-error.ts: an Upstash request body and the Schwab tokens do
- * not survive redaction. Spec:
- * docs/superpowers/specs/2026-12-31-schwab-token-log-leak.md, Phase A.
+ * not survive redaction.
  *
  * The Upstash errors come from the package's own code: the real client against
  * a stubbed fetch. Every token is made up.
