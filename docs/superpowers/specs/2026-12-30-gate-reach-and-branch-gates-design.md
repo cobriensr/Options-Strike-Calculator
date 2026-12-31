@@ -130,7 +130,7 @@ For the spawned scripts in Part 1:
 - A new module, `scripts/_lib/spawn-reach.mjs`, takes over `scriptFilesOf` and `spawnedScriptsOf` from `spawn-closure-guard.test.mjs`. The guard imports them from there, so there is one copy.
 - It exports a function that takes the changed paths and the list of spawn tests, and returns the spawn tests whose named scripts reach a changed path. It also reads the quoted names in the fixture modules a spawn test imports, since several tests start their child from a fixture helper.
 - `gate-select` adds those tests to the selection in the `scripts-vitest` stage. The line it prints gains the count: `N by import graph, N by spawned script, N by rule`.
-- `spawn-reach` and `import-closure` join `GATE_LIB_PREFIXES`, so a change to either is `global`.
+- `spawn-reach` and `import-closure` join `GATE_LIB_PREFIXES`, so a change to either is `global`. (As built, `pushed-paths` joins them too: 2.2.)
 - **A spawn test the walk can't follow fails a guard.** Each test in `SCRIPTS_SPAWN_TEST_FILES` must do one of these:
   - name a repo script, in its own source or in a fixture module it imports, as a whole quoted string: a path or a file name and nothing else;
   - have a `RULES` row for the script it runs;
@@ -225,6 +225,8 @@ Some `global` files change how tests run, and no import graph shows that: `packa
 **Caches.** A branch plan starts cold, as a full one does, when it holds a file the cache keys can miss: `package.json`, the lockfile, `eslint.config.ts`, the Prettier files, `vite.config.ts` or a `tsconfig`. Any other branch plan keeps its caches.
 
 The gate says what it left out. When a branch plan holds a `global` or `unknown` path, its last line names the paths and the command to run before the push. For a dependency bump or a config change, running `--full` early is the better choice, and the line says that too. A second line at the start of the gate says: if this is the branch's last commit, stop and run `--full` instead.
+
+**As built (2026-12-31), the gate asks the record of full gates first.** When one recorded full gate already covers the branch's `global` and `unknown` paths, it gives no hint, and its last line says the push needs no other full gate unless one of those files changes. It asks the same comparison as the push check (`fullGateCovers`, `full-gate-push.mjs`): the hint of the working tree, the last line of the sealed tree. An error there counts as not covered. So `review-gate.mjs` loads the guard, and `pushed-paths` joins `GATE_LIB_PREFIXES` with `full-gate`.
 
 ### 2.3 The push guard
 
