@@ -139,13 +139,14 @@ It reads only committed content, through `git show` and `git diff`, so an untrac
 4. the tracked files the doc names in backticks or links: source files first, then Markdown, then tests, each in order of first mention. A bare name counts when exactly one tracked file ends with it;
 5. a "Not included" list, which also holds a name that matches several files.
 
-**Ignored files.** An ignored file is a committed file that a `.gitignore` rule matches. The script never sends one:
+**Ignored files.** An ignored file is a committed file that a `.gitignore` rule matches. The script doesn't send one, apart from one rare case at the end of this list:
 
 - **In a change, it stops the run** as `private-content`, and the line names the file. That covers every name the change touches, old and new, matched by the rules of the first commit or of the last. Cutting the file out instead was tried first, and a review found renames and swaps that still let its lines through.
 - **The doc itself, or `CLAUDE.md`:** the same.
 - **An import, or a file that a doc names,** goes on the "Not included" list as `ignored by git`. The rules of the last commit decide.
 - **If the rules can't be read,** the run stops as `private-content` too.
 - Matching is case-sensitive, as in the check at the push. So `.ENV.local` isn't caught by a rule for `.env.local`.
+- The rare case: an ignored file that takes the place of a folder which had its own `.gitignore`, or the reverse. It also needs a rule that lets only folders back in, such as `!*/`, and no `.gitignore` here has one.
 
 Seven tracked files match a rule today, all of them data or experiment output.
 
