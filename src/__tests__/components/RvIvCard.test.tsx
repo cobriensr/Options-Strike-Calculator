@@ -16,7 +16,9 @@ describe('RvIvCard', () => {
     );
     expect(screen.getByText('IV Rich')).toBeInTheDocument();
     expect(
-      screen.getByText(/premium selling is favorable/),
+      screen.getByText(
+        "IV exceeds yesterday's realized vol — premium selling is favorable. You are being paid more than the market delivered yesterday.",
+      ),
     ).toBeInTheDocument();
   });
 

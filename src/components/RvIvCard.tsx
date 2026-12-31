@@ -29,7 +29,7 @@ export default function RvIvCard({
 
   const advice =
     label === 'IV Rich'
-      ? 'IV exceeds recent realized vol — premium selling is favorable. You are being paid more than the market has been delivering.'
+      ? "IV exceeds yesterday's realized vol — premium selling is favorable. You are being paid more than the market delivered yesterday."
       : label === 'IV Cheap'
         ? "Realized vol exceeds IV — the market moved more yesterday than today's IV implies. Widen strikes or reduce size."
         : 'IV and realized vol are roughly aligned — standard conditions, follow your delta guide.';
