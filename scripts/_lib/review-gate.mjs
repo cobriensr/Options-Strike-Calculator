@@ -8,8 +8,9 @@
  * and inside the git dir, so it never shows in `git status`. It records the
  * tree object of the whole working tree (tracked, modified and untracked,
  * minus gitignored) as review saw it, and the plan the review ran: whether it
- * was full, and which areas it checked. The plan itself is handed from `run`
- * to `seal` in a second file beside the marker, `review-gate-plan.json`, with,
+ * was full or a branch gate, and which areas it checked. The plan itself is
+ * handed from `run` to `seal` in a second file beside the marker,
+ * `review-gate-plan.json`, with,
  * for a full plan, the tree the chain started from. An app
  * chain in the small lane can ask to leave it with a third,
  * `review-gate-leave-lane.json`, which gate-select writes (spec:
@@ -65,7 +66,10 @@ import { git } from './git-run.mjs';
 /** @typedef {import('./gate-plan.mjs').Plan} Plan */
 /** @typedef {import('./gate-time-limits-reporter.mjs').TimeLimit} TimeLimit */
 /** @typedef {import('./gate-time-limits-reporter.mjs').FailureNote} FailureNote */
-/** @typedef {{ full: boolean, areas: string[] }} MarkerPlan */
+/**
+ * @typedef {{ full: boolean, branch?: true, areas: string[] }} MarkerPlan
+ *   `branch: true` for a branch gate, and no such key otherwise.
+ */
 /**
  * @typedef {object} Marker
  * @property {string} tree
@@ -165,7 +169,10 @@ export function clearCaches(worktreeRoot) {
  * @property {string} end When the line was made (ISO).
  * @property {boolean} full Of the plan of the last chain it ran, or of the
  *   early plan when it ran none.
+ * @property {true} [branch] The same plan's: present only for a branch gate.
  * @property {string[]} areas The same plan's.
+ * @property {string | null} head The commit checked out when the line was made;
+ *   null when git could not say. Lines written before this have no such key.
  * @property {number} code The gate's exit code.
  */
 
@@ -468,8 +475,20 @@ function isMarkerPlan(value) {
   return (
     isRecord(value) &&
     typeof value.full === 'boolean' &&
+    (value.branch === undefined || value.branch === true) &&
     isAreaList(value.areas)
   );
+}
+
+/**
+ * The `branch` field of a plan as it is written and read back: `true` for a
+ * branch gate's, and no key at all for any other.
+ *
+ * @param {{ branch?: unknown }} plan
+ * @returns {{ branch?: true }}
+ */
+function branchFieldOf(plan) {
+  return plan.branch === true ? { branch: true } : {};
 }
 
 /**
@@ -524,7 +543,14 @@ export function readPlanRecord() {
   const { full, areas, extraTests, paths, reason } = data.plan;
   const { startTree } = data;
   return {
-    plan: { full, areas, extraTests, paths, reason },
+    plan: {
+      full,
+      ...branchFieldOf(data.plan),
+      areas,
+      extraTests,
+      paths,
+      reason,
+    },
     lane: data.lane === 'app' ? 'app' : null,
     startTree:
       typeof startTree === 'string' && OBJECT_ID.test(startTree)
@@ -598,6 +624,11 @@ function sealedAreasOf(plan) {
  * new content), a path that left the set needs nothing, and a new path in an
  * area the plan did not run is left to the commit hook's area check.
  *
+ * A branch gate's seal covers a commit of a `global` or `unknown` path whatever
+ * the marker's areas say (decidePlanCoverage), so a new one of those is refused
+ * too: its chain never saw it. That includes a plan made by a lone `unknown`
+ * path, which has no area on record.
+ *
  * @param {Plan} plan A plan that is not full: a full one checks everything.
  */
 function assertPlanStillHolds(plan) {
@@ -609,7 +640,10 @@ function assertPlanStillHolds(plan) {
     );
   }
   const planned = new Set(plan.paths);
-  const checked = sealedAreasOf(plan);
+  const checked =
+    plan.branch === true
+      ? [...sealedAreasOf(plan), ...FULL_ONLY_AREAS]
+      : sealedAreasOf(plan);
   const joined = now.paths.filter(
     (file) => !planned.has(file) && checked.includes(classifyPath(file)),
   );
@@ -681,7 +715,11 @@ export function seal() {
     tree,
     head: git(['rev-parse', '--verify', 'HEAD'], process.env).trim(),
     sealedAt: new Date().toISOString(),
-    plan: { full: plan.full, areas: sealedAreasOf(plan) },
+    plan: {
+      full: plan.full,
+      ...branchFieldOf(plan),
+      areas: sealedAreasOf(plan),
+    },
   };
   writeFileSync(markerPath(), `${JSON.stringify(marker, null, 2)}\n`);
   return marker;
@@ -723,15 +761,15 @@ export function readMarker() {
     throw new Error(
       `corrupt review marker ${file}: expected { tree, head, sealedAt } ` +
         'with object ids for tree and head, and, when it has a plan, ' +
-        `plan: { full: boolean, areas: area names }. ${REWRITE_HINT}`,
+        `plan: { full: boolean, areas: area names, branch?: true }. ${REWRITE_HINT}`,
     );
   }
-  const { full, areas } = data.plan ?? { full: true, areas: [] };
+  const sealed = data.plan ?? { full: true, areas: [] };
   return {
     tree: data.tree,
     head: data.head,
     sealedAt: data.sealedAt,
-    plan: { full, areas },
+    plan: { full: sealed.full, ...branchFieldOf(sealed), areas: sealed.areas },
   };
 }
 
@@ -861,35 +899,45 @@ const COVERAGE_FIX =
 
 /**
  * Whether the plan a marker holds did not check `area`. A full plan covers
- * every area. Otherwise `global` and `unknown` are never covered, and each of
- * the other sealed areas is covered when the plan names it.
+ * every area. A branch gate's covers `global` and `unknown` too, for a commit
+ * on a branch: the full gate then runs before the branch's push, and the push
+ * check refuses one that did not. Otherwise those two are not covered, and each
+ * of the other sealed areas is covered when the plan names it.
  *
  * @param {string} area The area of a staged path, or `unknown`.
  * @param {MarkerPlan} plan
+ * @param {boolean} onBranch Whether the commit is on a branch other than main.
  * @returns {boolean}
  */
-function lacksCoverage(area, plan) {
+function lacksCoverage(area, plan, onBranch) {
   if (plan.full) return false;
-  if (FULL_ONLY_AREAS.includes(area)) return true;
+  if (FULL_ONLY_AREAS.includes(area)) {
+    return !(plan.branch === true && onBranch);
+  }
   return SEALED_AREAS.includes(area) && !plan.areas.includes(area);
 }
 
 /**
- * Why the plan does not cover `file`, in the words the block uses.
+ * Why the plan does not cover `file`, in the words the block uses. On a branch
+ * a branch gate would have covered a `global` or `unknown` file, so the plan
+ * was neither that nor full.
  *
  * @param {string} file
  * @param {string} area
+ * @param {boolean} onBranch
  * @returns {string}
  */
-function uncoveredBecause(file, area) {
-  const notFull = 'and the last passing `npm run review` was not full';
-  if (area === 'unknown') {
-    return `${file} is in no area the gate knows (\`unknown\`), so only a full review checks it, ${notFull}`;
+function uncoveredBecause(file, area, onBranch) {
+  if (!FULL_ONLY_AREAS.includes(area)) {
+    return `${file} is in the \`${area}\` area, which the last passing \`npm run review\` did not check`;
   }
-  if (area === 'global') {
-    return `${file} is in the \`global\` area, so only a full review checks it, ${notFull}`;
-  }
-  return `${file} is in the \`${area}\` area, which the last passing \`npm run review\` did not check`;
+  const where =
+    area === 'unknown'
+      ? 'is in no area the gate knows (`unknown`)'
+      : 'is in the `global` area';
+  return onBranch
+    ? `${file} ${where}, so only a branch gate or a full review checks it, and the last passing \`npm run review\` was neither a branch gate nor full`
+    : `${file} ${where}, so only a full review checks it, and the last passing \`npm run review\` was not full`;
 }
 
 /**
@@ -898,25 +946,30 @@ function uncoveredBecause(file, area) {
  * Design 4):
  *
  * - A full plan covers every path.
- * - A `global` or `unknown` path needs a full plan.
+ * - A `global` or `unknown` path needs a full plan, or a branch gate's plan for
+ *   a commit on a branch (spec:
+ *   docs/superpowers/specs/2026-12-30-gate-reach-and-branch-gates-design.md,
+ *   2.4).
  * - A `guarded`, `app` or `scripts` path needs its area in `plan.areas`.
  * - A `docs`, `python` or `none` path needs nothing.
  *
  * The paths are checked in the order given, and the reason names the area and
  * the first path that needs one the plan lacks. It ends with what to run.
  *
- * @param {{ staged: string[], plan: MarkerPlan }} input `staged`: what the
- *   commit changes (index vs HEAD). `plan`: the marker's plan.
+ * @param {{ staged: string[], plan: MarkerPlan, onBranch?: boolean }} input
+ *   `staged`: what the commit changes (index vs HEAD). `plan`: the marker's
+ *   plan. `onBranch`: whether the commit is on a branch other than main
+ *   (gate-changes.mjs); left out, it is not.
  * @returns {string | null} null to allow the commit, or the block reason
  *   shown to Claude.
  */
-export function decidePlanCoverage({ staged, plan }) {
+export function decidePlanCoverage({ staged, plan, onBranch = false }) {
   for (const file of staged) {
     const area = classifyPath(file);
-    if (!lacksCoverage(area, plan)) continue;
+    if (!lacksCoverage(area, plan, onBranch)) continue;
     const covered = plan.areas.length > 0 ? plan.areas.join(', ') : 'no area';
     return (
-      `commit blocked. ${uncoveredBecause(file, area)} ` +
+      `commit blocked. ${uncoveredBecause(file, area, onBranch)} ` +
       `(its plan covered: ${covered}). ${COVERAGE_FIX}`
     );
   }

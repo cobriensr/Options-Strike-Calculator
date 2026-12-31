@@ -404,6 +404,98 @@ describe('decidePlanCoverage', () => {
     expect(reason).toContain(named);
     expect(reason).not.toContain(skipped);
   });
+
+  // A branch gate's seal (`branch: true`) covers a `global` or `unknown` path
+  // only for a commit on a branch: what is committed on main ships with the
+  // next push.
+  describe('a branch gate', () => {
+    const branchSeal = (...areas) => ({ full: false, branch: true, areas });
+    const NOT_FULL = 'and the last passing `npm run review` was not full';
+    const NEITHER =
+      'and the last passing `npm run review` was neither a branch gate nor full';
+
+    it.each([
+      [
+        'a global and a no-area file',
+        ['package.json', 'notes.txt'],
+        branchSeal('global'),
+      ],
+      ['a no-area file, sealed with no area', ['notes.txt'], branchSeal()],
+      ['a global file, sealed with no area', ['package.json'], branchSeal()],
+    ])('covers %s on a branch', (_label, staged, plan) => {
+      expect(decidePlanCoverage({ staged, plan, onBranch: true })).toBeNull();
+    });
+
+    it.each([
+      ['off a branch', false],
+      ['when the caller does not say', undefined],
+    ])('covers no global file %s', (_label, onBranch) => {
+      const reason = decidePlanCoverage({
+        staged: ['package.json', 'notes.txt'],
+        plan: branchSeal('global'),
+        onBranch,
+      });
+
+      expect(reason).toBe(
+        `commit blocked. package.json is in the \`global\` area, so only a full review checks it, ${NOT_FULL} (its plan covered: global). ${FIX}`,
+      );
+    });
+
+    it('covers no no-area file off a branch', () => {
+      expect(
+        decidePlanCoverage({
+          staged: ['notes.txt'],
+          plan: branchSeal(),
+          onBranch: false,
+        }),
+      ).toBe(
+        `commit blocked. notes.txt is in no area the gate knows (\`unknown\`), so only a full review checks it, ${NOT_FULL} (its plan covered: no area). ${FIX}`,
+      );
+    });
+
+    it.each([
+      ['package.json', 'is in the `global` area'],
+      ['notes.txt', 'is in no area the gate knows (`unknown`)'],
+    ])(
+      'says on a branch that a seal that is neither a branch gate nor full does not cover %s',
+      (file, what) => {
+        expect(
+          decidePlanCoverage({
+            staged: [file],
+            plan: sealed('app'),
+            onBranch: true,
+          }),
+        ).toBe(
+          `commit blocked. ${file} ${what}, so only a branch gate or a full review checks it, ${NEITHER} (its plan covered: app). ${FIX}`,
+        );
+      },
+    );
+
+    it('checks every other area by its name, on a branch too', () => {
+      expect(
+        decidePlanCoverage({
+          staged: ['api/x.ts'],
+          plan: branchSeal('global'),
+          onBranch: true,
+        }),
+      ).toBe(
+        `commit blocked. api/x.ts is in the \`app\` area, which the last passing \`npm run review\` did not check (its plan covered: global). ${FIX}`,
+      );
+    });
+
+    it.each([true, false])(
+      'leaves a full plan covering a global file, on a branch: %s',
+      (onBranch) => {
+        expect(
+          decidePlanCoverage({
+            staged: ['package.json'],
+            plan: FULL,
+            onBranch,
+          }),
+        ).toBeNull();
+      },
+    );
+  });
 });
 
 describe('planFlags', () => {
@@ -886,8 +978,8 @@ describe('the plan record, seal and readMarker', () => {
   });
 
   /** Record the plan `run` would make for these changed paths; return it. */
-  function recordFor(paths, { full = false } = {}) {
-    const plan = buildPlan({ paths, full, ci: false });
+  function recordFor(paths, { full = false, onBranch = false } = {}) {
+    const plan = buildPlan({ paths, full, ci: false, onBranch });
     writePlanRecord({ plan });
     return plan;
   }
@@ -1049,6 +1141,11 @@ describe('the plan record, seal and readMarker', () => {
         JSON.stringify({ plan: { ...plan, reason: 7 } }),
         'expected { plan',
       ],
+      ...[['yes'], [false], [null]].map(([branch]) => [
+        `a branch flag of ${JSON.stringify(branch)}`,
+        JSON.stringify({ plan: { ...plan, branch } }),
+        'expected { plan',
+      ]),
     ])(
       'throw on a corrupt record (%s): fails closed',
       (_label, body, detail) => {
@@ -1058,6 +1155,22 @@ describe('the plan record, seal and readMarker', () => {
         expect(() => readPlanRecord()).toThrow(detail);
       },
     );
+
+    it('keep branch: true of a branch plan, and give no such key to any other', () => {
+      const branchPlan = buildPlan({
+        paths: ['.gitattributes'],
+        full: false,
+        ci: false,
+        onBranch: true,
+      });
+      expect(branchPlan.branch).toBe(true);
+
+      writePlanRecord({ plan: branchPlan });
+      expect(readPlanRecord().plan.branch).toBe(true);
+
+      writePlanRecord({ plan });
+      expect(readPlanRecord().plan).not.toHaveProperty('branch');
+    });
   });
 
   describe('the leave request', () => {
@@ -1237,6 +1350,62 @@ describe('the plan record, seal and readMarker', () => {
       expect(readMarker().plan.full).toBe(true);
     });
 
+    it('records a branch gate as one in the marker', () => {
+      write(repo, '.gitattributes', '# made up\n');
+      recordFor(['.gitattributes'], { onBranch: true });
+
+      const marker = seal();
+
+      const expected = { full: false, branch: true, areas: ['global'] };
+      expect(marker.plan).toStrictEqual(expected);
+      expect(readMarker().plan).toStrictEqual(expected);
+    });
+
+    // A branch gate's seal covers a `global` or `unknown` file whatever the
+    // marker's areas say, so one that joins during the run has to be refused.
+    // A plan made by a lone `unknown` path has no area on record at all.
+    it.each([
+      ['a global path', '.gitattributes', 'package.json'],
+      ['a no-area path', '.gitattributes', 'LICENSE'],
+      ['a global path, planned with no area', 'notes.txt', 'package.json'],
+      ['a no-area path, planned with no area', 'notes.txt', 'LICENSE'],
+    ])(
+      'refuses a branch gate for %s that joined during the run',
+      (_label, planned, joined) => {
+        write(repo, planned, '# made up\n');
+        const plan = recordFor([planned], { onBranch: true });
+        expect(plan.branch).toBe(true);
+        write(repo, joined, 'created by another session\n');
+
+        expect(() => seal()).toThrow(
+          new Error(
+            `files changed during the run: ${joined}; run npm run review again`,
+          ),
+        );
+        expect(existsSync(markerFile(repo))).toBe(false);
+      },
+    );
+
+    it.each([
+      ['a docs file', 'docs/x.md'],
+      ['an app file (the hook checks it when staged)', 'src/new.ts'],
+    ])(
+      'seals a branch gate when %s joined during the run',
+      (_label, joined) => {
+        write(repo, '.gitattributes', '# made up\n');
+        recordFor(['.gitattributes'], { onBranch: true });
+        write(repo, joined, 'created by another session\n');
+
+        seal();
+
+        expect(readMarker().plan).toStrictEqual({
+          full: false,
+          branch: true,
+          areas: ['global'],
+        });
+      },
+    );
+
     it('seals a later edit to a path the plan already had, with its new content', () => {
       write(repo, 'scripts/a.mjs', 'as planned\n');
       recordFor(['scripts/a.mjs']);
@@ -1308,6 +1477,27 @@ describe('the plan record, seal and readMarker', () => {
       });
     });
 
+    it('keeps branch: true of a branch gate, and gives no such key without it', () => {
+      writeFileSync(
+        markerFile(repo),
+        markerBody({ full: false, branch: true, areas: ['global'] }),
+      );
+      expect(readMarker().plan).toStrictEqual({
+        full: false,
+        branch: true,
+        areas: ['global'],
+      });
+
+      writeFileSync(
+        markerFile(repo),
+        markerBody({ full: false, areas: ['global'] }),
+      );
+      expect(readMarker().plan).toStrictEqual({
+        full: false,
+        areas: ['global'],
+      });
+    });
+
     it('reads an old three-field marker as a full plan', () => {
       writeFileSync(markerFile(repo), markerBody(undefined));
 
@@ -1324,6 +1514,15 @@ describe('the plan record, seal and readMarker', () => {
       ['a plan that is null', null],
       ['a plan that is a list', []],
       ['a plan that is a string', 'full'],
+      [
+        'a branch flag that is a string',
+        { full: false, branch: 'yes', areas: [] },
+      ],
+      [
+        'a branch flag that is false',
+        { full: false, branch: false, areas: [] },
+      ],
+      ['a branch flag that is null', { full: false, branch: null, areas: [] }],
     ])('throws on a corrupt marker: %s', (_label, plan) => {
       writeFileSync(markerFile(repo), markerBody(plan));
 

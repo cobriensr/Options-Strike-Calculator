@@ -267,11 +267,14 @@ function warn(message) {
  * as a whole number of minutes above 0, and null otherwise: older code wrote
  * none. `full` is whether the holder's plan is full, when its line says so
  * with a boolean, and null otherwise: older code and sync-deps write none.
- * Both stay out of `holder`, so what `onWait` gets keeps its shape.
+ * `branch` is whether the line says the holder runs a branch gate, which is
+ * only `true` itself: every other value is read as none, since a gate writes
+ * no key for any other plan. All three stay out of `holder`, so what `onWait`
+ * gets keeps its shape.
  *
  * @param {string} text
  * @returns {{ holder: GateHolder, queue: boolean, holdCapMin: number | null,
- *   full: boolean | null } | null}
+ *   full: boolean | null, branch: boolean } | null}
  */
 function parseHolder(text) {
   let data;
@@ -281,7 +284,7 @@ function parseHolder(text) {
     return null;
   }
   if (data === null || typeof data !== 'object') return null;
-  const { pid, worktree, startedAt, holdCapMin, full } = data;
+  const { pid, worktree, startedAt, holdCapMin, full, branch } = data;
   if (!Number.isInteger(pid)) return null;
   if (typeof worktree !== 'string') return null;
   if (!Number.isFinite(startedAt)) return null;
@@ -291,6 +294,7 @@ function parseHolder(text) {
     holdCapMin:
       Number.isInteger(holdCapMin) && holdCapMin > 0 ? holdCapMin : null,
     full: typeof full === 'boolean' ? full : null,
+    branch: branch === true,
   };
 }
 
@@ -526,7 +530,8 @@ function readFirstLine(pipeName, done) {
  *
  * @param {{
  *   pipeName: string,
- *   holder: { worktree: string, holdCapMin?: number, full?: boolean },
+ *   holder: { worktree: string, holdCapMin?: number, full?: boolean,
+ *     branch?: boolean },
  *   onWait: (wait: GateWait) => void,
  *   label?: string,
  *   queuedAt?: number,
@@ -534,8 +539,9 @@ function readFirstLine(pipeName, done) {
  *   unknown) and every PROGRESS_MS after, and again when this gate's place
  *   moves or a different gate takes over. `holder` is what this process tells
  *   its own waiters once it holds: its worktree, the hold cap its chain runs
- *   under, in minutes, when it gives one, and whether its plan is full, when
- *   it says. `label` names the lock in the waiting line and the give-up
+ *   under, in minutes, when it gives one, whether its plan is full, when it
+ *   says, and `branch: true` when it runs a branch gate. `label` names the
+ *   lock in the waiting line and the give-up
  *   message, `the gate (small lane)`; with none, it is `the gate`. `queuedAt`
  *   is when this gate first queued, in epoch ms, for a gate that has queued
  *   before and keeps its arrival time; with none, it is now. It is the
@@ -1075,7 +1081,8 @@ export function takeWorktreeLock({ pipeName, holder }) {
  *   holder's line and hangs up without a ticket, so it takes no place in the
  *   holder's line.
  *   - `{ pid, worktree, startedAt }`, with `full` when the line says whether
- *     the holder's plan is full.
+ *     the holder's plan is full, and `branch: true` when it says the holder
+ *     runs a branch gate.
  *   - `'unknown'`: the holder doesn't say what it is (no line within
  *     HANDSHAKE_MS, or a line that isn't a holder's).
  *   - `'gone'`: the holder is leaving, so the name is about to be free. It hung
@@ -1097,12 +1104,14 @@ export function takeWorktreeLock({ pipeName, holder }) {
  *
  * @param {{
  *   pipeName: string,
- *   holder: { worktree: string, holdCapMin?: number, full?: boolean },
+ *   holder: { worktree: string, holdCapMin?: number, full?: boolean,
+ *     branch?: boolean },
  * }} options `holder` is what this process tells its waiters if the lock is
  *   free and it takes it, as acquireGateLock's.
  * @returns {Promise<
  *   | { lock: { release: () => Promise<void> } }
- *   | { holder: (GateHolder & { full?: boolean }) | 'unknown' | 'gone' }
+ *   | { holder: (GateHolder & { full?: boolean, branch?: true }) | 'unknown'
+ *       | 'gone' }
  * >}
  */
 export function tryGateLock({ pipeName, holder }) {
@@ -1159,15 +1168,20 @@ export function tryGateLock({ pipeName, holder }) {
 
 /**
  * What a holder's line says of it, as tryGateLock gives it: the holder, with
- * `full` when the line said, or `'unknown'` for a line that isn't a holder's.
+ * `full` when the line said and `branch: true` when it says that, or
+ * `'unknown'` for a line that isn't a holder's.
  *
  * @param {ReturnType<typeof parseHolder>} parsed
- * @returns {(GateHolder & { full?: boolean }) | 'unknown'}
+ * @returns {(GateHolder & { full?: boolean, branch?: true }) | 'unknown'}
  */
 function toldBy(parsed) {
   if (parsed === null) return 'unknown';
-  const { holder, full } = parsed;
-  return full === null ? holder : { ...holder, full };
+  const { holder, full, branch } = parsed;
+  return {
+    ...holder,
+    ...(full === null ? {} : { full }),
+    ...(branch ? { branch: true } : {}),
+  };
 }
 
 /**
@@ -1217,12 +1231,13 @@ function parseTicket(text) {
  *
  * The holder line carries `holdCapMin` only when `holder` gives one, so a
  * waiter's give-up message can quote the cap this holder's chain runs under,
- * and `full` only when `holder` says, so a gate that tries the lock
- * (tryGateLock) knows what it would wait behind.
+ * `full` only when `holder` says, and `branch` only when it is `true`, so a
+ * gate that tries the lock (tryGateLock) knows what it would wait behind.
  *
  * @param {import('node:net').Server} server
  * @param {string} pipeName
- * @param {{ worktree: string, holdCapMin?: number, full?: boolean }} holder
+ * @param {{ worktree: string, holdCapMin?: number, full?: boolean,
+ *   branch?: boolean }} holder
  * @returns {{ release: () => Promise<void> }}
  */
 function hold(server, pipeName, holder) {
@@ -1233,6 +1248,7 @@ function hold(server, pipeName, holder) {
     queue: QUEUE_VERSION,
     ...(holder.holdCapMin == null ? {} : { holdCapMin: holder.holdCapMin }),
     ...(holder.full == null ? {} : { full: holder.full }),
+    ...(holder.branch === true ? { branch: true } : {}),
   })}\n`;
   const sockets = new Set();
   /**

@@ -266,14 +266,19 @@ const settled = new WeakSet();
 
 /**
  * acquireGateLock, remembered so afterEach can release or drain it. `label`,
- * `holdCapMin`, `full` and `queuedAt` go to it as given, and are left out when
- * not.
+ * `holdCapMin`, `full`, `branch` and `queuedAt` go to it as given, and are left
+ * out when not.
  */
 function acquire(pipeName, worktree, onWait = () => {}, options = {}) {
   const entry = { lock: null, released: false, settled: false };
   entry.promise = acquireGateLock({
     pipeName,
-    holder: { worktree, holdCapMin: options.holdCapMin, full: options.full },
+    holder: {
+      worktree,
+      holdCapMin: options.holdCapMin,
+      full: options.full,
+      branch: options.branch,
+    },
     onWait,
     label: options.label,
     queuedAt: options.queuedAt,
@@ -1070,6 +1075,35 @@ describe('the small lane', { timeout: TEST_TIMEOUT }, () => {
         holdCapMin: 75,
         full,
       });
+    },
+  );
+
+  it('writes branch: true in the holder line of a branch gate', async () => {
+    const pipe = uniquePipe();
+    await acquire(pipe, 'wt-A', undefined, {
+      full: false,
+      branch: true,
+      holdCapMin: 75,
+    });
+
+    expect(await readHolderLine(pipe)).toEqual({
+      pid: process.pid,
+      worktree: 'wt-A',
+      startedAt: T0,
+      queue: 1,
+      holdCapMin: 75,
+      full: false,
+      branch: true,
+    });
+  });
+
+  it.each([undefined, false])(
+    'writes no branch key for a holder given branch: %s',
+    async (branch) => {
+      const pipe = uniquePipe();
+      await acquire(pipe, 'wt-A', undefined, { full: false, branch });
+
+      expect(await readHolderLine(pipe)).not.toHaveProperty('branch');
     },
   );
 
@@ -3471,6 +3505,69 @@ describe('tryGateLock', { timeout: TEST_TIMEOUT }, () => {
       expect(wait.calls[0].place).toEqual({ k: 1, n: 1 });
     },
   );
+
+  it('hands back branch: true for a branch gate, and onWait keeps its three fields', async () => {
+    const pipe = uniquePipe();
+    await acquire(pipe, 'wt-A', undefined, {
+      full: false,
+      branch: true,
+      holdCapMin: 75,
+    });
+
+    const result = await outcome(tryLock(pipe));
+
+    expect(result).toEqual({
+      holder: {
+        pid: process.pid,
+        worktree: 'wt-A',
+        startedAt: T0,
+        full: false,
+        branch: true,
+      },
+    });
+    const wait = recorder();
+    acquire(pipe, 'wt-B', wait.onWait);
+    await wait.reach(1);
+    expect(wait.calls[0].holder).toEqual({
+      pid: process.pid,
+      worktree: 'wt-A',
+      startedAt: T0,
+    });
+  });
+
+  it('serves branch: true on a free name it takes for a branch gate', async () => {
+    const pipe = uniquePipe();
+    let lock = null;
+    cleanups.push(async () => {
+      if (lock !== null) await release(lock);
+    });
+    const result = await outcome(
+      tryGateLock({
+        pipeName: pipe,
+        holder: { worktree: 'wt-A', full: false, branch: true },
+      }),
+    );
+    lock = result.lock;
+
+    expect(await readHolderLine(pipe)).toMatchObject({
+      full: false,
+      branch: true,
+    });
+  });
+
+  it.each([
+    ['a branch that is a string', { branch: 'true' }],
+    ['a branch that is a number', { branch: 1 }],
+    ['a branch that is null', { branch: null }],
+    ['a branch that is false', { branch: false }],
+  ])('leaves branch out for a holder line with %s', async (_what, extra) => {
+    const pipe = uniquePipe();
+    await fakeHolder(pipe, (socket) => socket.write(holderLine(extra)));
+
+    expect(await outcome(tryLock(pipe))).toEqual({
+      holder: { pid: 4321, worktree: 'fake-wt', startedAt: T0 },
+    });
+  });
 
   it('sends a holder that keeps a line no ticket, and hangs up', async () => {
     const pipe = uniquePipe();
