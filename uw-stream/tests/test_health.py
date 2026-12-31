@@ -770,6 +770,9 @@ async def test_metrics_reports_handler_counters_under_handlers(
             "flushes": 2,  # the successful and the failed flush both count
             "flush_rows": 5,
             "flush_seconds": 1.75,
+            "same_ms_kept": 0,
+            "same_ms_repeats": 1,  # the skipped row, read back as stored
+            "same_ms_lost": 0,
             "interval_flush_max_s": 1.5,
             "interval_batch_max": 3,
             "interval_queue_hwm": 1,
@@ -892,6 +895,31 @@ async def test_metrics_reports_shape_rejects_per_handler_beside_the_other_counte
     assert (futures["shape_rejects"], futures["bad_stamps"], futures["drop_count"]) == (6, 0, 2)
 
 
+async def test_metrics_reports_the_same_ms_counters_per_handler(
+    _restore_metrics_token, _isolated_channel_handler_state
+):
+    """``same_ms_kept``, ``same_ms_repeats`` and ``same_ms_lost`` are read from each
+    handler's own ``HandlerMetrics``. The three values differ, so a row that reads one
+    count under another's name fails, and a second handler shows its own zeros.
+    """
+    from handlers.net_flow import NetFlowHandler
+    from handlers.off_lit_trades import OffLitTradesHandler
+
+    settings.internal_metrics_token = _TOKEN
+    NetFlowHandler()
+    OffLitTradesHandler()
+    counts = state.handler("net_flow")
+    counts.same_ms_kept, counts.same_ms_repeats, counts.same_ms_lost = 7, 11, 2
+
+    body = await _metrics_body()
+
+    net_flow = body["handlers"]["net_flow"]
+    off_lit = body["handlers"]["off_lit_trades"]
+    names = ("same_ms_kept", "same_ms_repeats", "same_ms_lost")
+    assert [net_flow[name] for name in names] == [7, 11, 2]
+    assert [off_lit[name] for name in names] == [0, 0, 0]
+
+
 async def test_metrics_reports_the_flush_stats_and_both_queue_high_waters(
     monkeypatch, _restore_metrics_token, _isolated_channel_handler_state
 ):
@@ -1005,6 +1033,9 @@ async def test_metrics_lists_constructed_handler_with_zeroed_counters(
             "flushes": 0,
             "flush_rows": 0,
             "flush_seconds": 0.0,
+            "same_ms_kept": 0,
+            "same_ms_repeats": 0,
+            "same_ms_lost": 0,
             "interval_flush_max_s": 0.0,
             "interval_batch_max": 0,
             "interval_queue_hwm": 0,

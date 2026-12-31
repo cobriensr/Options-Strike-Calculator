@@ -234,6 +234,11 @@ async def metrics(request: web.Request) -> web.Response:
                 "flushes": h.flushes,
                 "flush_rows": h.flush_rows,
                 "flush_seconds": round(h.flush_seconds, 3),
+                # ``net_flow``'s same-millisecond rule: ticks kept by a shift, repeats
+                # not written and ticks lost for want of a slot. 0 for every other.
+                "same_ms_kept": h.same_ms_kept,
+                "same_ms_repeats": h.same_ms_repeats,
+                "same_ms_lost": h.same_ms_lost,
                 # Interval fields: the pipeline reporter resets these each minute.
                 "interval_flush_max_s": round(h.interval_flush_max_s, 3),
                 "interval_batch_max": h.interval_batch_max,

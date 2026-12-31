@@ -1126,6 +1126,185 @@ async def test_a_failed_line_reads_the_gauges_again_for_the_line_that_follows(
 
 
 # ----------------------------------------------------------------------
+# The line: net_flow's same-millisecond counts
+# ----------------------------------------------------------------------
+#
+# NetFlowHandler counts what its same-millisecond rule did with a tick: in
+# ``same_ms_kept``, ``same_ms_repeats`` and ``same_ms_lost``, and per ticker as
+# ``[kept, repeats, lost]`` in ``same_ms_by_ticker``. The minute line carries the
+# minute's change in the three counts; a second line carries the per-ticker
+# numbers, and the dict is emptied for the next minute.
+
+_SAME_MS_MESSAGE = "net_flow same-ms"
+_SAME_MS_NAMES = ("same_ms_kept", "same_ms_repeats", "same_ms_lost")
+_MINUTE = datetime(2026, 11, 13, 12, 34, tzinfo=UTC)
+
+# The interval values that give the entry below: one flush of 10 rows.
+_PLAIN_FLUSH = {
+    "flush_rows": 10,
+    "flush_seconds": 0.1,
+    "interval_flush_max_s": 0.1,
+    "interval_batch_max": 10,
+    "interval_queue_hwm": 3,
+}
+_PLAIN_ENTRY = {
+    "flushes": 1,
+    "rows": 10,
+    "flush_s": 0.1,
+    "flush_max_s": 0.1,
+    "batch_max": 10,
+    "queue_hwm": 3,
+    "dropped": 0,
+    "filtered": 0,
+}
+
+
+async def test_the_net_flow_entry_carries_same_ms_deltas_when_non_zero(monkeypatch, fresh, lines):
+    first = _set("net_flow", flushes=1, same_ms_kept=3, same_ms_repeats=5, same_ms_lost=2)
+    second = _set("net_flow", flushes=2, same_ms_kept=4)
+
+    await _drive_reporter(monkeypatch, fresh, [first, second])
+
+    entries = [extra["handlers"]["net_flow"] for _msg, extra in lines]
+    # The change since the last line, and all three names once any of them moved.
+    assert [[entry[name] for name in _SAME_MS_NAMES] for entry in entries] == [
+        [3, 5, 2],
+        [1, 0, 0],
+    ]
+
+
+async def test_an_entry_with_no_same_ms_change_is_unchanged(monkeypatch, fresh, lines):
+    # The totals stay above zero after the first minute. A minute that adds nothing to them
+    # must give net_flow the same entry as any other handler, with no same_ms name in it.
+    first = _set("net_flow", flushes=1, same_ms_kept=3, same_ms_repeats=5, same_ms_lost=2)
+    second = _together(
+        _set("net_flow", flushes=2, **_PLAIN_FLUSH),
+        _set("option_trades", flushes=1, **_PLAIN_FLUSH),
+    )
+
+    await _drive_reporter(monkeypatch, fresh, [first, second])
+
+    assert lines[0][1]["handlers"]["net_flow"]["same_ms_kept"] == 3
+    assert lines[1][1]["handlers"] == {"net_flow": _PLAIN_ENTRY, "option_trades": _PLAIN_ENTRY}
+
+
+@pytest.mark.parametrize("name", _SAME_MS_NAMES)
+async def test_a_minute_whose_only_change_is_a_same_ms_count_is_logged(
+    monkeypatch, fresh, lines, name
+):
+    # A count can move inside a flush that has not been counted as a flush yet. Were the
+    # handler left out then, the baseline would move past the count and no line would give it.
+    await _drive_reporter(monkeypatch, fresh, [_set("net_flow", **{name: 2}), _noop_step])
+
+    entry = lines[0][1]["handlers"]["net_flow"]
+    assert entry[name] == 2
+    assert (entry["flushes"], entry["queue_hwm"], entry["dropped"], entry["filtered"]) == (
+        0,
+        0,
+        0,
+        0,
+    )
+    assert lines[1][1]["handlers"] == {}  # the baseline took it: it is not given twice
+
+
+async def test_the_per_ticker_line_is_logged_and_its_dict_cleared(monkeypatch, fresh, lines):
+    minute = _set(
+        "net_flow",
+        same_ms_kept=1,
+        same_ms_repeats=3,
+        same_ms_by_ticker={"SPX": [1, 2, 0], "SPY": [0, 1, 0]},
+    )
+
+    await _drive_reporter(monkeypatch, fresh, [minute, _noop_step])
+
+    # After the minute line, never before, and nothing for the minute that added nothing.
+    assert [msg for msg, _extra in lines] == [_MESSAGE, _SAME_MS_MESSAGE, _MESSAGE]
+    assert lines[1][1] == {
+        "minute_utc": "2026-11-13T12:34:00+00:00",
+        "tickers": {"SPX": [1, 2, 0], "SPY": [0, 1, 0]},
+    }
+    assert fresh.handler("net_flow").same_ms_by_ticker == {}
+
+
+@pytest.mark.parametrize("name", ["net_flow", "option_trades"])
+async def test_no_per_ticker_line_when_the_dict_is_empty(monkeypatch, fresh, lines, name):
+    await _drive_reporter(monkeypatch, fresh, [_set(name, flushes=1)])
+
+    assert [msg for msg, _extra in lines] == [_MESSAGE]
+    # Looking for the dict adds no handler row where no net_flow channel is joined.
+    assert set(fresh.handlers) == {name}
+
+
+def test_a_raising_minute_line_consumes_neither_the_dict_nor_the_baselines(monkeypatch, fresh):
+    attempted: list[str] = []
+    failing = [_MESSAGE]
+
+    def _info(msg, *_a, **_kw) -> None:
+        attempted.append(msg)
+        if msg in failing:
+            raise OSError("stdout closed")
+
+    monkeypatch.setattr(pipeline_stats.log, "info", _info)
+    _set("net_flow", same_ms_kept=1, same_ms_by_ticker={"SPX": [1, 0, 0]})(fresh)
+    reported = _Reported()
+
+    with pytest.raises(OSError, match="stdout closed"):
+        pipeline_stats._report(_Sampled(), reported, _MINUTE)
+
+    assert attempted == [_MESSAGE]  # no per-ticker line goes out either
+    assert fresh.handler("net_flow").same_ms_by_ticker == {"SPX": [1, 0, 0]}
+    assert reported.handlers == {}
+
+    # So the next pass has all of it to give.
+    failing.clear()
+    attempted.clear()
+    pipeline_stats._report(_Sampled(), reported, _MINUTE)
+
+    assert attempted == [_MESSAGE, _SAME_MS_MESSAGE]
+
+
+async def test_a_raising_per_ticker_line_still_applies_step_3(monkeypatch, fresh, errors):
+    # The minute line went out, so what it gave is consumed: the next line must not give it
+    # again. That minute's per-ticker counts are dropped, never counted twice.
+    delivered: list[tuple[str, dict]] = []
+
+    def _info_that_fails_on_the_per_ticker_line(msg, *_a, **kw) -> None:
+        if msg == _SAME_MS_MESSAGE:
+            raise OSError("stdout closed")
+        delivered.append((msg, kw["extra"]))
+
+    monkeypatch.setattr(pipeline_stats.log, "info", _info_that_fails_on_the_per_ticker_line)
+    first = _together(
+        _BUSY_MINUTE,
+        _set_socket(
+            "conn0",
+            interval_frames=100,
+            interval_trade_frames=60,
+            interval_max_trade_gap_s=0.75,
+            interval_silences=2,
+        ),
+        _set("net_flow", same_ms_kept=1, same_ms_by_ticker={"SPX": [1, 0, 0]}),
+    )
+
+    _, sampled, _ = await _drive_reporter(
+        monkeypatch, fresh, [first, _noop_step], sampled=_Sampled(loop_lag_max_s=0.5)
+    )
+
+    # The failure reaches the reporter, which logs it as it does a failed minute line.
+    assert [(msg, extra["err_type"]) for msg, extra in errors] == [(_REPORT_FAILED, "OSError")]
+    assert [msg for msg, _extra in delivered] == [_MESSAGE, _MESSAGE]
+    second = delivered[1][1]
+    assert second["handlers"] == {}
+    assert (second["receive_queue_hwm"], second["receive_queue_dropped"]) == (0, 0)
+    assert second["loop_lag_max_s"] == 0.0
+    assert second["sockets"] == {
+        "conn0": {"frames": 0, "trade_frames": 0, "max_trade_gap_s": 0.0, "silences": 0}
+    }
+    assert fresh.handler("net_flow").same_ms_by_ticker == {}
+    assert sampled == _Sampled()
+
+
+# ----------------------------------------------------------------------
 # run_pipeline_stats: both loops, one accumulator, clean cancel
 # ----------------------------------------------------------------------
 

@@ -631,7 +631,11 @@ def ready(
       ``main._shutdown`` releases the WS lease (step 1b) before it drains the handlers
       (step 2), so the new generation can store a tick past the cutoff while the old
       one's drain still holds earlier ones, and a label read in that moment can freeze
-      short (see "Deploy handoff" in the README's net-flow section). The caller caps the
+      short (see "Deploy handoff" in the README's net-flow section). Nor does it hold
+      for a tick ``net_flow`` shifts because another has its millisecond: the flush's
+      second insert writes it after the first committed later ticks, so a backlog flush
+      that spans more than ``SETTLE_S`` past a label's cutoff can freeze the label
+      without that tick, if it is read between the two inserts. The caller caps the
       tick at the clock (``_read_newest_tick``), so a stamp ahead of the clock does not
       count; or
     - (b) the wall clock is ``MAX_WAIT_S`` past the cutoff, and the net-flow handler has

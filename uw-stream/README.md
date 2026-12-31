@@ -15,7 +15,7 @@ boot fails (`config.py` validates every token against
 | `flow-alerts` (alias `flow_alerts`)                            | `handlers/flow_alerts.py`                                                                                    | `ws_flow_alerts` (#108)                                                                     | `ON CONFLICT (ws_alert_id) DO NOTHING`                                                                        |
 | `option_trades:<TICKER>`, or `option_trades_lottery`           | `handlers/option_trades.py` (one shared instance for every ticker)                                           | `ws_option_trades` (#109)                                                                   | `ON CONFLICT (ws_trade_id) DO NOTHING`                                                                        |
 | `option_trades:SPY`, `option_trades:SPXW`, `option_trades:QQQ` | `handlers/interval_ba.py` (subclasses of the option-trades handler)                                          | `ws_option_trades`, plus `interval_ba_alerts` (#144) and `interval_ba_live_settings` (#212) | alerts: `ON CONFLICT (option_chain, bucket_start) DO NOTHING`; settings: `ON CONFLICT (booted_at) DO NOTHING` |
-| `net_flow:<TICKER>`, or `net_flow_lottery`                     | `handlers/net_flow.py`                                                                                       | `ws_net_flow_per_ticker` (#121)                                                             | `ON CONFLICT (ticker, ts) DO NOTHING`                                                                         |
+| `net_flow:<TICKER>`, or `net_flow_lottery`                     | `handlers/net_flow.py`                                                                                       | `ws_net_flow_per_ticker` (#121)                                                             | `ON CONFLICT (ticker, ts) DO NOTHING`, under the same-millisecond rule (Net flow ticks, below)                |
 | `gex_strike_expiry:<TICKER>`, or `gex_strike_expiry_lottery`   | `handlers/gex_strike_expiry.py`                                                                              | `ws_gex_strike_expiry` (#111)                                                               | `ON CONFLICT (ticker, expiry, strike, ts_minute) DO UPDATE` (last write wins)                                 |
 | `off_lit_trades`                                               | `handlers/off_lit_trades.py` (keeps SPY and QQQ, 08:30–15:00 CT; drops extended-hours and contingent prints) | `dark_pool_prints` (#116)                                                                   | `ON CONFLICT (symbol, executed_at, price, size) DO NOTHING`                                                   |
 | `futures_trades`                                               | `handlers/futures_trades.py`, aggregated to 1-minute bars                                                    | `futures_bars` (#42)                                                                        | `ON CONFLICT (symbol, ts) DO NOTHING`                                                                         |
@@ -244,7 +244,9 @@ Single asyncio process:
      `last_message_ts`), `handlers` (per handler queue, keyed by
      handler name: `queue_depth`, `drop_count`, `write_attempted`,
      `write_count`, `lost_rows`, `dupes_dropped`, `single_copy`, `filtered`,
-     `bad_stamps`, `shape_rejects`, `flushes`, `flush_rows`, `flush_seconds`,
+     `bad_stamps`, `shape_rejects`, `same_ms_kept`, `same_ms_repeats`,
+     `same_ms_lost` (`net_flow`'s, see Net flow ticks), `flushes`,
+     `flush_rows`, `flush_seconds`,
      `interval_flush_max_s`, `interval_batch_max`, `interval_queue_hwm`,
      `held_rows`, `held_since`, `held_retries`; zeroed from boot) and
      `sockets` (per shard, `conn0` to `conn8`: `frames`, `trade_frames`,
@@ -561,6 +563,7 @@ the channel table above):
   lives in `api/_lib/db-migrations.ts` migration #109; the daemon
   assumes the table exists (see Deploy).
 - `ws_net_flow_per_ticker`: `net_flow:<TICKER>` channels (migration #121).
+  Two different ticks of one millisecond are both kept (see Net flow ticks).
 - `ws_gex_strike_expiry`: `gex_strike_expiry:<TICKER>` channels
   (migration #111). Upserted, last write wins: a later frame for the
   same ticker, expiry, strike and minute replaces the earlier one.
@@ -642,6 +645,47 @@ The REST-fed `flow_alerts` table is **not touched**. Its cron
 `api/_lib/uw-deltas.ts` (the analyze prompt's whale-flow signal) reads
 `ws_flow_alerts`: `ticker = 'SPXW'`, `expiry` from the ET date through the
 ET date + 1 day, `option_type` `C` or `P`.
+
+### Net flow ticks
+
+`src/handlers/net_flow.py` writes each `net_flow:<TICKER>` tick to
+`ws_net_flow_per_ticker`, keyed `(ticker, ts)`. UW can send two different
+ticks with the same ticker and millisecond, and the handler keeps both (spec:
+`docs/superpowers/specs/2026-12-30-net-flow-same-ms-ticks-design.md`):
+
+- **A repeat** has the ticker, millisecond and four amounts (`net_call_prem`,
+  `net_call_vol`, `net_put_prem`, `net_put_vol`, premiums compared as stored,
+  to the cent) of a stored row or of an earlier tick in the same flush. It is
+  not written.
+- **Any other tick** is written at the lowest free slot of its millisecond: the
+  millisecond itself if no row holds it (the tick's own `ts`, since UW stamps
+  whole milliseconds), else 1 µs later, and so on up to 999 µs. `raw_payload`
+  keeps UW's `time`. A shifted row stays inside its millisecond, so a sum over
+  a `ts` range does not change.
+- **No free slot** is not expected. The tick is dropped, and an error goes to
+  Sentry (`component=net_flow`, `kind=same_ms_lost`, at most once a minute).
+  The same goes for a tick whose slot turns out to be taken in all 3 insert
+  rounds.
+
+A flush with no clash costs one insert. When a row was skipped or shares its
+millisecond, the flush also reads those milliseconds and inserts again.
+
+**Counts.** `same_ms_kept` (ticks written 1 µs or more after their
+millisecond), `same_ms_repeats` (repeats, which were not written) and
+`same_ms_lost` (ticks dropped for want of a slot) are on `/metrics`, cumulative
+from boot, and stay 0 for every other handler. On the minute line, the
+`net_flow` entry carries all three as the minute's change, and only when one of
+them moved. A second line, `net_flow same-ms`, follows the minute line when a
+ticker counted something: `minute_utc`, and `tickers`, which maps each ticker
+to `[kept, repeats, lost]`.
+
+A repeat counts our own re-runs as well as UW's resends. A hold retry, a
+split's sub-call or a chunk replayed after a lost reply counts every row that
+had already landed, up to a whole batch (5,000) at once. So leave out the
+minutes with a held or split `net_flow` flush when reading the counts.
+
+The net-flow rollup has one edge with a shifted tick: see "A shifted tick"
+under Rollups.
 
 ### Futures bars
 
@@ -1214,7 +1258,8 @@ without one, `build_passes` leaves it out and the service logs
   stored tick is `SETTLE_S` (5 s) past `L + cutoff`, or (b) the wall clock is
   `MAX_WAIT_S` (180 s) past it and the net-flow handler has written a row, for any
   ticker, stamped at or past `L + cutoff` (`NetFlowHandler.flushed_through`), or
-  it is past 17:00 CT. The mark is None after a restart until the handler's first
+  it is past 17:00 CT. Rule (a) has two edges, "Deploy handoff" and "A shifted
+  tick", below. The mark is None after a restart until the handler's first
   flush, and None is never counted as reached. The newest tick is capped at the
   pass's own clock when it is read (`min(newest, now)`), the way the handler caps
   the mark, so a tick stamped ahead of the clock cannot ready a label early. A
@@ -1294,6 +1339,13 @@ without one, `build_passes` leaves it out and the service logs
   The new process reads what is
   present and writes every missing label from the stored ticks, which by then hold
   all of them.
+- **A shifted tick.** Rule (a) has one more exception. When two ticks share a
+  millisecond (see Net flow ticks), the flush's second insert writes the
+  shifted one after the first has committed later ticks. So a backlog flush
+  that spans more than `SETTLE_S` (5 s) past a label's cutoff can let the
+  rollup freeze that label without the shifted tick, if it reads between the
+  two inserts. Before the same-millisecond rule that tick was never stored, so
+  the label is no worse than it was.
 - **After an outage.** The pass never rewrites a label (`DO NOTHING`), so a gap in
   the ticks leaves every later label of the session low. After the close, the
   `fetch-net-flow-history` cron (Vercel, 21:25 UTC: 15:25 CT in winter, 16:25 CT
@@ -1832,6 +1884,11 @@ carries both minutes (`flushes`, `rows` and `dropped` summed over the two,
 the high-waters and maxima the larger of the two), and the first minute's
 label is missing from the sequence.
 
+The `net_flow same-ms` line (see Net flow ticks) goes out after the minute line
+and after the reset. If it raises, the minute line is already out and consumed,
+so only that minute's per-ticker numbers are lost, and nothing is counted
+twice.
+
 | Field                            | Meaning                                                                                                                                                                                                      |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `minute_utc`                     | ISO start of the minute the line reports.                                                                                                                                                                    |
@@ -1842,11 +1899,12 @@ label is missing from the sequence.
 | `pool_in_use_max`                | Most connections checked out (size minus idle) at any sample. A hold shorter than 0.25 s can fall between two samples. `null` when never sampled.                                                          |
 | `receive_queue_hwm`              | As under `/metrics` above, for the minute.                                                                                                                                                                   |
 | `receive_queue_dropped`          | Frames the receive queue dropped in the minute.                                                                                                                                                              |
-| `handlers`                       | One entry per handler that had activity in the minute: a flush, a queue depth above 0, a new drop or a new filtered payload. Keyed by handler name.                                                          |
+| `handlers`                       | One entry per handler that had activity in the minute: a flush, a queue depth above 0, a new drop, a new filtered payload or a new same-millisecond count. Keyed by handler name.                            |
 | `flushes`, `rows`, `flush_s`     | In a handler entry: flushes, rows passed to `_flush` and seconds spent in `_flush` during the minute (changes in the cumulative `/metrics` counters). Rows are prints for `futures_trades`.                |
 | `flush_max_s`, `batch_max`       | In a handler entry: the longest single flush, and the most rows in one flush.                                                                                                                                |
 | `queue_hwm`                      | In a handler entry: the deepest the handler's queue got.                                                                                                                                                     |
 | `dropped`, `filtered`            | In a handler entry: payloads its queue dropped (backpressure), and payloads it discarded before the queue because they can never become rows.                                                                |
+| `same_ms_*`                      | In a handler entry, only when one of them moved: `same_ms_kept`, `same_ms_repeats` and `same_ms_lost`, the minute's change in the counts of `net_flow`'s same-millisecond rule (see Net flow ticks).         |
 | `sockets`                        | One entry per registered shard (`conn0` to `conn8`), idle ones too, keyed by shard name. The next two rows are its fields; the section below explains how to read them.                                          |
 | `frames`, `trade_frames`         | In a socket entry: frames received on that socket in the minute, and how many of them were option-trade frames (join acks and other channels are not).                                                           |
 | `max_trade_gap_s`, `silences`    | In a socket entry: the longest gap between two trade frames on that socket, and how many gaps of 0.5 s or more there were.                                                                                       |

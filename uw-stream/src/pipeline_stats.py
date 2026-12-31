@@ -18,7 +18,9 @@ Two loops share one ``_Sampled`` accumulator:
   Neon's per-minute data, and logs. Per handler it gives the flush counts and
   times (``HandlerMetrics.flushes``, ``flush_rows``, ``flush_seconds``) as
   deltas since the last line, and the high-waters the handlers and the router
-  keep (``interval_*``, ``State.receive_queue_hwm``) since the last line. Per
+  keep (``interval_*``, ``State.receive_queue_hwm``) since the last line. A
+  handler whose same-millisecond counts moved (``net_flow``: ``same_ms_kept``,
+  ``same_ms_repeats``, ``same_ms_lost``) gets their three deltas too. Per
   shard it gives the frame counts, the widest gap between trade frames and the
   silences the connector's ``SocketStats`` counted in the minute
   (``interval_*``, see ``socket_stats``), under ``sockets``. Then comes the
@@ -30,13 +32,19 @@ Two loops share one ``_Sampled`` accumulator:
   by pass name; ``state.rollup_last_success``). It is a reading too, empty until
   a pass succeeds.
 
-This task is the only thing that resets an interval field. ``_report`` reads
-them all and builds the line, logs it, and only then moves the baselines and
-sets the interval fields back to 0, in one block. It does not await, and every
-writer runs on the same event loop, so nothing can raise a high-water mark
-between the read and the reset. A report that fails before the reset consumes
-nothing, and its minute folds into the next line. The cumulative counters are
-never reset: /metrics shows them.
+This task is the only thing that resets an interval field, or empties
+``same_ms_by_ticker``. ``_report`` reads them all and builds the line, logs it,
+and only then moves the baselines, sets the interval fields back to 0 and
+empties the dict, in one block. It does not await, and every writer runs on the
+same event loop, so nothing can raise a high-water mark between the read and the
+reset. A report that fails before the reset consumes nothing, and its minute
+folds into the next line. The cumulative counters are never reset: /metrics
+shows them.
+
+A minute in which ``net_flow``'s rule did something also gets a second line,
+``net_flow same-ms``, with ``[kept, repeats, lost]`` per ticker. It goes out
+after the minute line and after the reset, so a failure in it drops that
+minute's per-ticker numbers and counts nothing twice.
 
 A minute with no activity still logs, with an empty ``handlers``: the line is
 also the heartbeat, and it shows loop lag through the quiet hours. There is no
@@ -129,6 +137,9 @@ class _Baseline:
     flush_seconds: float = 0.0
     dropped: int = 0
     filtered: int = 0
+    same_ms_kept: int = 0
+    same_ms_repeats: int = 0
+    same_ms_lost: int = 0
 
 
 @dataclass
@@ -146,8 +157,12 @@ def _next_minute(now: datetime) -> datetime:
 
 
 def _handler_entry(metrics: HandlerMetrics, base: _Baseline) -> dict[str, int | float]:
-    """One handler's numbers for the minute: deltas of the totals, plus its interval fields."""
-    return {
+    """One handler's numbers for the minute: deltas of the totals, plus its interval fields.
+
+    The three same-millisecond deltas are added only when one of them is not 0,
+    so an entry with nothing to say about them keeps its names.
+    """
+    entry = {
         "flushes": metrics.flushes - base.flushes,
         "rows": metrics.flush_rows - base.flush_rows,
         "flush_s": round(metrics.flush_seconds - base.flush_seconds, 3),
@@ -157,15 +172,28 @@ def _handler_entry(metrics: HandlerMetrics, base: _Baseline) -> dict[str, int | 
         "dropped": metrics.drop_count - base.dropped,
         "filtered": metrics.filtered - base.filtered,
     }
+    kept = metrics.same_ms_kept - base.same_ms_kept
+    repeats = metrics.same_ms_repeats - base.same_ms_repeats
+    lost = metrics.same_ms_lost - base.same_ms_lost
+    if kept or repeats or lost:
+        entry.update(same_ms_kept=kept, same_ms_repeats=repeats, same_ms_lost=lost)
+    return entry
 
 
 def _had_activity(entry: dict[str, int | float]) -> bool:
-    """Any flush, any queue depth, or a new drop or filtered payload."""
+    """Any flush, any queue depth, a new drop or filtered payload, or a same-ms count.
+
+    A same-ms count can move inside a flush that is not counted as one yet, and
+    its baseline moves with this line either way.
+    """
     return (
         entry["flushes"] > 0
         or entry["queue_hwm"] > 0
         or entry["dropped"] > 0
         or entry["filtered"] > 0
+        or entry.get("same_ms_kept", 0) > 0
+        or entry.get("same_ms_repeats", 0) > 0
+        or entry.get("same_ms_lost", 0) > 0
     )
 
 
@@ -197,15 +225,19 @@ def _memory_entry() -> dict[str, float | dict[str, int] | None]:
 def _report(sampled: _Sampled, reported: _Reported, minute_start: datetime) -> None:
     """Log the line for the minute that began at ``minute_start``, then consume what it read.
 
-    Synchronous on purpose: see the module docstring. It runs in three steps:
+    Synchronous on purpose: see the module docstring. It runs in four steps:
 
-    1. Build the whole line and the new baselines, changing nothing.
+    1. Build the whole line, the new baselines and a copy of ``net_flow``'s
+       per-ticker counts, changing nothing.
     2. Log the line.
     3. Apply every baseline update and reset, in one block.
+    4. Log ``net_flow same-ms`` from the copy, if it holds a ticker.
 
     So a failure in step 1 or 2 consumes nothing, and everything folds into the
-    next line. Every handler's baseline moves each time, so ``reported.handlers``
-    holds one entry per handler.
+    next line. A failure in step 4 comes after step 3: that minute's per-ticker
+    counts are dropped, never counted twice. Either way it reaches the caller.
+    Every handler's baseline moves each time, so ``reported.handlers`` holds one
+    entry per handler.
     """
     handlers: dict[str, dict[str, int | float]] = {}
     baselines: dict[str, _Baseline] = {}
@@ -219,7 +251,14 @@ def _report(sampled: _Sampled, reported: _Reported, minute_start: datetime) -> N
             flush_seconds=metrics.flush_seconds,
             dropped=metrics.drop_count,
             filtered=metrics.filtered,
+            same_ms_kept=metrics.same_ms_kept,
+            same_ms_repeats=metrics.same_ms_repeats,
+            same_ms_lost=metrics.same_ms_lost,
         )
+    # A copy, because step 3 empties the dict. ``.get``, not ``state.handler``,
+    # which would add a ``net_flow`` row where no channel of it is joined.
+    net_flow = state.handlers.get("net_flow")
+    same_ms_tickers = dict(net_flow.same_ms_by_ticker) if net_flow else {}
     # Every registered shard is listed, idle or not: a shard missing from the line
     # would read as "no data" where its zeros say "nothing arrived".
     shard_stats = socket_stats.all_stats()
@@ -248,12 +287,13 @@ def _report(sampled: _Sampled, reported: _Reported, minute_start: datetime) -> N
         },
     )
 
-    # Nothing below can raise or await: attribute stores and a dict update.
+    # Step 3. Nothing in it can raise or await: attribute stores and dict updates.
     reported.handlers.update(baselines)
     for metrics in state.handlers.values():
         metrics.interval_flush_max_s = 0.0
         metrics.interval_batch_max = 0
         metrics.interval_queue_hwm = 0
+        metrics.same_ms_by_ticker.clear()
     for stats in shard_stats.values():
         stats.interval_frames = 0
         stats.interval_trade_frames = 0
@@ -262,6 +302,12 @@ def _report(sampled: _Sampled, reported: _Reported, minute_start: datetime) -> N
     reported.receive_drops = state.receive_queue_drops
     state.receive_queue_hwm = 0
     sampled.reset()
+
+    if same_ms_tickers:
+        log.info(
+            "net_flow same-ms",
+            extra={"minute_utc": minute_start.isoformat(), "tickers": same_ms_tickers},
+        )
 
 
 def _log_failed_pass(kind: str, exc: Exception) -> None:
