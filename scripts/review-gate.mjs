@@ -20,8 +20,12 @@
  *          chain below. A plan with nothing to check needs no lock: it seals
  *          at once, under the worktree pipe. A gate that queued adds a line to
  *          the gate-runs ledger in the git common dir as its run returns or
- *          throws (a killed gate adds none), and a passing full or `app`
- *          chain leaves the warm stamp in `.cache/`.
+ *          throws (a killed gate adds none), and a passing full, `app` or
+ *          branch chain leaves the warm stamp in `.cache/`.
+ *          On a branch other than main, a change that needs a full gate (a
+ *          `global` or unknown path) gets a branch plan instead, which runs
+ *          the `app` chain: the run says so before it queues, and after a
+ *          passing chain which paths need a full gate before the push.
  *          `--full` (`npm run review -- --full`), `npm run review --full`
  *          (npm hands that on as `npm_config_full=true`, not as an
  *          argument), or `CI=true` in the environment makes the plan full.
@@ -51,7 +55,9 @@
  *          marker (a `guarded` file such as `ci.yml` is not one of them). Any
  *          other exits 1 when there is no marker, a staged path differs from
  *          the sealed tree, or the marker's plan leaves out an area a staged
- *          path is in (a `global` or unknown path needs a full plan).
+ *          path is in (a `global` or unknown path needs a full plan, or a
+ *          branch gate's for a commit on a branch other than main). It is
+ *          blocked too when git cannot say which branch HEAD is on.
  *
  * Exit codes: 0 ok, 1 blocked or failed (check fails closed on any error; run
  * never runs the chain without a lock), 2 usage or a missing `review:steps`.
@@ -67,7 +73,7 @@
 import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { notOnRecord, recordFullGate } from './_lib/full-gate-record.mjs';
-import { changedPaths } from './_lib/gate-changes.mjs';
+import { changedPaths, onBranch } from './_lib/gate-changes.mjs';
 import {
   acquireGateLock,
   gatePipeName,
@@ -77,6 +83,8 @@ import {
 } from './_lib/gate-lock.mjs';
 import {
   NOTHING_TO_CHECK,
+  branchHint,
+  branchReminder,
   buildPlan,
   chainFor,
   formatPlanLine,
@@ -87,7 +95,7 @@ import {
 } from './_lib/gate-plan.mjs';
 import { releaseLock, runGate } from './_lib/gate-runner.mjs';
 import { STAGES } from './_lib/gate-stages.mjs';
-import { git } from './_lib/git-run.mjs';
+import { GitError, git } from './_lib/git-run.mjs';
 import {
   appendGateRun,
   chainReporters,
@@ -213,6 +221,21 @@ async function noteFullGate({ tree }) {
 }
 
 /**
+ * Whether a plan may be a branch plan: HEAD is on a branch other than main. Git
+ * that cannot say counts as no, which gives the full plan.
+ *
+ * @returns {boolean}
+ */
+function branchPlanAllowed() {
+  try {
+    return onBranch();
+  } catch (err) {
+    if (err instanceof GitError) return false;
+    throw err;
+  }
+}
+
+/**
  * The plan for the changes as they are now, and the line that says so. A plan
  * with a reason (`--full`, CI, a git failure) names it in the line in place of
  * the count and the merge-base, which `formatPlanLine` leaves out for it.
@@ -224,6 +247,7 @@ function currentPlan(flags) {
   const plan = buildPlan({
     paths: changes?.paths ?? null,
     ...planFlags({ args: flags, env: process.env }),
+    onBranch: branchPlanAllowed(),
   });
   return {
     plan,
@@ -252,20 +276,20 @@ function sealWithoutChain({ plan, line }) {
  * Queue for the lock named `pipeName`, the small lane or the gate lock, as
  * that lock's lane says (laneOf): its name in the waiting lines and the
  * give-up message, and the hold cap this gate tells its own waiters once it
- * holds the lock. It tells them too whether its plan is `full`, and takes its
- * place in the line by `queuedAt`.
+ * holds the lock. It tells them too whether its plan is `full`, and `branch`
+ * for a branch gate, and takes its place in the line by `queuedAt`.
  *
  * @param {string} pipeName
  * @param {string} worktree
- * @param {{ full: boolean, queuedAt: number }} ticket `queuedAt` is when the
- *   gate first queued, in epoch ms.
+ * @param {{ full: boolean, branch?: true, queuedAt: number }} ticket
+ *   `queuedAt` is when the gate first queued, in epoch ms.
  * @returns {Promise<{ release: () => Promise<void> }>}
  */
-function queueFor(pipeName, worktree, { full, queuedAt }) {
+function queueFor(pipeName, worktree, { full, branch, queuedAt }) {
   const { label, holdCapMs } = laneOf(pipeName);
   return acquireGateLock({
     pipeName,
-    holder: { worktree, holdCapMin: holdCapMs / 60_000, full },
+    holder: { worktree, holdCapMin: holdCapMs / 60_000, full, branch },
     onWait: ({ line }) => console.error(line),
     label,
     queuedAt,
@@ -280,7 +304,8 @@ function queueFor(pipeName, worktree, { full, queuedAt }) {
  * @param {string} pipeName
  * @param {string} worktree
  * @param {Hold[]} holds
- * @param {{ full: boolean, queuedAt: number }} ticket As `queueFor` takes it.
+ * @param {{ full: boolean, branch?: true, queuedAt: number }} ticket As
+ *   `queueFor` takes it.
  * @returns {Promise<{ hold: Hold, release: () => Promise<void> }>}
  */
 async function queueAndRecordHold(pipeName, worktree, holds, ticket) {
@@ -399,6 +424,20 @@ function stampWarm(worktree) {
 }
 
 /**
+ * The commit checked out now, for the gate-runs line, or null when it cannot be
+ * read. The line is written whatever happened to the run, so this never throws.
+ *
+ * @returns {string|null}
+ */
+function checkedOutCommit() {
+  try {
+    return git(['rev-parse', '--verify', 'HEAD'], process.env).trim();
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Add the line of a gate that queued to the gate-runs ledger. A ledger that
  * cannot be written is a warning line and no more: the gate's exit code is the
  * chain's.
@@ -447,6 +486,7 @@ async function runQueued({
   /** The lock held; null between the lane's release and the gate lock. */
   let lock = await queueAndRecordHold(pipe, worktree, record.holds, {
     full: record.plan.full,
+    branch: record.plan.branch,
     queuedAt,
   });
   let handedOver = false;
@@ -460,6 +500,7 @@ async function runQueued({
       pipe = mainPipe;
       lock = await queueAndRecordHold(pipe, worktree, record.holds, {
         full: planned.plan.full,
+        branch: planned.plan.branch,
         queuedAt,
       });
       planned = currentPlan(flags);
@@ -504,9 +545,14 @@ async function runQueued({
     });
     record.plan = plan;
     recordChain(lock.hold, cap, trusted);
-    // Only a full or an `app` chain type-checks src and api.
-    if (code === 0 && (plan.full || plan.areas.includes('app'))) {
-      stampWarm(worktree);
+    if (code === 0) {
+      // Only a full, a branch or an `app` chain type-checks src and api.
+      if (plan.full || plan.branch === true || plan.areas.includes('app')) {
+        stampWarm(worktree);
+      }
+      // Last, so it is the line a person reads once the gate has passed.
+      const reminder = branchReminder(plan);
+      if (reminder !== '') console.log(reminder);
     }
     return code;
   } finally {
@@ -531,7 +577,8 @@ async function runQueued({
  *    `.cache/`. The order is the worktree pipe, then a lock, never the other
  *    way, so two gates cannot each hold one and wait for the other.
  * 1. The plan is made next, with no lock: a plan with nothing to check seals
- *    at once and never waits behind another gate.
+ *    at once and never waits behind another gate. A branch gate prints here
+ *    that it is one and not the full gate (branchHint).
  * 2. Otherwise the gate queues: for the small lane when the plan is small
  *    (isSmallPlan), for the gate lock when it is not. Once it holds the lock
  *    the plan is made again, since a wait of up to 120 min can leave the
@@ -549,9 +596,10 @@ async function runQueued({
  *    gate queued ahead. The gate keeps its arrival time: it joins the gate
  *    lock's line by when it first queued (spec:
  *    2026-12-28-app-plans-small-lane-design.md, owner decision 4). The `full`
- *    it tells its own waiters is that of the last plan made before each queue,
- *    so a gate whose plan becomes full while it waits for the gate lock runs
- *    its chain announcing `full: false`. That costs an overlap, never safety.
+ *    and `branch` it tells its own waiters are those of the last plan made
+ *    before each queue, so a gate whose plan becomes full while it waits for
+ *    the gate lock runs its chain announcing `full: false`. That costs an
+ *    overlap, never safety.
  * 4. Under the lock, the plan line prints, once a run, and for the lane the
  *    lane's line after it: the lane is the lock held (laneOf), never the plan.
  *    Then the chain is built (a bad `review:steps` fails before anything is
@@ -562,13 +610,15 @@ async function runQueued({
  *    environment (the lane's one Vitest worker, and for every lock the reporter
  *    list that records its failures in those files) and cap-line hint.
  * 5. Two records (spec: 2026-12-28-app-plans-small-lane-design.md, Design 2
- *    and 6). A chain that passes under a full or `app` plan leaves the warm
- *    stamp. A gate that queued for a lock adds one line to the gate-runs
- *    ledger as its run returns or throws, with each lock it held and, under
- *    the ones a chain ran, its cap, its time-limit failures and its other
- *    failures. A gate killed first (Ctrl+C while queued, or a closed terminal)
- *    adds none, nor does one refused its worktree, or sealed with nothing to
- *    check before it queued. Neither record can change the exit code.
+ *    and 6). A chain that passes under a full, a branch or an `app` plan
+ *    leaves the warm stamp, and a branch gate then says, last, to run the full
+ *    one before the push (branchReminder). A gate that queued for a lock adds
+ *    one line to the gate-runs ledger as its run returns or throws, with the
+ *    commit checked out then, each lock it held and, under the ones a chain
+ *    ran, its cap, its time-limit failures and its other failures. A gate
+ *    killed first (Ctrl+C while queued, or a closed terminal) adds none, nor
+ *    does one refused its worktree, or sealed with nothing to check before it
+ *    queued. Neither record can change the exit code.
  *
  * The lock rules (R6): each lock is the OS's, tied to this process, so it is
  * freed however the process ends. Even so, a lock is given back as soon as the
@@ -598,6 +648,9 @@ async function runPlan(flags) {
   try {
     const early = currentPlan(flags);
     if (isNothingToCheck(early.plan)) return sealWithoutChain(early);
+    // Before the queue, so a branch's last gate can be stopped in time.
+    const hint = branchHint(early.plan);
+    if (hint !== '') console.log(hint);
 
     // Both names before either lock, so a name that cannot be made fails
     // with nothing but the worktree pipe held.
@@ -627,7 +680,9 @@ async function runPlan(flags) {
         holds: record.holds,
         end: new Date().toISOString(),
         full: record.plan.full,
+        ...(record.plan.branch === true ? { branch: true } : {}),
         areas: record.plan.areas,
+        head: checkedOutCommit(),
         code,
       });
     }
@@ -660,7 +715,8 @@ function check() {
   }
   const reason =
     decideCommit({ staged, drifted: driftedPaths(marker.tree) }) ??
-    decidePlanCoverage({ staged, plan: marker.plan });
+    // A git failure here is left to throw, which blocks the commit.
+    decidePlanCoverage({ staged, plan: marker.plan, onBranch: onBranch() });
   if (reason === null) return 0;
   console.error(`review-gate: ${reason}`);
   return 1;

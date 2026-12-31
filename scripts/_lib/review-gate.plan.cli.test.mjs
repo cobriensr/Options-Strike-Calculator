@@ -37,11 +37,13 @@ import {
   MARKER,
   RAN_MARKER_CHAIN,
   chainShell,
+  claudeCommit,
   cleanups,
   fastCapPreload,
   forBash,
   gate,
   git,
+  headSubject,
   initRepo,
   levelWithOrigin,
   lingerPreload,
@@ -300,27 +302,138 @@ const TOOL_STEPS = [
 ].join(' && ');
 
 /**
+ * A bash stand-in of a tool a chain runs: it notes its name and arguments in
+ * the file STUB_TRACE names, when there is one, does `extra`, and fails when
+ * the env has CHAIN_FAILS.
+ */
+const toolStub = (tool, extra = []) =>
+  [
+    '#!/usr/bin/env bash',
+    `if [ -n "$STUB_TRACE" ]; then echo "${tool} $*" >> "$STUB_TRACE"; fi`,
+    ...extra,
+    '[ -z "$CHAIN_FAILS" ]',
+    '',
+  ].join('\n');
+
+/**
  * partialChain, plus what an `app` and a `scripts` chain run besides Vitest:
  * stand-ins for npm, eslint, prettier and vite on the PATH, and checkers that
- * do nothing under scripts/. The stand-ins fail when the env has CHAIN_FAILS.
+ * check nothing under scripts/. The stand-ins fail when the env has
+ * CHAIN_FAILS, and every one of them notes that it ran (toolStub).
  */
-function toolChain(repo) {
+function toolChain(repo, steps = TOOL_STEPS) {
   for (const name of [
     'check-tooling-syntax',
     'check-build-output',
     'gate-select',
   ]) {
-    write(repo, `scripts/${name}.mjs`, 'export {};\n');
-  }
-  const chain = partialChain(repo, TOOL_STEPS);
-  for (const tool of ['npm', 'eslint', 'prettier', 'vite']) {
-    writeFileSync(
-      path.join(chain.bin, tool),
-      '#!/usr/bin/env bash\n[ -z "$CHAIN_FAILS" ]\n',
-      { mode: 0o755 },
+    write(
+      repo,
+      `scripts/${name}.mjs`,
+      "import { appendFileSync } from 'node:fs';\n" +
+        'const trace = process.env.STUB_TRACE;\n' +
+        `if (trace) appendFileSync(trace, ['${name}', ...process.argv.slice(2)].join(' ') + '\\n');\n`,
     );
   }
+  const chain = partialChain(repo, steps);
+  for (const tool of ['npm', 'eslint', 'prettier', 'vite']) {
+    writeFileSync(path.join(chain.bin, tool), toolStub(tool), { mode: 0o755 });
+  }
   return chain;
+}
+
+/**
+ * A `review:steps` with every segment a branch chain copies, and `clear` and
+ * `seal` around them, since a `--full` run takes it as it stands.
+ */
+const BRANCH_STEPS = [
+  'node scripts/review-gate.mjs clear',
+  TOOL_STEPS,
+  'node scripts/review-gate.mjs seal',
+].join(' && ');
+
+/** What a branch chain runs, in order, as the stand-ins note it. */
+const BRANCH_CHECKS = [
+  'npm run type-check',
+  'eslint',
+  'prettier',
+  'check-tooling-syntax',
+  'vite build',
+  'check-build-output',
+  'gate-select vitest',
+  'gate-select scripts-vitest',
+];
+
+/**
+ * toolChain over BRANCH_STEPS, on a branch `topic` with one empty commit of its
+ * own, so the checked-out commit is not origin/main and a path the test adds is
+ * the only change. `ran()` is what the chain's tools noted. `npm` also says
+ * whether an earlier gate's cache entry is there, and `vite` waits for
+ * STANDIN_HOLD (letGo) and makes the file STUB_ADD names.
+ */
+function branchChain(repo) {
+  const chain = toolChain(repo, BRANCH_STEPS);
+  const trace = path.join(chain.bin, 'tools.txt');
+  writeFileSync(
+    path.join(chain.bin, 'npm'),
+    toolStub('npm', [
+      'if [ -e .cache/eslint/entry ]; then echo cache:yes; else echo cache:no; fi',
+    ]),
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    path.join(chain.bin, 'vite'),
+    toolStub('vite', [
+      'if [ -n "$STUB_ADD" ]; then echo made-up > "$STUB_ADD"; fi',
+      'if [ -n "$STANDIN_HOLD" ]; then',
+      "  echo 'stand-in vite is holding'",
+      `  exec node "${forBash(path.join(chain.bin, 'hold.cjs'))}" "$STANDIN_HOLD"`,
+      'fi',
+    ]),
+    { mode: 0o755 },
+  );
+  git(repo, 'switch', '-q', '-c', 'topic');
+  git(repo, 'commit', '-q', '--allow-empty', '-m', 'work on the branch');
+  return {
+    ...chain,
+    env: { ...chain.env, STUB_TRACE: forBash(trace) },
+    ran: () =>
+      existsSync(trace)
+        ? readFileSync(trace, 'utf8')
+            .trim()
+            .split('\n')
+            .map((line) => line.trim())
+        : [],
+  };
+}
+
+/**
+ * A `--require` preload for a gate child that makes each of its git calls whose
+ * arguments start with those of PRELOAD_FAIL_GIT (a JSON list) exit 128, as git
+ * does when it cannot answer; with PRELOAD_THROW_GIT set, those calls throw an
+ * error that is not git's. It does not reach the chain's children. Returns its
+ * path.
+ */
+function gitPreload() {
+  const dir = makeTempDir('review-gate-git-preload-');
+  write(
+    dir,
+    'preload.cjs',
+    [
+      "const childProcess = require('node:child_process');",
+      'const real = childProcess.spawnSync;',
+      'childProcess.spawnSync = (command, args, options) => {',
+      "  const want = JSON.parse(process.env.PRELOAD_FAIL_GIT ?? 'null');",
+      "  if (command === 'git' && want && want.every((word, i) => args[i] === word)) {",
+      '    if (process.env.PRELOAD_THROW_GIT) throw new Error("made-up crash");',
+      "    return { status: 128, stdout: '', stderr: 'fatal: made up' };",
+      '  }',
+      '  return real(command, args, options);',
+      '};',
+      "require('node:module').syncBuiltinESMExports();",
+    ].join('\n'),
+  );
+  return path.join(dir, 'preload.cjs');
 }
 
 /** A change whose plan is small: `guarded [vitest]`, one app test. */
@@ -849,6 +962,9 @@ describe('review-gate run', () => {
           end: ISO,
           full: true,
           areas: ['global'],
+          // The commit checked out as the line is made. A plan that is no
+          // branch gate has no `branch` key.
+          head: git(repo, 'rev-parse', 'HEAD'),
           code: 0,
         },
       ]);
@@ -1608,6 +1724,398 @@ describe('review-gate run', () => {
       linger.release();
       const gaveUp = await soon(waiter.exited, 'the first gate to exit');
       expect(gaveUp.code).toBe(1);
+    });
+  });
+
+  describe('a branch gate', () => {
+    /** A changed `global` file, which no rule row names. */
+    const GLOBAL_CHANGE = ['.gitattributes', '# made up\n'];
+    /** What a branch gate says before it queues, and last. */
+    const HINT =
+      /^review-gate: this is a branch gate, not the full one\. .*stop it and run `npm run review -- --full` instead\.$/m;
+    const REMINDER =
+      /^review-gate: before the push, run `npm run review -- --full`, which \.gitattributes needs\. After a dependency or config change, /;
+    /** The plan line of a branch gate over `count` files of the `label` areas. */
+    const branchLine = (label, count, mergeBase) =>
+      planLine(label, count, mergeBase, ['vitest', 'scripts-vitest']);
+
+    /** The lines of the record of full gates; none before the first. */
+    const records = () => {
+      const file = path.join(repo, '.git', 'gate-full-seals.jsonl');
+      return existsSync(file)
+        ? readFileSync(file, 'utf8').trimEnd().split('\n')
+        : [];
+    };
+
+    /** The warm stamp `run` left in `repo`, or null. */
+    const warmStamp = () => {
+      const file = path.join(repo, CACHE_DIR, WARM_STAMP);
+      return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
+    };
+
+    const sealedPlan = () =>
+      JSON.parse(readFileSync(markerFile(repo), 'utf8')).plan;
+
+    it('runs the whole app chain for a global file, and says after it that the full gate is still to come', () => {
+      const { mergeBase, env, ran } = branchChain(repo);
+      write(repo, ...GLOBAL_CHANGE);
+      git(repo, 'add', '--', '.gitattributes');
+      const head = git(repo, 'rev-parse', 'HEAD');
+
+      const result = runCli(repo, env);
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      const lines = result.stdout.trimEnd().split('\n');
+      expect(lines[0]).toMatch(HINT);
+      expect(lines[1]).toBe(branchLine('branch+global', 1, mergeBase));
+      expect(lines.at(-1)).toMatch(REMINDER);
+      // Every check of the app chain ran, then the seal.
+      expect(ran()).toEqual(BRANCH_CHECKS);
+      expect(result.stdout).toContain('review-gate: stage scripts-vitest');
+      expect(sealedPlan()).toStrictEqual({
+        full: false,
+        branch: true,
+        areas: ['global'],
+      });
+      // The chain type-checks src and api, so the caches are warm.
+      expect(warmStamp()).toEqual({ cwd: repo, writtenAt: expect.any(Number) });
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          full: false,
+          branch: true,
+          areas: ['global'],
+          head,
+          code: 0,
+        }),
+      ]);
+      // Only a full gate goes on the record the push is checked against.
+      expect(records()).toEqual([]);
+
+      const committed = claudeCommit(repo);
+
+      expect(committed.stderr).toBe('');
+      expect(committed.status).toBe(0);
+    });
+
+    it('says it is a branch gate before it queues, so that it can be stopped before the wait', async () => {
+      const { env } = branchChain(repo);
+      write(repo, ...GLOBAL_CHANGE);
+      const holder = await startHolder(repo, 'holder-wt');
+
+      const waiter = spawnCollected([CLI, 'run'], repo, env);
+      await soon(waiter.reaches('stdout', HINT), 'the hint');
+      // It waits for the gate lock, never for the small lane, and the plan
+      // line comes only once it holds the lock.
+      await soon(
+        waiter.reaches(
+          'stderr',
+          /review-gate: waiting for the gate in holder-wt/,
+        ),
+        'the waiting line',
+      );
+      expect(waiter.out.stdout).not.toContain('review-gate: plan ');
+
+      holder.child.kill();
+      const { code } = await soon(waiter.exited, 'the waiter to run and exit');
+      expect(code).toBe(0);
+    });
+
+    it('announces itself as a branch gate, not a full one, while its chain runs', async () => {
+      const { env, hold, letGo } = branchChain(repo);
+      write(repo, ...GLOBAL_CHANGE);
+
+      const gateRun = spawnCollected([CLI, 'run'], repo, {
+        ...env,
+        STANDIN_HOLD: hold,
+      });
+      await soon(
+        gateRun.reaches('stdout', /stand-in vite is holding/),
+        'the chain to reach vite',
+      );
+
+      expect(
+        await soon(
+          readHolderLine(gatePipeName('.git', repo)),
+          "the gate lock's line",
+        ),
+      ).toMatchObject({ pid: gateRun.child.pid, full: false, branch: true });
+      letGo();
+      expect((await soon(gateRun.exited, 'the run to end')).code).toBe(0);
+    });
+
+    it('announces the branch gate on the gate lock when a lane gate whose plan grew moves there', async () => {
+      const { env, hold, letGo } = branchChain(repo);
+      write(repo, ...SMALL_CHANGE);
+      const laneHolder = await startHolder(
+        repo,
+        'holder-lane',
+        lanePipeName('.git', repo),
+      );
+      const mainHolder = await startHolder(repo, 'holder-main');
+      const gateRun = spawnCollected([CLI, 'run'], repo, {
+        ...env,
+        STANDIN_HOLD: hold,
+      });
+      await soon(
+        gateRun.reaches('stderr', /waiting for the gate \(small lane\)/),
+        'the lane waiting line',
+      );
+      // A global file lands while it waits for the lane.
+      write(repo, ...GLOBAL_CHANGE);
+      laneHolder.child.kill();
+      await soon(
+        gateRun.reaches('stderr', /waiting for the gate in holder-main/),
+        'the gate lock waiting line',
+      );
+      mainHolder.child.kill();
+      await soon(
+        gateRun.reaches('stdout', /stand-in vite is holding/),
+        'the chain to reach vite',
+      );
+
+      expect(
+        await soon(
+          readHolderLine(gatePipeName('.git', repo)),
+          "the gate lock's line",
+        ),
+      ).toMatchObject({ pid: gateRun.child.pid, full: false, branch: true });
+      letGo();
+      expect((await soon(gateRun.exited, 'the run to end')).code).toBe(0);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({ full: false, branch: true }),
+      ]);
+    });
+
+    it('runs the chain for a lone path in no area, and does not seal it as nothing to check', () => {
+      const { mergeBase, env, ran } = branchChain(repo);
+      write(repo, 'notes.txt', 'made up\n');
+
+      const result = runCli(repo, env);
+
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain(
+        `${branchLine('branch', 1, mergeBase)}\n`,
+      );
+      expect(result.stdout).not.toContain(NOTHING_TO_CHECK);
+      expect(ran()).toEqual(BRANCH_CHECKS);
+      expect(sealedPlan()).toStrictEqual({
+        full: false,
+        branch: true,
+        areas: [],
+      });
+    });
+
+    it('gives no reminder, and no stamp, when the chain fails', () => {
+      const { env } = branchChain(repo);
+      write(repo, ...GLOBAL_CHANGE);
+
+      const result = runCli(repo, { ...env, CHAIN_FAILS: '1' });
+
+      expect(result.status).toBe(1);
+      expect(result.stdout).toMatch(HINT);
+      expect(result.stdout).not.toContain('before the push');
+      expect(existsSync(markerFile(repo))).toBe(false);
+      expect(warmStamp()).toBeNull();
+    });
+
+    it('refuses its own seal when a path in no area appears while it runs, with no area on record', () => {
+      const { env } = branchChain(repo);
+      write(repo, 'notes.txt', 'made up\n');
+
+      const result = runCli(repo, { ...env, STUB_ADD: 'LICENSE' });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        'review-gate seal failed: files changed during the run: LICENSE',
+      );
+      expect(result.stdout).not.toContain('before the push');
+      expect(existsSync(markerFile(repo))).toBe(false);
+    });
+
+    it.each([
+      ['on main', ['switch', '-q', 'main']],
+      ['on a detached HEAD', ['switch', '-q', '--detach']],
+    ])(
+      'its seal does not let the commit of the file go through %s',
+      (_where, args) => {
+        const { env } = branchChain(repo);
+        write(repo, ...GLOBAL_CHANGE);
+        git(repo, 'add', '--', '.gitattributes');
+        expect(runCli(repo, env).status).toBe(0);
+
+        git(repo, ...args);
+        const result = claudeCommit(repo);
+
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(
+          'review-gate: commit blocked. .gitattributes is in the `global` area, so only a full review checks it',
+        );
+        expect(headSubject(repo)).not.toBe('claude');
+      },
+    );
+
+    it.each([
+      ['on main', ['switch', '-q', 'main']],
+      ['on a detached HEAD', ['switch', '-q', '--detach']],
+    ])(
+      'is not made %s: the plan is full, with no hint and no reminder',
+      (_where, args) => {
+        const { mergeBase, env } = branchChain(repo);
+        git(repo, ...args);
+        write(repo, ...GLOBAL_CHANGE);
+
+        const result = runCli(repo, env);
+
+        expect(result.status).toBe(0);
+        expect(result.stdout).toContain(`${planLine('full', 1, mergeBase)}\n`);
+        expect(result.stdout).not.toMatch(/branch gate|before the push/);
+        expect(sealedPlan()).toStrictEqual({ full: true, areas: ['global'] });
+        expect(ledger(repo)[0]).not.toHaveProperty('branch');
+      },
+    );
+
+    it('gives a branch plan while a rebase of topic is stopped on a conflict, and the hook takes the commit', () => {
+      const { env } = branchChain(repo);
+      // topic and main each add .gitattributes in their own way.
+      const commitAttributes = (text) => {
+        write(repo, '.gitattributes', text);
+        git(repo, 'add', '--', '.gitattributes');
+        git(repo, 'commit', '-q', '-m', `attributes: ${text.trim()}`);
+      };
+      commitAttributes('# mine\n');
+      git(repo, 'switch', '-q', 'main');
+      commitAttributes('# theirs\n');
+      git(repo, 'switch', '-q', 'topic');
+      expect(run(repo, 'git', ['rebase', 'main']).status).not.toBe(0);
+      expect(git(repo, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('HEAD');
+      write(repo, '.gitattributes', '# both\n');
+      git(repo, 'add', '--', '.gitattributes');
+
+      const result = runCli(repo, env);
+
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain(
+        'review-gate: plan branch+global [vitest+scripts-vitest], ',
+      );
+      const committed = claudeCommit(repo);
+      expect(committed.stderr).toBe('');
+      expect(committed.status).toBe(0);
+    });
+
+    it('is not made for --full: a full plan, no hint, no reminder, and a line on record', () => {
+      const { env } = branchChain(repo);
+      write(repo, ...GLOBAL_CHANGE);
+
+      const result = runCli(repo, env, ['--full']);
+
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain(
+        'review-gate: plan full, --full; --full runs everything',
+      );
+      expect(result.stdout).not.toMatch(/branch gate|before the push/);
+      expect(records()).toHaveLength(1);
+      expect(ledger(repo)[0]).not.toHaveProperty('branch');
+    });
+
+    it.each([
+      ['starts without .cache/ for a changed package.json', 'no'],
+      ['keeps .cache/ for a changed .gitattributes', 'yes'],
+    ])('%s', (_label, cached) => {
+      const { env } = branchChain(repo);
+      write(repo, '.cache/eslint/entry', 'from an earlier gate\n');
+      if (cached === 'no') {
+        write(
+          repo,
+          'package.json',
+          JSON.stringify({
+            name: 'scratch-changed',
+            scripts: { 'review:steps': BRANCH_STEPS },
+          }),
+        );
+      } else {
+        write(repo, ...GLOBAL_CHANGE);
+      }
+
+      const result = runCli(repo, env);
+
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('review-gate: plan branch+global ');
+      expect(result.stdout).toContain(`cache:${cached}`);
+    });
+
+    it('writes head as null, and keeps the exit code, when git cannot read HEAD for the ledger', () => {
+      const { env } = branchChain(repo);
+      write(repo, ...GLOBAL_CHANGE);
+
+      const result = run(
+        repo,
+        process.execPath,
+        ['--require', gitPreload(), CLI, 'run'],
+        { ...env, PRELOAD_FAIL_GIT: '["rev-parse","--verify","HEAD"]' },
+      );
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({ head: null, code: 0 }),
+      ]);
+    });
+
+    it('plans full when git cannot say which branch HEAD is on', () => {
+      const { mergeBase, env } = branchChain(repo);
+      write(repo, ...GLOBAL_CHANGE);
+
+      const result = run(
+        repo,
+        process.execPath,
+        ['--require', gitPreload(), CLI, 'run'],
+        { ...env, PRELOAD_FAIL_GIT: '["symbolic-ref"]' },
+      );
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain(`${planLine('full', 1, mergeBase)}\n`);
+      expect(result.stdout).not.toContain('branch gate');
+    });
+
+    it('fails, running no chain, for an error in that look that is not git failing', () => {
+      const { env, ran } = branchChain(repo);
+      write(repo, ...GLOBAL_CHANGE);
+
+      const result = run(
+        repo,
+        process.execPath,
+        ['--require', gitPreload(), CLI, 'run'],
+        {
+          ...env,
+          PRELOAD_FAIL_GIT: '["symbolic-ref"]',
+          PRELOAD_THROW_GIT: '1',
+        },
+      );
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('review-gate run failed: made-up crash');
+      expect(ran()).toEqual([]);
+    });
+
+    it('blocks a commit when git cannot say which branch HEAD is on', () => {
+      const { env } = branchChain(repo);
+      write(repo, ...GLOBAL_CHANGE);
+      git(repo, 'add', '--', '.gitattributes');
+      expect(runCli(repo, env).status).toBe(0);
+
+      const result = run(
+        repo,
+        process.execPath,
+        ['--require', gitPreload(), CLI, 'check'],
+        { PRELOAD_FAIL_GIT: '["symbolic-ref"]' },
+      );
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        'review-gate: commit blocked, the check failed: git symbolic-ref --quiet HEAD: fatal: made up',
+      );
     });
   });
 });
