@@ -1,6 +1,8 @@
 """Tests for scripts/backfill_round_trip_aged_out.py.
 
-Spec: docs/superpowers/specs/2026-12-30-round-trip-aged-out-backfill.md
+Specs: docs/superpowers/specs/2026-12-30-round-trip-aged-out-backfill.md and,
+for the older days (judged hours, reference days, Silent Boom),
+docs/superpowers/specs/2026-12-30-round-trip-older-days-backfill.md.
 
 Run:
 
@@ -171,10 +173,14 @@ def tape_print(
     }
 
 
-def write_tape(path: Path, prints: list[dict], *, bookends: bool = True) -> Path:
+def write_tape(
+    path: Path, prints: list[dict], *, bookends: bool = True, day: date = DAY
+) -> Path:
     rows = list(prints)
     if bookends:
-        rows += [tape_print(at, 1, None, chain=c) for c, at, _, _ in BOOKENDS]
+        rows += [
+            tape_print(at + (day - DAY), 1, None, chain=c) for c, at, _, _ in BOOKENDS
+        ]
     schema = tape_schema()
     columns = {name: [row.get(name) for row in rows] for name in schema}
     pl.DataFrame(columns, schema=schema).write_parquet(path)
@@ -198,23 +204,27 @@ class FakeCursor:
         db.statements.append(text)
         if text.startswith('SELECT '):
             columns = text[len('SELECT ') : text.index(' FROM ')].split(', ')
+            table = text.split(' FROM ')[1].split()[0]
             rows = sorted(
-                (r for r in db.rows.values() if r['date'] == params[0]),
+                (r for r in db.tables[table].values() if r['date'] == params[0]),
                 key=lambda r: r['id'],
             )
             self._result = [tuple(r[c] for c in columns) for r in rows]
             return
-        assert text.startswith('UPDATE lottery_finder_fires'), text
+        assert text.startswith('UPDATE '), text
+        table = text.split()[1]
+        assert table in db.tables, text
         assert not self._conn.readonly, 'an UPDATE on a read-only session'
         ids, nets, deducts = params
         db.update_sizes.append(len(ids))
+        db.updated_tables.append(table)
         if db.before_update is not None:
             db.before_update(db)
         if db.fail_update == len(db.update_sizes):
             raise psycopg2.errors.CheckViolation('made-up constraint violation')
         returned = []
         for row_id, net, deduct in zip(ids, nets, deducts, strict=True):
-            row = self._conn.pending.get(row_id, db.rows[row_id])
+            row = self._conn.pending.get((table, row_id), db.tables[table][row_id])
             guarded = 'round_trip_net_pct IS NULL' in text
             if guarded and row['round_trip_net_pct'] is not None:
                 continue
@@ -222,7 +232,7 @@ class FakeCursor:
             new['round_trip_net_pct'] = Decimal(repr(net))
             new['round_trip_score_deduct'] = deduct
             new['combined_score'] = max(0, new['score'] + deduct)
-            self._conn.pending[row_id] = new
+            self._conn.pending[table, row_id] = new
             returned.append(new)
         self._result = None
         if ' RETURNING ' in text:
@@ -238,7 +248,7 @@ class FakeCursor:
 class FakeConn:
     def __init__(self, db: FakeDb) -> None:
         self.db = db
-        self.pending: dict[int, dict] = {}
+        self.pending: dict[tuple[str, int], dict] = {}
         self.readonly = False
         self.closed = False
 
@@ -253,7 +263,8 @@ class FakeConn:
             self.db.before_commit(self.db)
         if self.db.fail_commit:
             raise psycopg2.OperationalError('made-up: the connection dropped')
-        self.db.rows.update(self.pending)
+        for (table, row_id), row in self.pending.items():
+            self.db.tables[table][row_id] = row
         self.pending = {}
         self.db.commits += 1
 
@@ -266,11 +277,17 @@ class FakeConn:
 
 
 class FakeDb:
-    def __init__(self, fires: list[dict]) -> None:
+    def __init__(self, fires: list[dict], alerts: list[dict] = ()) -> None:
         self.rows = {f['id']: dict(f) for f in fires}
+        self.alert_rows = {a['id']: dict(a) for a in alerts}
+        self.tables = {
+            'lottery_finder_fires': self.rows,
+            'silent_boom_alerts': self.alert_rows,
+        }
         self.connections: list[FakeConn] = []
         self.statements: list[str] = []
         self.update_sizes: list[int] = []
+        self.updated_tables: list[str] = []
         self.commits = 0
         self.rollbacks = 0
         self.fail_update: int | None = None
@@ -303,8 +320,8 @@ class Harness:
             monkeypatch.setenv(name, 'placeholder')
             monkeypatch.delenv(name)
 
-    def db(self, fires: list[dict]) -> FakeDb:
-        db = FakeDb(fires)
+    def db(self, fires: list[dict], alerts: list[dict] = ()) -> FakeDb:
+        db = FakeDb(fires, alerts)
         self.monkeypatch.setattr(script.psycopg2, 'connect', db.connect)
         return db
 
@@ -316,7 +333,18 @@ class Harness:
         path = write_tape(self.tmp / 'tape.parquet', prints, **kwargs)
         return self.tape_at(path)
 
-    def tape_at(self, path: Path) -> SimpleNamespace:
+    def tapes(self, by_day: dict[date, list[dict]]) -> SimpleNamespace:
+        """A local Parquet per day; a day without one is a tape R2 does not have."""
+        self.paths = {
+            day.isoformat(): write_tape(
+                self.tmp / f'tape-{day}.parquet', prints, day=day
+            )
+            for day, prints in by_day.items()
+        }
+        missing = self.tmp / 'no-such-tape.parquet'
+        return self.tape_at(lambda day: self.paths.get(day, missing))
+
+    def tape_at(self, path: Path | Callable[[str], Path]) -> SimpleNamespace:
         asked = SimpleNamespace(threads=[], days=[])
 
         def connect(threads=None, memory_limit=None):
@@ -328,7 +356,7 @@ class Harness:
 
         def url(day: str) -> str:
             asked.days.append(day)
-            return str(path)
+            return str(path(day) if callable(path) else path)
 
         self.monkeypatch.setattr(script.anchor, 'fulltape_connection', connect)
         self.monkeypatch.setattr(script.anchor, 'tape_url', url)
@@ -947,11 +975,14 @@ def test_apply_refuses_when_no_valued_fire_is_covered(harness):
     assert_wrote_nothing(harness, db)
 
 
-# ── V2: the tape route's bar, the 08:00 CT hour ─────────────────────────────
+# ── the tape route's bar, per judged hour and per date ──────────────────────
 
 
 def tape_day(
-    stored: list[tuple[str, int, str]], at: datetime = T0, first_id: int = 100
+    stored: list[tuple[str, int, str]],
+    at: datetime = T0,
+    first_id: int = 100,
+    day: date = DAY,
 ):
     """Like valued_day, on the tape: the recomputation is net -1, deduct -3 where
     `stored` says so, and net 1, deduct 0 for a stored deduct of 0 or a 'flip'."""
@@ -959,7 +990,8 @@ def tape_day(
     for index, (net, deduct, tape_tags) in enumerate(stored):
         row_id = first_id + index
         chain = f'ZZT310312C{row_id:08d}'
-        fires.append(fire(id=row_id, chain=chain, trigger=at, net=net, deduct=deduct))
+        row = fire(id=row_id, chain=chain, trigger=at, net=net, deduct=deduct, day=day)
+        fires.append(row)
         prints.append(tape_print(at, 1, chain=chain))
         prints.append(tape_print(at + MS, 10, tape_tags, chain=chain))
     return fires, prints
@@ -972,61 +1004,68 @@ CLEAN_DOCKED = ('1', 0, '{bid_side}')  # the tape docks where the cron did not
 DOCKED_OTHER = ('-0.4', -2, '{bid_side}')  # both dock, the tape by -3, not -2
 
 
+# The bars are tried at their real thresholds: at least 100 judged fires and 50
+# docked ones.
 @pytest.mark.parametrize(
-    ('stored', 'passes'),
+    ('stored', 'code'),
     [
-        # (a) the deducts agree on at least 95% of the hour's valued fires.
-        ([CLEAN_DOCKED] * 5 + [CLEAN_SAME] * 85 + [DOCKED_SAME] * 10, True),
-        ([CLEAN_DOCKED] * 6 + [CLEAN_SAME] * 84 + [DOCKED_SAME] * 10, False),
+        # (a) the deducts agree on at least 95% of the judged fires.
+        ([CLEAN_DOCKED] * 25 + [CLEAN_SAME] * 425 + [DOCKED_SAME] * 50, 0),
+        ([CLEAN_DOCKED] * 26 + [CLEAN_SAME] * 424 + [DOCKED_SAME] * 50, 4),
         # (b) at least 90% of the docked fires are reproduced.
-        ([DOCKED_MISSED] + [DOCKED_SAME] * 9 + [CLEAN_SAME] * 90, True),
-        ([DOCKED_MISSED] * 2 + [DOCKED_SAME] * 8 + [CLEAN_SAME] * 90, False),
+        ([DOCKED_MISSED] * 5 + [DOCKED_SAME] * 45 + [CLEAN_SAME] * 450, 0),
+        ([DOCKED_MISSED] * 6 + [DOCKED_SAME] * 44 + [CLEAN_SAME] * 450, 5),
         # Nothing docked: (b) cannot be shown.
-        ([CLEAN_SAME] * 20, False),
+        ([CLEAN_SAME] * 100, 5),
         # Reproduced means the same deduct: (a) is 98% here, (b) only 80%.
-        ([DOCKED_OTHER] * 2 + [DOCKED_SAME] * 8 + [CLEAN_SAME] * 90, False),
+        ([DOCKED_OTHER] * 10 + [DOCKED_SAME] * 40 + [CLEAN_SAME] * 450, 5),
     ],
-    ids=['a=95%', 'a=94%', 'b=90%', 'b=80%', 'none docked', 'another deduct'],
+    ids=['a=95%', 'a=94.8%', 'b=90%', 'b=88%', 'none docked', 'another deduct'],
 )
-def test_apply_holds_the_tape_route_to_v2(harness, stored, passes):
+def test_apply_holds_the_tape_route_to_v2(harness, stored, code):
     fires, prints = tape_day(stored)
     target = fire(id=1)
     db = harness.db([*fires, target])
     harness.tape([*prints, tape_print(T0), tape_print(T0 + MS, 5, '{bid_side}')])
-    assert harness.run('--source', 'fulltape', '--apply') == (0 if passes else 1)
-    if passes:
+    assert harness.run('--source', 'fulltape', '--apply') == code
+    if code == 0:
         assert db.rows[1]['round_trip_score_deduct'] == -3
     else:
         assert_wrote_nothing(harness, db)
 
 
-def test_v2_is_judged_on_the_0800_ct_hour_alone(harness, capsys):
-    good, good_prints = tape_day([DOCKED_SAME] * 10, at=ct(8, 59))
+def test_a_target_hour_is_judged_on_its_own_hours_fires(harness, capsys):
+    """The 09:00 fires disagree, but only the 08:00 hour holds a target. They count
+    in the day check alone, which then refuses the date."""
+    good, good_prints = tape_day([DOCKED_SAME] * 100, at=ct(8, 59))
     bad, bad_prints = tape_day([CLEAN_DOCKED] * 30, at=ct(9, 0), first_id=500)
-    harness.db([*good, *bad])
-    harness.tape([*good_prints, *bad_prints])
+    harness.db([*good, *bad, fire(id=1)])
+    harness.tape([*good_prints, *bad_prints, tape_print(T0), tape_print(T0 + MS, 5)])
     assert harness.run('--source', 'fulltape', '--validate') == 0
     out = capsys.readouterr().out
     assert 'V2' in out
-    assert 'PASS' in out
-    assert 'deducts 10/10 (100.00%), docked reproduced 10/10 (100.00%)' in out
+    assert 'deducts 100/100 (100.00%), docked reproduced 100/100 (100.00%)' in out
+    assert 'part (a) PASS' in out
     assert '09:00 CT' in out
+    assert '09:00 CT hour:' not in out  # no target there: not a judged hour
+    assert 'deducts 100/130 (76.92%) -> FAIL' in out  # the day check
+    assert 'would refuse (exit 6)' in out
     assert 'tape total size against the cron' in out  # says why it cannot
 
 
-def test_the_tape_route_will_not_write_a_target_outside_the_judged_hour(
+def test_the_tape_route_will_not_write_a_target_in_an_hour_it_cannot_judge(
     harness, capsys
 ):
-    """10-28's targets run into 09:00 CT, which the 08:00 bar says nothing about."""
-    fires, prints = tape_day([DOCKED_SAME] * 10)
+    """10-28's targets run into 09:00 CT, which the 08:00 fires say nothing about."""
+    fires, prints = tape_day([DOCKED_SAME] * 100)
     db = harness.db([*fires, fire(id=1), fire(id=2, trigger=ct(9, 0))])
     for at in (T0, ct(9, 0)):
         prints += [tape_print(at), tape_print(at + MS, 5, '{bid_side}')]
     harness.tape(prints)
-    assert harness.run('--source', 'fulltape', '--apply') == 1
+    assert harness.run('--source', 'fulltape', '--apply') == 3
     captured = capsys.readouterr()
-    assert 'PASS' in captured.out
-    assert '1 target fires are outside the 08:00 CT hour' in captured.err
+    assert 'part (a) PASS' in captured.out  # the 08:00 hour
+    assert '09:00 CT hour: 0 judged fires, fewer than 100' in captured.err
     assert_wrote_nothing(harness, db)
 
 
@@ -1061,6 +1100,769 @@ def test_v1_prints_its_agreement_per_ct_hour(harness, capsys):
     out = capsys.readouterr().out
     assert '08:00 CT  fires 2 | deduct equal 2/2' in out
     assert '09:00 CT  fires 1 | deduct equal 1/1' in out
+
+
+# ── the older days: reference days and Silent Boom ──────────────────────────
+# A target day the cron valued nothing on, judged on the days around it.
+
+REF_BEFORE = DAY - timedelta(days=1)
+REF_AFTER = DAY + timedelta(days=1)
+REFS = f'{REF_BEFORE},{REF_AFTER}'
+SPIKE = 30
+# One reference day's 08:00 hour: 60 valued fires, 30 of them docked, all agreeing.
+REF_MIX = [DOCKED_SAME] * 30 + [CLEAN_SAME] * 30
+SB_MIX = [DOCKED_SAME] * 8 + [CLEAN_SAME] * 8
+
+
+def on(day: date, hour: int, minute: int = 0) -> datetime:
+    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=CT)
+
+
+def alert(
+    id: int = 1,
+    chain: str = OTHER_CHAIN,
+    bucket: datetime = T0,
+    dte: int = 0,
+    spike: int = SPIKE,
+    net: str | None = None,
+    deduct: int = 0,
+    score: int = 10,
+    day: date = DAY,
+) -> dict:
+    """A silent_boom_alerts row. `net` None is an alert the cron never evaluated."""
+    return {
+        'id': id,
+        'date': day,
+        'option_chain_id': chain,
+        'bucket_ct': bucket,
+        'dte': dte,
+        'spike_volume': spike,
+        'round_trip_net_pct': None if net is None else Decimal(net),
+        'round_trip_score_deduct': deduct,
+        'score': score,
+        'combined_score': max(0, score + deduct),
+    }
+
+
+def as_alert(row: dict) -> script.Alert:
+    return script.Alert(
+        row['id'],
+        row['option_chain_id'],
+        row['bucket_ct'],
+        row['dte'],
+        row['spike_volume'],
+        row['round_trip_net_pct'],
+        row['round_trip_score_deduct'],
+        row['combined_score'],
+    )
+
+
+def target_prints(chain: str, at: datetime) -> list[dict]:
+    """A target's prints: 25 contracts at its anchor (a fire's trigger, an alert's
+    bucket start) and 5 at the bid just after: net -1, and a bucket of 30."""
+    return [
+        tape_print(at, SPIKE - 5, chain=chain),
+        tape_print(at + MS, 5, '{bid_side}', chain=chain),
+    ]
+
+
+def sb_day(
+    stored: list[tuple[str, int, str]],
+    at: datetime = T0,
+    first_id: int = 100,
+    day: date = DAY,
+):
+    """Like tape_day, for Silent Boom: each alert's bucket holds its spike_volume."""
+    alerts, prints = [], []
+    for index, (net, deduct, tags) in enumerate(stored):
+        row_id = first_id + index
+        chain = f'ZZS310312C{row_id:08d}'
+        row = alert(id=row_id, chain=chain, bucket=at, net=net, deduct=deduct, day=day)
+        alerts.append(row)
+        prints.append(tape_print(at, SPIKE - 10, chain=chain))
+        prints.append(tape_print(at + MS, 10, tags, chain=chain))
+    return alerts, prints
+
+
+def older_days(
+    harness: Harness,
+    *,
+    before: list = REF_MIX,
+    after: list = REF_MIX,
+    sb_before: list = SB_MIX,
+    sb_after: list = SB_MIX,
+    fires: list[dict] = (),
+    alerts: list[dict] = (),
+    prints: list[dict] = (),
+) -> FakeDb:
+    """The target day, with two target fires and one target alert at 08:40 CT and
+    nothing the cron valued, and its two reference days. `fires`, `alerts` and
+    `prints` add to it; a print goes to the tape of its own CT date."""
+    all_fires = [fire(id=1), fire(id=2, score=4)]
+    all_alerts = [alert()]
+    by_day = {
+        DAY: target_prints(CHAIN, T0) + target_prints(OTHER_CHAIN, T0),
+        REF_BEFORE: [],
+        REF_AFTER: [],
+    }
+    for ref, first_id, mix, sb_mix in (
+        (REF_BEFORE, 1000, before, sb_before),
+        (REF_AFTER, 2000, after, sb_after),
+    ):
+        at = on(ref, 8, 40)
+        ref_fires, ref_prints = tape_day(mix, at=at, first_id=first_id, day=ref)
+        ref_alerts, sb_prints = sb_day(sb_mix, at=at, first_id=first_id, day=ref)
+        all_fires += ref_fires
+        all_alerts += ref_alerts
+        by_day[ref] += ref_prints + sb_prints
+    for one in prints:
+        by_day[one['executed_at'].astimezone(CT).date()].append(one)
+    db = harness.db([*all_fires, *fires], [*all_alerts, *alerts])
+    harness.asked = harness.tapes(by_day)
+    return db
+
+
+def older_run(harness: Harness, *args: str) -> int:
+    return harness.run('--source', 'fulltape', '--reference-dates', REFS, *args)
+
+
+def test_apply_fills_a_day_the_cron_never_valued_from_its_reference_days(
+    harness, capsys
+):
+    db = older_days(harness)
+    assert older_run(harness, '--apply') == 0
+    assert db.rows[1]['round_trip_net_pct'] == Decimal('-1.0')
+    assert db.rows[1]['round_trip_score_deduct'] == -3
+    assert db.rows[2]['combined_score'] == 1
+    assert db.alert_rows[1]['round_trip_net_pct'] == Decimal('-1.0')
+    assert db.alert_rows[1]['combined_score'] == 7
+    assert db.updated_tables == ['lottery_finder_fires', 'silent_boom_alerts']
+    assert db.commits == 1  # one transaction for both tables
+    # One tape at a time: the day's, then each reference day's.
+    days = [DAY, REF_BEFORE, REF_AFTER]
+    assert harness.asked.days == [d.isoformat() for d in days]
+    assert harness.asked.threads == [2, 2, 2]
+    out = capsys.readouterr().out
+    assert 'lottery_finder_fires: wrote 2 rows; combined_score changed on 2' in out
+    assert 'silent_boom_alerts: wrote 1 rows; combined_score changed on 1' in out
+
+
+def test_validate_reports_the_judged_hours_the_day_check_and_v5(harness, capsys):
+    db = older_days(harness)
+    assert older_run(harness, '--validate') == 0
+    out = capsys.readouterr().out
+    assert '08:00 CT hour: valued fires 0, covered 0, skipped 0' in out
+    for ref in (REF_BEFORE, REF_AFTER):
+        assert f'pooled with {ref}: covered valued fires 60, NULL rows 0' in out
+    assert (
+        'judged 120: deducts 120/120 (100.00%), docked reproduced 60/60 (100.00%)'
+        ' -> part (a) PASS'
+    ) in out
+    assert 'part (b), every judged fire: docked reproduced 60/60 (100.00%)' in out
+    assert 'day check' in out
+    assert 'reported, not gated' in out
+    assert 'V5' in out
+    assert f'covered valued alerts 32 ({DAY}: 0, {REF_BEFORE}: 16, ' in out
+    assert 'would refuse' not in out
+    assert db.updates() == []
+    assert not harness.out.exists()
+
+
+@pytest.mark.parametrize(('each', 'code'), [(50, 0), (49, 3)])
+def test_a_target_hour_needs_100_judged_fires(harness, capsys, each, code):
+    mix = [DOCKED_SAME] * 30 + [CLEAN_SAME] * (each - 30)
+    db = older_days(harness, before=mix, after=mix)
+    assert older_run(harness, '--apply') == code
+    if code:
+        err = capsys.readouterr().err
+        assert '08:00 CT hour: 98 judged fires, fewer than 100' in err
+        assert_wrote_nothing(harness, db)
+
+
+def test_without_reference_days_a_day_with_no_valued_fire_is_refused(harness):
+    db = older_days(harness)
+    assert harness.run('--source', 'fulltape', '--apply') == 3
+    assert_wrote_nothing(harness, db)
+
+
+def test_an_hour_the_day_can_judge_alone_takes_nothing_from_the_reference_days(
+    harness, capsys
+):
+    """The reference days disagree, are short and have a NULL: none of it matters."""
+    mix = [DOCKED_SAME] * 60 + [CLEAN_SAME] * 40
+    own, own_prints = tape_day(mix, at=ct(8, 50), first_id=5000)
+    unevaluated = fire(id=3000, trigger=on(REF_BEFORE, 8, 45), day=REF_BEFORE)
+    db = older_days(
+        harness,
+        before=[CLEAN_DOCKED] * 5,
+        after=[CLEAN_DOCKED] * 5,
+        fires=[*own, unevaluated],
+        prints=own_prints,
+    )
+    assert older_run(harness, '--apply') == 0
+    assert db.rows[1]['round_trip_score_deduct'] == -3
+    assert 'pooled with' not in capsys.readouterr().out
+
+
+def test_fires_at_1500_ct_or_later_are_judged_with_the_1400_hour(harness, capsys):
+    """99 valued fires at 14:10 and one at exactly 15:00 judge the 15:02 target."""
+    fires, prints = tape_day([DOCKED_SAME] * 99, at=ct(14, 10))
+    last, last_prints = tape_day([DOCKED_SAME], at=ct(15, 0), first_id=500)
+    db = harness.db([*fires, *last, fire(id=1, trigger=ct(15, 2))])
+    prints += last_prints + target_prints(CHAIN, ct(15, 2))
+    prints.append(tape_print(ct(16, 10), 1, chain=BOOKEND_CHAIN))
+    harness.tape(prints)
+    assert harness.run('--source', 'fulltape', '--apply') == 0
+    assert db.rows[1]['round_trip_score_deduct'] == -3
+    out = capsys.readouterr().out
+    assert '14:00 CT hour: valued fires 100, covered 100, skipped 0' in out
+    assert '15:00 CT hour:' not in out
+
+
+def two_hour_days(harness: Harness, nine: list) -> FakeDb:
+    """older_days plus a target at 09:00, judged on `nine` from each reference day."""
+    fires, prints = [], target_prints(CHAIN, ct(9, 0))
+    for ref, first_id in ((REF_BEFORE, 3000), (REF_AFTER, 4000)):
+        ref_fires, ref_prints = tape_day(
+            nine, at=on(ref, 9, 0), first_id=first_id, day=ref
+        )
+        fires += ref_fires
+        prints += ref_prints
+    target = fire(id=3, trigger=ct(9, 0))
+    return older_days(harness, fires=[*fires, target], prints=prints)
+
+
+def test_part_a_is_judged_hour_by_hour(harness, capsys):
+    """Across both hours 233 of 240 agree, but the 09:00 hour alone has 113 of 120."""
+    db = two_hour_days(harness, [CLEAN_SAME] * 56 + [CLEAN_DOCKED] * 4)
+    assert older_run(harness, '--apply') == 4
+    err = capsys.readouterr().err
+    assert '09:00 CT hour: deducts 112/120 (93.33%)' in err
+    assert_wrote_nothing(harness, db)
+
+
+def test_part_b_is_judged_over_the_whole_date(harness, capsys):
+    """The 09:00 hour reproduces 5 of its 10 docked fires; the date 65 of 70."""
+    nine = [DOCKED_SAME] * 2 + [DOCKED_MISSED] * 3 + [CLEAN_SAME] * 55
+    five_of_ten = [DOCKED_SAME] * 3 + [DOCKED_MISSED] * 2 + [CLEAN_SAME] * 55
+    fires, prints = [], target_prints(CHAIN, ct(9, 0))
+    for ref, first_id, mix in (
+        (REF_BEFORE, 3000, nine),
+        (REF_AFTER, 4000, five_of_ten),
+    ):
+        ref_fires, ref_prints = tape_day(
+            mix, at=on(ref, 9, 0), first_id=first_id, day=ref
+        )
+        fires += ref_fires
+        prints += ref_prints
+    older_days(harness, fires=[*fires, fire(id=3, trigger=ct(9, 0))], prints=prints)
+    assert older_run(harness, '--apply') == 0
+    out = capsys.readouterr().out
+    assert 'docked reproduced 5/10 (50.00%) -> part (a) PASS' in out
+    assert 'part (b), every judged fire: docked reproduced 65/70 (92.86%)' in out
+
+
+@pytest.mark.parametrize(('disagree', 'code'), [(6, 0), (7, 4)])
+def test_a_target_hour_under_95_percent_refuses_the_date(
+    harness, capsys, disagree, code
+):
+    """114 of 120 agree, then 113."""
+    before = [CLEAN_DOCKED] * disagree + [DOCKED_SAME] * 30
+    before += [CLEAN_SAME] * (30 - disagree)
+    db = older_days(harness, before=before)
+    assert older_run(harness, '--apply') == code
+    if code:
+        assert 'part (a)' in capsys.readouterr().err
+        assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize(('missed', 'code'), [(6, 0), (7, 5)])
+def test_a_date_under_90_percent_of_docked_fires_is_refused(
+    harness, capsys, missed, code
+):
+    """(a) holds either way: 194 and 193 of 200 agree. (b) is 54 and 53 of 60."""
+    before = [DOCKED_MISSED] * missed + [DOCKED_SAME] * (30 - missed)
+    before += [CLEAN_SAME] * 70
+    after = [DOCKED_SAME] * 30 + [CLEAN_SAME] * 70
+    db = older_days(harness, before=before, after=after)
+    assert older_run(harness, '--apply') == code
+    if code:
+        assert 'part (b)' in capsys.readouterr().err
+        assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize(('docked', 'code'), [(50, 0), (49, 5)])
+def test_a_date_needs_50_docked_judged_fires(harness, capsys, docked, code):
+    before = [DOCKED_SAME] * 25 + [CLEAN_SAME] * 35
+    after = [DOCKED_SAME] * (docked - 25) + [CLEAN_SAME] * (85 - docked)
+    db = older_days(harness, before=before, after=after)
+    assert older_run(harness, '--apply') == code
+    if code:
+        assert '49 docked judged fires, fewer than 50' in capsys.readouterr().err
+        assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize(
+    ('stored', 'code'),
+    [
+        ([CLEAN_DOCKED] * 5 + [CLEAN_SAME] * 95, 0),
+        ([CLEAN_DOCKED] * 6 + [CLEAN_SAME] * 94, 6),
+        ([CLEAN_DOCKED] * 99, 0),
+    ],
+    ids=['95 of 100 agree', '94 of 100 agree', '99 fires: reported only'],
+)
+def test_the_day_check_gates_a_day_with_100_covered_valued_fires(
+    harness, capsys, stored, code
+):
+    """The day's own fires at 10:00, an hour with no target."""
+    other, other_prints = tape_day(stored, at=ct(10, 0), first_id=5000)
+    db = older_days(harness, fires=other, prints=other_prints)
+    assert older_run(harness, '--apply') == code
+    captured = capsys.readouterr()
+    if len(stored) < 100:
+        assert 'deducts 0/99 (0.00%) -> reported, not gated' in captured.out
+    if code:
+        assert 'day check' in captured.err
+        assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize('problem', ['missing', 'another day', 'no prints'])
+@pytest.mark.parametrize('mode', ['--apply', '--validate'])
+def test_a_reference_tape_that_cannot_be_used_is_refused(
+    harness, capsys, problem, mode
+):
+    db = older_days(harness)
+    key = REF_AFTER.isoformat()
+    if problem == 'missing':
+        del harness.paths[key]
+    elif problem == 'another day':
+        later = REF_AFTER + timedelta(days=5)
+        harness.paths[key] = write_tape(harness.tmp / 'late.parquet', [], day=later)
+    else:
+        empty = harness.tmp / 'empty.parquet'
+        harness.paths[key] = write_tape(empty, [], bookends=False)
+    assert older_run(harness, mode) == 7
+    err = capsys.readouterr().err
+    assert f'reference day {REF_AFTER}: ' in err
+    expected = {
+        'missing': 'R2 read failed',
+        'another day': 'wrong file',
+        'no prints': 'holds no prints',
+    }
+    assert expected[problem] in err
+    assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize(
+    ('table', 'hour', 'code'),
+    [('fires', 8, 8), ('alerts', 8, 8), ('fires', 10, 0), ('alerts', 10, 0)],
+)
+def test_a_null_on_a_reference_day_in_a_judged_hour_refuses(
+    harness, capsys, table, hour, code
+):
+    row = {'fires': fire, 'alerts': alert}[table]
+    extra = row(id=9000, day=REF_BEFORE)
+    extra['trigger_time_ct' if table == 'fires' else 'bucket_ct'] = on(
+        REF_BEFORE, hour, 45
+    )
+    db = older_days(harness, **{table: [extra]})
+    assert older_run(harness, '--apply') == code
+    if code:
+        err = capsys.readouterr().err
+        assert f'reference day {REF_BEFORE} has 1 NULL rows' in err
+        assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize(('few', 'code'), [(30, 0), (29, 9)])
+def test_a_reference_day_needs_30_covered_valued_fires_in_an_hour_it_judges(
+    harness, capsys, few, code
+):
+    """Five more valued fires are not on the tape, so they don't count."""
+    before = [DOCKED_SAME] * 15 + [CLEAN_SAME] * (few - 15)
+    after = [DOCKED_SAME] * 45 + [CLEAN_SAME] * 45
+    absent = [
+        fire(
+            id=9000 + n,
+            chain=f'ZZQ310312C{n:08d}',
+            trigger=on(REF_BEFORE, 8, 40),
+            net='0',
+            day=REF_BEFORE,
+        )
+        for n in range(5)
+    ]
+    db = older_days(harness, before=before, after=after, fires=absent)
+    assert older_run(harness, '--apply') == code
+    if code:
+        err = capsys.readouterr().err
+        assert f'reference day {REF_BEFORE} has 29 covered valued fires' in err
+        assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize(
+    'short',
+    [
+        alert(id=2, spike=SPIKE + 1),
+        alert(id=2, chain='ZZQ310312C00000001'),
+    ],
+    ids=['one contract short', 'chain not on the tape'],
+)
+def test_an_uncovered_silent_boom_target_refuses_the_whole_date(harness, capsys, short):
+    db = older_days(harness, alerts=[short])
+    assert older_run(harness, '--apply') == 10
+    captured = capsys.readouterr()
+    assert f'{script.SKIP_SHORT_BUCKET}: 1' in captured.out
+    assert '1 Silent Boom target alerts are not covered' in captured.err
+    assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize(('wrong', 'code'), [(1, 0), (2, 11)])
+def test_v5_needs_95_percent_of_the_pooled_alerts(harness, capsys, wrong, code):
+    """31 of 32 agree, then 30."""
+    before = [CLEAN_DOCKED] * wrong + [CLEAN_SAME] * (16 - wrong)
+    db = older_days(harness, sb_before=before)
+    assert older_run(harness, '--apply') == code
+    if code:
+        assert 'V5: deducts 30/32 (93.75%)' in capsys.readouterr().err
+        assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize(('before', 'code'), [(15, 0), (14, 12)])
+def test_v5_needs_30_pooled_alerts(harness, capsys, before, code):
+    db = older_days(
+        harness,
+        sb_before=[CLEAN_SAME] * before,
+        sb_after=[CLEAN_SAME] * 15,
+    )
+    assert older_run(harness, '--apply') == code
+    if code:
+        assert '29 covered valued alerts, fewer than 30' in capsys.readouterr().err
+        assert_wrote_nothing(harness, db)
+
+
+def test_v5_pools_the_days_own_valued_alerts(harness, capsys):
+    own, own_prints = sb_day([CLEAN_SAME] * 10, first_id=5000)
+    ten = [CLEAN_SAME] * 10
+    older_days(harness, sb_before=ten, sb_after=ten, alerts=own, prints=own_prints)
+    assert older_run(harness, '--apply') == 0
+    assert f'covered valued alerts 30 ({DAY}: 10, ' in capsys.readouterr().out
+
+
+def test_v5_does_not_gate_a_date_with_no_silent_boom_target(harness, capsys):
+    """11-05 has no NULL alert: its Silent Boom rows are reported, not gated."""
+    fires, prints = tape_day([DOCKED_SAME] * 100)
+    alerts, sb_prints = sb_day([CLEAN_DOCKED] * 3)
+    db = harness.db([*fires, fire(id=1)], alerts)
+    harness.tape([*prints, *sb_prints, *target_prints(CHAIN, T0)])
+    assert harness.run('--source', 'fulltape', '--apply') == 0
+    assert db.rows[1]['round_trip_score_deduct'] == -3
+    assert db.updated_tables == ['lottery_finder_fires']
+    out = capsys.readouterr().out
+    assert 'deducts 0/3 (0.00%) -> reported: no Silent Boom target' in out
+
+
+def test_validate_says_apply_would_refuse_an_uncovered_target(harness, capsys):
+    """Every check passes, so without these lines the summary would read as a pass."""
+    db = older_days(
+        harness,
+        fires=[fire(id=3, chain='ZZQ310312C00000001')],
+        alerts=[alert(id=2, chain='ZZQ310312C00000002')],
+    )
+    assert older_run(harness, '--validate') == 0
+    out = capsys.readouterr().out
+    assert '--apply would refuse (exit 1): 1 target fires are not covered' in out
+    assert (
+        '--apply would refuse (exit 10): 1 Silent Boom target alerts are not covered'
+    ) in out
+    assert db.updates() == []
+
+
+def test_validate_on_the_export_route_adds_no_would_refuse_line(harness, capsys):
+    """The export route is unchanged: V1's own verdict line is its summary."""
+    fires, prints = valued_day([('0.5', 0)] * 3)
+    harness.db(fires)
+    assert harness.export_run(harness.export(prints), '--validate') == 0
+    assert 'would refuse' not in capsys.readouterr().out
+
+
+def test_apply_on_a_day_with_no_target_has_no_bar_to_miss(harness, capsys):
+    """A rerun after the write: no judged hour, so nothing to hold part (b) to."""
+    fires, prints = tape_day([CLEAN_SAME] * 3)
+    db = harness.db(fires)
+    harness.tape(prints)
+    assert harness.run('--source', 'fulltape', '--apply') == 0
+    out = capsys.readouterr().out
+    assert 'part (b)' not in out
+    assert 'no target rows: nothing to write' in out
+    assert_wrote_nothing(harness, db)
+
+
+def test_an_hour_with_only_a_silent_boom_target_is_judged_too(harness, capsys):
+    """No lottery target at 09:00, and no reference fire there to judge it on."""
+    chain = 'ZZC310312C00000001'
+    at = on(DAY, 9, 0)
+    db = older_days(
+        harness,
+        alerts=[alert(id=2, chain=chain, bucket=at)],
+        prints=target_prints(chain, at),
+    )
+    # The first thing the hour lacks: the earlier reference day's own fires.
+    assert older_run(harness, '--apply') == 9
+    err = capsys.readouterr().err
+    assert f'reference day {REF_BEFORE} has 0 covered valued fires' in err
+    assert 'in the 09:00 CT hour' in err
+    assert_wrote_nothing(harness, db)
+
+
+# ── a Silent Boom alert's bucket and window ─────────────────────────────────
+
+
+def alert_outcome(harness: Harness, row: dict, prints: list[dict]):
+    harness.tape(prints)
+    source = script.load_tape(DAY, [as_alert(row)])
+    return script.evaluate_alert(as_alert(row), source)
+
+
+FIVE_MIN = timedelta(minutes=5)
+
+
+@pytest.mark.parametrize(
+    ('after', 'in_bucket', 'in_window'),
+    [
+        (timedelta(0), True, False),
+        (MS, True, True),
+        (FIVE_MIN - MS, True, True),
+        (FIVE_MIN, False, True),
+        (HOUR, False, True),
+        (HOUR + MS, False, False),
+    ],
+    ids=['bucket_ct', '+1ms', '+5min-1ms', '+5min', '+60min', '+60min+1ms'],
+)
+def test_silent_boom_bucket_and_window_edges(harness, after, in_bucket, in_window):
+    """7 contracts at exactly bucket_ct fill the bucket; 3 at the bid probe it."""
+    prints = [tape_print(T0, 7), tape_print(T0 + after, 3, '{bid_side}')]
+    outcome = alert_outcome(harness, alert(chain=CHAIN, spike=7), prints)
+    assert outcome.skip is None
+    assert outcome.spike == 7 + 3 * in_bucket
+    assert outcome.total == 3 * in_window
+
+
+@pytest.mark.parametrize(
+    ('spike', 'skipped'), [(6, False), (7, True)], ids=['holds it', 'short']
+)
+def test_a_print_before_bucket_ct_is_not_in_the_bucket(harness, spike, skipped):
+    prints = [tape_print(T0 - MS, 7), tape_print(T0, 6)]
+    outcome = alert_outcome(harness, alert(chain=CHAIN, spike=spike), prints)
+    assert outcome.skip == (script.SKIP_SHORT_BUCKET if skipped else None)
+
+
+def test_a_canceled_print_counts_toward_spike_volume(harness):
+    """Live `canceled` is always FALSE, so the live bucket held it."""
+    prints = [tape_print(T0, 7, canceled=True)]
+    outcome = alert_outcome(harness, alert(chain=CHAIN, spike=7), prints)
+    assert (outcome.skip, outcome.spike) == (None, 7)
+
+
+@pytest.mark.parametrize(
+    ('bucket', 'skipped'),
+    [
+        (ct(8, 30), False),
+        (ct(8, 29), True),
+        (ct(14, 0), False),
+        (ct(14, 0) + MS, True),
+    ],
+    ids=['at the first print', 'before it', 'ends at the last', 'runs past it'],
+)
+def test_a_silent_boom_window_must_lie_inside_the_tape(harness, bucket, skipped):
+    """The bookends run 08:30 to 15:00 CT."""
+    prints = [tape_print(max(bucket, ct(8, 30)), 7)]
+    row = alert(chain=CHAIN, bucket=bucket, spike=7)
+    outcome = alert_outcome(harness, row, prints)
+    assert outcome.skip == (script.SKIP_OUTSIDE if skipped else None)
+
+
+@pytest.mark.parametrize(('dte', 'deduct'), [(7, -3), (8, 0)])
+def test_a_silent_boom_deduct_stops_above_7_dte(harness, dte, deduct):
+    prints = [tape_print(T0, 7), tape_print(T0 + MS, 3, '{bid_side}')]
+    outcome = alert_outcome(harness, alert(chain=CHAIN, spike=7, dte=dte), prints)
+    assert (outcome.net, outcome.deduct) == (-1.0, deduct)
+
+
+# ── the Silent Boom write ───────────────────────────────────────────────────
+
+
+def test_the_silent_boom_backups_list_the_targets_and_what_was_written(harness):
+    older_days(harness)
+    assert older_run(harness, '--apply') == 0
+    assert read_csv(harness.out / f'{DAY}-silent-boom-before.csv') == [
+        {
+            'id': '1',
+            'date': str(DAY),
+            'bucket_ct': T0.isoformat(),
+            'option_chain_id': OTHER_CHAIN,
+            'round_trip_net_pct': '',
+            'round_trip_score_deduct': '0',
+            'combined_score': '10',
+        }
+    ]
+    assert read_csv(harness.out / f'{DAY}-silent-boom-after.csv') == [
+        {
+            'id': '1',
+            'round_trip_net_pct': '-1.0',
+            'round_trip_score_deduct': '-3',
+            'combined_score': '7',
+        }
+    ]
+    assert [r['id'] for r in read_csv(harness.out / f'{DAY}-after.csv')] == ['1', '2']
+
+
+def test_the_silent_boom_update_is_guarded_batched_and_returning(harness):
+    # Ids clear of the reference days', which start at 1000 and 2000.
+    db = older_days(harness, alerts=[alert(id=i) for i in range(10_000, 11_200)])
+    assert older_run(harness, '--apply') == 0
+    assert db.update_sizes == [2, 500, 500, 201]
+    for statement in db.updates()[1:]:
+        assert statement.startswith('UPDATE silent_boom_alerts AS s ')
+        assert 's.round_trip_net_pct IS NULL' in statement
+        assert 'RETURNING s.id' in statement
+        assert 'unnest(' in statement
+    assert db.commits == 1
+    assert len(read_csv(harness.out / f'{DAY}-silent-boom-after.csv')) == 1201
+
+
+def test_an_alert_written_by_someone_else_is_left_alone_and_not_listed(harness):
+    db = older_days(harness, alerts=[alert(id=2)])
+
+    def someone_else(state: FakeDb) -> None:
+        if state.updated_tables[-1] == 'silent_boom_alerts':
+            state.alert_rows[2] = {
+                **state.alert_rows[2],
+                'round_trip_net_pct': Decimal('0.25'),
+            }
+
+    db.before_update = someone_else
+    assert older_run(harness, '--apply') == 0
+    assert db.alert_rows[2]['round_trip_net_pct'] == Decimal('0.25')
+    listed = read_csv(harness.out / f'{DAY}-silent-boom-after.csv')
+    assert [r['id'] for r in listed] == ['1']
+
+
+def test_a_failed_silent_boom_update_rolls_the_lottery_rows_back(harness, capsys):
+    db = older_days(harness)
+    db.fail_update = 2
+    assert older_run(harness, '--apply') == 1
+    err = capsys.readouterr().err
+    assert 'made-up constraint violation' in err
+    assert 'move them aside' in err
+    assert db.updated_tables == ['lottery_finder_fires', 'silent_boom_alerts']
+    assert db.commits == 0
+    assert db.rows[1]['round_trip_net_pct'] is None
+    assert db.alert_rows[1]['round_trip_net_pct'] is None
+    # No after file lists a row that was rolled back.
+    assert read_csv(harness.out / f'{DAY}-after.csv') == []
+    assert read_csv(harness.out / f'{DAY}-silent-boom-after.csv') == []
+
+
+def test_a_failed_commit_names_both_after_files(harness, capsys):
+    db = older_days(harness)
+    db.fail_commit = True
+    assert older_run(harness, '--apply') == 1
+    err = capsys.readouterr().err
+    assert 'commit failed' in err
+    for name in (f'{DAY}-after.csv', f'{DAY}-silent-boom-after.csv'):
+        assert name in err
+        assert read_csv(harness.out / name)  # on disk, with rows
+
+
+def test_all_four_backups_are_on_disk_before_the_step_they_undo(harness):
+    db = older_days(harness)
+    events = []
+    real_fsync = os.fsync
+
+    def fsync(fileno: int) -> None:
+        events.append('fsync')
+        real_fsync(fileno)
+
+    def rows_in(name: str) -> int:
+        return len(read_csv(harness.out / f'{DAY}-{name}.csv'))
+
+    harness.monkeypatch.setattr(script.os, 'fsync', fsync)
+    db.before_update = lambda _: events.append(
+        (rows_in('before'), rows_in('silent-boom-before'))
+    )
+    db.before_commit = lambda _: events.append(
+        (rows_in('after'), rows_in('silent-boom-after'))
+    )
+    assert older_run(harness, '--apply') == 0
+    assert events == ['fsync', 'fsync', (2, 1), (2, 1), 'fsync', 'fsync', (2, 1)]
+
+
+BACKUP_NAMES = ('before', 'after', 'silent-boom-before', 'silent-boom-after')
+
+
+@pytest.mark.parametrize('name', BACKUP_NAMES)
+def test_any_of_the_four_backup_files_stops_the_run_before_any_read(
+    harness, capsys, name
+):
+    db = older_days(harness)
+    harness.out.mkdir()
+    existing = harness.out / f'{DAY}-{name}.csv'
+    existing.write_text('the only undo record\n', encoding='utf-8')
+    assert older_run(harness, '--apply') == 1
+    assert 'already exists' in capsys.readouterr().err
+    assert existing.read_text(encoding='utf-8') == 'the only undo record\n'
+    assert db.connections == []
+    assert harness.asked.days == []
+    assert [p.name for p in harness.out.iterdir()] == [existing.name]
+
+
+@pytest.mark.parametrize('name', ['silent-boom-before', 'silent-boom-after'])
+def test_a_silent_boom_backup_is_opened_exclusively(harness, name):
+    """A file that appears after the early check is not overwritten."""
+    db = older_days(harness)
+    existing = harness.out / f'{DAY}-{name}.csv'
+    real = script.load_tape
+
+    def appears_meanwhile(*args, **kwargs):
+        harness.out.mkdir(exist_ok=True)
+        existing.write_text('someone else\n', encoding='utf-8')
+        return real(*args, **kwargs)
+
+    harness.monkeypatch.setattr(script, 'load_tape', appears_meanwhile)
+    assert older_run(harness, '--apply') == 1
+    assert existing.read_text(encoding='utf-8') == 'someone else\n'
+    assert db.updates() == []
+
+
+def test_a_rejected_silent_boom_read_is_refused(harness, capsys):
+    db = older_days(harness)
+    execute = FakeCursor.execute
+
+    def rejected(self, sql, params):
+        if 'silent_boom_alerts' in sql:
+            raise psycopg2.errors.UndefinedColumn('made-up: no such column')
+        return execute(self, sql, params)
+
+    harness.monkeypatch.setattr(FakeCursor, 'execute', rejected)
+    assert older_run(harness, '--apply') == 1
+    assert 'no such column' in capsys.readouterr().err
+    assert all(c.closed for c in db.connections)
+    assert_wrote_nothing(harness, db)
+
+
+def test_the_dry_run_reports_the_silent_boom_targets(harness, capsys):
+    db = older_days(harness, alerts=[alert(id=2, spike=SPIKE + 1)])
+    assert harness.run('--source', 'fulltape') == 0
+    out = capsys.readouterr().out
+    assert 'target fires 2, covered 2, skipped 0' in out
+    assert 'target alerts 2, covered 1, skipped 1' in out
+    assert f'{script.SKIP_SHORT_BUCKET}: 1' in out
+    assert f'id 1 {OTHER_CHAIN} bucket 08:40 CT (epoch ms {ms(T0)})' in out
+    assert 'spike_volume=30 tape bucket=30 ask=0 bid=5 total=5' in out
+    assert 'nothing written' in out
+    assert db.updates() == []
+    assert not harness.out.exists()
+    # A dry run judges nothing, so it reads the day's tape alone.
+    assert harness.asked.days == [DAY.isoformat()]
 
 
 # ── V3: the tape route against the export ───────────────────────────────────
@@ -1250,7 +2052,7 @@ def test_help_shows_every_flag(capsys):
     assert exit_.value.code == 0
     out = capsys.readouterr().out
     flags = ['--date', '--source', '--export-path', '--validate', '--apply']
-    for flag in [*flags, '--out', '--env-file']:
+    for flag in [*flags, '--out', '--env-file', '--reference-dates']:
         assert flag in out
 
 
@@ -1270,6 +2072,42 @@ def test_bad_arguments_exit_2(args):
     with pytest.raises(SystemExit) as exit_:
         script.main(args)
     assert exit_.value.code == 2
+
+
+TAPE_APPLY = ['--date', '2031-03-12', '--source', 'fulltape', '--apply']
+
+
+@pytest.mark.parametrize(
+    'args',
+    [
+        [*TAPE_APPLY, '--reference-dates', '2031-03-11'],
+        [*TAPE_APPLY, '--reference-dates', '2031-03-11,2031-03-13,2031-03-14'],
+        [*TAPE_APPLY, '--reference-dates', '2031-03-11,2031-03-11'],
+        [*TAPE_APPLY, '--reference-dates', '2031-03-11,2031-03-12'],
+        [*TAPE_APPLY, '--reference-dates', '2031-03-11,later'],
+        [*TAPE_APPLY[:4], '--reference-dates', '2031-03-11,2031-03-13'],
+        [*TAPE_APPLY[:4], '--validate', '--export-path', 'x']
+        + ['--reference-dates', '2031-03-11,2031-03-13'],
+        ['--date', '2031-03-12', '--source', 'export', '--export-path', 'x']
+        + ['--apply', '--reference-dates', '2031-03-11,2031-03-13'],
+    ],
+    ids=[
+        'one day',
+        'three days',
+        'the same day twice',
+        'the target day',
+        'not a date',
+        'a dry run',
+        'the V3 run',
+        'the export route',
+    ],
+)
+def test_bad_reference_dates_exit_2(args, capsys):
+    """A day pooled twice would count its fires twice."""
+    with pytest.raises(SystemExit) as exit_:
+        script.main(args)
+    assert exit_.value.code == 2
+    assert '--reference-dates' in capsys.readouterr().err
 
 
 def test_the_default_out_folder_is_in_the_main_checkout(monkeypatch, tmp_path):
