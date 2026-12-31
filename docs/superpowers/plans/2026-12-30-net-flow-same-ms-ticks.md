@@ -439,7 +439,8 @@ decisions 1–5). Read "The rule" and "How" before any task: the plan does not r
 
 - [ ] **Step 1: Re-run the collision test** (`docs/tmp/net-flow-repair/collision-multi.mjs`) on each of the
       first sessions after the ship. Expected:
-  - rows tried minus rows stored roughly equals `same_ms_repeats`, leaving out minutes with a held, split or
+  - rows tried minus rows stored roughly equals `same_ms_repeats`, leaving out minutes with a held, split,
+    retried (`db transient error; retrying`, label `bulk_insert_returning_keys:ws_net_flow_per_ticker`) or
     failed `net_flow` flush (a failed flush can leave its leads stored without counting them);
   - SPX's websocket matches REST in every non-reset minute;
   - the `net_flow same-ms` lines show the kept ticks are SPX or SPXW.
