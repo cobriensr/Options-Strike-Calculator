@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from collections.abc import Container, Mapping
+from collections.abc import Container, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from time import monotonic
@@ -235,6 +236,30 @@ def _drop(restart: Restart, history: TableHistory) -> None:
     history.columns = {
         key: series for key, series in history.columns.items() if not _names(restart, *key)
     }
+
+
+@contextmanager
+def _set_aside(history: TableHistory, restarts: list[Restart]) -> Iterator[None]:
+    """Judge a session with the series these restarts name out of the history: it finds none
+    of them, so nothing compares it with one, and what it puts in them is thrown away."""
+    groups, columns = history.groups, history.columns
+    for restart in restarts:
+        _drop(restart, history)
+    try:
+        yield
+    finally:
+        for restart in restarts:
+            _drop(restart, history)  # what the session put in
+        history.groups |= {
+            group: series
+            for group, series in groups.items()
+            if any(_names(restart, group, "") for restart in restarts)
+        }
+        history.columns |= {
+            key: series
+            for key, series in columns.items()
+            if any(_names(restart, *key) for restart in restarts)
+        }
 
 
 def _take_over(restart: Restart, rebuilt: TableHistory, history: TableHistory) -> None:
@@ -498,7 +523,8 @@ class _Run:
         tape: bool,
     ) -> None:
         judged, tape_judged = history.judged, history.tape_judged
-        outcome = judge_session(table, figures, history, self.exemptions, tape=tape)
+        with _set_aside(history, self._restarted_after(table.name, item.session)):
+            outcome = judge_session(table, figures, history, self.exemptions, tape=tape)
         history.judged = _later(judged, history.judged)  # a refilled session can be older
         history.tape_judged = _later(tape_judged, history.tape_judged)
 
@@ -540,7 +566,7 @@ class _Run:
                     self.waiting[key] = restart
                     self.unfinished[key] = (restart, f"waits for {restart.since.isoformat()}")
                     continue
-                _drop(restart, history)
+                self._drop_for(restart, history)
                 if table.keeps is not None:  # nothing to read again: the rows are trimmed
                     self.state.restarts_done.add(key)
                     continue
@@ -552,9 +578,30 @@ class _Run:
         its series and is done: there is nothing older to read again."""
         for key, restart in list(self.waiting.items()):
             if restart.table == table and session >= restart.since:
-                _drop(restart, history)
+                self._drop_for(restart, history)
                 self.state.restarts_done.add(key)
                 del self.waiting[key], self.unfinished[key]
+
+    def _drop_for(self, restart: Restart, history: TableHistory) -> None:
+        """Drop the series a restart names. A re-read of the same table that is under way may
+        have read sessions from before this `since` into them, so it starts over."""
+        _drop(restart, history)
+        for other in self.exemptions.restarts:
+            key = _restart_key(other)
+            if other.table == restart.table and key in self.state.restarting:
+                self.state.restarting[key] = TableHistory()
+
+    def _restarted_after(self, table: str, session: date) -> list[Restart]:
+        """The table's restarts that have dropped their series, now or in an earlier run, and
+        whose `since` is after the session."""
+        dropped = self.state.restarts_done.union(self.state.restarting)
+        return [
+            restart
+            for restart in self.exemptions.restarts
+            if restart.table == table
+            and session < restart.since
+            and _restart_key(restart) in dropped
+        ]
 
     def _rereads(self) -> list[tuple[str, Restart]]:
         """The restarts that have sessions to read again."""
@@ -593,8 +640,8 @@ class _Run:
     def _reread(self, key: str, restart: Restart, table: Table, names: frozenset[str]) -> None:
         """Judge the latest `SEED_SESSIONS` sessions since the restart into its own history,
         silently, from where it stopped. Once there, its series replace the live ones. Nothing
-        a re-read finds is reported: a problem that lasts is raised by the next night judged
-        against the rebuilt series."""
+        a re-read finds is reported: a problem that lasts is raised by a later night, by a
+        comparing rule only once the rebuilt series holds `MIN_HEALTHY` healthy sessions."""
         history, rebuilt = self.state.tables[table.name], self.state.restarting[key]
         window = [
             day
@@ -618,10 +665,11 @@ class _Run:
             else:
                 only = frozenset((restart.column,))
             figures = _for_judge(self.source.session(table, session, only=only), [])
-            if session in plain:
-                judge_session(table, figures, rebuilt, self.exemptions)
-            if session in tape:
-                judge_session(table, figures, rebuilt, self.exemptions, tape=True)
+            with _set_aside(rebuilt, self._restarted_after(table.name, session)):
+                if session in plain:
+                    judge_session(table, figures, rebuilt, self.exemptions)
+                if session in tape:
+                    judge_session(table, figures, rebuilt, self.exemptions, tape=True)
         _take_over(restart, rebuilt, history)
         del self.state.restarting[key], self.unfinished[key]
         self.state.restarts_done.add(key)

@@ -1042,6 +1042,72 @@ def test_no_finding_is_in_two_lists_after_a_long_catch_up(check):
     assert second.still_open and second.closed
 
 
+def thin(size: float, column: str = "price", label: str = "AAA") -> Edit:
+    """A column of eight values, too few for one night to raise its size."""
+    few = {"rows": 8, "moments": 8, "zero": 0, "zero_moments": 0, "negative": 1}
+    return lambda i, f: replace(f, columns={**f.columns, (label, column): col(i, size=size, **few)})
+
+
+def sparse(values: int, size: float = 1.25) -> Edit:
+    """A column of mostly empty rows, with `values` that are not."""
+    few = {"empty": 390 - values, "zero": 0, "zero_moments": 0, "negative": 4}
+    return lambda i, f: replace(
+        f, columns={**f.columns, ("AAA", "price"): col(i, size=size, **few)}
+    )
+
+
+def test_a_size_finding_stays_open_over_a_night_too_thin_to_raise_it(check):
+    source, state = Fake(A), run.State()
+    check(source, state, 40)
+    source.break_("made_up_a", {41, 43}, resized())
+    source.break_("made_up_a", {42}, thin(100.0))
+    check(source, state, 41)
+    state.open[SIZE].mailed = True
+
+    for night in (42, 43):
+        result = check(source, state, night)
+        assert result.new == result.closed == result.passed == ()
+        assert keys(result.still_open) == [SIZE]
+
+
+def test_a_sparse_columns_size_finding_stays_open_while_its_count_dips_under_ten(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", range(41), sparse(12))
+    source.break_("made_up_a", {41, 43}, sparse(12, size=100.0))
+    source.break_("made_up_a", {42}, sparse(9, size=100.0))
+    check(source, state, 40)
+    check(source, state, 41)
+    state.open[SIZE].mailed = True
+
+    for night in (42, 43):
+        result = check(source, state, night)
+        assert result.new == result.closed == result.passed == ()
+        assert keys(result.still_open) == [SIZE]
+
+
+def test_a_thin_night_at_the_usual_size_closes_a_size_finding(check):
+    source, state = Fake(A), run.State()
+    check(source, state, 40)
+    source.break_("made_up_a", {41}, resized())
+    source.break_("made_up_a", {42}, thin(1.25))
+    check(source, state, 41)
+    state.open[SIZE].mailed = True
+
+    assert keys(check(source, state, 42).closed) == [SIZE]
+
+
+def test_no_rows_closes_for_a_ticker_that_is_taken_off_must(check):
+    source, state = Fake(A, groups=("AAA", "BBB")), run.State()
+    source.break_("made_up_a", {40}, without_group("AAA"))
+    check(source, state, 40)
+    key = ("made_up_a", "AAA", "", "no rows")
+    assert key in state.open
+
+    result = check(source, state, 41, listed={"made_up_a": replace(A, must=())})
+
+    assert keys(result.closed) == [key]
+
+
 # -- what the run layer drops ----------------------------------------------------------
 
 
@@ -1418,6 +1484,151 @@ def test_an_unfinished_restart_asks_for_columns_when_nothing_else_is_due(check):
     assert source.queries[0] == ("columns",)
     assert source.reads() == list(range(11, 41))
     assert state.restarting == {}
+
+
+# -- sessions from before a restart's since --------------------------------------------
+
+TAPED = made_up("made_up_taped", tape_columns=("outcome",))
+
+
+def mostly_empty(column: str = "price") -> Edit:
+    """Four rows in five with no value: far above healthy, and no dead column."""
+    return lambda i, f: replace(f, columns={**f.columns, ("AAA", column): col(i, empty=312)})
+
+
+def breaks_again_at_66(check, source, state, table: str, column: str, named, **kwargs) -> bool:
+    """Whether a column that goes back to how it was, from session 66 on, is found so on 66."""
+    source.break_(table, from_(66), mostly_empty(column))
+    check(source, state, 65, restarts=named, **kwargs)
+    result = check(source, state, 66, restarts=named, **kwargs)
+    return (table, "AAA", column, "empty") in keys(result.findings)
+
+
+def test_a_late_tape_from_before_since_stays_out_of_the_restarted_series(check):
+    source, state = Fake(TAPED), run.State()
+    source.break_("made_up_taped", range(41), mostly_empty("outcome"))  # how it was before
+    named = [restart("made_up_taped", "outcome", since=41)]
+    check(source, state, 40, tape=range(40))  # 40's tape is late
+    check(source, state, 41, tape=range(40), restarts=named)  # 41 is judged, and it drops
+
+    check(source, state, 42, tape=range(43), restarts=named)  # now 40's tape is read
+
+    history = state.tables["made_up_taped"]
+    assert source.reads()[-3:] == [40, 41, 42]
+    assert sessions_of(history.columns["AAA", "outcome"]) == [41, 42]
+    assert history.tape_judged == day(42)
+    taped = {"tape": range(67)}
+    assert breaks_again_at_66(check, source, state, "made_up_taped", "outcome", named, **taped)
+
+
+@pytest.mark.parametrize("column", ["price", None])
+def test_a_refill_from_before_since_stays_out_of_the_restarted_series(check, column):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", range(41), mostly_empty())  # how it was before
+    named = [restart("made_up_a", column, since=41)]
+    check(source, state, 40)
+    check(source, state, 42, restarts=named)
+
+    result = check(source, state, 42, restarts=named, refilled=(31, 40))
+
+    history = state.tables["made_up_a"]
+    assert source.reads()[-10:] == list(range(31, 41))
+    assert result.findings == ()
+    assert sessions_of(history.columns["AAA", "price"]) == [41, 42]
+    for label in ("AAA", "*"):
+        sessions = sessions_of(history.groups[label])
+        if column is None:  # the restart names the groups too
+            assert sessions == [41, 42]
+        else:
+            assert sessions == list(range(13, 43))
+    assert history.judged == day(42)
+    assert breaks_again_at_66(check, source, state, "made_up_a", "price", named)
+
+
+def test_a_refilled_session_from_before_since_with_no_rows_is_still_reported(check):
+    source, state = Fake(A), run.State()
+    named = [restart("made_up_a", since=41)]
+    check(source, state, 40)
+    check(source, state, 42, restarts=named)
+    source.break_("made_up_a", {35}, lambda i, f: replace(f, groups={}, columns={}))
+
+    result = check(source, state, 42, restarts=named, refilled=(35, 35))
+
+    assert ("made_up_a", "*", "", "no rows") in keys(result.new)
+
+
+def test_a_refill_during_a_reread_leaves_nothing_behind(check):
+    source, state = Fake(A, groups=("AAA", "BBB")), run.State()
+    source.break_("made_up_a", from_(41), without_group("BBB"))  # gone for good
+    named = [restart("made_up_a", since=41)]
+    check(source, state, 45)
+    source.fail = budget(1)  # night 46 is read, and the reread stops before its first
+    check(source, state, 46, restarts=named)
+    assert state.restarting
+    source.fail = lambda *_: None
+
+    check(source, state, 46, restarts=named, refilled=(31, 40))
+
+    assert state.restarting == {}
+    assert "BBB" not in state.tables["made_up_a"].groups
+    assert ("BBB", "price") not in state.tables["made_up_a"].columns
+
+
+def test_a_later_restarts_reread_keeps_out_what_an_earlier_one_dropped(check):
+    source, state = Fake(A, columns=("price", "volume")), run.State()
+    first = restart("made_up_a", "price", since=50)
+    check(source, state, 52)
+    check(source, state, 53, restarts=[first])
+
+    check(source, state, 54, restarts=[first, restart("made_up_a", since=30)])
+
+    columns = state.tables["made_up_a"].columns
+    assert sessions_of(columns["AAA", "price"]) == list(range(50, 55))
+    assert sessions_of(columns["AAA", "volume"]) == list(range(30, 55))
+
+
+@pytest.mark.parametrize("since", [44, 47], ids=["read again at once", "waiting until 47"])
+def test_a_restart_added_during_another_ones_reread_is_kept_out_of_it_too(check, since):
+    source, state = Fake(A, columns=("price", "volume")), run.State()
+    whole = restart("made_up_a", since=30)
+    check(source, state, 45)
+    source.fail = budget(1 + 12)  # night 46, then 30 to 41 of the re-read
+    check(source, state, 46, restarts=[whole])
+    source.fail = lambda *_: None
+    both = [whole, restart("made_up_a", "price", since=since)]
+
+    check(source, state, 47, restarts=both)
+
+    columns = state.tables["made_up_a"].columns
+    assert state.restarting == {}
+    assert sessions_of(columns["AAA", "price"]) == list(range(since, 48))
+    assert sessions_of(columns["AAA", "volume"]) == list(range(30, 48))
+
+
+def test_a_restart_on_another_table_leaves_a_reread_where_it_was(check):
+    source, state = Fake(A, B), run.State()
+    first = restart("made_up_b", since=30)
+    check(source, state, 45)
+    source.fail = budget(2 + 12)  # night 46 of both tables, then 30 to 41 of the re-read
+    check(source, state, 46, restarts=[first])
+    (key,) = state.restarting
+    source.fail = lambda _n, i, _o: OutOfTime() if i < 47 else None  # the re-read waits
+
+    check(source, state, 47, restarts=[first, restart("made_up_a", since=47)])
+
+    assert state.restarting[key].judged == day(41)
+
+
+def test_a_restart_leaves_another_tables_refill_alone(check):
+    source, state = Fake(A, B), run.State()
+    named = [restart("made_up_b", since=41)]
+    check(source, state, 40)
+    check(source, state, 42, restarts=named)
+
+    check(source, state, 42, restarts=named, refilled=(35, 35))
+
+    assert 35 in sessions_of(state.tables["made_up_a"].columns["AAA", "price"])
+    assert 35 not in sessions_of(state.tables["made_up_b"].columns["AAA", "price"])
 
 
 # -- refilled -------------------------------------------------------------------------

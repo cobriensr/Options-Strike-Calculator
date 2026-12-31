@@ -47,6 +47,7 @@ EVENTS = Table("made_up_events", "events", ts="ts", group=("ticker",))
 SMALL = Table("made_up_one_row", "daily", day="date")
 
 GROUP_RULES = {
+    "no rows",
     "gone",
     "wrong day",
     "outside its window",
@@ -108,7 +109,7 @@ def test_a_comparing_rule_short_of_five_healthy_sessions_passes_nothing():
     got = last(FEED, healthy(14))  # four healthy
 
     assert passed_of(got, "AAA", "price") == {"dead column"}
-    assert passed_of(got, "AAA") == {"gone", "wrong day", "outside its window"}
+    assert passed_of(got, "AAA") == {"no rows", "gone", "wrong day", "outside its window"}
 
 
 @pytest.mark.parametrize(
@@ -181,6 +182,35 @@ def test_size_passes_only_a_night_that_has_a_size(figures: ColumnFigures, passes
     got = last(FEED, then(figures))
 
     assert ("size" in passed_of(got, "AAA", "price")) is passes
+
+
+@pytest.mark.parametrize(
+    ("size", "passes"),
+    [
+        pytest.param(100.0, False, id="past every healthy session"),
+        pytest.param(1.25, True, id="the usual size"),
+    ],
+)
+def test_too_few_values_pass_size_only_at_a_size_already_seen(size: float, passes: bool):
+    few = col(21, size=size, rows=8, moments=8, zero=0, zero_moments=0, negative=1)
+    nights = [*then(col(20, size=100.0)), night(21, columns={("AAA", "price"): few})]
+
+    got = last(FEED, nights)
+
+    assert got.findings == []
+    assert ("size" in passed_of(got, "AAA", "price")) is passes
+
+
+def test_a_small_column_does_not_pass_size_past_every_healthy_session():
+    few = {"rows": 5, "moments": 5, "zero": 0, "zero_moments": 0, "negative": 1}
+    nights = [night(i, columns={("AAA", "price"): col(i, **few)}) for i in range(20)]
+    enough = few | {"rows": 12, "moments": 12}  # enough values, and the column is still small
+    loud = night(20, columns={("AAA", "price"): col(20, size=100.0, **enough)})
+
+    got = last(FEED, [*nights, loud])
+
+    assert got.findings == []
+    assert "size" not in passed_of(got, "AAA", "price")
 
 
 def test_an_events_table_passes_no_rule_it_does_not_run():
@@ -270,7 +300,7 @@ def test_the_groups_copied_passes_with_three_columns_to_compare(
             MUST, night(0, groups={"BBB": rows(0)}, columns={}), True, False, id="must group gone"
         ),
         pytest.param(MUST, night(0, empty_windows=1), False, True, id="an empty sample window"),
-        pytest.param(FEED, night(0), True, False, id="not a must group"),
+        pytest.param(FEED, night(0), True, True, id="not a must group"),
     ],
 )
 def test_no_rows_passes_where_there_are_rows(table, figures, whole: bool, group: bool):
@@ -339,7 +369,7 @@ def to_the_early_close() -> list[SessionFigures]:
     ("table", "group_rules"),
     [
         pytest.param(FEED, GROUP_RULES, id="a cash feed"),
-        pytest.param(CME, {"gone", "wrong day", "outside its window"}, id="a cme table"),
+        pytest.param(CME, {"no rows", "gone", "wrong day", "outside its window"}, id="a cme table"),
     ],
 )
 def test_an_early_close_passes_only_what_still_runs(table: Table, group_rules: set):

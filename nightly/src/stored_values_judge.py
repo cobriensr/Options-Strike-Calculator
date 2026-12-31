@@ -11,6 +11,7 @@ that compares with normal runs once the list holds `MIN_HEALTHY` sessions it can
 A judgment also says which rules it passed: each rule that ran on a series, had what it needs
 to give an answer and found nothing. A rule that was skipped, short of history or values, or
 hidden by an earlier one of its ladder is neither a finding nor passed, so it closes nothing.
+Nor is `size` passed by a value past every healthy session that it could not raise.
 
 `judge_ratio` and `judge_pairs` judge the two named rules, from their own reads.
 
@@ -172,6 +173,7 @@ class _Check(NamedTuple):
 
     hit: _Hit | None
     way: str = ""  # which way a `size` moved: "up" or "down"
+    proves: bool = True  # False: it found nothing, but that is no sign the series is healthy
 
 
 _CheckKey = tuple[str, str, Rule]  # (group, column, rule); the column is "" but for `size`
@@ -259,8 +261,7 @@ def _plain_passes(
     if total and not figures.empty_windows:
         yield WHOLE, "no rows"
     for label, found in figures.groups.items():
-        if label in table.must:
-            yield label, "no rows"
+        yield label, "no rows"  # off `must` too: a finding from when it was on has to close
         yield label, "gone"
         if not found.wrong_day:
             yield label, "wrong day"
@@ -494,7 +495,9 @@ def _size_moved(ratio: float, over: str, sessions: int) -> _Check:
 
 def _size_check(series: Series[ColumnFigures]) -> _Check | None:
     """`size` for one column on a full session: None when it can't run on it. Tonight alone,
-    past every healthy session, or else the median of the last `SHIFT_SESSIONS`."""
+    past every healthy session, or else the median of the last `SHIFT_SESSIONS`. A tonight
+    past every healthy session that neither raises, in a small group or with too few values,
+    proves nothing."""
     healthy = [entry.figures.size for entry in series.healthy if _has_size(entry.figures)]
     usual = _usual(healthy)
     if usual is None:
@@ -518,7 +521,7 @@ def _size_check(series: Series[ColumnFigures]) -> _Check | None:
         if shifted > SIZE_FACTOR * usual or shifted * SIZE_FACTOR < usual:
             over = f" over {SHIFT_SESSIONS} sessions"
             return _size_moved(shifted / usual, over, len(series.recent) - last[0])
-    return _Check(None)
+    return _Check(None, proves=not past_every)
 
 
 def _dead_form(last: Sequence[ColumnFigures], boolean: bool) -> str | None:
@@ -623,7 +626,7 @@ def _shared_checks(
             if check is not None:
                 checks[group, column, "size"] = check
     standing = _standing(table.must, checks, len(present))
-    return {key: _Check(standing.get(key)) for key in checks}
+    return {key: _Check(standing.get(key), proves=check.proves) for key, check in checks.items()}
 
 
 def _flag_covered(history: TableHistory, label: str, dates: Container[date]) -> None:
@@ -697,7 +700,8 @@ def judge_session(
         isn't accepted to the findings and return it. The rules after it are not tried."""
         for rule, check in checks:
             if check.hit is None:
-                passed.add((table.name, group, column, rule))
+                if check.proves:
+                    passed.add((table.name, group, column, rule))
                 continue
             finding = Finding(table.name, group, column, rule, session, check.hit.note)
             if not exemptions.accepted(finding):
