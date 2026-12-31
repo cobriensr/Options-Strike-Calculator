@@ -441,7 +441,8 @@ decisions 1–5). Read "The rule" and "How" before any task: the plan does not r
       first sessions after the ship. Expected:
   - rows tried minus rows stored roughly equals `same_ms_repeats`, leaving out minutes with a held, split,
     retried (`db transient error; retrying`, label `bulk_insert_returning_keys:ws_net_flow_per_ticker`) or
-    failed `net_flow` flush (a failed flush can leave its leads stored without counting them);
+    failed `net_flow` flush (a failed flush can leave its leads stored without counting them), and the minute
+    after each (a retry counts its repeats when it returns, which can be past the minute boundary);
   - SPX's websocket matches REST in every non-reset minute;
   - the `net_flow same-ms` lines show the kept ticks are SPX or SPXW.
 - [ ] **Step 2: Extra delta or revision.** For each kept SPX tick: if the websocket now matches REST in that
