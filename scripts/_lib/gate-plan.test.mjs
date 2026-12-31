@@ -444,11 +444,11 @@ describe('classifyPath', () => {
     ['.github/dependabot.yml', 'none'],
     ['.github/workflows/ml-pipeline.yml', 'none'],
     ['.github/CODEOWNERS', 'none'],
-    // unknown: matches no area, so the full plan
+    // unknown: matches no area, so it needs a full gate
     ['LICENSE', 'unknown'],
     ['.vscode/mcp.json', 'unknown'],
     // Only the three tooling patterns: any other path under .claude/ stays
-    // unknown, so a new folder there gets a full plan until it has an area.
+    // unknown, so a new folder there needs a full gate until it has an area.
     ['.claude/launch.json', 'unknown'],
     ['.claude/settings.local.json', 'unknown'],
     ['.claude/hooks', 'unknown'],
@@ -1012,9 +1012,9 @@ describe('rulesFor: the app rules', () => {
   });
 });
 
-// A test that reads a `global` file and imports neither it nor a script that
-// does: no graph links the two, so a row has to. Today a `global` path makes a
-// full plan, so no row here changes which gate runs.
+// These rows name the tests that read a `global` file, whether or not the graph
+// also finds them. A full plan runs every test anyway, and a branch plan runs
+// the ones the rows name.
 describe('rulesFor: the global files', () => {
   it.each([
     [

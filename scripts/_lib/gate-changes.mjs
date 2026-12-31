@@ -127,10 +127,15 @@ function headRef() {
  * counts as main, except during a rebase, when it is the branch being rebased
  * that counts.
  *
+ * main is main under any spelling. Where the file system ignores case (Windows
+ * by default), `git switch Main` attaches HEAD to refs/heads/Main and a commit
+ * there moves main. On one that does not, a real `Main` branch gets the full
+ * plan, which is the safe side.
+ *
  * @returns {boolean}
  * @throws {GitError} When git cannot say.
  */
 export function onBranch() {
   const ref = headRef();
-  return ref.startsWith(BRANCH_PREFIX) && ref !== MAIN_REF;
+  return ref.startsWith(BRANCH_PREFIX) && ref.toLowerCase() !== MAIN_REF;
 }

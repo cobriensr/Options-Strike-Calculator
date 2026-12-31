@@ -344,6 +344,30 @@ describe('onBranch', () => {
     expect(onBranch()).toBe(true);
   });
 
+  // On a file system that ignores case, `git switch Main` attaches HEAD to
+  // refs/heads/Main and a commit there moves main, so it is main all the same.
+  it.each(['Main', 'MAIN'])(
+    'is false on %s: it is main under another spelling',
+    (name) => {
+      const repo = makeRepo({ 'base.txt': 'base\n' });
+      git(repo, 'symbolic-ref', 'HEAD', `refs/heads/${name}`);
+
+      expect(onBranch()).toBe(false);
+    },
+  );
+
+  it('is false while a stopped rebase records main under another spelling', () => {
+    const repo = makeRepo({ 'base.txt': 'base\n' });
+    git(repo, 'switch', '-q', '-c', 'topic');
+    stopRebase(repo, 'topic');
+    writeFileSync(
+      path.join(repo, '.git/rebase-merge/head-name'),
+      'refs/heads/Main\n',
+    );
+
+    expect(onBranch()).toBe(false);
+  });
+
   it('is false on a detached HEAD', () => {
     const repo = makeRepo({ 'base.txt': 'base\n' });
     git(repo, 'switch', '-q', '-c', 'topic');
@@ -419,6 +443,8 @@ describe('onBranch', () => {
     commitFile(linked, 'base.txt', 'mine\n', 'a change of my own');
     commitFile(repo, 'base.txt', 'theirs\n', 'a conflicting change on main');
     expect(() => git(linked, 'rebase', '-q', 'main')).toThrow();
+    // the rebase did stop, so HEAD is detached and the state file is what says
+    expect(git(linked, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('HEAD');
 
     expect(onBranch()).toBe(true);
   });
