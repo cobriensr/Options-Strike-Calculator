@@ -14,7 +14,7 @@ mockSql.query = mockQuery;
 
 vi.mock('../_lib/db.js', () => ({
   getDb: vi.fn(() => mockSql),
-  withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
+  withDbRetry: vi.fn(<T>(fn: () => Promise<T>): Promise<T> => fn()),
 }));
 
 vi.mock('../_lib/logger.js', () => ({
@@ -55,6 +55,7 @@ vi.mock('../_lib/sentry.js', () => ({
 }));
 
 import handler from '../cron/fetch-gex-0dte.js';
+import { withDbRetry } from '../_lib/db.js';
 import logger from '../_lib/logger.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 
@@ -1078,5 +1079,133 @@ describe('fetch-gex-0dte handler', () => {
       }),
       'fetch-gex-0dte: feature write threw unexpectedly',
     );
+  });
+
+  // ── Data-quality check ────────────────────────────────────
+
+  // The check runs above 10 stored rows: n in-window strikes, 5 pts apart.
+  const makeLadder = (n: number) =>
+    Array.from({ length: n }, (_v, i) =>
+      makeStrikeRow({ strike: String(5775 + 5 * i) }),
+    );
+  const TWO_SNAPSHOTS = [
+    { timestamp: '2026-03-24T14:29:00.000Z', price: 5800, strikes: [] },
+    { timestamp: '2026-03-24T14:30:00.000Z', price: 5800.5, strikes: [] },
+  ];
+
+  it('still writes the features, and reports partial, when the quality SELECT rejects', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    const qcError = new Error('neon boom');
+    mockSql.mockRejectedValueOnce(qcError);
+    mockLoadSnapshotHistory.mockResolvedValueOnce(TWO_SNAPSHOTS);
+    stubFetch(makeLadder(11));
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(mockWriteFeatureRows).toHaveBeenCalledWith(
+      TWO_SNAPSHOTS,
+      '2026-03-24',
+      '2026-03-24T14:30:00.000Z',
+    );
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      message: 'data quality check failed',
+      stored: 11,
+      features: { failed: false },
+      qualityCheckFailed: true,
+    });
+    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+    expect(Sentry.captureException).toHaveBeenCalledWith(qcError);
+    expect(logger.error).toHaveBeenCalledWith(
+      { err: qcError, date: '2026-03-24' },
+      'fetch-gex-0dte: data quality check failed',
+    );
+  });
+
+  it('catches a throw from the quality alert itself, not only from the SELECT', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    // All-zero counts make checkDataQuality raise its alert, which throws.
+    mockSql.mockResolvedValueOnce([{ total: 11, nonzero: 0 }]);
+    const alertError = new Error('alert boom');
+    vi.mocked(Sentry.captureMessage).mockImplementationOnce(() => {
+      throw alertError;
+    });
+    mockLoadSnapshotHistory.mockResolvedValueOnce(TWO_SNAPSHOTS);
+    stubFetch(makeLadder(11));
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(mockWriteFeatureRows).toHaveBeenCalledTimes(1);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      message: 'data quality check failed',
+      qualityCheckFailed: true,
+    });
+    expect(Sentry.captureException).toHaveBeenCalledWith(alertError);
+  });
+
+  it('names both failures when the quality check and the feature write fail', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    mockSql.mockRejectedValueOnce(new Error('neon boom'));
+    mockLoadSnapshotHistory.mockResolvedValueOnce(TWO_SNAPSHOTS);
+    mockWriteFeatureRows.mockResolvedValueOnce({
+      written: 0,
+      skipped: 0,
+      failed: true,
+      modes: {
+        oi: { written: 0, skipped: 0 },
+        vol: { written: 0, skipped: 0 },
+        dir: { written: 0, skipped: 0 },
+      },
+    });
+    stubFetch(makeLadder(11));
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      message: 'data quality check failed; gex_target_features write failed',
+      features: { failed: true },
+      qualityCheckFailed: true,
+    });
+  });
+
+  it('is a success, with the SELECT retried on a 10 s limit, when the quality check passes', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    mockSql.mockResolvedValueOnce([{ total: 11, nonzero: 11 }]);
+    stubFetch(makeLadder(11));
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    expect(withDbRetry).toHaveBeenCalledWith(expect.any(Function), 2, 10_000);
+    expect(res._json).toMatchObject({
+      status: 'success',
+      stored: 11,
+      qualityCheckFailed: false,
+    });
+    expect(res._json).not.toHaveProperty('message');
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
+
+  it('runs no quality SELECT at 10 stored rows, and reports qualityCheckFailed false', async () => {
+    process.env.UW_API_KEY = 'uwkey';
+    stubFetch(makeLadder(10));
+
+    const res = mockResponse();
+    await handler(authedReq(), res);
+
+    expect(mockSql).not.toHaveBeenCalled();
+    expect(res._json).toMatchObject({
+      status: 'success',
+      stored: 10,
+      qualityCheckFailed: false,
+    });
   });
 });

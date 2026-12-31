@@ -44,7 +44,7 @@
  * Environment: UW_API_KEY, CRON_SECRET
  */
 
-import { getDb } from '../_lib/db.js';
+import { getDb, withDbRetry } from '../_lib/db.js';
 import { Sentry, metrics } from '../_lib/sentry.js';
 import logger from '../_lib/logger.js';
 import {
@@ -342,26 +342,43 @@ export default withCronInstrumentation(
       'fetch-gex-0dte completed',
     );
 
-    // Data quality check
+    // Data quality check. It only reads, so its failure must not cost the run
+    // the feature write below: nothing re-writes those rows later. It is
+    // captured here, and the run reports `partial`.
+    let qualityCheckFailed = false;
     if (result.stored > 10) {
-      const qcRows = await getDb()`
-        SELECT COUNT(*) AS total,
-               COUNT(*) FILTER (
-                 WHERE call_gamma_oi::numeric != 0
-                    OR put_gamma_oi::numeric != 0
-               ) AS nonzero
-        FROM gex_strike_0dte
-        WHERE date = ${today}
-      `;
-      const { total, nonzero } = qcRows[0]!;
-      await checkDataQuality({
-        job: 'fetch-gex-0dte',
-        table: 'gex_strike_0dte',
-        date: today,
-        sourceFilter: '0DTE only',
-        total: Number(total),
-        nonzero: Number(nonzero),
-      });
+      try {
+        const sql = getDb();
+        const qcRows = await withDbRetry(
+          () => sql`
+            SELECT COUNT(*) AS total,
+                   COUNT(*) FILTER (
+                     WHERE call_gamma_oi::numeric != 0
+                        OR put_gamma_oi::numeric != 0
+                   ) AS nonzero
+            FROM gex_strike_0dte
+            WHERE date = ${today}
+          `,
+          2,
+          10_000,
+        );
+        const { total, nonzero } = qcRows[0]!;
+        await checkDataQuality({
+          job: 'fetch-gex-0dte',
+          table: 'gex_strike_0dte',
+          date: today,
+          sourceFilter: '0DTE only',
+          total: Number(total),
+          nonzero: Number(nonzero),
+        });
+      } catch (err) {
+        qualityCheckFailed = true;
+        Sentry.captureException(err);
+        logger.error(
+          { err, date: today },
+          'fetch-gex-0dte: data quality check failed',
+        );
+      }
     }
 
     // ── GexTarget features (Phase 4A) ────────────────────────
@@ -443,17 +460,21 @@ export default withCronInstrumentation(
       featureStatus !== null &&
       ('error' in featureStatus || featureStatus.failed);
 
+    const failures = [
+      ...(qualityCheckFailed ? ['data quality check failed'] : []),
+      ...(featureWriteFailed ? ['gex_target_features write failed'] : []),
+    ];
+
     return {
-      status: featureWriteFailed ? 'partial' : 'success',
-      ...(featureWriteFailed && {
-        message: 'gex_target_features write failed',
-      }),
+      status: failures.length > 0 ? 'partial' : 'success',
+      ...(failures.length > 0 && { message: failures.join('; ') }),
       metadata: {
         success: true,
         price,
         stored: result.stored,
         skipped: result.skipped,
         features: featureJson,
+        qualityCheckFailed,
         durationMs: Date.now() - startTimeMs,
       },
     };

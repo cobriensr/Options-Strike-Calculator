@@ -194,8 +194,7 @@ async function fetchCandidates(
  *       null, or the run is stale_spot), a failed request, a malformed payload,
  *       or a failed insert (storeStrikes rethrows).
  *   (f) A run that stores the ladder but no feature rows: loadSnapshotHistory
- *       throws, writeFeatureRows returns failed: true, the qcRows quality-check
- *       SELECT throws before the feature write, or the run repeats an
+ *       throws, writeFeatureRows returns failed: true, or the run repeats an
  *       already-stored UW timestamp (result.stored === 0) after the earlier
  *       run's feature write failed.
  * This must be closed before the Periscope lottery detectors are un-paused
