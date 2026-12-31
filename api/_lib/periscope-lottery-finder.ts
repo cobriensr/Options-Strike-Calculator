@@ -413,12 +413,18 @@ async function applyPutFilter(
   const gex = await fetchGexTarget(strike, fireTime);
   const gexDollars = gex ? toNum(gex.gex_dollars) : null;
   const callRatio = gex ? toNum(gex.call_ratio) : null;
-  if (
-    callRatio === null ||
-    Number.isNaN(callRatio) ||
-    callRatio >= t.CALL_RATIO_MAX
-  )
+  // No reading: no GEX row, an unreadable value, or one larger than 1 in size,
+  // which can only be a row still on the old scale (gross gamma volume over
+  // net). The tuned rule refused an old 4, and it must not pass as "over 2/3".
+  if (callRatio === null || Number.isNaN(callRatio) || Math.abs(callRatio) > 1)
     return null;
+  // call_ratio is the call share of gamma volume (-1..+1). The gate passes a
+  // strike where puts outweigh calls or the flow is balanced, and one where
+  // calls outweigh puts by more than 5 to 1, a band the old cutoff let
+  // through. CALL_RATIO_MAX is on the old scale, so it is compared as its
+  // reciprocal.
+  const passesRatioGate = callRatio <= 0 || callRatio > 1 / t.CALL_RATIO_MAX;
+  if (!passesRatioGate) return null;
 
   const tradeStrike = strike - t.TRADE_OFFSET_PTS;
   const entryPx = await fetchEntryPx(expiry, tradeStrike, 'P', fireTime);
@@ -469,8 +475,9 @@ async function applyPutFilter(
  *   (no sign filter — both post_pos and post_neg charm produce winners)
  *   chg_rank above the day's top-5% threshold (achieved via fetchCandidates)
  *   spot - strike >= 10
- *   call_ratio < 1.5 (put-dominated wing — call-heavy strikes have no
- *                     dealer short-put book to force-hedge)
+ *   call_ratio <= 0 or > 1 / CALL_RATIO_MAX, and no larger than 1 in size
+ *     (the tuned `old ratio < 1.5`, on the stored call share: it refuses
+ *     calls outweighing puts by 5 to 1 or less; see applyPutFilter)
  */
 export async function detectPutLottery(
   expiry: string,

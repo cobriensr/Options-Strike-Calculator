@@ -25,6 +25,8 @@ import {
   todayExpiry,
 } from '../_lib/periscope-lottery-finder.js';
 import { PERISCOPE_LOTTERY_THRESHOLDS } from '../_lib/periscope-lottery-types.js';
+import { extractFeatures } from '../../src/utils/gex-target/index.js';
+import type { GexStrikeRow } from '../../src/utils/gex-target/index.js';
 
 beforeEach(() => {
   mockSql.mockReset();
@@ -375,7 +377,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
       { ...APRIL23_CANDIDATE, greek_post: 423000 },
     ]);
     mockSql.mockResolvedValueOnce([
-      { gex_dollars: '100000000', call_ratio: '0.5' },
+      { gex_dollars: '100000000', call_ratio: '-0.5' },
     ]);
     mockSql.mockResolvedValueOnce([{ price: '0.50' }]);
     mockSql.mockResolvedValueOnce([vixRow('20.5')]);
@@ -384,13 +386,85 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
     expect(fires).toHaveLength(1);
   });
 
-  it('rejects when call_ratio >= 1.5 (call-dominated wing)', async () => {
+  it('rejects when calls outweigh puts by 3 to 1 (call-dominated wing)', async () => {
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
     mockSql.mockResolvedValueOnce([
-      { gex_dollars: '500000000', call_ratio: '2.0' },
+      { gex_dollars: '500000000', call_ratio: '0.5' },
     ]);
     const fires = await detectPutLottery('2026-04-23');
     expect(fires).toHaveLength(0);
+  });
+
+  /**
+   * One detectPutLottery run whose GEX row holds `callRatio`, with every other
+   * filter passing: does it fire?
+   */
+  async function firesWith(callRatio: string | null): Promise<boolean> {
+    mockSql.mockReset();
+    mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
+    mockSql.mockResolvedValueOnce([
+      { gex_dollars: '500000000', call_ratio: callRatio },
+    ]);
+    mockSql.mockResolvedValueOnce([{ price: '0.42' }]);
+    mockSql.mockResolvedValueOnce([vixRow('20.5')]);
+    return (await detectPutLottery('2026-04-23')).length === 1;
+  }
+
+  // call_ratio is the call share of gamma volume, -1..+1. A value larger than
+  // 1 in size is a row on the old scale: no reading.
+  it.each([
+    ['-4', false], // old scale
+    ['-1', true], // puts only
+    ['-0.5', true],
+    ['0', true], // balanced, or no flow
+    ['0.6', false], // calls outweigh puts 4 to 1
+    [String(2 / 3), false], // exactly 5 to 1: the tuned cutoff
+    ['0.7', true], // more than 5 to 1
+    ['1', true], // calls only
+    ['4', false], // old scale
+    ['199', false], // old scale
+    [null, false],
+    ['NaN', false],
+  ])('call_ratio %s: fires is %s', async (callRatio, expected) => {
+    expect(await firesWith(callRatio)).toBe(expected);
+  });
+
+  it('lets through exactly the strikes the tuned rule did on the old ratio', async () => {
+    // Whole numbers, with several pairs exactly on the cutoff (calls 5x puts).
+    const calls = [0, 1, 50, 99, 100, 101, 300, 499, 500, 501, 600, 1000];
+    const puts = [0, -1, -20, -60, -99, -100, -101, -120, -200, -600, -1000];
+    const disagreements: string[] = [];
+    for (const call of calls) {
+      for (const put of puts) {
+        // The old formula on the signs UW sends, and the old gate on it.
+        const total = call + put;
+        const oldRatio = total === 0 ? 0 : (call - put) / total;
+        const oldGatePasses = oldRatio < 1.5;
+        // A stored row the conversion turns into 1 / old, and a row the
+        // production formula writes from the same volumes.
+        const converted = Math.abs(oldRatio) > 1 ? 1 / oldRatio : oldRatio;
+        const row = { strike: 7105, callGammaVol: call, putGammaVol: put };
+        const written = extractFeatures(
+          [
+            {
+              timestamp: '2026-04-23T15:00:00Z',
+              price: 7142,
+              strikes: [row as GexStrikeRow],
+            },
+          ],
+          'oi',
+          7105,
+        ).callRatio;
+        for (const newRatio of [converted, written]) {
+          if ((await firesWith(String(newRatio))) !== oldGatePasses) {
+            disagreements.push(
+              `calls ${call}, puts ${put}: old ${oldRatio}, new ${newRatio}`,
+            );
+          }
+        }
+      }
+    }
+    expect(disagreements).toEqual([]);
   });
 
   it('rejects when the strike has no GEX row, before the entry price is fetched', async () => {
@@ -556,7 +630,7 @@ describe('detectPutLotteryAllForDate — historical backfill variant', () => {
     mockSql.mockResolvedValueOnce([slot1, slot2]);
     // slot1 augmentation
     mockSql.mockResolvedValueOnce([
-      { gex_dollars: '300000000', call_ratio: '0.6' },
+      { gex_dollars: '300000000', call_ratio: '-0.6' },
     ]);
     mockSql.mockResolvedValueOnce([{ price: '0.42' }]);
     mockSql.mockResolvedValueOnce([vixRow('20.5')]);
@@ -574,7 +648,7 @@ describe('detectPutLotteryAllForDate — historical backfill variant', () => {
     expect(fires.every((f) => f.fireType === 'put_lottery')).toBe(true);
   });
 
-  it('rejects per-slot rows that fail call_ratio cap (>=1.5)', async () => {
+  it('rejects per-slot rows that fail the call_ratio gate', async () => {
     const ok = {
       captured_at: '2026-04-22T16:00:00Z',
       strike: 7090,
@@ -602,10 +676,10 @@ describe('detectPutLotteryAllForDate — historical backfill variant', () => {
     ]);
     mockSql.mockResolvedValueOnce([{ price: '0.30' }]);
     mockSql.mockResolvedValueOnce([vixRow('20.0')]);
-    // tooCallHeavy row's gex returns call_ratio >= 1.5 → filtered before
-    // entry_px / vix lookups
+    // tooCallHeavy row's calls outweigh its puts, but not by more than 5 to 1
+    // → filtered before entry_px / vix lookups
     mockSql.mockResolvedValueOnce([
-      { gex_dollars: '300000000', call_ratio: '1.9' },
+      { gex_dollars: '300000000', call_ratio: String(1 / 1.9) },
     ]);
 
     const fires = await detectPutLotteryAllForDate('2026-04-22');
