@@ -29,8 +29,8 @@ fewer than JUDGE_MIN covered valued fires of its own is judged pooled with their
 Each lies from REFERENCE_FIRST to REFERENCE_LAST and is not one of TARGET_DAYS.
 
 A source covers a window that ends by its last print. A tape with a print at or
-after 15:59 CT ran to the close, and covers a later end too: the cron summed
-whatever had traded.
+after 15:59 CT on the tape's own date ran to the close, and covers a later end
+too: the cron summed whatever had traded.
 
 Exit codes: 0 done (a missed bar under --validate is reported, not an error),
 2 bad arguments, and for a refusal, with the reason on stderr:
