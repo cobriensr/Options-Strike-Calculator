@@ -1,18 +1,24 @@
 """Signing a plan lock with ssh-keygen: the signed message, the signer line, sign and verify.
 
 Signing and verifying are real, with throwaway keys that have no passphrase, made in
-pytest's temp folder. A fake stands in for `subprocess.run` only where the real
+temp folders. A fake stands in for `subprocess.run` only where the real
 ssh-keygen cannot serve: for a result it cannot be made to give (an exit code and
 output that disagree, a hang), to see how it is called, or to show that it is not.
 Every name and hash is made up.
 
 Each real `ssh-keygen` call is a process, so the module shares two keys and one
-signature. The file makes 16 such calls; keep it at that.
+signature. The file makes 16 such calls, plus 5 processes where the agent test runs
+(its key, the agent, `ssh-add` and two signs); keep it at that.
 """
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
+import tempfile
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -73,13 +79,23 @@ def signature(key) -> str:
 
 
 def _fake_run(
-    monkeypatch, returncode: int, stdout: bytes = b"", *, writes: bytes | None = None
+    monkeypatch,
+    returncode: int,
+    stdout: bytes = b"",
+    *,
+    writes: bytes | None = None,
+    during: Callable[[list[str], dict], None] | None = None,
 ) -> list[tuple[list[str], dict]]:
-    """Replace `subprocess.run`; `writes` becomes the `.sig` beside the last argument."""
+    """Replace `subprocess.run`; `writes` becomes the `.sig` beside the last argument.
+
+    `during(argv, kwargs)` runs inside the fake, while the caller's files still exist.
+    """
     calls: list[tuple[list[str], dict]] = []
 
     def run(argv, **kwargs):
         calls.append((argv, kwargs))
+        if during is not None:
+            during(argv, kwargs)
         if writes is not None:
             Path(f"{argv[-1]}.sig").write_bytes(writes)
         return subprocess.CompletedProcess(argv, returncode, stdout, b"")
@@ -335,6 +351,91 @@ def test_sign_leaves_the_terminal_to_ssh_keygen(monkeypatch, tmp_path):
     [(_, kwargs)] = calls
     redirects = {"stdin", "stdout", "stderr", "capture_output", "input"}
     assert not (redirects | {"timeout"}) & set(kwargs)
+
+
+def test_sign_gives_ssh_keygen_no_agent_to_reach(monkeypatch, tmp_path):
+    callers_socket = str(tmp_path / "agent.sock")
+    monkeypatch.setenv("SSH_AUTH_SOCK", callers_socket)
+    monkeypatch.setenv("MADE_UP_VARIABLE", "made-up value")
+
+    def check(argv, kwargs):
+        env = kwargs.get("env")
+        assert env is not None, "ssh-keygen got the caller's environment"
+        socket = env["SSH_AUTH_SOCK"]
+        assert env == {**os.environ, "SSH_AUTH_SOCK": socket}
+        assert env["MADE_UP_VARIABLE"] == "made-up value"
+        assert socket and socket != callers_socket
+        # In `sign`'s own folder, where nobody else can put a listener, and never made.
+        assert Path(socket).parent == Path(argv[-1]).parent
+        assert not Path(socket).exists()
+
+    calls = _fake_run(monkeypatch, 0, writes=SIGNATURE_FILE, during=check)
+
+    signing.sign(_message(), tmp_path / "k")
+
+    assert len(calls) == 1
+
+
+def _agent_tools() -> list[str] | None:
+    """`ssh-keygen`, `ssh-agent` and `ssh-add` of one build, for a test's own agent.
+
+    None for Windows's own build: its agent is a service, and it can't use Git's.
+    """
+    tools = [shutil.which(name) for name in ("ssh-keygen", "ssh-agent", "ssh-add")]
+    if None in tools:
+        return None
+    folders = {Path(tool).parent for tool in tools}
+    if len(folders) != 1:
+        return None
+    last_two = [part.lower() for part in folders.pop().parts[-2:]]
+    return None if last_two == ["system32", "openssh"] else tools
+
+
+_AGENT_TOOLS = _agent_tools()
+
+
+@pytest.mark.skipif(
+    _AGENT_TOOLS is None,
+    reason="needs ssh-keygen, ssh-agent and ssh-add of one build other than Windows's",
+)
+def test_sign_ignores_an_agent_that_holds_the_key(monkeypatch):
+    ssh_keygen, ssh_agent, ssh_add = _AGENT_TOOLS
+    # Not `tmp_path`: a Unix socket's path is capped at about 100 bytes.
+    with tempfile.TemporaryDirectory() as folder:
+        key = _make_key(Path(folder))
+        socket = Path(folder, "agent.sock")
+        # Git's build takes its home folder from HOME: keep it off the real ~/.ssh.
+        env = {**os.environ, "SSH_AUTH_SOCK": str(socket), "HOME": folder}
+        agent = subprocess.Popen(
+            [ssh_agent, "-D", "-a", str(socket)], env=env, stdout=subprocess.DEVNULL
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not socket.exists():
+                waiting = agent.poll() is None and time.monotonic() < deadline
+                assert waiting, "ssh-agent did not start"
+                time.sleep(0.05)
+            subprocess.run([ssh_add, str(key)], env=env, check=True, timeout=30)
+            key.unlink()  # only the `.pub` is left, so a signature needs the agent
+
+            # The control: the agent signs when it can be reached, which is the hole.
+            control = Path(folder, "control")
+            control.write_bytes(_message())
+            subprocess.run(
+                [ssh_keygen, "-Y", "sign", "-f", str(key)]
+                + ["-n", signing.SIGN_NAMESPACE, str(control)],
+                env=env,
+                check=True,
+                timeout=30,
+            )
+            assert Path(f"{control}.sig").read_bytes().startswith(b"-----BEGIN SSH")
+
+            monkeypatch.setenv("SSH_AUTH_SOCK", str(socket))
+            with pytest.raises(SigningError, match="did not sign"):
+                signing.sign(_message(), key)
+        finally:
+            agent.kill()
+            agent.wait(timeout=10)
 
 
 @pytest.mark.parametrize(

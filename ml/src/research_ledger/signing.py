@@ -10,6 +10,7 @@ it to the standard library, `constants` and `store`.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -150,6 +151,10 @@ def sign(message: bytes, key_path: Path) -> str:
     because the owner is typing that passphrase. The message goes into a new folder,
     because over an existing `.sig` ssh-keygen asks before it overwrites, and with no
     answer it exits 0 and leaves the old signature.
+
+    An ssh-agent that holds the key would sign with no passphrase, so
+    `SSH_AUTH_SOCK` names a path in that folder that is never made. Unsetting it is
+    not enough: Windows's build then tries its own agent's pipe.
     """
     ssh_keygen = find_ssh_keygen()
     with tempfile.TemporaryDirectory() as folder:
@@ -157,7 +162,8 @@ def sign(message: bytes, key_path: Path) -> str:
         message_file.write_bytes(message)
         done = subprocess.run(
             [ssh_keygen, "-Y", "sign", "-f", str(key_path)]
-            + ["-n", SIGN_NAMESPACE, str(message_file)]
+            + ["-n", SIGN_NAMESPACE, str(message_file)],
+            env={**os.environ, "SSH_AUTH_SOCK": str(Path(folder, "no-agent"))},
         )
         signature_file = Path(f"{message_file}.sig")
         signature = signature_file.read_bytes() if signature_file.is_file() else b""
