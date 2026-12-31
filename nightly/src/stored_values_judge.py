@@ -8,7 +8,8 @@ rule that needs several sessions flag the first bad ones before they count as no
 more things are flagged: a night that only a floor kept `zero` from being raised on
 (`_Check.held`), and every session still waiting in a series that a finding covers, while it
 is open or when a silent run finds it (`bar_healthy`), so that a fault's own nights do not
-become normal. A rule that compares with normal runs once the list holds `MIN_HEALTHY`
+become normal. The rules in `_NO_BAR_RULES` are the exception: `bar_healthy` leaves their
+findings alone. A rule that compares with normal runs once the list holds `MIN_HEALTHY`
 sessions it can use, and "usual" is their median.
 
 A judgment also says which rules it passed: each rule that ran on a series, had what it needs
