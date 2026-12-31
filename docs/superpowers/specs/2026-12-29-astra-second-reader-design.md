@@ -119,7 +119,7 @@ node .claude/scripts/astra-review.mjs diff [--base <commit>] [--head <commit>]
 
 Both take `--test`, which marks a run that isn't part of the trial. It does everything a normal run does, and `summary` counts it apart.
 
-It reads only committed content, through `git show` and `git diff`, so an untracked file can't get in. A committed file can still be one that `.gitignore` meant to keep out, added by accident with `git add -f`. The check that refuses those runs at the push, which is later. So a file that the head commit's `.gitignore` files match stays out in every form, and goes on the "Not included" list as `ignored by git`. Before sending, it runs `scripts/_lib/private-content.mjs --files` on the finished text, because the pre-commit check doesn't read commit messages. A hit stops the run. The scan also checks the file's own path, so the script runs it from the folder that holds the text and passes only the file name. It can't read past a NUL, so a text that holds one is stopped before the scan.
+It reads only committed content, through `git show` and `git diff`, so an untracked file can't get in. A committed file can still be one that `.gitignore` meant to keep out, added by accident with `git add -f`. The check that refuses those runs at the push, which is later. So the script checks for it before it builds the text ("Ignored files", below). Before sending, it runs `scripts/_lib/private-content.mjs --files` on the finished text, because the pre-commit check doesn't read commit messages. A hit stops the run. The scan also checks the file's own path, so the script runs it from the folder that holds the text and passes only the file name. It can't read past a NUL, so a text that holds one is stopped before the scan.
 
 **`diff`** runs in the change's worktree and covers the merge base with `origin/main` up to `HEAD`. When the owner reads a long branch in parts, `--base` names the last commit they already approved. The script fills the text in this order until it is full:
 
@@ -138,6 +138,16 @@ It reads only committed content, through `git show` and `git diff`, so an untrac
 3. `CLAUDE.md`;
 4. the tracked files the doc names in backticks or links: source files first, then Markdown, then tests, each in order of first mention. A bare name counts when exactly one tracked file ends with it;
 5. a "Not included" list, which also holds a name that matches several files.
+
+**Ignored files.** An ignored file is a committed file that a `.gitignore` rule matches. The script never sends one:
+
+- **In a change, it stops the run** as `private-content`, and the line names the file. That covers every name the change touches, old and new, matched by the rules of the first commit or of the last. Cutting the file out instead was tried first, and a review found renames and swaps that still let its lines through.
+- **The doc itself, or `CLAUDE.md`:** the same.
+- **An import, or a file that a doc names,** goes on the "Not included" list as `ignored by git`. The rules of the last commit decide.
+- **If the rules can't be read,** the run stops as `private-content` too.
+- Matching is case-sensitive, as in the check at the push. So `.ENV.local` isn't caught by a rule for `.env.local`.
+
+Seven tracked files match a rule today, all of them data or experiment output.
 
 **Imports it follows.** TypeScript: static `import … from` and `export … from` with a relative path, where `.js` may stand for `.ts` or `.tsx`. Python: `import a.b`, `from a.b import c`, `from .b import c` and `from . import b, c`. An absolute Python path is tried under the service's folder and its `src/` folder, as `.py` and as a package's `__init__.py`.
 
@@ -194,7 +204,7 @@ The script ends in one of two states. `ran` exits 0. `did-not-run` exits 3, with
 | `tool-use`        | The log shows a tool that isn't on the harmless list                                                                                                 |
 | `held`            | An earlier `tool-use` hasn't been cleared                                                                                                            |
 | `too-large`       | The parts that must be sent don't fit                                                                                                                |
-| `private-content` | A home path or real session id, a NUL, or a run folder under the home folder. Nothing was sent                                                       |
+| `private-content` | A home path or real session id, a NUL, a file that git ignores, or a run folder under the home folder. Nothing was sent                              |
 | `bad-output`      | The answer is empty, or has neither a `### Finding` heading nor `NO FINDINGS`                                                                        |
 
 A usage error exits 2 and sends nothing. For `diff` that includes uncommitted changes to tracked files in the worktree. For `doc` it is only a doc that isn't committed or has uncommitted edits, because the main checkout is shared and another session's open edits there don't matter.
@@ -221,7 +231,7 @@ It runs from a new empty folder with no tools, so both models see exactly the sa
 
 The script merges both answers into one numbered list, in mixed order, and doesn't say who wrote which. The source of each claim goes only into the log.
 
-Left to themselves, the two models lay out a finding differently, which would give the writer away. So the prompts ask both for the same four labels, exactly as written: `**Where:**`, `**Problem:**`, `**Example:**` and `**Confidence:**`. The script leaves out the paragraph that starts with `**Confidence:**`, because Claude tends to explain its own and Astra doesn't. It prints everything else as the model wrote it. A finding that ignores the labels, or that is nothing but its confidence, is printed whole: that may hint at its writer, which is better than losing a sentence. One case does lose text: a finding that quotes a line starting with `**Confidence:**`, as a review of these prompts might, loses that line and the lines right after it. Both raw answers are kept in `docs/tmp/astra/<id>.raw.md`, which nobody gives to the `verifier`.
+Left to themselves, the two models lay out a finding differently, which would give the writer away. So the prompts ask both for the same four labels, exactly as written: `**Where:**`, `**Problem:**`, `**Example:**` and `**Confidence:**`. The script leaves out the paragraph that starts with `**Confidence:**`, because Claude tends to explain its own and Astra doesn't. It prints everything else as the model wrote it. A finding with neither a `**Where:**` nor a `**Problem:**` line is printed whole, its confidence included: that may hint at its writer, which is better than losing a sentence. One case does lose text: a finding that quotes a line starting with `**Confidence:**`, as a review of these prompts might, loses that line and the lines right after it. Both raw answers are kept in `docs/tmp/astra/<id>.raw.md`, which nobody gives to the `verifier`.
 
 ### 6. What happens to the claims
 
