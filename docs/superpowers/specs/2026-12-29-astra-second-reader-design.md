@@ -300,6 +300,9 @@ After a "drop" for both kinds, the script, its prompts and test and the `CLAUDE.
 - The owner's ChatGPT account may let OpenAI train on what is sent. That is a setting in ChatGPT's data controls, and only the owner can see it.
 - The script never reads or prints Codex's login file.
 - Every run up to 2026-12-30, tests only, almost certainly also sent the home path, the Windows user name and the names and descriptions of the skills installed here. Section 3 says what stops that now.
+- **What Codex still adds to a request:** its own instructions and tool list, the run's folder, the shell's name, the date, the time zone, random ids, and the id it gave this installation. The headers hold its version, the Windows build and the login. This comes from one whole request, captured on this machine on 2026-12-31 with a copy of the owner's Codex folder. It held no home path, user name, machine name or skill name.
+- **Not seen in that capture:** what a real ChatGPT login adds, because it used a made-up key.
+- **Usage figures:** Codex also sends some to `ab.chatgpt.com`. One batch held versions, the Windows build, the model, and the names of features and settings. None of the script's text was in it.
 
 ## The two prompts
 
@@ -445,6 +448,7 @@ Findings labelled `real` (the six commits with the plain prompt, and the three s
 
 - **Label check:** two `diff` runs and one `doc` run on 2026-12-30, 22:53 to 22:57 CT. No tool was used, and all 25 findings (Astra 13, Claude 12) had the four labels, in order, with a one-word confidence.
 - **The `doc` run read this design,** and its 12 claims went through one `verifier` as section 6 says. Four separate gaps were real. Three were in this text: when the comparison read ends, where an earlier finding is looked up, and which items Codex adds by itself. The fourth was in the script: it would have sent a file that git ignores if someone had committed it by accident. All four are fixed.
+- **The final review found nine points,** and all nine are settled here or in the script. The worst was the list of installed skills that Codex added to every request.
 - **The formatter that was built first is gone.** It guessed how each model lays out a finding, in about 190 lines, and its review showed inputs where it deleted a sentence. Asking for the labels replaced it.
 
 ### Phase 3: the rule
