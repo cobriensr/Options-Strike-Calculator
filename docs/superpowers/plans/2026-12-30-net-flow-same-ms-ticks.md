@@ -115,9 +115,9 @@ decisions 1–5). Read "The rule" and "How" before any task: the plan does not r
     - `test_returns_only_the_keys_the_statement_returned`: two rows in, the insert's `conn.fetch` returns one
       record `{"ticker": "SPX", "ts": t1}` → `{("SPX", t1)}`.
     - `test_no_rows_make_no_call`: `rows=[]` → `set()`, and `pool.acquire` is never called.
-    - `test_a_transient_error_at_acquire_retries_and_returns_the_replays_keys`: `_pool_acquiring(conn, err,
-"ok")`, with `err` one of the transient errors the suite's retry tests already use → the keys of the
-      second attempt only.
+    - `test_a_transient_error_at_acquire_retries_and_returns_the_replays_keys`: the suite's `_pool_acquiring`
+      helper raises a transient error on the first acquire and succeeds on the second. Use an error the suite's
+      retry tests already use → the keys of the second attempt only.
     - `test_a_transient_error_mid_transaction_returns_only_the_retrys_keys`: a `VALUES`-path table with rows over
       one chunk. Chunk 1's fetch returns `{k1}` and chunk 2's raises a transient error. On the retry, both chunks
       return nothing → `set()`. Keys from a rolled-back attempt must never leak into the result: a leaked key
@@ -213,7 +213,8 @@ decisions 1–5). Read "The rule" and "How" before any task: the plan does not r
 - [ ] **Step 2: Run them to verify they fail**
 
   From `uw-stream/`, run the venv's `python -m pytest tests/test_net_flow.py -q -o addopts="" -p no:cacheprovider`
-  with `-k "ms_floor or amounts or group or place"`. Expected: FAIL on the missing names.
+  (the whole file: a `-k` filter would miss some of the new names). Expected: every new test FAILS on the missing
+  names, and every existing test still passes.
 
 - [ ] **Step 3: Implement the four functions and three constants** in `net_flow.py`, with no change yet to
       `_flush`.
@@ -272,9 +273,9 @@ decisions 1–5). Read "The rule" and "How" before any task: the plan does not r
     insert raises an outage error once; the retry finds the landed leads as repeats; each tick is stored once;
     `flushed_through` moves only after the retry returns.
 
-- [ ] **Step 2: Run them to verify they fail.** Run the `test_net_flow.py` command from Task 2 with
-      `-k "flush or same_ms or resend or rerun or slot or read"`, then the new `test_flush_hold.py` test.
-      Expected: FAIL.
+- [ ] **Step 2: Run them to verify they fail.** Run Task 2's command on `tests/test_net_flow.py`, then on
+      `tests/test_flush_hold.py` with `-k net_flow_hold_retry`. Expected: every new test FAILS, and the existing
+      ones still pass (Step 4 rewires them).
 
 - [ ] **Step 3: Implement `_flush` and the `HandlerMetrics` fields.**
   - `_flush` follows the spec's How steps 1–6 with Task 2's functions: `_group`, then
@@ -375,8 +376,9 @@ decisions 1–5). Read "The rule" and "How" before any task: the plan does not r
     - `test_a_raising_per_ticker_line_still_applies_step_3`: the minute line went out, so the baselines move and
       the dict is cleared. That minute's per-ticker counts are dropped, never counted twice.
 
-- [ ] **Step 2: Run them to verify they fail.** Run the Task 2 command on the two test files. Expected: FAIL on
-      the missing fields.
+- [ ] **Step 2: Run them to verify they fail.** Run Task 2's command with `tests/test_health.py` and
+      `tests/test_pipeline_stats.py` in place of `tests/test_net_flow.py`. Expected: every new test FAILS on the
+      missing fields, and the existing ones still pass.
 
 - [ ] **Step 3: Implement.**
   - `health.py` adds the three counters beside `flush_rows`.
