@@ -11,9 +11,9 @@
  * of its top 10 with zero-gex ties, lowest strike first, which are written
  * with gex_dollars = 0 (and call_ratio = 0 where the strike had no volume
  * gamma either). A later fire at such a strike read that zero row. A zero
- * call_ratio sits under the put gate's CALL_RATIO_MAX and a zero gex_dollars
- * under the call gate's GEX_DOLLARS_MAX, so both gates passed on a row that
- * carried no reading.
+ * call_ratio passes the put gate through its `<= 0` branch, and a zero
+ * gex_dollars passes the call gate by being under GEX_DOLLARS_MAX, so both
+ * gates passed on a row that carried no reading.
  *
  * A zero row is no reading, so the lookup gives null and neither gate fires
  * (owner decision, 2026-12-28). It never reads the strike's last non-zero row
@@ -23,9 +23,12 @@
  * again. There is no same-session bound: a strike that was not in the day's
  * top 10 reads an earlier day's row, as the thresholds were tuned.
  *
- * Known gap, accepted by the owner on 2026-12-30: an all-zero ladder, and the
- * day's first stored ladder, write no feature rows, so the strike's older row
- * answers. See fetchGexTarget for what must close it, and when.
+ * Known gap, accepted by the owner on 2026-12-30: a strike can be left with no
+ * zero row, so its older row answers. That happens after an all-zero ladder or
+ * the day's first stored ladder (no feature rows), for a zero-gex strike that a
+ * mostly-zero ladder leaves out of its top 10, and in history, where the
+ * 2026-12-28 cleanup deleted the broken ladders' rows. See fetchGexTarget for
+ * what must close it, and when.
  *
  * pglite is real Postgres in WASM. Only the Neon driver is replaced, with a
  * Neon-shaped tagged template. gex_target_features, periscope_snapshots,
@@ -182,9 +185,9 @@ describe('fetchGexTarget — the latest oi row answers from any day, a zero late
   });
 
   it('returns a row whose call_ratio is zero but whose gex is not (no volume yet)', async () => {
-    // computeCallRatio gives 0 when call plus put gamma volume is 0, as early
-    // in a session: a real OI reading with a zero ratio. The zero key is
-    // gex_dollars alone.
+    // computeCallRatio gives 0 when neither side has gamma volume, as early in
+    // a session, or when the two are equal in size: a real OI reading with a
+    // zero ratio. The zero key is gex_dollars alone.
     await gexRow({ at: iso(FIRE_AT, -30), gex: 700, callRatio: 0 });
 
     expect(await lookup()).toEqual({ gex: 700, callRatio: 0 });
@@ -423,9 +426,10 @@ describe.each([
     });
 
     it('rejects a zero gex row whose call_ratio alone would pass the put gate', async () => {
-      // 0.6 is under CALL_RATIO_MAX: only the zero gex stops this fire.
+      // 0.8 is above 1 / CALL_RATIO_MAX, so the put gate passes it: only the
+      // zero gex stops this fire.
       await seedPutEvent();
-      await gexRow({ at: iso(FIRE_AT, -1), gex: 0, callRatio: 0.6 });
+      await gexRow({ at: iso(FIRE_AT, -1), gex: 0, callRatio: 0.8 });
 
       expect(await detect()).toEqual([]);
     });
