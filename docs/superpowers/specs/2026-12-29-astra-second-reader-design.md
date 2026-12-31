@@ -221,7 +221,7 @@ It runs from a new empty folder with no tools, so both models see exactly the sa
 
 The script merges both answers into one numbered list, in mixed order, and doesn't say who wrote which. The source of each claim goes only into the log.
 
-Left to themselves, the two models lay out a finding differently, which would give the writer away. So the prompts ask both for the same four labels, exactly as written: `**Where:**`, `**Problem:**`, `**Example:**` and `**Confidence:**`. The script leaves out the paragraph that starts with `**Confidence:**`, because Claude tends to explain its own and Astra doesn't. It prints everything else as the model wrote it. A finding that ignores the labels is printed whole: that may hint at its writer, which is better than losing a sentence. Both raw answers are kept in `docs/tmp/astra/<id>.raw.md`, which nobody gives to the `verifier`.
+Left to themselves, the two models lay out a finding differently, which would give the writer away. So the prompts ask both for the same four labels, exactly as written: `**Where:**`, `**Problem:**`, `**Example:**` and `**Confidence:**`. The script leaves out the paragraph that starts with `**Confidence:**`, because Claude tends to explain its own and Astra doesn't. It prints everything else as the model wrote it. A finding that ignores the labels is printed whole: that may hint at its writer, which is better than losing a sentence. One case does lose text: a finding that quotes a line starting with `**Confidence:**`, as a review of these prompts might, loses that line and the lines right after it. Both raw answers are kept in `docs/tmp/astra/<id>.raw.md`, which nobody gives to the `verifier`.
 
 ### 6. What happens to the claims
 
@@ -339,7 +339,7 @@ Start each finding with a line "### Finding N". Under it, write these four parts
 If you find nothing, answer with the single line NO FINDINGS.
 ```
 
-Two things differ from the prompts that Phase 2 ran:
+Two things differ from the prompts that Phase 2 began with:
 
 - **The "Cases that have broken this repo before" block.** It is copied from the "Cases that bite this repo" list in `.claude/agents/spec-reviewer.md`. Phase 2 ran `diff.md` first without it and then with it (step 3).
 - **The answer format.** Phase 2 asked for a numbered list of the same four things, and each model laid it out in its own way.
