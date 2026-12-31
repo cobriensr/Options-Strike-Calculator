@@ -58,6 +58,7 @@ Files:
 
 - Create `api/_lib/vega-spike.ts`: `detectSpike` moved from the cron unchanged, and `findSpikes(ticker, bars, last)`, which runs it on each of the last `last` bars, each against the bars before it, oldest first.
 - Modify `api/cron/monitor-vega-spike.ts`: read today's all-expiries bars from the open; drop the newest bar; keep those before the close; call `findSpikes` with `VEGA_SPIKE_LOOKBACK_BARS = 5`; insert each hit; then, in every run, set `confluence` on today's rows that don't have it and have a row of the other ticker within `VEGA_SPIKE_CONFLUENCE_WINDOW_SEC`, with one `UPDATE … RETURNING`. It doesn't depend on what this run inserted, so a run that failed between the two writes is made good by the next. The metric counts what `RETURNING` gives back. The response keeps its shape: `fired` is true when any row was inserted, with the newest one's figures.
+  - As built: `BOTH` counts 1 for each run that marked rows, which is one for each pair unless one run marks two pairs, or a third row joins a pair already marked.
 - Modify `api/_lib/constants.ts`: the new constant, with the reason for five beside it (decision 3), and comments that say "finished regular-session minutes".
 - Tests: `api/__tests__/vega-spike.test.ts` (new), `monitor-vega-spike.test.ts`, `monitor-vega-spike-pglite.test.ts`.
 

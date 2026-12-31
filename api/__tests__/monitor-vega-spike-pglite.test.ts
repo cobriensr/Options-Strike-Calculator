@@ -550,6 +550,28 @@ describe('monitor-vega-spike on real SQL: finished regular-session minutes', () 
     ]);
   });
 
+  it('marks a row whose only peer is already marked', async () => {
+    for (const [ticker, clock, marked] of [
+      ['QQQ', '10:00', true],
+      ['SPY', '10:01', false],
+    ] as const) {
+      await pg.query(
+        `INSERT INTO vega_spike_events
+           (ticker, date, timestamp, dir_vega_flow, z_score, vs_prior_max,
+            prior_max, baseline_mad, bars_elapsed, confluence)
+         VALUES ($1, $2::date, $3, 1, 1, 1, 1, 1, 30, $4)`,
+        [ticker, DAY, at(clock), marked],
+      );
+    }
+
+    expect((await run()).confluence).toBe(true);
+
+    expect(await events()).toEqual([
+      expect.objectContaining({ ticker: 'QQQ', confluence: true }),
+      expect.objectContaining({ ticker: 'SPY', confluence: true }),
+    ]);
+  });
+
   it('Only pre-market bars: no row, status ok', async () => {
     await addBars([...ALL_BASELINE, SPIKE, 2_000], '06:35');
 

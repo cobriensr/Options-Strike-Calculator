@@ -18,7 +18,9 @@
  * minute still running, and only a later bar shows that the one before it was
  * rewritten after it ended. Each run judges the last VEGA_SPIKE_LOOKBACK_BARS
  * finished minutes, because two bars can arrive at once and a run can fail.
- * ON CONFLICT (ticker, timestamp) DO NOTHING keeps the first verdict.
+ * A stored alert keeps its first figures (ON CONFLICT (ticker, timestamp) DO
+ * NOTHING). A minute that did not fire is judged again while it is among those
+ * last ones, so a revision in that time can still raise it.
  *
  * Judges the all-expiries series only (`expiry IS NULL`). vega_flow_etf also
  * holds a 0DTE series (`expiry = date`, migration #129) on a ticker's expiry
@@ -27,8 +29,8 @@
  * per minute.
  *
  * A SPY and a QQQ spike within VEGA_SPIKE_CONFLUENCE_WINDOW_SEC seconds get
- * confluence = true. That is decided from the stored rows in every run, so it
- * also holds when different runs stored the two.
+ * confluence = true. That is decided from the stored rows in every run that
+ * evaluated a ticker, so it also holds when different runs stored the two.
  *
  * Stored in vega_spike_events table (migration #93).
  *
