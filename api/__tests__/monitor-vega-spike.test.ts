@@ -37,7 +37,7 @@ vi.mock('../_lib/api-helpers.js', () => ({
   withRetry: mockWithRetry,
 }));
 
-import handler, { detectSpike } from '../cron/monitor-vega-spike.js';
+import handler from '../cron/monitor-vega-spike.js';
 import { Sentry } from '../_lib/sentry.js';
 import { reportCronRun } from '../_lib/axiom.js';
 import logger from '../_lib/logger.js';
@@ -57,149 +57,54 @@ const AUTHORIZED_REQ = () =>
   });
 
 /**
- * Builds a synthetic bar array for one ticker.
+ * What a bar read returns for one ticker: `count` minutes, then one newer,
+ * empty minute. The cron leaves the newest bar out, so the last of the `count`
+ * is the latest one it judges.
  *
- * @param count      - number of bars to generate
- * @param flowValue  - dir_vega_flow assigned to every bar
- * @param lastFlow   - if provided, the LAST bar gets this value instead
- * @param baseTs     - base ISO timestamp; each bar is +1 minute
+ * @param count      - number of minutes the rule sees
+ * @param flowValue  - dir_vega_flow assigned to each of them
+ * @param lastFlow   - if provided, the last of them gets this value instead
  */
-function makeBars(
+function storedBars(
   count: number,
   flowValue: number,
   lastFlow?: number,
-  baseTs = '2026-04-27T14:00:00Z',
 ): Array<{ timestamp: string; dir_vega_flow: string }> {
-  return Array.from({ length: count }, (_, i) => {
-    const ts = new Date(new Date(baseTs).getTime() + i * 60_000).toISOString();
-    const flow =
-      lastFlow !== undefined && i === count - 1 ? lastFlow : flowValue;
-    return { timestamp: ts, dir_vega_flow: String(flow) };
-  });
+  const flows = Array.from({ length: count }, () => flowValue);
+  if (lastFlow !== undefined) flows[count - 1] = lastFlow;
+  flows.push(0); // the newer minute
+
+  return flows.map((flow, i) => ({
+    timestamp: new Date(
+      Date.parse('2026-04-27T14:00:00Z') + i * 60_000,
+    ).toISOString(),
+    dir_vega_flow: String(flow),
+  }));
 }
 
-// ── Pure unit tests: detectSpike ─────────────────────────────
+/** The text of every query the handler ran that holds `fragment`. */
+function queries(fragment: string): string[] {
+  return mockSql.mock.calls
+    .map((c) => (c[0] as readonly string[]).join(''))
+    .filter((text) => text.includes(fragment));
+}
 
-describe('detectSpike — pure unit tests', () => {
-  it('returns null when fewer than 31 bars (gate 4 — insufficient baseline)', () => {
-    // 30 bars total = 29 baseline + 1 candidate; need MIN_BARS_ELAPSED=30 in baseline
-    const bars = makeBars(30, 500_000);
-    expect(detectSpike('SPY', bars)).toBeNull();
-  });
-
-  it('returns null when latest |dir_vega| is below the SPY FLOOR (gate 1)', () => {
-    // 30 prior bars at 100K noise, latest at 200K — below SPY floor of 490K
-    const bars = makeBars(31, 100_000, 200_000);
-    expect(detectSpike('SPY', bars)).toBeNull();
-  });
-
-  it('returns null when latest passes FLOOR but does not exceed 2× prior max (gate 2)', () => {
-    // Prior 30 bars at 300K, latest at 510K (above floor, only 1.7× prior max)
-    const bars = makeBars(31, 300_000, 510_000);
-    expect(detectSpike('SPY', bars)).toBeNull();
-  });
-
-  it('returns null when latest passes FLOOR but z-score is below threshold (gate 3)', () => {
-    // Prior 30 bars alternating 300K / 0 → MAD ≈ 150K → safeMad = 150K.
-    // priorMax = 300K; 2× = 600K. Latest = 650K (passes floor + ratio gate).
-    // score = 650K / 150K ≈ 4.3 < 6 → z-score gate fails.
-    const baseTs = '2026-04-27T14:00:00Z';
-    const mixedBars = [
-      ...Array.from({ length: 30 }, (_, i) => ({
-        timestamp: new Date(
-          new Date(baseTs).getTime() + i * 60_000,
-        ).toISOString(),
-        dir_vega_flow: String(i % 2 === 0 ? 300_000 : 0),
-      })),
-      {
-        timestamp: new Date(
-          new Date(baseTs).getTime() + 30 * 60_000,
-        ).toISOString(),
-        dir_vega_flow: '650000',
-      },
-    ];
-    const result = detectSpike('SPY', mixedBars);
-    // Either returns null (all gates including z-score) or, if somehow non-null,
-    // the score must still be below the threshold.
-    if (result !== null) {
-      expect(result.score).toBeLessThan(Z_THRESHOLD);
-    } else {
-      expect(result).toBeNull();
-    }
-  });
-
-  it('returns the computed payload when all 4 gates pass', () => {
-    // Prior 30 bars at tiny noise (1K each) → priorMax = 1K, MAD = 0 → safeMad = 1
-    // Latest = 600K → floor(490K) ok, ratio(600K >= 2×1K) ok, score(600K/1) >> 6 ok
-    const bars = makeBars(31, 1_000, 600_000);
-    const result = detectSpike('SPY', bars);
-    expect(result).not.toBeNull();
-    expect(result!.ticker).toBe('SPY');
-    expect(result!.dirVegaFlow).toBe(600_000);
-    expect(result!.barsElapsed).toBe(30);
-    expect(result!.priorMax).toBe(1_000);
-    expect(result!.baselineMad).toBeGreaterThanOrEqual(1);
-    expect(result!.score).toBeGreaterThan(Z_THRESHOLD);
-    expect(result!.vsPriorMax).toBeGreaterThanOrEqual(2);
-    expect(result!.timestamp).toBeTruthy();
-  });
-
-  it('returns null for QQQ when |dir_vega| is below the QQQ floor', () => {
-    // QQQ floor is 330K; latest = 200K
-    const bars = makeBars(31, 1_000, 200_000);
-    expect(detectSpike('QQQ', bars)).toBeNull();
-  });
-
-  it('is robust against zero-MAD baseline — uses safeMad floor of 1, no Infinity', () => {
-    // All 30 prior bars identical → MAD = 0 → safeMad = max(0, 1) = 1; score is finite
-    const bars = makeBars(31, 100, 600_000);
-    const result = detectSpike('SPY', bars);
-    expect(result).not.toBeNull();
-    expect(Number.isFinite(result!.score)).toBe(true);
-    expect(result!.baselineMad).toBe(1);
-  });
-
-  it('handles negative dir_vega_flow — uses absolute value throughout', () => {
-    // Prior bars: small positive. Latest: large negative (still a spike in absolute terms)
-    const bars = makeBars(31, 500, -600_000);
-    const result = detectSpike('SPY', bars);
-    expect(result).not.toBeNull();
-    expect(result!.dirVegaFlow).toBe(-600_000); // raw value preserved
-    expect(result!.score).toBeGreaterThan(Z_THRESHOLD);
-  });
-
-  it('takes the middle value of an odd-length baseline as its median, whatever the order', () => {
-    // 31 prior bars holding k² * 10 for k = 1 … 31 (10 … 9610), skewed so the
-    // median and the MAD differ if the middle bar is read unsorted, in a
-    // scrambled order (k = (i * 7 mod 31) + 1 visits every k once). Sorted:
-    // median 2560 (k = 16), MAD 2200. Read unsorted, the middle bar is 1690 and
-    // the MAD 1600, so the score would differ.
-    const bars = makeBars(32, 0, 600_000).map((bar, i) =>
-      i < 31
-        ? { ...bar, dir_vega_flow: String((((i * 7) % 31) + 1) ** 2 * 10) }
-        : bar,
+/** The `vega_spike.fired` counts sent for `ticker` ('BOTH' for a pair). */
+function counts(ticker: string) {
+  return vi
+    .mocked(Sentry.metrics.count)
+    .mock.calls.filter(
+      (c) =>
+        (c[2] as { attributes?: { ticker?: string } } | undefined)?.attributes
+          ?.ticker === ticker,
     );
-    expect(detectSpike('SPY', bars)).toMatchObject({
-      dirVegaFlow: 600_000,
-      priorMax: 9_610,
-      baselineMad: 2_200,
-      barsElapsed: 31,
-      score: 600_000 / 2_200,
-      vsPriorMax: 600_000 / 9_610,
-    });
-  });
+}
 
-  it('applies no absolute floor to a ticker that has none', () => {
-    // 200K is below SPY's 490K floor but the same bars pass for IWM.
-    const bars = makeBars(31, 100, 200_000);
-    expect(detectSpike('SPY', bars)).toBeNull();
-    expect(detectSpike('IWM', bars)).toMatchObject({
-      ticker: 'IWM',
-      dirVegaFlow: 200_000,
-      baselineMad: 1,
-    });
-  });
-});
+/** The rows the confluence UPDATE returns for one SPY and QQQ pair. */
+const MARKED_PAIR = [
+  { ticker: 'SPY', timestamp: new Date('2026-04-27T14:30:00Z') },
+  { ticker: 'QQQ', timestamp: new Date('2026-04-27T14:30:00Z') },
+];
 
 // ── Handler tests ─────────────────────────────────────────────
 
@@ -279,16 +184,32 @@ describe('monitor-vega-spike handler', () => {
     expect(mockSql).not.toHaveBeenCalled();
   });
 
+  it('reads no bars on a market holiday reached with ?force=1, and stays ok', async () => {
+    mockCronGuard.mockReturnValue({ apiKey: '', today: '2026-12-25' });
+    const res = mockResponse();
+
+    await handler(AUTHORIZED_REQ(), res);
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'ok',
+      confluence: false,
+      tickers: { SPY: { fired: false }, QQQ: { fired: false } },
+    });
+    expect(queries('FROM vega_flow_etf')).toEqual([]);
+  });
+
   // ── Happy path: SPY spikes, QQQ does not ────────────────
 
   it('inserts SPY spike row, skips QQQ, returns 200 with correct response shape', async () => {
-    const spyBars = makeBars(31, 1_000, 600_000);
-    const qqqBars = makeBars(31, 1_000, 200_000); // below QQQ floor of 330K
+    const spyBars = storedBars(31, 1_000, 600_000);
+    const qqqBars = storedBars(31, 1_000, 200_000); // below QQQ floor of 330K
 
     // DB call sequence:
     //   1. SELECT bars for SPY  → spyBars
     //   2. INSERT spike for SPY → [{id: 42}]
     //   3. SELECT bars for QQQ  → qqqBars (no spike → no INSERT)
+    //   4. UPDATE confluence    → [] (the default)
     mockSql
       .mockResolvedValueOnce(spyBars)
       .mockResolvedValueOnce([{ id: 42 }])
@@ -302,131 +223,90 @@ describe('monitor-vega-spike handler', () => {
     expect(body).toMatchObject({
       job: 'monitor-vega-spike',
       confluence: false,
+      tickers: {
+        SPY: {
+          fired: true,
+          newRowId: 42,
+          timestamp: '2026-04-27T14:30:00.000Z',
+        },
+        QQQ: { fired: false, score: null, ratio: null },
+      },
     });
-    const tickers = body.tickers as Record<
-      string,
-      { fired: boolean; score: number | null; ratio: number | null }
-    >;
-    expect(tickers['SPY']!.fired).toBe(true);
+    const tickers = body.tickers as Record<string, { score: number | null }>;
     expect(tickers['SPY']!.score).toBeGreaterThan(Z_THRESHOLD);
-    expect(tickers['QQQ']!.fired).toBe(false);
     expect(body).toHaveProperty('durationMs');
 
     // Both bar reads ask for the all-expiries series alone: the table holds a
     // 0DTE series too (monitor-vega-spike-pglite.test.ts runs it on real SQL).
-    const barReads = mockSql.mock.calls
-      .map((c) => (c[0] as readonly string[]).join(''))
-      .filter((text) => text.includes('FROM vega_flow_etf'));
+    const barReads = queries('FROM vega_flow_etf');
     expect(barReads).toHaveLength(2);
     for (const text of barReads) expect(text).toContain('AND expiry IS NULL');
 
     // Only one INSERT (SPY)
-    const insertCalls = mockSql.mock.calls.filter((c) =>
-      (c[0] as readonly string[])
-        .join('')
-        .includes('INSERT INTO vega_spike_events'),
-    );
-    expect(insertCalls).toHaveLength(1);
+    expect(queries('INSERT INTO vega_spike_events')).toHaveLength(1);
+    expect(counts('SPY')).toHaveLength(1);
+    expect(counts('QQQ')).toHaveLength(0);
   });
 
-  // ── Confluence path ───────────────────────────────────────
+  // ── Confluence ────────────────────────────────────────────
+  // Which rows the UPDATE marks is SQL: monitor-vega-spike-pglite.test.ts.
 
-  it('marks both rows confluence=true when both timestamps are within 60s', async () => {
-    const baseTs = '2026-04-27T14:30:00Z';
-    // SPY spikes at minute 30 (last bar of 31-bar series starting at baseTs)
-    const spyBars = makeBars(31, 1_000, 600_000, baseTs);
-    // QQQ spikes 30s after SPY's spike timestamp
-    const spySpikeTs = spyBars.at(-1)!.timestamp;
-    const qqqSpikeTs = new Date(
-      new Date(spySpikeTs).getTime() + 30_000,
-    ).toISOString();
-    const qqqBars = [
-      ...makeBars(30, 1_000, undefined, baseTs),
-      { timestamp: qqqSpikeTs, dir_vega_flow: '400000' },
-    ];
-
-    // DB call sequence:
-    //   1. SELECT bars for SPY  → spyBars
-    //   2. INSERT SPY spike     → [{id: 10}]
-    //   3. SELECT bars for QQQ  → qqqBars
-    //   4. INSERT QQQ spike     → [{id: 11}]
-    //   5. UPDATE confluence    → []
+  it('reports confluence and counts BOTH once when the UPDATE marks a pair', async () => {
     mockSql
-      .mockResolvedValueOnce(spyBars)
-      .mockResolvedValueOnce([{ id: 10 }])
-      .mockResolvedValueOnce(qqqBars)
-      .mockResolvedValueOnce([{ id: 11 }])
-      .mockResolvedValueOnce([]);
+      .mockResolvedValueOnce(storedBars(31, 1_000, 600_000)) // SPY SELECT
+      .mockResolvedValueOnce([{ id: 10 }]) // SPY INSERT
+      .mockResolvedValueOnce(storedBars(31, 1_000, 400_000)) // QQQ SELECT
+      .mockResolvedValueOnce([{ id: 11 }]) // QQQ INSERT
+      .mockResolvedValueOnce(MARKED_PAIR); // UPDATE confluence
 
     const res = mockResponse();
     await handler(AUTHORIZED_REQ(), res);
 
     expect(res._status).toBe(200);
-    const body = res._json as Record<string, unknown>;
-    expect(body.confluence).toBe(true);
-
-    const tickers = body.tickers as Record<string, { fired: boolean }>;
-    expect(tickers['SPY']!.fired).toBe(true);
-    expect(tickers['QQQ']!.fired).toBe(true);
-
-    // UPDATE confluence was called
-    const updateCalls = mockSql.mock.calls.filter((c) =>
-      (c[0] as readonly string[]).join('').includes('UPDATE vega_spike_events'),
+    expect(res._json).toMatchObject({
+      confluence: true,
+      tickers: { SPY: { fired: true }, QQQ: { fired: true } },
+    });
+    expect(queries('UPDATE vega_spike_events')).toHaveLength(1);
+    // One count for the pair, not one for each marked row.
+    expect(counts('BOTH')).toEqual([
+      [
+        'vega_spike.fired',
+        1,
+        { attributes: { ticker: 'BOTH', confluence: 'true' } },
+      ],
+    ]);
+    expect(logger.info).toHaveBeenCalledWith(
+      { marked: MARKED_PAIR },
+      'vega spike confluence detected',
     );
-    expect(updateCalls).toHaveLength(1);
-
-    // Sentry.metrics.count fired with confluence='true'
-    const countMock = vi.mocked(Sentry.metrics.count);
-    const confluenceCalls = countMock.mock.calls.filter(
-      (c) =>
-        c[0] === 'vega_spike.fired' &&
-        (c[2] as { attributes?: { confluence?: string } } | undefined)
-          ?.attributes?.confluence === 'true',
+    expect(reportCronRun).toHaveBeenCalledWith(
+      'monitor-vega-spike',
+      expect.objectContaining({ confluence: true }),
     );
-    expect(confluenceCalls.length).toBeGreaterThanOrEqual(1);
   });
 
-  // ── Confluence NOT triggered when timestamps are too far apart ───
-
-  it('does NOT set confluence when both timestamps are more than 60s apart', async () => {
-    const baseTs = '2026-04-27T14:30:00Z';
-    const spyBars = makeBars(31, 1_000, 600_000, baseTs);
-    const spySpikeTs = spyBars.at(-1)!.timestamp;
-    // QQQ spike is 90s after SPY — outside the 60s window
-    const qqqSpikeTs = new Date(
-      new Date(spySpikeTs).getTime() + 90_000,
-    ).toISOString();
-    const qqqBars = [
-      ...makeBars(30, 1_000, undefined, baseTs),
-      { timestamp: qqqSpikeTs, dir_vega_flow: '400000' },
-    ];
-
+  it('reports no confluence, and no BOTH count, when the UPDATE marks no row', async () => {
     mockSql
-      .mockResolvedValueOnce(spyBars)
-      .mockResolvedValueOnce([{ id: 20 }])
-      .mockResolvedValueOnce(qqqBars)
-      .mockResolvedValueOnce([{ id: 21 }]);
+      .mockResolvedValueOnce(storedBars(31, 1_000, 600_000)) // SPY SELECT
+      .mockResolvedValueOnce([{ id: 20 }]) // SPY INSERT
+      .mockResolvedValueOnce(storedBars(31, 1_000, 400_000)) // QQQ SELECT
+      .mockResolvedValueOnce([{ id: 21 }]); // QQQ INSERT
 
     const res = mockResponse();
     await handler(AUTHORIZED_REQ(), res);
 
     expect(res._status).toBe(200);
-    const body = res._json as Record<string, unknown>;
-    expect(body.confluence).toBe(false);
-
-    // No UPDATE call
-    const updateCalls = mockSql.mock.calls.filter((c) =>
-      (c[0] as readonly string[]).join('').includes('UPDATE vega_spike_events'),
-    );
-    expect(updateCalls).toHaveLength(0);
+    expect(res._json).toMatchObject({ confluence: false });
+    expect(queries('UPDATE vega_spike_events')).toHaveLength(1);
+    expect(counts('BOTH')).toHaveLength(0);
   });
 
   // ── ON CONFLICT path ─────────────────────────────────────
 
-  it('does not fire metric or confluence when INSERT returns empty (duplicate)', async () => {
-    const spyBars = makeBars(31, 1_000, 600_000);
+  it('reports the hit but no fired metric when INSERT returns empty (duplicate)', async () => {
     mockSql
-      .mockResolvedValueOnce(spyBars) // SPY bars
+      .mockResolvedValueOnce(storedBars(31, 1_000, 600_000)) // SPY bars
       .mockResolvedValueOnce([]) // INSERT → ON CONFLICT, no row returned
       .mockResolvedValueOnce([]); // QQQ bars (empty → no spike)
 
@@ -434,9 +314,16 @@ describe('monitor-vega-spike handler', () => {
     await handler(AUTHORIZED_REQ(), res);
 
     expect(res._status).toBe(200);
-    const body = res._json as Record<string, unknown>;
-    const tickers = body.tickers as Record<string, { fired: boolean }>;
-    expect(tickers['SPY']!.fired).toBe(false);
+    const body = res._json as {
+      confluence: boolean;
+      tickers: Record<string, unknown>;
+    };
+    // Baseline of 1,000s: MAD 0, so 1. No newRowId or timestamp: nothing new.
+    expect(body.tickers['SPY']).toEqual({
+      fired: false,
+      score: 600_000,
+      ratio: 600,
+    });
     expect(body.confluence).toBe(false);
     expect(vi.mocked(Sentry.metrics.count)).not.toHaveBeenCalled();
   });
@@ -444,7 +331,7 @@ describe('monitor-vega-spike handler', () => {
   // ── Per-ticker error isolation ───────────────────────────
 
   it('logs error for SPY but still evaluates QQQ when SPY query throws', async () => {
-    const qqqBars = makeBars(31, 1_000, 200_000); // below QQQ floor
+    const qqqBars = storedBars(31, 1_000, 200_000); // below QQQ floor
     const spyError = new Error('DB timeout');
     mockSql
       .mockRejectedValueOnce(spyError) // SPY SELECT fails
@@ -500,7 +387,7 @@ describe('monitor-vega-spike handler', () => {
       score: null,
       ratio: null,
     });
-    expect(mockSql).toHaveBeenCalledTimes(2);
+    expect(mockSql).toHaveBeenCalledTimes(3); // two bar reads and the UPDATE
     expect(vi.mocked(logger).error).toHaveBeenCalledWith(
       expect.objectContaining({ ticker: 'SPY', err: 'db string' }),
       'monitor-vega-spike per-ticker error',
@@ -518,7 +405,7 @@ describe('monitor-vega-spike handler', () => {
     it('reports partial, not ok, when SPY throws and QQQ is evaluated', async () => {
       mockSql
         .mockRejectedValueOnce(new Error('SPY bars timeout')) // SPY SELECT
-        .mockResolvedValueOnce(makeBars(31, 1_000, 200_000)); // QQQ SELECT
+        .mockResolvedValueOnce(storedBars(31, 1_000, 200_000)); // QQQ SELECT
 
       const res = mockResponse();
       await handler(AUTHORIZED_REQ(), res);
@@ -539,11 +426,13 @@ describe('monitor-vega-spike handler', () => {
         expect.objectContaining({ ticker: 'SPY' }),
         'monitor-vega-spike per-ticker error',
       );
+      // One ticker was evaluated, so stored pairs are still marked.
+      expect(queries('UPDATE vega_spike_events')).toHaveLength(1);
     });
 
     it('reports partial, not ok, when QQQ throws and SPY fires', async () => {
       mockSql
-        .mockResolvedValueOnce(makeBars(31, 1_000, 600_000)) // SPY SELECT
+        .mockResolvedValueOnce(storedBars(31, 1_000, 600_000)) // SPY SELECT
         .mockResolvedValueOnce([{ id: 42 }]) // SPY INSERT
         .mockRejectedValueOnce(new Error('QQQ bars timeout')); // QQQ SELECT
 
@@ -609,23 +498,21 @@ describe('monitor-vega-spike handler', () => {
       expect(Sentry.captureException).toHaveBeenCalledWith(qqqError, {
         tags: { ticker: 'QQQ' },
       });
+      // Nothing was evaluated, so there is no confluence UPDATE to fail.
+      expect(queries('UPDATE vega_spike_events')).toEqual([]);
     });
 
-    // The spike INSERT is this cron's only data write: a rejected one must
-    // surface by name, not read as a duplicate or a quiet run.
+    // The spike INSERT stores the alert: a rejected one must surface by name,
+    // not read as a duplicate or a quiet run.
     function insertCalls() {
-      return mockSql.mock.calls.filter((c) =>
-        (c[0] as readonly string[])
-          .join('')
-          .includes('INSERT INTO vega_spike_events'),
-      );
+      return queries('INSERT INTO vega_spike_events');
     }
 
     it('reports partial, with the error and no fired metric, when the SPY spike INSERT rejects', async () => {
       mockSql
-        .mockResolvedValueOnce(makeBars(31, 1_000, 600_000)) // SPY SELECT: spike
+        .mockResolvedValueOnce(storedBars(31, 1_000, 600_000)) // SPY SELECT: spike
         .mockRejectedValueOnce(new Error('insert failed')) // SPY INSERT
-        .mockResolvedValueOnce(makeBars(31, 1_000, 200_000)); // QQQ SELECT: quiet
+        .mockResolvedValueOnce(storedBars(31, 1_000, 200_000)); // QQQ SELECT: quiet
 
       const res = mockResponse();
       await handler(AUTHORIZED_REQ(), res);
@@ -665,9 +552,9 @@ describe('monitor-vega-spike handler', () => {
 
     it('reports error, 500 and one fingerprinted event naming both errors when both spike INSERTs reject', async () => {
       mockSql
-        .mockResolvedValueOnce(makeBars(31, 1_000, 600_000)) // SPY SELECT: spike
+        .mockResolvedValueOnce(storedBars(31, 1_000, 600_000)) // SPY SELECT: spike
         .mockRejectedValueOnce(new Error('SPY insert failed'))
-        .mockResolvedValueOnce(makeBars(31, 1_000, 400_000)) // QQQ SELECT: spike
+        .mockResolvedValueOnce(storedBars(31, 1_000, 400_000)) // QQQ SELECT: spike
         .mockRejectedValueOnce(new Error('QQQ insert failed'));
 
       const res = mockResponse();
@@ -711,23 +598,12 @@ describe('monitor-vega-spike handler', () => {
     });
 
     it('answers 500 and captures the error, never ok, when the confluence UPDATE rejects', async () => {
-      // Same setup as the confluence test: both spike within 60 s, both
-      // INSERTs land, then the UPDATE that marks the pair rejects.
-      const baseTs = '2026-04-27T14:30:00Z';
-      const spyBars = makeBars(31, 1_000, 600_000, baseTs);
-      const qqqSpikeTs = new Date(
-        new Date(spyBars.at(-1)!.timestamp).getTime() + 30_000,
-      ).toISOString();
-      const qqqBars = [
-        ...makeBars(30, 1_000, undefined, baseTs),
-        { timestamp: qqqSpikeTs, dir_vega_flow: '400000' },
-      ];
       const updateError = new Error('update failed');
       mockSql
-        .mockResolvedValueOnce(spyBars)
-        .mockResolvedValueOnce([{ id: 10 }])
-        .mockResolvedValueOnce(qqqBars)
-        .mockResolvedValueOnce([{ id: 11 }])
+        .mockResolvedValueOnce(storedBars(31, 1_000, 600_000)) // SPY SELECT
+        .mockResolvedValueOnce([{ id: 10 }]) // SPY INSERT
+        .mockResolvedValueOnce(storedBars(31, 1_000, 400_000)) // QQQ SELECT
+        .mockResolvedValueOnce([{ id: 11 }]) // QQQ INSERT
         .mockRejectedValueOnce(updateError); // UPDATE confluence
 
       const res = mockResponse();
@@ -747,21 +623,14 @@ describe('monitor-vega-spike handler', () => {
         expect.objectContaining({ status: 'ok' }),
       );
       // No BOTH/confluence metric for a pair that was not marked.
-      const bothCalls = vi
-        .mocked(Sentry.metrics.count)
-        .mock.calls.filter(
-          (c) =>
-            (c[2] as { attributes?: { ticker?: string } } | undefined)
-              ?.attributes?.ticker === 'BOTH',
-        );
-      expect(bothCalls).toHaveLength(0);
+      expect(counts('BOTH')).toHaveLength(0);
     });
 
     it('stays ok, with no failed ticker and no Sentry event, when both tickers evaluate', async () => {
       mockSql
-        .mockResolvedValueOnce(makeBars(31, 1_000, 600_000)) // SPY SELECT
+        .mockResolvedValueOnce(storedBars(31, 1_000, 600_000)) // SPY SELECT
         .mockResolvedValueOnce([{ id: 42 }]) // SPY INSERT
-        .mockResolvedValueOnce(makeBars(31, 1_000, 200_000)); // QQQ SELECT
+        .mockResolvedValueOnce(storedBars(31, 1_000, 200_000)); // QQQ SELECT
 
       const res = mockResponse();
       await handler(AUTHORIZED_REQ(), res);
@@ -782,9 +651,9 @@ describe('monitor-vega-spike handler', () => {
 
   it('reports SPY as fired and QQQ as not when only SPY spikes', async () => {
     mockSql
-      .mockResolvedValueOnce(makeBars(31, 1_000, 600_000)) // SPY SELECT
+      .mockResolvedValueOnce(storedBars(31, 1_000, 600_000)) // SPY SELECT
       .mockResolvedValueOnce([{ id: 42 }]) // SPY INSERT
-      .mockResolvedValueOnce(makeBars(31, 1_000, 200_000)); // QQQ SELECT
+      .mockResolvedValueOnce(storedBars(31, 1_000, 200_000)); // QQQ SELECT
 
     await handler(AUTHORIZED_REQ(), mockResponse());
 
@@ -800,8 +669,8 @@ describe('monitor-vega-spike handler', () => {
 
   it('reports QQQ as fired and SPY as not when only QQQ spikes', async () => {
     mockSql
-      .mockResolvedValueOnce(makeBars(31, 1_000, 200_000)) // SPY SELECT: below floor
-      .mockResolvedValueOnce(makeBars(31, 1_000, 400_000)) // QQQ SELECT: above 330K
+      .mockResolvedValueOnce(storedBars(31, 1_000, 200_000)) // SPY SELECT: below floor
+      .mockResolvedValueOnce(storedBars(31, 1_000, 400_000)) // QQQ SELECT: above 330K
       .mockResolvedValueOnce([{ id: 7 }]); // QQQ INSERT
 
     await handler(AUTHORIZED_REQ(), mockResponse());

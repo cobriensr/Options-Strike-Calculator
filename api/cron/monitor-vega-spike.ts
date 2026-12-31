@@ -1,9 +1,9 @@
 /**
  * GET /api/cron/monitor-vega-spike
  *
- * Reads the 1-min ETF vega flow bars ingested by fetch-greek-flow-etf and
- * detects anomalous directional vega spikes for SPY and QQQ. A "spike" is
- * defined by four concurrent gates:
+ * Alerts on a minute of SPY or QQQ directional vega flow far larger than
+ * anything earlier that day. A "spike" is defined by four concurrent gates
+ * (detectSpike, api/_lib/vega-spike.ts):
  *
  *   1. Floor gate  — |dir_vega_flow| >= VEGA_SPIKE_FLOORS[ticker]
  *   2. Ratio gate  — |dir_vega_flow| >= VEGA_SPIKE_VS_PRIOR_MAX_RATIO × prior max
@@ -13,19 +13,22 @@
  * Uses median + MAD (not mean/std-dev) for the z-score; std-dev is
  * contaminated by the very spike we are detecting.
  *
+ * It judges finished regular-session minutes, the judged one and the baseline
+ * alike. The newest stored bar is left out: fetch-greek-flow-etf stores the
+ * minute still running, and only a later bar shows that the one before it was
+ * rewritten after it ended. Each run judges the last VEGA_SPIKE_LOOKBACK_BARS
+ * finished minutes, because two bars can arrive at once and a run can fail.
+ * ON CONFLICT (ticker, timestamp) DO NOTHING keeps the first verdict.
+ *
  * Judges the all-expiries series only (`expiry IS NULL`). vega_flow_etf also
  * holds a 0DTE series (`expiry = date`, migration #129) on a ticker's expiry
  * days. VEGA_SPIKE_FLOORS was sized on the all-expiries series, and the
  * candidate, the baseline statistics and the elapsed gate each need one row
  * per minute.
  *
- * When BOTH tickers spike in the same invocation and their timestamps are
- * within VEGA_SPIKE_CONFLUENCE_WINDOW_SEC seconds, both rows are updated to
- * confluence = true.
- *
- * Runs after fetch-greek-flow-etf; the monitor reads the previous ingest's
- * bars. ON CONFLICT (ticker, timestamp) DO NOTHING prevents double-fire when
- * ingest is briefly behind.
+ * A SPY and a QQQ spike within VEGA_SPIKE_CONFLUENCE_WINDOW_SEC seconds get
+ * confluence = true. That is decided from the stored rows in every run, so it
+ * also holds when different runs stored the two.
  *
  * Stored in vega_spike_events table (migration #93).
  *
@@ -43,112 +46,48 @@ import { Sentry } from '../_lib/sentry.js';
 import logger from '../_lib/logger.js';
 import { cronGuard, withRetry } from '../_lib/api-helpers.js';
 import { reportCronRun } from '../_lib/axiom.js';
+import { getMarketCloseHourET } from '../../src/data/marketHours.js';
 import {
-  VEGA_SPIKE_FLOORS,
-  VEGA_SPIKE_Z_SCORE_THRESHOLD,
-  VEGA_SPIKE_VS_PRIOR_MAX_RATIO,
-  VEGA_SPIKE_MIN_BARS_ELAPSED,
+  etWallClockToUtcIso,
+  getETMarketOpenUtcIso,
+} from '../../src/utils/timezone.js';
+import {
   VEGA_SPIKE_CONFLUENCE_WINDOW_SEC,
+  VEGA_SPIKE_LOOKBACK_BARS,
 } from '../_lib/constants.js';
+import {
+  findSpikes,
+  type SpikeResult,
+  type VegaFlowBar,
+} from '../_lib/vega-spike.js';
 
 // ── Types ───────────────────────────────────────────────────
-
-interface VegaFlowBar {
-  timestamp: string;
-  dir_vega_flow: string | number;
-}
-
-export interface SpikeResult {
-  ticker: string;
-  timestamp: string;
-  dirVegaFlow: number;
-  score: number;
-  vsPriorMax: number;
-  priorMax: number;
-  baselineMad: number;
-  barsElapsed: number;
-}
 
 interface TickerOutcome {
   fired: boolean;
   score: number | null;
   ratio: number | null;
   newRowId?: number;
-  timestamp?: string;
+  timestamp?: string | Date;
   error?: string;
-}
-
-// ── Pure detection helpers ──────────────────────────────────
-
-function median(sorted: number[]): number {
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 0
-    ? (sorted[mid - 1]! + sorted[mid]!) / 2
-    : sorted[mid]!;
-}
-
-/**
- * Detects whether the last bar in `bars` is a vega spike.
- *
- * @param ticker - 'SPY' or 'QQQ'
- * @param bars   - Today's all-expiries 1-min bars for this ticker, one per
- *                 minute, ordered ascending. Must have at least
- *                 VEGA_SPIKE_MIN_BARS_ELAPSED + 1 entries.
- * @returns SpikeResult if all 4 gates pass, null otherwise.
- */
-export function detectSpike(
-  ticker: string,
-  bars: VegaFlowBar[],
-): SpikeResult | null {
-  // Gate 4: need at least MIN_BARS_ELAPSED + 1 bars total (baseline + candidate)
-  if (bars.length < VEGA_SPIKE_MIN_BARS_ELAPSED + 1) return null;
-
-  const candidate = bars.at(-1)!;
-  const baseline = bars.slice(0, -1);
-  const barsElapsed = baseline.length;
-
-  const candAbs = Math.abs(Number(candidate.dir_vega_flow));
-  const floor = VEGA_SPIKE_FLOORS[ticker] ?? 0;
-
-  // Gate 1: absolute floor
-  if (candAbs < floor) return null;
-
-  const priorAbs = baseline.map((b) => Math.abs(Number(b.dir_vega_flow)));
-  const priorAbsSorted = [...priorAbs].sort((a, b) => a - b);
-  const priorMax = Math.max(...priorAbs);
-
-  // Gate 2: ratio vs prior max
-  if (candAbs < VEGA_SPIKE_VS_PRIOR_MAX_RATIO * priorMax) return null;
-
-  // Gate 3: robust z-score using median + MAD
-  const med = median(priorAbsSorted);
-  const deviations = priorAbsSorted.map((x) => Math.abs(x - med));
-  const mad = median(deviations.sort((a, b) => a - b));
-  const safeMad = Math.max(mad, 1);
-  const score = candAbs / safeMad;
-  if (score < VEGA_SPIKE_Z_SCORE_THRESHOLD) return null;
-
-  return {
-    ticker,
-    timestamp: candidate.timestamp,
-    dirVegaFlow: Number(candidate.dir_vega_flow),
-    score,
-    vsPriorMax: candAbs / priorMax,
-    priorMax,
-    baselineMad: safeMad,
-    barsElapsed,
-  };
 }
 
 // ── Per-ticker evaluation ───────────────────────────────────
 
-async function evaluateTicker(
+/** The hits among the latest finished regular-session minutes, oldest first. */
+async function findTodaysSpikes(
   ticker: string,
   today: string,
-): Promise<{ outcome: TickerOutcome; spike: SpikeResult | null }> {
-  const sql = getDb();
+): Promise<SpikeResult[]> {
+  const open = getETMarketOpenUtcIso(today);
+  const closeHour = getMarketCloseHourET(today);
+  const close =
+    closeHour == null ? null : etWallClockToUtcIso(today, closeHour * 60);
+  // A market holiday (reached with ?force=1) has no session to judge.
+  if (open == null || close == null) return [];
 
-  const rawBars = await withRetry(
+  const sql = getDb();
+  const rows = await withRetry(
     () =>
       sql`
       SELECT timestamp, dir_vega_flow
@@ -156,68 +95,77 @@ async function evaluateTicker(
       WHERE ticker = ${ticker}
         AND date = ${today}
         AND expiry IS NULL
+        AND timestamp >= ${open}
       ORDER BY timestamp ASC
     `,
   );
-  const bars = rawBars as VegaFlowBar[];
 
-  const spike = detectSpike(ticker, bars);
+  // Drop the newest bar first, then everything from the close on: the close's
+  // own minute is what shows that the last session minute is finished.
+  const closeMs = Date.parse(close);
+  const finished = (rows as VegaFlowBar[])
+    .slice(0, -1)
+    .filter((bar) => new Date(bar.timestamp).getTime() < closeMs);
 
-  if (!spike) {
-    return {
-      outcome: { fired: false, score: null, ratio: null },
-      spike: null,
-    };
-  }
+  return findSpikes(ticker, finished, VEGA_SPIKE_LOOKBACK_BARS);
+}
 
-  const result = await withRetry(
-    () => sql`
-    INSERT INTO vega_spike_events (
-      ticker, date, timestamp, dir_vega_flow, z_score, vs_prior_max,
-      prior_max, baseline_mad, bars_elapsed, confluence
-    ) VALUES (
-      ${ticker}, ${today}, ${spike.timestamp}, ${spike.dirVegaFlow},
-      ${spike.score}, ${spike.vsPriorMax}, ${spike.priorMax},
-      ${spike.baselineMad}, ${spike.barsElapsed}, false
-    )
-    ON CONFLICT (ticker, timestamp) DO NOTHING
-    RETURNING id
-  `,
-  );
+async function evaluateTicker(
+  ticker: string,
+  today: string,
+): Promise<TickerOutcome> {
+  const spikes = await findTodaysSpikes(ticker, today);
+  const sql = getDb();
+  let stored: TickerOutcome | null = null;
 
-  if (result.length === 0) {
+  // Oldest first, so the newest row this run adds is the one reported.
+  for (const spike of spikes) {
+    const result = await withRetry(
+      () => sql`
+      INSERT INTO vega_spike_events (
+        ticker, date, timestamp, dir_vega_flow, z_score, vs_prior_max,
+        prior_max, baseline_mad, bars_elapsed, confluence
+      ) VALUES (
+        ${ticker}, ${today}, ${spike.timestamp}, ${spike.dirVegaFlow},
+        ${spike.score}, ${spike.vsPriorMax}, ${spike.priorMax},
+        ${spike.baselineMad}, ${spike.barsElapsed}, false
+      )
+      ON CONFLICT (ticker, timestamp) DO NOTHING
+      RETURNING id
+    `,
+    );
+
     // Duplicate — already in DB from a prior run
-    return {
-      outcome: { fired: false, score: spike.score, ratio: spike.vsPriorMax },
-      spike: null,
-    };
-  }
+    if (result.length === 0) continue;
 
-  const newRowId = Number((result[0] as { id: number }).id);
-
-  logger.info(
-    {
-      ticker,
-      timestamp: spike.timestamp,
-      score: spike.score,
-      vsPriorMax: spike.vsPriorMax,
-      dirVegaFlow: spike.dirVegaFlow,
-    },
-    'vega spike fired',
-  );
-  Sentry.metrics.count('vega_spike.fired', 1, {
-    attributes: { ticker, confluence: 'false' },
-  });
-
-  return {
-    outcome: {
+    stored = {
       fired: true,
       score: spike.score,
       ratio: spike.vsPriorMax,
-      newRowId,
+      newRowId: Number((result[0] as { id: number }).id),
       timestamp: spike.timestamp,
-    },
-    spike,
+    };
+    logger.info(
+      {
+        ticker,
+        timestamp: spike.timestamp,
+        score: spike.score,
+        vsPriorMax: spike.vsPriorMax,
+        dirVegaFlow: spike.dirVegaFlow,
+      },
+      'vega spike fired',
+    );
+    Sentry.metrics.count('vega_spike.fired', 1, {
+      attributes: { ticker, confluence: 'false' },
+    });
+  }
+
+  if (stored) return stored;
+  const newest = spikes.at(-1);
+  return {
+    fired: false,
+    score: newest?.score ?? null,
+    ratio: newest?.vsPriorMax ?? null,
   };
 }
 
@@ -239,18 +187,10 @@ export default withCronCheckin('monitor-vega-spike', async (req, res) => {
       SPY: { fired: false, score: null, ratio: null },
       QQQ: { fired: false, score: null, ratio: null },
     };
-    const newSpikes: Record<string, { timestamp: string; rowId: number }> = {};
 
     for (const ticker of EVALUATED_TICKERS) {
       try {
-        const { outcome, spike } = await evaluateTicker(ticker, today);
-        tickers[ticker] = outcome;
-        if (outcome.fired && outcome.newRowId != null && spike) {
-          newSpikes[ticker] = {
-            timestamp: spike.timestamp,
-            rowId: outcome.newRowId,
-          };
-        }
+        tickers[ticker] = await evaluateTicker(ticker, today);
       } catch (err) {
         // A partial run is an ok check-in, so the capture is what puts the
         // failing ticker's error in Sentry (the log line alone is not).
@@ -265,57 +205,53 @@ export default withCronCheckin('monitor-vega-spike', async (req, res) => {
       }
     }
 
-    // ── Confluence check ──────────────────────────────────
-    let confluence = false;
-    const spySpikeInfo = newSpikes['SPY'];
-    const qqqSpikeInfo = newSpikes['QQQ'];
-
-    if (spySpikeInfo && qqqSpikeInfo) {
-      const diffSec =
-        Math.abs(
-          new Date(spySpikeInfo.timestamp).getTime() -
-            new Date(qqqSpikeInfo.timestamp).getTime(),
-        ) / 1000;
-
-      if (diffSec <= VEGA_SPIKE_CONFLUENCE_WINDOW_SEC) {
-        const sql = getDb();
-        await withRetry(
-          () => sql`
-          UPDATE vega_spike_events
-          SET confluence = true
-          WHERE (ticker, timestamp) IN (
-            ('SPY', ${spySpikeInfo.timestamp}),
-            ('QQQ', ${qqqSpikeInfo.timestamp})
-          )
-        `,
-        );
-        confluence = true;
-        // Intentional: this is a SECOND emit on top of the per-ticker emits at
-        // ~line 197. Confluent days will show 3x vega_spike.fired counts (one
-        // per ticker as confluence=false, plus this BOTH/confluence=true). Sum
-        // by `confluence:true` to get confluent-event count; sum by ticker to
-        // get raw event count. Do NOT collapse — Sentry tag-based filtering
-        // depends on the per-ticker rows being present.
-        Sentry.metrics.count('vega_spike.fired', 1, {
-          attributes: { ticker: 'BOTH', confluence: 'true' },
-        });
-        logger.info(
-          {
-            spy: spySpikeInfo.timestamp,
-            qqq: qqqSpikeInfo.timestamp,
-            diffSec,
-          },
-          'vega spike confluence detected',
-        );
-      }
-    }
-
     // A ticker whose evaluation threw is a failed leg (R4): some failing is
     // partial, every ticker failing is error. The success token here is the
     // cron's legacy 'ok'.
     const failedTickers = EVALUATED_TICKERS.filter(
       (t) => tickers[t].error !== undefined,
     ).length;
+
+    // ── Confluence check ──────────────────────────────────
+    // Decided from the stored rows, not from what this run inserted: two runs
+    // may store the two tickers, and a run that failed between its INSERT and
+    // this UPDATE is made good by the next. Skipped when no ticker was
+    // evaluated.
+    let confluence = false;
+    if (failedTickers < EVALUATED_TICKERS.length) {
+      const sql = getDb();
+      const marked = await withRetry(
+        () => sql`
+        UPDATE vega_spike_events AS e
+        SET confluence = true
+        WHERE e.date = ${today}
+          AND NOT e.confluence
+          AND EXISTS (
+            SELECT 1 FROM vega_spike_events AS peer
+            WHERE peer.date = e.date
+              AND peer.ticker <> e.ticker
+              AND abs(extract(epoch FROM peer.timestamp - e.timestamp))
+                <= ${VEGA_SPIKE_CONFLUENCE_WINDOW_SEC}
+          )
+        RETURNING e.ticker, e.timestamp
+      `,
+      );
+
+      if (marked.length > 0) {
+        confluence = true;
+        // Intentional: this is a SECOND emit on top of the per-ticker emits in
+        // evaluateTicker, so a confluent pair shows 3 vega_spike.fired counts.
+        // It counts once for a run that marked rows, not once per row: normally
+        // one count per pair. Sum by `confluence:true` to get confluent-event
+        // count; sum by ticker to get raw event count. Do NOT collapse — Sentry
+        // tag-based filtering depends on the per-ticker rows being present.
+        Sentry.metrics.count('vega_spike.fired', 1, {
+          attributes: { ticker: 'BOTH', confluence: 'true' },
+        });
+        logger.info({ marked }, 'vega spike confluence detected');
+      }
+    }
+
     const derived = deriveCronStatus(failedTickers, EVALUATED_TICKERS.length);
     const status = derived === 'success' ? 'ok' : derived;
 

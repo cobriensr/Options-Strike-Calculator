@@ -223,6 +223,9 @@ export type StrikeIVTicker = (typeof STRIKE_IV_TICKERS)[number];
 // ============================================================
 // DIR VEGA SPIKE MONITOR (Phase 3)
 // See docs/superpowers/specs/dir-vega-spike-monitor-2026-04-27.md
+// The bars the rule reads, judged and baseline alike, are finished
+// regular-session minutes of the day
+// (2026-12-30-vega-spike-finished-minutes.md).
 // ============================================================
 
 /**
@@ -237,16 +240,31 @@ export const VEGA_SPIKE_FLOORS: Record<string, number> = {
   QQQ: 330000, // p99 = 320.2K (n=11760)
 };
 
-/** Robust z-score gate. score = |dir_vega| / MAD(|dir_vega|, prior bars same day). */
+/** Robust z-score gate. score = |dir_vega| / MAD(|dir_vega|, the day's prior bars). */
 export const VEGA_SPIKE_Z_SCORE_THRESHOLD = 6.0;
 
 /** Magnitude must exceed this multiple of the day's prior max |dir_vega_flow|. */
 export const VEGA_SPIKE_VS_PRIOR_MAX_RATIO = 2.0;
 
-/** Minimum bars elapsed in the session before any alert can fire (avoids 9:30 first-bar artifact and stabilizes MAD). */
+/**
+ * Session bars needed before the judged one (stabilizes the MAD): 09:00 CT is
+ * the first minute that can alert.
+ */
 export const VEGA_SPIKE_MIN_BARS_ELAPSED = 30;
 
-/** Window (seconds) within which concurrent SPY+QQQ alerts get the confluence flag. */
+/**
+ * Finished minutes each monitor run judges, the latest ones. More than one
+ * because in about 2% of minutes two new bars arrive at once. Five because the
+ * longest wait seen for a later bar was 131 s, so it also covers a few failed
+ * runs. Older minutes are not judged again, so a value revised hours later
+ * can't raise a stale alert.
+ */
+export const VEGA_SPIKE_LOOKBACK_BARS = 5;
+
+/**
+ * A SPY and a QQQ alert whose bars are at most this many seconds apart both get
+ * the confluence flag, whichever runs stored them.
+ */
 export const VEGA_SPIKE_CONFLUENCE_WINDOW_SEC = 60;
 
 // ============================================================
