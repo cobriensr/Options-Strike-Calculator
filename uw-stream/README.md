@@ -693,7 +693,7 @@ counts, leave out the minutes with a held, split, retried (a
 `db transient error; retrying` line whose `label` is
 `bulk_insert_returning_keys:ws_net_flow_per_ticker`: a replayed chunk) or
 failed `net_flow` flush, and the minute after each (a retry counts its repeats
-when it runs, which can be past the minute boundary).
+when it returns, which can be past the minute boundary).
 
 The net-flow rollup has one edge with a shifted tick: see "A shifted tick"
 under Rollups.
