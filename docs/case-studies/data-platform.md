@@ -18,11 +18,13 @@ This is a single-owner tool for trading same-day S&P 500 index options, and I tr
 
 ## What I put in place, and why
 
-Claude Code agent sessions made 396 of the 402 commits to `uw-stream/` and all 175 to `nightly/`.
+Claude Code agent sessions made 396 of the 402 commits to `uw-stream/` and all 178 to `nightly/`.
 
 **Channels split across sockets under the caps** ([config.py](../../uw-stream/src/config.py), [router.py](../../uw-stream/src/router.py)). The service joins 267 channels on 9 sockets, at most 45 a socket, leaving margin under 50. The split is computed from the channel list, a layout that would need more than 10 connections stops the boot, and the router now reports the provider's error frames. The cost is the connection cap: 9 of the 10 connections are in use.
 
 **Two sockets for every option-trade channel** ([option_trades.py](../../uw-stream/src/handlers/option_trades.py)). Each of the 86 per-ticker option-trade channels is joined on two sockets. The second copy of a trade is dropped by its id in memory, before the write queue, because the live alerts sum premium there; `ON CONFLICT (ws_trade_id) DO NOTHING` catches it again in the database. The memory check keeps two maps that rotate every 60 seconds, so its size is bounded by time. The reason: 60–65% of the drops on the two trade sockets came with no other socket dropping within 2–3 seconds, gaps a mirror should cover. The cost is every option trade sent twice. Some failures remain: a join lost on one socket is hidden by the other's acknowledgement, and a full queue can drop the first copy so that the second is thrown away as a duplicate. Nothing else is mirrored.
+
+**Sockets that stay connected and go quiet** ([stuck_sockets.py](../../uw-stream/src/stuck_sockets.py)). A socket that drops reconnects by itself; one that stays connected and stops sending passes every connection check. A watchdog looks every 5 seconds. A trade socket with no trade for 60 seconds, while its twin received at least 100 trade messages, is reported to Sentry and forced to reconnect; the twin carries the trades for the 2 seconds or so that takes. If both copies of a trade feed go 60 seconds without a trade during the regular session, both are reported and reconnected. A change on December 30 extends the watch to the sockets that carry net flow and dealer positioning, from 15 minutes after the open to the close: 6 minutes with no data brings one reconnect and an alert, and 2 minutes disconnected brings an alert. It went live after that day's close and has yet to run through a session. A socket is forced to reconnect at most once every 5 minutes, and alerts are held to one every 5 minutes for each socket, and separately for each twin pair. The checks judge whole sockets, so they miss one channel going quiet while the rest of its socket keeps sending.
 
 **Writes that are safe to repeat** ([db.py](../../uw-stream/src/db.py)). Every table the service writes has a conflict key built from the data: the provider's trade and alert ids, its timestamps (cut to the minute where rows are per minute), the trade date, or a fixed grid of session times. Two tables are the exceptions: a settings row keyed on the process's start time, and a list replaced inside its parent row's transaction. Writes normally go in batches of 500 rows or every 2 seconds, and each queue is bounded and drops the oldest when full. The cost of "insert or ignore": a futures bar written from a partial minute stays partial until a repair rebuilds it, and two identical dark-pool prints, which carry no id, merge into one.
 
@@ -46,7 +48,7 @@ As of December 30, 2026:
 - 267 channels on 9 sockets, 353 joins with the mirrors.
 - 1,072 drops from October 29 to November 13, 2026, before the mirrors.
 - Night-time compute (18:00–05:00 CT): 90,206 CU-seconds on December 3, then 36,280 and 33,102 on December 9 and 10.
-- Tests: `uw-stream` has 55 test files and 2,743 test functions; `nightly` has 26 files and 1,045.
+- Tests: `uw-stream` has 55 test files and 2,743 test functions; `nightly` has 28 files and 1,095.
 
 ## What's still open
 
