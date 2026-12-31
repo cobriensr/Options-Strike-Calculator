@@ -621,6 +621,74 @@ jobs:
         # project's own gate rots (AUD-H5).
         run: npm run audit
 
+  # The Security Audit reads package-lock.json only. This is the same check for
+  # the four Python requirements.txt files, and it is outside the Deploy Gate's
+  # `needs` for the same reason.
+  python-audit:
+    name: Python Security Audit
+    needs: [changes]
+    # Every push to main, because a new advisory needs no change here to matter.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.ml == 'true' || needs.changes.outputs.sidecar == 'true' || needs.changes.outputs.uw_stream == 'true' || needs.changes.outputs.nightly == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v6
+        with:
+          # Matches the python:3.12-slim production images.
+          python-version: '3.12'
+
+      - name: Install pip-audit
+        run: pip install pip-audit==2.10.1
+
+      # Each lock is read against two feeds, because each misses something. On
+      # 2026-12-31 PyPI's did not list the critical Brotli flaw against pyarrow
+      # 23.0.1, and OSV's did. OSV's passes a package it has never heard of, and
+      # PyPI's, with `--strict`, fails on one. The locks pin every package, so
+      # they are read as they are. ml/requirements.txt has open ranges, so pip
+      # resolves it, which already fails on an unknown package.
+      - name: Python security audit
+        run: |
+          # Reviewed exceptions, each with why it cannot hurt us. Remove one
+          # when its package moves to a fixed release.
+          ignore=(
+            # pillow 13.0.0, no fixed release: only ImageMath divide and modulo
+            # are affected, and no Python here uses ImageMath.
+            --ignore-vuln CVE-2026-137940
+          )
+          # uw-stream only: orjson 3.10.5, pinned on purpose (requirements.in).
+          ignore_uw_stream=(
+            # dumps recursion. The advisory lists every version before the fix,
+            # but the crash comes from 3.10.6 removing a capacity check, which
+            # 3.10.5 still has.
+            --ignore-vuln CVE-2025-67221
+            # Key-cache collision, no fixed release: it decodes Unusual Whales
+            # frames and our own database's JSON, and makes no access decision
+            # from either.
+            --ignore-vuln CVE-2026-111182
+            # Needs a released memoryview, no fixed release: it passes str or
+            # bytes.
+            --ignore-vuln CVE-2026-111189
+          )
+          failed=0
+          for service in nightly sidecar uw-stream; do
+            skip=("${ignore[@]}")
+            if [ "$service" = uw-stream ]; then skip+=("${ignore_uw_stream[@]}"); fi
+            for feed in osv pypi; do
+              echo "== $service/requirements.txt ($feed)"
+              pip-audit -s "$feed" --strict --no-deps --disable-pip "${skip[@]}" \
+                -r "$service/requirements.txt" || failed=1
+            done
+          done
+          echo "== ml/requirements.txt (osv)"
+          pip-audit -s osv --strict "${ignore[@]}" -r ml/requirements.txt || failed=1
+          exit "$failed"
+
   # Two shards, each on its own runner with its own dev server. E2E needs
   # `changes` alone, so it runs beside the app jobs and not after them: it
   # needs nothing from them (the specs run against the dev server), and the
