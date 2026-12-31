@@ -1,0 +1,318 @@
+"""The two files of the nightly stored-values check: the history and the open findings.
+
+The history is gzipped strict JSON, so NaN and infinity can't reach it, and holds the whole
+`State` but its open findings, which have their own file. Both are of `VERSION`. Loading
+refuses anything else with `ValueError`: a damaged file must never read as an empty one, or
+every table would be seeded again in silence.
+
+Spec: docs/superpowers/specs/2026-12-29-stored-values-check-design.md
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import math
+import os
+import zlib
+from collections.abc import Callable, Mapping
+from dataclasses import asdict
+from datetime import date
+from pathlib import Path
+from typing import Any, get_args
+
+from stored_values_figures import ColumnFigures, GroupRows, PairDay
+from stored_values_judge import Entry, Finding, Rule, Series, TableHistory
+from stored_values_run import Key, OpenFinding, State
+
+VERSION = 1
+
+Parse = Callable[[object], Any]
+
+# ---------------------------------------------------------------------------
+# Strict reading of parsed JSON
+# ---------------------------------------------------------------------------
+
+
+def _of(kind: type, value: object) -> Any:
+    """`value` when its type is exactly `kind`: true is not a number here."""
+    if type(value) is not kind:
+        raise ValueError(f"a {kind.__name__} was expected")
+    return value
+
+
+def _number(value: object) -> float:
+    if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
+        raise ValueError("a finite number was expected")
+    return value
+
+
+def _int(value: object) -> int:
+    return _of(int, value)
+
+
+def _bool(value: object) -> bool:
+    return _of(bool, value)
+
+
+def _str(value: object) -> str:
+    return _of(str, value)
+
+
+def _date(value: object) -> date:
+    return date.fromisoformat(_str(value))
+
+
+def _or_none(parse: Parse) -> Parse:
+    return lambda value: None if value is None else parse(value)
+
+
+def _list(parse: Parse) -> Parse:
+    return lambda value: [parse(item) for item in _of(list, value)]
+
+
+def _record(parsers: Mapping[str, Parse], value: object) -> dict[str, Any]:
+    """An object with exactly these keys, each read by its parser."""
+    found = _of(dict, value)
+    if found.keys() != parsers.keys():
+        raise ValueError(f"expected the keys {', '.join(parsers)}")
+    return {key: parse(found[key]) for key, parse in parsers.items()}
+
+
+def _unique(pairs: list[tuple[Any, Any]]) -> dict[Any, Any]:
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("an entry is there twice")
+    return found
+
+
+def _versioned(value: object, parsers: Mapping[str, Parse]) -> dict[str, Any]:
+    """A file's top object: `version` first, so another version is named as such."""
+    found = _of(dict, value)
+    if _of(int, found.get("version")) != VERSION:
+        raise ValueError(f"not a version {VERSION} file")
+    return _record({"version": _number, **parsers}, found)
+
+
+# ---------------------------------------------------------------------------
+# The history
+# ---------------------------------------------------------------------------
+
+_GROUP_ROWS: Mapping[str, Parse] = {
+    "rows": _int,
+    "moments": _int,
+    "first_min": _or_none(_int),
+    "last_min": _or_none(_int),
+    "wrong_day": _int,
+    "outside": _int,
+}
+_COLUMN_FIGURES: Mapping[str, Parse] = {
+    "rows": _int,
+    "empty": _int,
+    "zero": _int,
+    "negative": _int,
+    "low": _or_none(_number),
+    "high": _or_none(_number),
+    "total": _or_none(_number),
+    "size": _or_none(_number),
+    "moments": _int,
+    "zero_moments": _int,
+}
+
+
+def _series_to_json(series: Series) -> dict[str, object]:
+    def entries(found: list[Entry]) -> list[dict[str, object]]:
+        return [
+            {
+                "session": entry.session.isoformat(),
+                "flagged": entry.flagged,
+                "early_close": entry.early_close,
+                "figures": asdict(entry.figures),
+            }
+            for entry in found
+        ]
+
+    return {"recent": entries(series.recent), "healthy": entries(series.healthy)}
+
+
+def _series(figures: type, parsers: Mapping[str, Parse]) -> Parse:
+    def entry(value: object) -> Entry:
+        found = _record(
+            {
+                "session": _date,
+                "flagged": _bool,
+                "early_close": _bool,
+                "figures": lambda one: figures(**_record(parsers, one)),
+            },
+            value,
+        )
+        return Entry(**found)
+
+    return lambda value: Series(**_record({"recent": _list(entry), "healthy": _list(entry)}, value))
+
+
+def _history_to_json(history: TableHistory) -> dict[str, object]:
+    return {
+        "judged": _day_to_json(history.judged),
+        "tape_judged": _day_to_json(history.tape_judged),
+        "seed_through": _day_to_json(history.seed_through),
+        "groups": {label: _series_to_json(series) for label, series in history.groups.items()},
+        "columns": [
+            [group, column, _series_to_json(series)]
+            for (group, column), series in history.columns.items()
+        ],
+    }
+
+
+def _history(value: object) -> TableHistory:
+    group_series = _series(GroupRows, _GROUP_ROWS)
+    column_series = _series(ColumnFigures, _COLUMN_FIGURES)
+
+    def column(row: object) -> tuple[tuple[str, str], Series]:
+        group, name, series = _of(list, row)
+        return (_str(group), _str(name)), column_series(series)
+
+    found = _record(
+        {
+            "judged": _or_none(_date),
+            "tape_judged": _or_none(_date),
+            "seed_through": _or_none(_date),
+            "groups": lambda groups: {
+                label: group_series(series) for label, series in _of(dict, groups).items()
+            },
+            "columns": lambda rows: _unique(_list(column)(rows)),
+        },
+        value,
+    )
+    return TableHistory(**found)
+
+
+def _histories(value: object) -> dict[str, TableHistory]:
+    return {name: _history(history) for name, history in _of(dict, value).items()}
+
+
+def _day_to_json(day: date | None) -> str | None:
+    return None if day is None else day.isoformat()
+
+
+def _tickers(value: object) -> frozenset[str]:
+    return frozenset(_list(_str)(value))
+
+
+def _pair_day(value: object) -> PairDay:
+    return PairDay(
+        **_record(
+            {"session": _date, "traded": _tickers, "lottery": _tickers, "silent_boom": _tickers},
+            value,
+        )
+    )
+
+
+def save_history(state: State, path: Path) -> None:
+    """Write everything but the open findings. A run killed while writing, or a figure that is
+    NaN or infinite (`ValueError`), leaves the file that was there."""
+    payload = {
+        "version": VERSION,
+        "tables": {name: _history_to_json(found) for name, found in state.tables.items()},
+        "restarting": {key: _history_to_json(found) for key, found in state.restarting.items()},
+        "restarts_done": sorted(state.restarts_done),
+        "pairs": [
+            {
+                "session": day.session.isoformat(),
+                "traded": sorted(day.traded),
+                "lottery": sorted(day.lottery),
+                "silent_boom": sorted(day.silent_boom),
+            }
+            for day in state.pairs
+        ],
+        "ratio_judged": _day_to_json(state.ratio_judged),
+        "ratio_seed_through": _day_to_json(state.ratio_seed_through),
+        "pairs_judged": _day_to_json(state.pairs_judged),
+    }
+    data = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f"{path.name}.part")
+    partial.write_bytes(gzip.compress(data))
+    os.replace(partial, path)
+
+
+def _refuse(token: str) -> None:
+    raise ValueError(f"{token} is not strict JSON")
+
+
+def load_history(path: Path) -> State:
+    """The state of a history file, with no open findings. A missing file raises
+    `FileNotFoundError`, a damaged or malformed one `ValueError`."""
+    raw = path.read_bytes()
+    try:
+        data = gzip.decompress(raw)
+    except (OSError, EOFError, zlib.error) as error:
+        raise ValueError(f"not a whole gzip file: {type(error).__name__}") from None
+    found = _versioned(
+        json.loads(data, parse_constant=_refuse),
+        {
+            "tables": _histories,
+            "restarting": _histories,
+            "restarts_done": _list(_str),
+            "pairs": _list(_pair_day),
+            "ratio_judged": _or_none(_date),
+            "ratio_seed_through": _or_none(_date),
+            "pairs_judged": _or_none(_date),
+        },
+    )
+    del found["version"]
+    found["restarts_done"] = set(found["restarts_done"])
+    return State(**found)
+
+
+# ---------------------------------------------------------------------------
+# The open findings
+# ---------------------------------------------------------------------------
+
+
+def open_to_json(state: State) -> dict[str, object]:
+    return {
+        "version": VERSION,
+        "open": [
+            asdict(entry.finding)
+            | {
+                "session": entry.finding.session.isoformat(),
+                "first": entry.first.isoformat(),
+                "last": entry.last.isoformat(),
+                "mailed": entry.mailed,
+            }
+            for _, entry in sorted(state.open.items())
+        ],
+    }
+
+
+def _rule(value: object) -> str:
+    if value not in get_args(Rule):
+        raise ValueError("an unknown rule")
+    return value
+
+
+def _open_finding(value: object) -> tuple[Key, OpenFinding]:
+    found = _record(
+        {
+            "table": _str,
+            "group": _str,
+            "column": _str,
+            "rule": _rule,
+            "session": _date,
+            "note": _str,
+            "first": _date,
+            "last": _date,
+            "mailed": _bool,
+        },
+        value,
+    )
+    held = {name: found.pop(name) for name in ("first", "last", "mailed")}
+    finding = Finding(**found)
+    return finding.key, OpenFinding(finding, **held)
+
+
+def open_from_json(obj: object) -> dict[Key, OpenFinding]:
+    """The open findings of `open_to_json`'s object. Anything else raises `ValueError`."""
+    found = _versioned(obj, {"open": _list(_open_finding)})
+    return _unique(found["open"])
