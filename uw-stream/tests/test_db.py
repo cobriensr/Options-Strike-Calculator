@@ -116,8 +116,8 @@ async def test_pool_is_created_with_a_no_op_reset():
 
 @pytest.mark.asyncio
 async def test_pool_is_created_with_the_size_limit_the_flush_gate_reads():
-    """``_insert_chunks_with_retry`` runs a one-chunk INSERT without a transaction only
-    when asyncpg will name and cache it, which is when its text is at most
+    """``_insert_chunks_with_retry`` runs a single INSERT statement without a transaction
+    only when asyncpg will name and cache it, which is when its text is at most
     ``max_cacheable_statement_size`` characters. The pool is told that size from the
     one constant the gate reads, so the two cannot drift apart."""
     create_pool_mock = AsyncMock(return_value=_fake_pool())

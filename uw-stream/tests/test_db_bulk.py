@@ -539,6 +539,8 @@ class TestFlushTransaction:
     ``("end", exc_type)`` and each statement in order: ``("end", None)`` is a COMMIT, and
     an exit with an error is a ROLLBACK, as asyncpg's ``Transaction.__aexit__`` does. Its
     header script is unused here.
+
+    These tests run the ``VALUES`` path, because the double finds no table.
     """
 
     @pytest.mark.asyncio
@@ -588,8 +590,7 @@ class TestFlushTransaction:
 
     @pytest.mark.asyncio
     async def test_a_realistic_flush_over_the_cacheable_size_keeps_its_transaction(self):
-        """500 rows x 10 columns is one chunk (5,000 parameters) but a 30 KB-plus INSERT,
-        the size of a real option_trades flush, which asyncpg prepares unnamed."""
+        """500 rows x 10 columns is one chunk (5,000 parameters) but a 30 KB-plus INSERT."""
         columns = [f"c{i}" for i in range(10)]
         rows = [tuple(range(i, i + 10)) for i in range(500)]
         conn, pool, steps = _periscope_conn(execute=["INSERT 0 500"])
