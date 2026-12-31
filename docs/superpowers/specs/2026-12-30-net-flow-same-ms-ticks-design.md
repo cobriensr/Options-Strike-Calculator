@@ -146,7 +146,7 @@ Bounds on the code:
 No reader changes.
 
 - **The readers that merge websocket ticks with REST history keep a shifted row.** They are `api/_lib/ticker-flow-snapshot.ts`, `api/net-flow-history.ts`, `api/ticker-net-flow-current.ts` and `scripts/_lib/fire-flow-correction.ts`. Their `DISTINCT ON` applies to the history rows, and websocket rows pass through by `ts`. Under rejected option B, two websocket rows with the same `ts` would have reached those merges.
-- **Sums are unaffected.** The rollup (`rollups.NET_FLOW_INSERT_SQL`), the repair's `WS_NET_FLOW_SQL` and the per-ticker series sum by `ts` range, and a shift stays inside the millisecond. The heatmap's `ORDER BY ts DESC LIMIT 1` and `flowAtFireTime` both take the shifted row as the later one.
+- **Sums are unaffected.** The rollup (`rollups.NET_FLOW_INSERT_SQL`), the repair's `WS_NET_FLOW_SQL` and the per-ticker series sum by `ts` range, and a shift stays inside the millisecond, except for a range that ends with `<=` on that millisecond (the first of the "Two edges" below). The heatmap's `ORDER BY ts DESC LIMIT 1` and `flowAtFireTime` both take the shifted row as the later one.
 - **The repair's gap check is unaffected.** `LAG(ts)` sees a 1 µs gap, far under `SHORT_GAP_S`.
 - **Two edges, no bug:**
   - `scripts/_lib/fire-flow-correction.ts` sums websocket rows `WHERE ts <= fire_at`, so a tick shifted to the fire's own millisecond plus k µs falls outside. `flowAtFireTime` compares millisecond-truncated JS Dates and counts it. In that one-millisecond case the correction script and the detect cron disagree by that one tick.
