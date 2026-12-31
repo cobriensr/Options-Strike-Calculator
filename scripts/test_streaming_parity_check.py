@@ -114,14 +114,11 @@ FIRED = _fire(trigger_ms=TEN + 40_000, entryMs=TEN + 50_000)
 
 
 def _run(
-    tmp_path: Path, lines: list[list], ts_fires: list[dict], date: str = '2026-11-04', rows_kept: int | None = None
+    tmp_path: Path, lines: list[list], ts_fires: list[dict], date: str = '2026-11-04', counts: dict | None = None
 ) -> int:
     dumped = tmp_path / 'ts.json'
-    kept = len(lines) if rows_kept is None else rows_kept
-    dumped.write_text(
-        json.dumps({'date': date, 'rowsKept': kept, 'badSizeRows': 0, 'offDateRows': 0, 'fires': ts_fires}),
-        encoding='utf-8',
-    )
+    kept = {'rowsKept': len(lines), 'badSizeRows': 0, 'offDateRows': 0, **(counts or {})}
+    dumped.write_text(json.dumps({'date': date, **kept, 'fires': ts_fires}), encoding='utf-8')
     argv = ['--tape', str(_write_tape(tmp_path, lines)), '--ts', str(dumped), '--out-dir', str(tmp_path / 'out')]
     return check.main(argv)
 
@@ -138,11 +135,15 @@ def test_the_command_exits_0_on_equal_sets(tmp_path, capsys):
     assert 'jaccard 1.000000' in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(('rows_kept', 'flagged'), [(None, False), (len(FIRING_LINES) - 1, True)])
-def test_the_command_says_when_the_two_sides_kept_different_prints(tmp_path, capsys, rows_kept, flagged):
-    # The fires still agree, so only this line shows that the dump's cut drifted.
-    assert _run(tmp_path, FIRING_LINES, [FIRED], rows_kept=rows_kept) == 0
-    assert ('DIFFERENT CUT' in capsys.readouterr().out) is flagged
+@pytest.mark.parametrize(
+    ('counts', 'code'),
+    [({}, 0), ({'rowsKept': len(FIRING_LINES) - 1}, 1), ({'badSizeRows': 1}, 1), ({'offDateRows': 1}, 1)],
+)
+def test_the_command_says_when_the_two_sides_kept_different_prints(tmp_path, capsys, counts, code):
+    # The fires agree in every case. The two sides still have to have read the same prints.
+    assert _run(tmp_path, FIRING_LINES, [FIRED], counts=counts) == code
+    assert _report(tmp_path)['jaccard'] == 1.0
+    assert ('DIFFERENT CUT' in capsys.readouterr().out) is (code == 1)
 
 
 def test_the_command_exits_1_and_lists_each_difference(tmp_path, capsys):

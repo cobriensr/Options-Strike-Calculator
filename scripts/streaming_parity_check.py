@@ -8,7 +8,8 @@ The day comes from the tape's name. It prints the Jaccard of the two sets of fir
 triggerMs), each difference, and the chains whose open interest changes during the day or starts
 null. On those a difference is expected: the study takes the chain's largest open interest of the
 day, the TypeScript the largest seen so far. It writes <dir>/parity-<date>.json and exits 0 when
-the two sets are equal, every field of every fire included, else 1.
+both sides kept and dropped the same number of prints and the two sets are equal, every field of
+every fire included, else 1.
 
 Reads the tape and the dump, writes the report: no database, no .env file.
 """
@@ -142,7 +143,9 @@ def main(argv: list[str] | None = None) -> int:
     out = args.out_dir / f'parity-{day.isoformat()}.json'
     out.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     _print(report)
-    return 1 if report['onlyPy'] or report['onlyTs'] or report['fieldDiffs'] else 0
+    # Equal fires prove nothing if the two sides did not read the same prints.
+    different_cut = report['loader']['python'] != report['loader']['ts']
+    return 1 if different_cut or report['onlyPy'] or report['onlyTs'] or report['fieldDiffs'] else 0
 
 
 if __name__ == '__main__':
