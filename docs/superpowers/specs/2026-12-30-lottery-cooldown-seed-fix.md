@@ -1,6 +1,6 @@
 # Lottery cron: seed the cooldown across the whole slice
 
-**Status:** Approved for building, 2026-12-30. Revised after two adversarial reviews the same day.
+**Status:** Phase 1 shipped 2026-12-31 (see "As built"). Approved for building 2026-12-30, revised after two adversarial reviews the same day. Phase 2 is still to come, in its own spec.
 
 **Owner decision, 2026-12-30 ~16:10 CT:** "Yes, build it". It goes on its own branch. It is an owner read, so it comes back before it ships, with the diff and a proposal for the repeat fires already stored.
 
@@ -135,6 +135,13 @@ Phase 1 has four parts. They are committed separately and pushed together: part 
   - `scripts/test_cumvol_engine.py` gives no conflict but breaks: its `_ts_const` read of `SCAN_WINDOW_MIN` must point at `lottery-finder.ts`. `npm run review` won't show it, so the rebase runs the pytest file.
   - Whoever does that rebase owns the change. The streaming plan's Task 10 (the `_ts_const` regex for underscored numbers, a carry note in its SDD ledger) builds on it.
 - **Phase size.** Each part is 3 files or fewer; together they are 9. The 5-file rule is per phase, and these parts are reviewed as one owner read.
+
+### As built (2026-12-31)
+
+- **Owner read:** "yes, ship it", 2026-12-31 ~01:00 CT. The files the owner read were unchanged from then to the push.
+- **Pushed** 2026-12-31 ~01:52 CT as a fast-forward to `01bd2885c`. CI run 52925895376 passed. Vercel cancelled that commit's own build as superseded. The fix went live in the next one, `684b14261`, which contains it: READY at 01:59 CT, before the 08:30 CT open. So `LOOKBACK_FIX_DAY = 2026-12-31` stands: the 12-minute lookback is live from the first run of the 12-31 session.
+- **Not run:** the Astra second-reader rule (CLAUDE.md, "Second reader") reached `main` after the owner's yes, so the point it runs at, before the owner's message, had passed.
+- **Next:** `lottery-streaming-core` rebases onto it, as "Landing order" says. Then Phase 2, in its own spec.
 
 ### Approach not taken
 
