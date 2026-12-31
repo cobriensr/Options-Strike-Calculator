@@ -123,7 +123,7 @@ const READ_FAILED =
  * git then runs none of the hooks in .githooks, and nothing else would say so.
  */
 const HOOKS_OFF =
-  'git runs none of the hooks in .githooks (the commit gate, the private-content commit check, the nightly and uw-stream push windows)';
+  'git runs none of the hooks in .githooks (the commit gate, the private-content commit check, the nightly and uw-stream push windows, the full-gate push check)';
 const HOOKS_FIX =
   'run git config core.hooksPath .githooks in the main folder; commits made while it was off skipped those hooks, so check them before pushing again';
 const HOOKS_UNSET = `pre-push: push refused: core.hooksPath is not set, so ${HOOKS_OFF}; ${HOOKS_FIX}`;

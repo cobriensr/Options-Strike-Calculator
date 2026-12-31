@@ -121,8 +121,9 @@ done
 
 # The hooks folder. With core.hooksPath unset, or set to another folder, git runs
 # nothing in .githooks: no commit gate, no private-content check on commits, no
-# nightly or uw-stream push window. Nothing says so, because the hook that
-# would is one of them. This file runs from a config hook, so it still runs,
+# nightly or uw-stream push window, no full-gate push check. Nothing says so,
+# because the hook that would is one of them. This file runs from a config
+# hook, so it still runs,
 # and the push is refused unless core.hooksPath resolves to the .githooks folder
 # of the pushing worktree or of the main folder. The value is read with plain
 # git, in the pushing repository and with the hook's environment, not through
@@ -145,7 +146,7 @@ done
 #    another case, while pwd -P keeps the case as typed: the paths are compared
 #    with ASCII letters lowercased there (tr folds no other letters, so a
 #    non-ASCII letter typed in another case is still refused).
-hooks_off='git runs none of the hooks in .githooks (the commit gate, the private-content commit check, the nightly and uw-stream push windows)'
+hooks_off='git runs none of the hooks in .githooks (the commit gate, the private-content commit check, the nightly and uw-stream push windows, the full-gate push check)'
 hooks_fix='run git config core.hooksPath .githooks in the main folder; commits made while it was off skipped those hooks, so check them before pushing again'
 
 # The physical path of the folder $1 names, from the current directory; nothing

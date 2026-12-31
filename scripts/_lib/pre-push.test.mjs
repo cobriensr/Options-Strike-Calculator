@@ -9,12 +9,13 @@
  * git's stdin once, runs every guard on that text even after one refuses, and
  * refuses the push when a guard refuses, throws or rejects, or when stdin
  * cannot be read. The guards' own rules have their own test files
- * (nightly-push-window.test.mjs, uw-stream-push-window.test.mjs).
+ * (nightly-push-window.test.mjs, uw-stream-push-window.test.mjs,
+ * full-gate-push.test.mjs).
  *
  * The last group pushes to a bare scratch remote through the real hook, with a
  * fixed clock in the hook's node process (hookedPush in
  * push-repo.fixtures.mjs), to prove the hook finds the entry, the entry reads
- * git's stdin, both real guards run on it, and git stops the push on the exit
+ * git's stdin, the real guards run on it, and git stops the push on the exit
  * code. The unit tests mock the guards, so this is the only place they run
  * together. The node-missing line is pushed through in
  * nightly-push-window.test.mjs.
@@ -33,6 +34,8 @@ import {
   it,
   vi,
 } from 'vitest';
+import { main as fullGateMain } from './full-gate-push.mjs';
+import { addFullSeal } from './full-gate-record.mjs';
 import { main as nightlyMain } from './nightly-push-window.mjs';
 import { main, PUSH_GUARDS } from './pre-push.mjs';
 import {
@@ -44,6 +47,7 @@ import {
 import { git, setupScratchGit } from './scratch-git.fixtures.mjs';
 import { main as uwStreamMain } from './uw-stream-push-window.mjs';
 
+vi.mock('./full-gate-push.mjs', () => ({ main: vi.fn() }));
 vi.mock('./nightly-push-window.mjs', () => ({ main: vi.fn() }));
 vi.mock('./uw-stream-push-window.mjs', () => ({ main: vi.fn() }));
 
@@ -61,12 +65,14 @@ describe('PUSH_GUARDS', () => {
     expect(PUSH_GUARDS.map((guard) => guard.name)).toEqual([
       'nightly-push-window',
       'uw-stream-push-window',
+      'full-gate-push',
     ]);
   });
 
   it("holds each guard's own main", () => {
     expect(PUSH_GUARDS[0].main).toBe(nightlyMain);
     expect(PUSH_GUARDS[1].main).toBe(uwStreamMain);
+    expect(PUSH_GUARDS[2].main).toBe(fullGateMain);
   });
 });
 
@@ -82,6 +88,7 @@ describe('main', () => {
   beforeEach(() => {
     nightlyMain.mockReset().mockReturnValue(0);
     uwStreamMain.mockReset().mockReturnValue(0);
+    fullGateMain.mockReset().mockReturnValue(0);
     errors = vi.spyOn(console, 'error').mockImplementation(() => {});
   });
 
@@ -105,7 +112,7 @@ describe('main', () => {
   it('hands every guard the same text of stdin, the env and the clock', async () => {
     await expect(run()).resolves.toBe(0);
 
-    for (const guard of [nightlyMain, uwStreamMain]) {
+    for (const guard of [nightlyMain, uwStreamMain, fullGateMain]) {
       expect(guard).toHaveBeenCalledTimes(1);
       const [input] = guard.mock.calls[0];
       // Exactly these three keys: no stream, no helper.
@@ -125,28 +132,35 @@ describe('main', () => {
       order.push('uw-stream');
       return 0;
     });
+    fullGateMain.mockImplementation(() => {
+      order.push('full-gate');
+      return 0;
+    });
 
     await expect(run()).resolves.toBe(0);
 
-    expect(order).toEqual(['nightly', 'uw-stream']);
+    expect(order).toEqual(['nightly', 'uw-stream', 'full-gate']);
     expect(printed()).toEqual([]);
   });
 
   it.each([
-    ['both return 0', 0, 0, 0],
-    ['the first refuses', 1, 0, 1],
-    ['the second refuses', 0, 1, 1],
-    ['both refuse', 1, 1, 1],
+    ['all return 0', 0, 0, 0, 0],
+    ['the first refuses', 1, 0, 0, 1],
+    ['the second refuses', 0, 1, 0, 1],
+    ['the third refuses', 0, 0, 1, 1],
+    ['all refuse', 1, 1, 1, 1],
   ])(
-    'with %s, runs both guards and returns the verdict',
-    async (_label, first, second, expected) => {
+    'with %s, runs every guard and returns the verdict',
+    async (_label, first, second, third, expected) => {
       nightlyMain.mockReturnValue(first);
       uwStreamMain.mockReturnValue(second);
+      fullGateMain.mockReturnValue(third);
 
       await expect(run()).resolves.toBe(expected);
 
       expect(nightlyMain).toHaveBeenCalledTimes(1);
       expect(uwStreamMain).toHaveBeenCalledTimes(1);
+      expect(fullGateMain).toHaveBeenCalledTimes(1);
       // The guards print their own refusals (mocked here): the entry adds none.
       expect(printed()).toEqual([]);
     },
@@ -210,10 +224,13 @@ describe('main', () => {
       expect(nightlyMain).toHaveBeenCalledTimes(1);
     });
 
-    it('refuses with a line for each when both fail, in guard order', async () => {
+    it('refuses with a line for each when all fail, in guard order', async () => {
       nightlyMain.mockRejectedValue(new Error('first'));
       uwStreamMain.mockImplementation(() => {
         throw new Error('second');
+      });
+      fullGateMain.mockImplementation(() => {
+        throw new Error('third');
       });
 
       await expect(run()).resolves.toBe(1);
@@ -221,6 +238,7 @@ describe('main', () => {
       expect(printed()).toEqual([
         'pre-push: nightly-push-window failed (first); push refused',
         'pre-push: uw-stream-push-window failed (second); push refused',
+        'pre-push: full-gate-push failed (third); push refused',
       ]);
     });
 
@@ -262,7 +280,7 @@ describe('main', () => {
         },
       });
 
-    it('refuses the push, says why, and runs neither guard', async () => {
+    it('refuses the push, says why, and runs no guard', async () => {
       await expect(run(failingStdin(new Error('boom')))).resolves.toBe(1);
 
       expect(printed()).toEqual([
@@ -270,12 +288,10 @@ describe('main', () => {
       ]);
       expect(nightlyMain).not.toHaveBeenCalled();
       expect(uwStreamMain).not.toHaveBeenCalled();
+      expect(fullGateMain).not.toHaveBeenCalled();
     });
 
-    it('refuses even though both guards would have let the push go', async () => {
-      nightlyMain.mockReturnValue(0);
-      uwStreamMain.mockReturnValue(0);
-
+    it('refuses even though every guard would have let the push go', async () => {
       await expect(run(failingStdin(new Error('EPIPE')))).resolves.toBe(1);
     });
   });
@@ -296,7 +312,7 @@ describe('.githooks/pre-push in this repo', () => {
   it('skips itself, saying so on stderr, when node is not on the PATH, before it execs', () => {
     const lines = readFileSync(HOOK, 'utf8').split('\n');
     const guard = lines.indexOf(
-      "command -v node >/dev/null 2>&1 || { echo 'pre-push: node not found, push window guards skipped' >&2; exit 0; }",
+      "command -v node >/dev/null 2>&1 || { echo 'pre-push: node not found, push guards skipped' >&2; exit 0; }",
     );
     const exec = lines.findIndex((line) => line.startsWith('exec node '));
 
@@ -330,6 +346,7 @@ describe('git push through the real hook', () => {
     'uw-stream/README.md': 'readme\n',
     'uw-stream/src/main.py': 'print("stream")\n',
     'api/handler.ts': 'export const handler = 1;\n',
+    'package.json': '{ "version": "1.0.0" }\n',
   };
 
   let work;
@@ -402,6 +419,30 @@ describe('git push through the real hook', () => {
 
     expect(result.status).toBe(0);
     expect(result.stderr).not.toContain('push refused');
+    expect(remoteMain()).toContain(sha(branch));
+  });
+
+  it("stops a gate file's change that no full gate tested, and lets it through once one is on record", () => {
+    const branch = newBranch({ 'package.json': '{ "version": "1.0.1" }\n' });
+
+    const refused = push(branch, { at: OUTSIDE_BOTH });
+
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain('full-gate-push: push to main refused.');
+    expect(refused.stderr).toContain('\n  package.json\n');
+    expect(remoteMain()).toContain(base);
+
+    addFullSeal(path.join(work, '.git'), {
+      v: 1,
+      tree: sha(`${branch}^{tree}`),
+      sealedAt: '2026-01-02T03:04:05.000Z',
+      worktree: work,
+      paths: ['package.json'],
+    });
+    const accepted = push(branch, { at: OUTSIDE_BOTH });
+
+    expect(accepted.status).toBe(0);
+    expect(accepted.stderr).not.toContain('push refused');
     expect(remoteMain()).toContain(sha(branch));
   });
 

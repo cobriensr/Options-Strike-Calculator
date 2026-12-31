@@ -2,10 +2,12 @@
  * The pre-push hook's logic: .githooks/pre-push execs scripts/pre-push.mjs,
  * which calls `main` here with git's stdin. `main` reads that stream once, as
  * text, then runs every push guard in PUSH_GUARDS on the same text, in order:
- * the nightly guard (scripts/_lib/nightly-push-window.mjs), then the uw-stream
- * one (scripts/_lib/uw-stream-push-window.mjs). Each guard decides for itself
- * whether a push to main may go and prints its own refusal; `main` here prints
- * nothing of its own except two lines, below.
+ * the nightly guard (scripts/_lib/nightly-push-window.mjs), the uw-stream one
+ * (scripts/_lib/uw-stream-push-window.mjs), then the full-gate one
+ * (scripts/_lib/full-gate-push.mjs). Each guard decides for itself whether a
+ * push to main may go and prints its own refusal; `main` here prints nothing of
+ * its own except two lines, below. The two window guards have an override each;
+ * the full-gate guard has none.
  *
  * Every guard runs, even after one refuses, so one push shows every reason.
  * The push is refused (1) when any guard returns anything other than 0. It is
@@ -16,10 +18,10 @@
  * own try/catch, so a sync return, a sync throw and a rejection are all
  * handled, and a guard can become async with no change here.
  *
- * Failing to read git's stdin refuses the push too, in or out of either
- * guard's window, and runs no guard: no window can be checked without the
- * lines, and a guard that waved the push through on an unreadable stdin would
- * fail open on the pushes that matter.
+ * Failing to read git's stdin refuses the push too, in or out of a guard's
+ * window, and runs no guard: nothing can be checked without the lines, and a
+ * guard that waved the push through on an unreadable stdin would fail open on
+ * the pushes that matter.
  *
  * A guard is added to PUSH_GUARDS with its own spec line (the sidecar's rule
  * could join this way). `name` is the guard's own message prefix.
@@ -27,6 +29,7 @@
  * Spec: docs/superpowers/specs/2026-12-22-uw-stream-push-guard-design.md.
  */
 import { text } from 'node:stream/consumers';
+import { main as fullGatePush } from './full-gate-push.mjs';
 import { main as nightlyPushWindow } from './nightly-push-window.mjs';
 import { main as uwStreamPushWindow } from './uw-stream-push-window.mjs';
 
@@ -34,6 +37,7 @@ import { main as uwStreamPushWindow } from './uw-stream-push-window.mjs';
 export const PUSH_GUARDS = [
   { name: 'nightly-push-window', main: nightlyPushWindow },
   { name: 'uw-stream-push-window', main: uwStreamPushWindow },
+  { name: 'full-gate-push', main: fullGatePush },
 ];
 
 /** @param {unknown} err */

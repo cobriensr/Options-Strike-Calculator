@@ -53,6 +53,7 @@ export const SCRIPTS_SPAWN_TEST_FILES = [
   'scripts/_lib/deps-sync.test.mjs',
   'scripts/_lib/flow-data-backfill.test.mjs',
   'scripts/_lib/format-staged.test.mjs',
+  'scripts/_lib/full-gate-push.test.mjs',
   'scripts/_lib/full-gate-record.test.mjs',
   'scripts/_lib/gate-changes.git.test.mjs',
   'scripts/_lib/gate-lock.test.mjs',

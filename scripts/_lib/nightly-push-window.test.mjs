@@ -1153,7 +1153,7 @@ describe('git push through the real hook', () => {
 
     expect(result.status).toBe(0);
     expect(result.stderr).toContain(
-      'pre-push: node not found, push window guards skipped',
+      'pre-push: node not found, push guards skipped',
     );
     expect(remoteRef('refs/heads/main')).toContain(sha(branch));
   });

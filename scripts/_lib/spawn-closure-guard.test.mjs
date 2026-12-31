@@ -668,6 +668,8 @@ const STARTS_NO_SCRIPT = Object.freeze({
     'named inside a message it expects',
   'scripts/_lib/deps-sync-global-setup.test.mjs':
     'starts nothing: it mocks the module that would',
+  'scripts/_lib/full-gate-push.test.mjs':
+    "calls the guard's `main` itself; only git runs as a child",
   'scripts/_lib/gate-changes.git.test.mjs':
     'calls the module itself; only git runs as a child',
   'scripts/_lib/gate-runner.test.mjs':
@@ -693,6 +695,10 @@ const STARTS_NO_SCRIPT = Object.freeze({
 
 /** A test whose text mentions .githooks and that runs no hook, and why. */
 const MENTIONS_NO_HOOK = Object.freeze({
+  'scripts/_lib/full-gate-push.test.mjs':
+    "calls the guard's `main` itself, names .githooks/pre-commit only as a " +
+    'file a scratch push changes, and imports only the commit helpers from ' +
+    'push-repo.fixtures.mjs, not `hookedPush`',
   'scripts/_lib/gate-select.cli.test.mjs':
     'names .githooks/pre-push only as a changed path it hands to gate-select; ' +
     'its children are node runs over copies of the fixture project, and git',
