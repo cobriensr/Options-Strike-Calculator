@@ -578,7 +578,7 @@ describe('astra-review', { concurrency: 4 }, () => {
     assert.equal(r.list, 'Both found nothing.\n');
   });
 
-  // --- one layout for every claim ------------------------------------------------------------------------------------
+  // --- the claims as printed -----------------------------------------------------------------------------------------
 
   test('two answers with the four labels print in one layout, with no confidence and nothing else missing', async () => {
     const dir = changedRepo();
@@ -668,6 +668,14 @@ describe('astra-review', { concurrency: 4 }, () => {
       middle,
       md('**Where:** `src/f2.ts`', '', '**Problem:** The rows repeat.'),
     );
+  });
+
+  test('a finding that would be empty without its confidence is printed whole', async () => {
+    const findings = [
+      md('**Confidence:** high', 'File f0.ts:3. The total drops a row.'),
+      '**Confidence:** high that f1.ts drops the last row.',
+    ];
+    assert.deepEqual(await claimsFor(...findings), findings);
   });
 
   test('a finding without that exact label at the start of a line is printed whole', async () => {

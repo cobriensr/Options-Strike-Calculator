@@ -857,7 +857,7 @@ function readEvents(log) {
 
 const answered = (answer) => FINDING.test(answer) || NOTHING.test(answer);
 
-// --- one layout for every claim --------------------------------------------------------------------------------------
+// --- the claims as printed -------------------------------------------------------------------------------------------
 
 // Both prompts ask for the same labels, so only the confidence is left out: one model tends to explain its own. A
 // finding that ignores the labels is printed whole. That may hint at its writer, which is better than losing a sentence.
@@ -872,8 +872,14 @@ const findingsIn = (answer) =>
     .replace(/\r\n/g, '\n')
     .split(/^###[ \t]*Finding\b[ \t]*\d*[ \t]*[.:)—–-]*/m)
     .slice(1)
-    .map((finding) =>
-      finding.replace(CONFIDENCE, '\n\n').replace(BEFORE_LABEL, '\n\n').trim(),
+    .map(
+      (finding) =>
+        finding
+          .replace(CONFIDENCE, '\n\n')
+          .replace(BEFORE_LABEL, '\n\n')
+          .trim() ||
+        // A finding that is nothing but that paragraph is never printed as an empty claim.
+        finding.trim(),
     );
 
 // --- whether each read can be used -----------------------------------------------------------------------------------
