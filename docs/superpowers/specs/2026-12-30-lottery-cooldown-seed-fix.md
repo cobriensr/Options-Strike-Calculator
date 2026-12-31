@@ -196,8 +196,8 @@ The production counts split the stored repeats into four groups.
 
 - The streaming service's own cooldown rule (Plan B).
 - Wave-2's matching rule. After the fix, wave-2 still matches same-chain fires 5–60 minutes later, as it is meant to; only the repeats inside 5 minutes stop.
-- The old outage-replay scripts.
-  - Three have hard-coded past dates and the short lookback: `scripts/replay-silent-boom-2026-05-18.ts` and `-2026-05-20.ts` at 70 minutes, `scripts/replay-lottery-fires-2026-05-18.ts` at 10. `ws_option_trades` keeps 2 days, so a bare rerun reads nothing. But `scripts/reload-ws-option-trades-from-fulltape.py` reloads a past day from the Full Tape so that a replay gets its data back. Widen the lookback before any such rerun.
-  - The newest Silent Boom replay, `scripts/replay-silent-boom-2026-06-10.ts`, is fixed here, since it is the likely template for the next outage. Its seed also stops at the replay's virtual clock (`bucket_ct <= simulatedNow`), so a live alert stored after that clock isn't seen. A replay over a window that overlaps live alerts could still write one inside the cooldown.
-  - The lottery 06-10 and `-corrected` replays read no stored fire for their seed, only fires they wrote during the run, kept in memory with no age limit. So they don't have the age gap. But a replay over a window that overlaps live fires could write a second fire inside the cooldown, since the INSERT's `ON CONFLICT` matches only an identical trigger time.
-  - Any replay over a window with live rows is a manual run, and the repeat guard (1a) reports a lottery repeat it leaves.
+- The old outage-replay scripts (`scripts/replay-silent-boom-2026-*.ts`, `scripts/replay-lottery-fires-2026-*.ts`).
+  - Only `scripts/replay-silent-boom-2026-06-10.ts` changes here: it takes the cron's new lookback, since it is the likely template for the next outage.
+  - None is safe to rerun as it stands. Their seeds are short (70 minutes in the 05-18 and 05-20 Silent Boom scripts, 10 in the 05-18 lottery script), stop at the replay's own clock (the 06-10 Silent Boom script), or read no stored fire and hold only the run's own detections (the other lottery scripts). And `replay-silent-boom-2026-05-18.ts` and `replay-lottery-fires-2026-05-18.ts` end their window at `new Date()` and have no `--apply` switch.
+  - The repeat guard (1a) counts only rows dated today, so it doesn't see a repeat a replay leaves on a past day.
+  - Read a script, and fix its seed and window, before running it again.
