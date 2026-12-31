@@ -32,14 +32,14 @@ Recon 2026-12-29. A fact marked † comes from the recon or review reports and w
 
 - **The cron.** `api/cron/detect-lottery-fires.ts` runs every minute from 08:25 to 15:05 CT (12:05 on a half day). Its gate is `isMarketHours` in `api/_lib/cron-helpers.ts`: 09:25 ET to close + 5 min. Each run:
   1. reads every ticker's prints from the last 7 minutes (`scanLotteryTicks`, `SCAN_WINDOW_MIN = 7`, `api/_lib/lottery-tick-scan.ts`), with `canceled = FALSE AND price > 0`;
-  2. seeds each chain's cooldown from its newest stored fire (`PRIOR_FIRE_LOOKBACK_MIN = 10`);
+  2. seeds each chain's cooldown from its newest stored fire of the last 12 minutes (`PRIOR_FIRE_LOOKBACK_MIN = SCAN_WINDOW_MIN + LOTTERY_SPEC_V4.cooldownMin`; it was 10 until `2026-12-30-lottery-cooldown-seed-fix.md`, which makes a repeat rare, not never: two overlapping runs can still give one, while a late print can leave a wrong stored fire but no second one);
   3. runs `detectChainFires` (`api/_lib/lottery-finder.ts`) on chains with at least `PER_CHAIN_MIN_PRINTS = 5` prints;
   4. enriches and scores the fires (`enrichFires`, `scoreLotteryV2`, cluster bonus, macro snapshot, `range_pos`, GexBot, Take-It);
   5. inserts each fire into `lottery_finder_fires` with `ON CONFLICT (option_chain_id, trigger_time_ct) DO NOTHING`.
 - **`detectChainFires` is one loop over a time-sorted array.**
   - Its gates use a rolling 5-minute window (`LOTTERY_WINDOW_MIN`): prints, size/OI, IV, |delta|, ask share.
   - The gate on `cumVol / oi` counts from the start of the array. Live, that is the 7-minute slice, so every stored live fire has a 7-minute `trigger_vol_to_oi_cum` ≥ 0.10.
-  - The cooldown is 5 minutes from the previous trigger. A seeded cooldown also skips every tick before the seeded fire, so the cron never writes a fire earlier than, or within 5 minutes of, a stored one on the same chain.
+  - The cooldown is 5 minutes from the previous trigger. A seeded cooldown also skips every tick before the seeded fire, so the cron writes no fire earlier than, or within 5 minutes of, a stored one its seed holds. Until `2026-12-30-lottery-cooldown-seed-fix.md` the seed missed fires 10–12 minutes back, and the cron did write such repeats. They are now rare, not never: two runs that overlap can still give one. A late print can leave a stored fire the complete data would not give, but not a second one.
   - Entry is the next print, or the trigger print when it is the last in the array (`Math.min(i + 1, n − 1)`).
   - It returns nothing when the array's first tick has no spot, and it sets `spotAtFirst` from that tick.
 - **Fields counted within one call.** `alertSeq`, `minutesSincePrevFire` (`detectChainFires`) and `burstRatioVsPrev`, `entryDropPctVsPrev`, `reloadTagged` (`enrichFires`) are counted over the fires of one call only.
@@ -425,6 +425,7 @@ Each phase ships on its own:
 
 1. **Prints that commit out of order.** **Decided 2026-12-29: the cron's rule.** The service fires on what has committed. A batch that commits a few seconds late can show the true trigger was 0.8 s earlier, or that there was no fire at all.
    - Default: the cron's rule. Once a fire is stored on a chain, nothing is written earlier than it or within 5 minutes of it. So there are never two alerts inside one cooldown, but a fire written on incomplete data stays, as it can today. Phase 6 measures how often.
+   - **Correction, 2026-12-30** (`2026-12-30-lottery-cooldown-seed-fix.md`). The cron did not keep this rule when it was decided: its seed missed fires 10–12 minutes back, so it stored repeats. With the fix, two alerts inside one cooldown from the cron are rare, not never: two overlapping runs can still give one. A late print can leave a stored fire the complete data would not give, but not a second one.
    - Alternatives: a settle delay, processing a chain's prints only once they are 5 s old, which costs 5 s on every alert; or retracting superseded fires, which makes alerts vanish from the feed.
 2. **`trigger_vol_to_oi_cum` for Take-It (re-asked with a new fact).** **Decided 2026-12-29: keep the 7-minute value.** A fire streaming adds where the cron has none usually carries a 7-minute value below 0.10, since otherwise the cron would have fired on it. Some don't, such as a later fire on a chain where the cron's own cooldown fell differently. Every live training row is at or above 0.10.
    - Take-It is a tree model, so it scores those fires as it scores its lowest-volume ones.
