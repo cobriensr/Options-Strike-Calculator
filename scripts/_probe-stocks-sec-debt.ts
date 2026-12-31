@@ -16,7 +16,8 @@
  * answer on disk under probe-out/sec-debt/raw/ (the body gzipped, beside a
  * .meta.json with the status, the time and the bytes of the first fetch). A
  * re-run reads from there and asks SEC only for what isn't kept, so a fix
- * re-runs from disk. A body that holds a redacted value is never kept.
+ * re-runs from disk. A body that holds a redacted value is never kept, and
+ * neither is a frame whose quarter is still filling (FRAME_SETTLE_DAYS).
  *
  * No write to production Redis (ruling R9). `.env.local` and `.env` are loaded,
  * then the four Redis variables and SENTRY_DSN are deleted BEFORE anything from
@@ -47,7 +48,7 @@
  *
  * Saved (relative to probe-out/sec-debt/):
  *   run.log          the printed output
- *   inventory.json   per filer: ends, tag inventory, switches, the route tags' facts at each end (both readings)
+ *   inventory.json   per filer: ends, tag inventory, switches, every pattern tag's facts at each end (both readings)
  *   routes.json      per filer and end: lease figure, nesting checks, every route (both readings, both tolerances)
  *   summary.json     samples, stop, history, FMP comparison, lag, XOM and BLK, request cost, the 6a cross-check
  *   requests.json    every data.sec.gov request: path, caller, status, ms, bytes, from the disk cache or not
@@ -145,6 +146,16 @@ const RANDOM_MAX_TRIES = 80;
 const TAG_DIVERSE_PER_TAG = 3;
 const FACTS_TIMEOUT_MS = 120_000;
 const FRAMES_TIMEOUT_MS = 90_000;
+/**
+ * A quarter's instant frame fills as its filings arrive, and the slowest 10-Q
+ * is due 45 days after the quarter (non-accelerated filers). A quarter that
+ * ended fewer days ago is fetched and printed but not sampled, and its answer
+ * is never kept on disk, nor read from it, so a later run can't sample a
+ * frame that was still filling: on the morning of 2026-12-31 CY2026Q4I held
+ * 0 to 16 filers a tag (two of the seven tags answered 404), all with fiscal
+ * quarters ending in November or December; by the afternoon `Assets` had 17.
+ */
+const FRAME_SETTLE_DAYS = 45;
 /** Ends printed in full per named filer, and per sample filer. */
 const DETAIL_ENDS = 16;
 const SAMPLE_DETAIL_ENDS = 4;
@@ -359,14 +370,33 @@ function bodyFile(path: string): string {
   return join(RAW_DIR, `${cacheKey(path)}.gz`);
 }
 
-function readCache(
-  path: string,
-): { meta: CacheMeta; text: string | null } | null {
+const FRAME_PERIOD = /\/frames\/.+\/CY(\d{4})Q([1-4])I\.json$/;
+
+/** Whether `path` is an instant frame whose quarter had ended under FRAME_SETTLE_DAYS before `at` (an ISO time). */
+function frameSettling(path: string, at: string): boolean {
+  const m = FRAME_PERIOD.exec(path);
+  if (!m) return false;
+  const lastDay = ['03-31', '06-30', '09-30', '12-31'][Number(m[2]) - 1];
+  return dayCount(`${m[1]}-${lastDay}`, at.slice(0, 10)) < FRAME_SETTLE_DAYS;
+}
+
+/** The kept answer's meta, or null when there is none to reuse. */
+function cachedMeta(path: string): CacheMeta | null {
   const file = metaFile(path);
   if (!existsSync(file)) return null;
   const meta = JSON.parse(readFileSync(file, 'utf8')) as CacheMeta;
+  // A frame fetched while its quarter was still filling is never reused.
+  if (frameSettling(path, meta.fetchedAt)) return null;
+  if (meta.status === 200 && !existsSync(bodyFile(path))) return null;
+  return meta;
+}
+
+function readCache(
+  path: string,
+): { meta: CacheMeta; text: string | null } | null {
+  const meta = cachedMeta(path);
+  if (meta === null) return null;
   if (meta.status !== 200) return { meta, text: null };
-  if (!existsSync(bodyFile(path))) return null;
   return {
     meta,
     text: gunzipSync(readFileSync(bodyFile(path))).toString('utf8'),
@@ -374,6 +404,7 @@ function readCache(
 }
 
 function keepInCache(meta: CacheMeta, text: string | null): void {
+  if (frameSettling(meta.path, meta.fetchedAt)) return;
   if (text !== null && holdsSecret(text)) {
     notKept += 1;
     return;
@@ -443,7 +474,7 @@ function lastRequest(path: string): ReqRecord | null {
 
 /** One raw GET of `path` on data.sec.gov, through the limiter unless it is on disk. A 404 is a normal answer. */
 async function secJson(path: string, timeoutMs: number): Promise<RawGot> {
-  if (!existsSync(metaFile(path))) {
+  if (cachedMeta(path) === null) {
     if (stopReason !== null) {
       return {
         status: 0,
@@ -607,9 +638,13 @@ const FACT_FORMS: ReadonlySet<string> = new Set([
 const MATURITY_NAME = /Maturit|PaymentsDue|Undiscounted|DueAfter|DueInNext/;
 const DETAIL_NAME =
   /Unamortized|IssuanceCost|Discount|Premium|DeferredFinanc|Amortization/;
+/** Pattern tags that name debt but aren't a debt balance (an undrawn facility, an acquisition's allocation, an asset). */
+const NOT_A_BALANCE =
+  /Capacity|MaximumAmountAvailable|^Capitalization|^BusinessAcquisition|^BusinessCombination|^LiabilitiesOtherThan|^SecuredBorrowingsGross|^Noncash|^TransfersAccountedFor|^FreshStart|FederalHomeLoanBankStock|^DebtConversion|^DebtDefault/;
 
 /** A pattern tag no route reads, by what it most likely is (a guess from the name, for the printout). */
 function gapCategory(tag: string): string {
+  if (NOT_A_BALANCE.test(tag)) return 'not a debt balance';
   if (tag.includes('OperatingLease')) return 'operating lease';
   if (tag.includes('Securit')) return 'debt securities (an asset)';
   if (MATURITY_NAME.test(tag)) return 'maturity schedule';
@@ -700,7 +735,7 @@ function filer(
 
 const BLK_TYPE = {
   type: 'fee_financial' as const,
-  why: "catalog §18 moves a 6211 filer whose FMP industry is asset management to fee businesses (BlackRock's, by my knowledge; no FMP call)",
+  why: "catalog §18 moves a 6211 filer whose FMP industry is asset management to fee businesses (BlackRock's, unverified: no FMP call)",
 };
 
 const BASE_FILERS: Filer[] = [
@@ -1416,40 +1451,163 @@ function fromCheck(
   return { v: decide(c), by: id, yearEnd: c.yearEnd };
 }
 
+/** Of two checks that each decide, the one whose sum is nearer the line (the first on a tie). */
+function nearer(
+  ch: Record<string, CheckOut>,
+  a: Contain | null,
+  b: Contain | null,
+): Contain | null {
+  if (!a || !b) return a ?? b;
+  const gap = (x: Contain): number => Math.abs(ch[x.by]?.diff ?? 0);
+  return gap(b) < gap(a) ? b : a;
+}
+
+// ── Expansion: a line written as the tags and lease parts it holds ────────────
+
+/**
+ * The checks that write each line as a sum of other terms, in the order tried.
+ * The first that holds (and isn't left out below) is the line's makeup.
+ */
+const DECOMPOSE: Partial<Record<Short, readonly string[]>> = {
+  LTD: ['LTD=LTDC+LTDN', 'LTD~withLeases'],
+  DC: ['DC~LTDC+STB+CP', 'DC~CMBC'],
+  LTDC: ['LTDC~CMBC'],
+  CMBC: ['CMBC=LTDC+FLLC'],
+  LTDN: ['LTDN~CMB'],
+  CMB: ['CMB=LTDN+FLLN'],
+  CMBT: ['CMBT~parts'],
+  DCLO: ['DCLO~parts'],
+  DLS: ['DLS~parts'],
+};
+
+/** A signed sum of terms: term -> how many times it is counted. */
+type Parts = Map<Term, number>;
+
+interface Expansion {
+  parts: Parts;
+  /** The checks used, outermost first. */
+  by: string[];
+  yearEnd: string | null;
+}
+
+function addParts(into: Parts, from: Parts, sign: number): void {
+  for (const [t, n] of from) {
+    const sum = (into.get(t) ?? 0) + sign * n;
+    if (sum === 0) into.delete(t);
+    else into.set(t, sum);
+  }
+}
+
+/**
+ * Each line at one end written as the terms it holds, by the checks that hold
+ * there, followed down (LongTermDebt = LongTermDebtCurrent + ..., and
+ * LongTermDebtCurrent = the combined current line + ShortTermBorrowings).
+ * The combined lines and the plain ones can each be written as the other, so
+ * of LTDC~CMBC and CMBC=LTDC+FLLC (and LTDN~CMB and CMB=LTDN+FLLN) only the
+ * one the lease containment chose is followed; so too of LongTermDebt's two
+ * makeups. A lease total splits into its parts where they are tagged.
+ */
+function makeExpander(
+  ch: Record<string, CheckOut>,
+  lease: LeaseFig,
+  leaseIn: Pick<LeaseContain, 'c3' | 'n2' | 'ltd'>,
+): (t: Term) => Expansion {
+  const skip = new Set<string>();
+  const pairs: [Contain, string, string][] = [
+    [leaseIn.c3, 'LTDC~CMBC', 'CMBC=LTDC+FLLC'],
+    [leaseIn.n2, 'LTDN~CMB', 'CMB=LTDN+FLLN'],
+    [leaseIn.ltd, 'LTD=LTDC+LTDN', 'LTD~withLeases'],
+  ];
+  for (const [chosen, a, b] of pairs) {
+    if (chosen.by === a) skip.add(b);
+    else if (chosen.by === b) skip.add(a);
+  }
+  const busy = new Set<Term>();
+  const expand = (t: Term): Expansion => {
+    const atom: Expansion = { parts: new Map([[t, 1]]), by: [], yearEnd: null };
+    if (t === 'LeaseT') {
+      if (!lease.parts) return atom;
+      return {
+        parts: new Map<Term, number>([
+          ['LeaseC', 1],
+          ['LeaseN', 1],
+        ]),
+        by: [],
+        yearEnd: null,
+      };
+    }
+    if (t === 'LeaseC' || t === 'LeaseN') return atom;
+    for (const id of DECOMPOSE[t] ?? []) {
+      const c = ch[id];
+      const def = CHECK_BY_ID.get(id);
+      if (skip.has(id) || !def || c?.verdict !== 'holds') continue;
+      const terms: Term[] = [...(def.candidates[c.cand] ?? []), ...c.subset];
+      if (terms.some((x) => busy.has(x) || x === t)) continue;
+      busy.add(t);
+      const parts: Parts = new Map();
+      const by = [id];
+      let yearEnd = c.yearEnd;
+      for (const x of terms) {
+        const sub = expand(x);
+        addParts(parts, sub.parts, 1);
+        by.push(...sub.by);
+        yearEnd ??= sub.yearEnd;
+      }
+      busy.delete(t);
+      return { parts, by, yearEnd };
+    }
+    return atom;
+  };
+  return expand;
+}
+
 type ExtraLine = 'c1' | 'c2' | 'c3' | 't1' | 't2' | 't3' | 't4';
 
-/** Whether `x` (ShortTermBorrowings or CommercialPaper) is already inside a route's line. */
-function containExtra(
-  line: ExtraLine,
-  x: 'STB' | 'CP',
-  ch: Record<string, CheckOut>,
-): Contain {
-  const bySubset = (c: CheckOut): Inside =>
-    c.subset.includes(x) ? 'inside' : 'outside';
-  const outside = (): Inside => 'outside';
-  const order: Record<ExtraLine, [string, (c: CheckOut) => Inside][]> = {
-    c1: [['CMBC=LTDC+FLLC', bySubset]],
-    c2: [
-      ['DC~LTDC+STB+CP', bySubset],
-      ['DC~CMBC', bySubset],
-    ],
-    // LTDC = CMBC + subset: LTDC is the combined line plus that subset.
-    // CMBC = LTDC + FLLC + subset: the subset sits in CMBC beside LTDC, so outside LTDC.
-    c3: [
-      ['LTDC~CMBC', bySubset],
-      ['CMBC=LTDC+FLLC', outside],
-    ],
-    t1: [['DCLO~parts', bySubset]],
-    t2: [['CMBT~parts', bySubset]],
-    t3: [['DLS~parts', bySubset]],
-    t4: [
-      ['LTD=LTDC+LTDN', bySubset],
-      ['LTD~withLeases', bySubset],
-    ],
-  };
-  for (const [id, decide] of order[line]) {
-    const found = fromCheck(ch, id, decide);
-    if (found) return found;
+const EXTRA_PRIMARY: Record<ExtraLine, Short> = {
+  c1: 'CMBC',
+  c2: 'DC',
+  c3: 'LTDC',
+  t1: 'DCLO',
+  t2: 'CMBT',
+  t3: 'DLS',
+  t4: 'LTD',
+};
+
+/**
+ * Checks that put `x` beside a line rather than inside it: the line plus `x`
+ * is another line (DC = CMBC + STB shows STB outside CMBC). CMBC=LTDC+FLLC
+ * reads as "outside LTDC" whatever its subset: CMBC is LTDC and the lease,
+ * plus what sits beside LTDC.
+ */
+const BESIDE: Record<ExtraLine, readonly string[]> = {
+  c1: ['DC~CMBC', 'LTDC~CMBC'],
+  c2: [],
+  c3: ['CMBC=LTDC+FLLC'],
+  t1: [],
+  t2: [],
+  t3: [],
+  t4: [],
+};
+
+/**
+ * Whether `x` (ShortTermBorrowings or CommercialPaper) is already inside a
+ * route's line: inside when the line's expansion holds it at any depth (VZ's
+ * DebtCurrent = LongTermDebtCurrent, which = the combined current line +
+ * ShortTermBorrowings), outside when the line's makeup is known and leaves it
+ * out or a check puts it beside the line, else unchecked.
+ */
+function containExtra(line: ExtraLine, x: 'STB' | 'CP', ctx: Ctx): Contain {
+  const exp = ctx.expand(EXTRA_PRIMARY[line]);
+  const by = exp.by.join(', then ');
+  if ((exp.parts.get(x) ?? 0) > 0) {
+    return { v: 'inside', by, yearEnd: exp.yearEnd };
+  }
+  if (exp.by.length > 0) return { v: 'outside', by, yearEnd: exp.yearEnd };
+  for (const id of BESIDE[line]) {
+    const c = ctx.ch[id];
+    if (c?.verdict !== 'holds') continue;
+    if (id !== 'CMBC=LTDC+FLLC' && !c.subset.includes(x)) continue;
+    return { v: 'outside', by: id, yearEnd: c.yearEnd };
   }
   return DEFAULT_OUT;
 }
@@ -1460,6 +1618,8 @@ type TotalLease = Contain | { cur: Contain; non: Contain };
 interface LeaseContain {
   c3: Contain;
   n2: Contain;
+  /** LongTermDebt's makeup: its parts (outside: no lease of its own) or the leases inside it. */
+  ltd: Contain;
   n3: Contain;
   t3: TotalLease;
   t4: TotalLease;
@@ -1468,17 +1628,30 @@ interface LeaseContain {
 function containLeases(ch: Record<string, CheckOut>): LeaseContain {
   const inside = (): Inside => 'inside';
   const outside = (): Inside => 'outside';
+  // Where both readings fit, the nearer one decides (GOOGL's small lease fits both).
   const c3 =
-    fromCheck(ch, 'LTDC~CMBC', inside) ??
-    fromCheck(ch, 'CMBC=LTDC+FLLC', outside) ??
-    DEFAULT_OUT;
+    nearer(
+      ch,
+      fromCheck(ch, 'LTDC~CMBC', inside),
+      fromCheck(ch, 'CMBC=LTDC+FLLC', outside),
+    ) ?? DEFAULT_OUT;
   const n2 =
-    fromCheck(ch, 'LTDN~CMB', inside) ??
-    fromCheck(ch, 'CMB=LTDN+FLLN', outside) ??
-    DEFAULT_OUT;
-  const split = ch['LTD=LTDC+LTDN'];
-  const splitHolds = split?.verdict === 'holds' && split.subset.length === 0;
-  const withLeases = fromCheck(ch, 'LTD~withLeases', inside);
+    nearer(
+      ch,
+      fromCheck(ch, 'LTDN~CMB', inside),
+      fromCheck(ch, 'CMB=LTDN+FLLN', outside),
+    ) ?? DEFAULT_OUT;
+  // LongTermDebt = its current and non-current parts (with any ShortTermBorrowings
+  // or CommercialPaper), so it holds no lease of its own; or it holds the leases.
+  // Where both fit, the nearer decides, as for c3 and n2.
+  const ltd =
+    nearer(
+      ch,
+      fromCheck(ch, 'LTD=LTDC+LTDN', outside),
+      fromCheck(ch, 'LTD~withLeases', inside),
+    ) ?? DEFAULT_OUT;
+  const splitHolds = ltd.by === 'LTD=LTDC+LTDN';
+  const withLeases = ltd.by === 'LTD~withLeases' ? ltd : null;
   let n3: Contain = DEFAULT_OUT;
   if (splitHolds && n2.by !== UNCHECKED) {
     n3 = { ...n2, by: `LTD=LTDC+LTDN, then ${n2.by}` };
@@ -1501,7 +1674,7 @@ function containLeases(ch: Record<string, CheckOut>): LeaseContain {
       t3 = { cur, non: n2 };
     }
   }
-  return { c3, n2, n3, t3, t4 };
+  return { c3, n2, ltd, n3, t3, t4 };
 }
 
 // ── The routes ────────────────────────────────────────────────────────────────
@@ -1553,6 +1726,14 @@ interface RouteOut {
   marks: string[];
   /** Short names read, and the checks that decided. */
   read: string[];
+  /** The addends the strict total sums, each with its sign (for the double-count check). */
+  parts: Part[];
+}
+
+/** One addend of a route's total: a tag at the end, or a part of the lease figure. */
+interface Part {
+  t: Term;
+  sign: 1 | -1;
 }
 
 interface Ctx {
@@ -1561,6 +1742,7 @@ interface Ctx {
   lease: LeaseFig;
   ch: Record<string, CheckOut>;
   leaseIn: LeaseContain;
+  expand: (t: Term) => Expansion;
   tol: Tol;
   /** ShortTermBorrowings and CommercialPaper filed at fiscal year-ends only: non-zero at n of m year-ends. */
   yearEndOnly: Map<Short, { nonZero: number; fyCount: number }>;
@@ -1568,6 +1750,8 @@ interface Ctx {
 
 interface Piece {
   id: string;
+  /** The piece's own line is tagged at the end. */
+  primaryOk: boolean;
   strictOk: boolean;
   lenientOk: boolean;
   why: string | null;
@@ -1576,6 +1760,7 @@ interface Piece {
   terms: string[];
   marks: string[];
   read: string[];
+  parts: Part[];
   leaseWant: 'cur' | 'non' | null;
   leaseHeld: boolean;
 }
@@ -1585,14 +1770,16 @@ function startPiece(id: string, primary: Short, ctx: Ctx): Piece {
   const ok = v !== undefined;
   return {
     id,
+    primaryOk: ok,
     strictOk: ok,
     lenientOk: ok,
     why: ok ? null : `no ${primary}`,
     value: v ?? 0,
     lenient: v ?? 0,
-    terms: ok ? [`${primary} ${mm(v)}`] : [],
+    terms: [ok ? `${primary} ${mm(v)}` : `${primary} n/a (read as 0)`],
     marks: [],
     read: [primary],
+    parts: ok ? [{ t: primary, sign: 1 }] : [],
     leaseWant: null,
     leaseHeld: false,
   };
@@ -1615,8 +1802,8 @@ function pushRead(p: Piece, c: Contain): void {
 function addExtras(p: Piece, line: ExtraLine, ctx: Ctx): void {
   const stb = valueOf(ctx.reading, 'STB');
   const cp = valueOf(ctx.reading, 'CP');
-  const stbIn = containExtra(line, 'STB', ctx.ch);
-  const cpIn = containExtra(line, 'CP', ctx.ch);
+  const stbIn = containExtra(line, 'STB', ctx);
+  const cpIn = containExtra(line, 'CP', ctx);
   let addStb = stb !== undefined && stbIn.v !== 'inside';
   let addCp = cp !== undefined && cpIn.v !== 'inside';
   const sameFigure =
@@ -1652,6 +1839,7 @@ function addExtras(p: Piece, line: ExtraLine, ctx: Ctx): void {
     p.value += value;
     p.lenient += value;
     p.terms.push(`${x} ${mm(value)}`);
+    p.parts.push({ t: x, sign: 1 });
   }
 }
 
@@ -1687,6 +1875,70 @@ function currentPiece(id: CurrentId, ctx: Ctx): Piece {
   return p;
 }
 
+function takeOff(p: Piece, t: Term, value: number, term: string): void {
+  p.value -= value;
+  p.lenient -= value;
+  p.terms.push(term);
+  p.parts.push({ t, sign: -1 });
+}
+
+function failStrict(p: Piece, why: string, term: string): void {
+  if (p.strictOk) p.why = why;
+  p.strictOk = false;
+  p.terms.push(term);
+}
+
+/**
+ * n3 is LongTermDebt less LongTermDebtCurrent, and less what else LongTermDebt
+ * holds that is not non-current debt: the ShortTermBorrowings or
+ * CommercialPaper its nesting check finds inside it beyond LongTermDebtCurrent
+ * (AMZN: LongTermDebt = the two parts + ShortTermBorrowings), and the current
+ * lease where it holds the leases (LTD~withLeases) and LongTermDebtCurrent
+ * doesn't hold that lease (GOOGL 2019-12-31). The current route adds those
+ * itself.
+ */
+function n3TakeOffs(p: Piece, ctx: Ctx): void {
+  const ltdc = valueOf(ctx.reading, 'LTDC');
+  p.read.push('LTDC');
+  if (ltdc === undefined) {
+    failStrict(p, 'no LTDC to subtract', '− LTDC n/a (read as 0)');
+  } else {
+    takeOff(p, 'LTDC', ltdc, `− LTDC ${mm(ltdc)}`);
+  }
+  const ltd = ctx.expand('LTD');
+  const beyond = new Map(ltd.parts);
+  addParts(beyond, ctx.expand('LTDC').parts, -1);
+  for (const x of ['STB', 'CP'] as const) {
+    const v = valueOf(ctx.reading, x);
+    if (v === undefined || (beyond.get(x) ?? 0) <= 0) continue;
+    p.read.push(x, ...ltd.by);
+    takeOff(p, x, v, `− ${x} ${mm(v)} (inside LTD)`);
+  }
+  if (ctx.leaseIn.n3.by !== 'LTD~withLeases' || ctx.leaseIn.c3.v === 'inside') {
+    return;
+  }
+  const lease = ctx.lease;
+  if (lease.state === 'missing') {
+    failStrict(
+      p,
+      `LTD holds the leases, and the current lease to take off is missing: ${lease.text}`,
+      '− current lease n/a (read as 0)',
+    );
+  } else if (lease.state === 'zero' || lease.state === 'zero-combined') {
+    p.terms.push('− current lease 0');
+  } else if (lease.parts) {
+    const cur = lease.cur ?? 0;
+    takeOff(p, 'LeaseC', cur, `− current lease ${mm(cur)}`);
+    if (lease.state === 'carried') p.marks.push(`lease ${lease.text}`);
+  } else {
+    failStrict(
+      p,
+      'LTD holds the leases, and only the lease total is tagged (the current part to take off is unknown)',
+      '− current lease n/a (read as 0)',
+    );
+  }
+}
+
 function noncurrentPiece(id: NoncurrentId, ctx: Ctx): Piece {
   const primary = NONCURRENT_PRIMARY[id];
   const p = startPiece(id, primary, ctx);
@@ -1694,19 +1946,7 @@ function noncurrentPiece(id: NoncurrentId, ctx: Ctx): Piece {
     p.leaseHeld = true;
     return p;
   }
-  if (id === 'n3') {
-    const ltdc = valueOf(ctx.reading, 'LTDC');
-    p.read.push('LTDC');
-    if (ltdc === undefined) {
-      if (p.strictOk) p.why = 'no LTDC to subtract';
-      p.strictOk = false;
-      p.terms.push('LTDC n/a (read as 0)');
-    } else {
-      p.value -= ltdc;
-      p.lenient -= ltdc;
-      p.terms.push(`− LTDC ${mm(ltdc)}`);
-    }
-  }
+  if (id === 'n3' && p.primaryOk) n3TakeOffs(p, ctx);
   const c = id === 'n2' ? ctx.leaseIn.n2 : ctx.leaseIn.n3;
   pushRead(p, c);
   if (c.v === 'inside') p.leaseHeld = true;
@@ -1725,6 +1965,7 @@ interface LeaseAdd {
   curPart: number;
   term: string | null;
   mark: string | null;
+  parts: Part[];
 }
 
 const NO_LEASE: LeaseAdd = {
@@ -1736,6 +1977,7 @@ const NO_LEASE: LeaseAdd = {
   curPart: 0,
   term: null,
   mark: null,
+  parts: [],
 };
 
 /** The lease addend a route takes, by Task 13b's figure. */
@@ -1766,6 +2008,9 @@ function leaseAddend(
     const which = [wantCur ? 'current' : '', wantNon ? 'non-current' : '']
       .filter(Boolean)
       .join(' + ');
+    const parts: Part[] = [];
+    if (wantCur) parts.push({ t: 'LeaseC', sign: 1 });
+    if (wantNon) parts.push({ t: 'LeaseN', sign: 1 });
     return {
       ...NO_LEASE,
       value: cur + non,
@@ -1773,6 +2018,7 @@ function leaseAddend(
       curPart: cur,
       term: `lease ${which} ${mm(cur + non)} (${tags})`,
       mark: carried,
+      parts,
     };
   }
   const otherHolds =
@@ -1793,9 +2039,15 @@ function leaseAddend(
     lenient: lease.total ?? 0,
     term: `lease total ${mm(lease.total)} (${tags})`,
     mark: carried ? `${carried}; total once` : 'lease total, once',
+    parts: [{ t: 'LeaseT', sign: 1 }],
   };
 }
 
+/**
+ * A route's total. Read as 0, a pairing needs one of its two lines (META
+ * 2025-03-31 tags `LongTermDebtNoncurrent` and no current line: c3 + n2 reads
+ * the missing `LongTermDebtCurrent` as 0); a total route needs its line.
+ */
 function routeOut(
   id: string,
   pieces: Piece[],
@@ -1803,7 +2055,10 @@ function routeOut(
   current: number | null,
 ): RouteOut {
   const strictOk = pieces.every((p) => p.strictOk) && add.strictOk;
-  const lenientOk = pieces.every((p) => p.lenientOk) && add.lenientOk;
+  const lenientOk =
+    (pieces.length > 1
+      ? pieces.some((p) => p.primaryOk)
+      : pieces.every((p) => p.lenientOk)) && add.lenientOk;
   const strict = pieces.reduce((a, p) => a + p.value, add.value);
   const lenient = pieces.reduce((a, p) => a + p.lenient, add.lenient);
   const why = pieces.find((p) => !p.strictOk)?.why ?? add.why;
@@ -1820,6 +2075,7 @@ function routeOut(
     current,
     marks,
     read: [...new Set(pieces.flatMap((p) => p.read))],
+    parts: [...pieces.flatMap((p) => p.parts), ...add.parts],
   };
 }
 
@@ -1829,6 +2085,7 @@ function copyPiece(p: Piece): Piece {
     terms: [...p.terms],
     marks: [...p.marks],
     read: [...p.read],
+    parts: [...p.parts],
   };
 }
 
@@ -1894,6 +2151,7 @@ function reitRoute(ctx: Ctx): RouteOut {
       current: null,
       marks: [],
       read: [...REIT_SHORTS],
+      parts: [],
     };
   }
   const sum = (xs: readonly Short[]): number =>
@@ -1916,6 +2174,7 @@ function reitRoute(ctx: Ctx): RouteOut {
   const kept = tagged.filter((s) => !dropped.has(s));
   let total = sum(kept);
   const terms = kept.map((s) => `${s} ${mm(v(s))}`);
+  const parts: Part[] = kept.map((s) => ({ t: s, sign: 1 }));
   const stb = valueOf(ctx.reading, 'STB');
   if (stb !== undefined) {
     // STB is the sum of tags read, or a tag read holds STB with others.
@@ -1929,6 +2188,7 @@ function reitRoute(ctx: Ctx): RouteOut {
     else {
       total += stb;
       terms.push(`STB ${mm(stb)}`);
+      parts.push({ t: 'STB', sign: 1 });
       marks.push('STB unchecked, added');
     }
   }
@@ -1941,6 +2201,7 @@ function reitRoute(ctx: Ctx): RouteOut {
     current: null,
     marks,
     read: stb === undefined ? [...tagged] : [...tagged, 'STB'],
+    parts,
   };
 }
 
@@ -1965,6 +2226,69 @@ function buildRoutes(ctx: Ctx, allowed: readonly string[]): RouteOut[] {
     if (c && n) out.push(pairRoute(copyPiece(c), copyPiece(n), ctx));
   }
   return out;
+}
+
+// ── The double-count check ────────────────────────────────────────────────────
+
+/** A fact one route's total counts more than once. */
+interface DoubleCount {
+  route: string;
+  /** "STB 380 x2 [accession]" per fact. */
+  facts: string[];
+}
+
+function termAmount(t: Term, ctx: Ctx): number | undefined {
+  if (t === 'LeaseC') return ctx.lease.cur ?? undefined;
+  if (t === 'LeaseN') return ctx.lease.noncur ?? undefined;
+  if (t === 'LeaseT') return ctx.lease.total ?? undefined;
+  return valueOf(ctx.reading, t);
+}
+
+/**
+ * Every built route's addends, each written as what it holds by the checks
+ * that hold at the end (`makeExpander`): a fact (one tag at the end, so one
+ * accession) or lease part that feeds more addends than it is taken off by is
+ * printed. An addend holds a fact once, however its checks write it: at
+ * DUK 2011-12-31 DCLO = LTD + lease + STB and LTD = its parts + lease + STB
+ * both fit within FT, which is the checks' looseness, not the route's sum.
+ * ShortTermBorrowings and CommercialPaper count as one fact where STB~CP shows
+ * them one figure. This stands in for a test of the route logic (task review
+ * finding 15): AMZN's c3 + n3 once counted its ShortTermBorrowings twice, once
+ * inside LongTermDebt and once added.
+ */
+function doubleCounts(routes: readonly RouteOut[], ctx: Ctx): DoubleCount[] {
+  const twins =
+    ctx.ch['STB~CP']?.verdict === 'holds' &&
+    valueOf(ctx.reading, 'STB') !== undefined &&
+    valueOf(ctx.reading, 'CP') !== undefined;
+  const out: DoubleCount[] = [];
+  for (const r of routes) {
+    if (r.strict === null) continue;
+    const net: Parts = new Map();
+    for (const part of r.parts) {
+      const held: Parts = new Map();
+      for (const [t, n] of ctx.expand(part.t).parts) {
+        if (n > 0) held.set(twins && t === 'CP' ? 'STB' : t, 1);
+      }
+      addParts(net, held, part.sign);
+    }
+    const facts: string[] = [];
+    for (const [t, n] of net) {
+      const amount = termAmount(t, ctx);
+      if (n <= 1 || amount === undefined || amount === 0) continue;
+      const fact = t.startsWith('Lease')
+        ? null
+        : ctx.reading.get(TAG[t as Short]);
+      const accn = fact ? ` [${fact.accn}]` : '';
+      facts.push(`${t} ${mm(amount)} x${n}${accn}`);
+    }
+    if (facts.length > 0) out.push({ route: r.id, facts });
+  }
+  return out;
+}
+
+function doubleText(d: readonly DoubleCount[]): string {
+  return d.map((x) => `${x.route}: ${x.facts.join(', ')}`).join('; ');
 }
 
 /** Building routes grouped by total: a new group when a total differs from the group's first at the tolerance. */
@@ -2070,6 +2394,8 @@ interface EndOut {
   ownConflicts: string[];
   /** Accessions the last-filed reading's route tags come from. */
   accns: string[];
+  /** At a mixed end, the route tags read from another filing than the end's own. */
+  mixTags: string[];
   /** Route tags whose last-filed and own values differ (or one is absent). */
   readingDiffs: { tag: string; last: number | null; own: number | null }[];
   /** Route-tag facts the last-filed reading takes from a filing made before the end itself. */
@@ -2077,6 +2403,8 @@ interface EndOut {
   gaps: { tag: string; value: number; category: string }[];
   /** Every type-allowed route reads 0 or can't build. */
   noDebt: boolean;
+  /** Built routes that count a fact more than once (the last-filed reading, FT). */
+  doubles: DoubleCount[];
 }
 
 interface TagInv {
@@ -2178,14 +2506,20 @@ function switchesOf(
   const ignore = new Set(
     inventory.filter((t) => t.yearEndOnly).map((t) => t.tag),
   );
+  // The debt lines: the route tags but the lease ones (those change with the
+  // forms), and every pattern tag that looks like a debt line, read or not.
+  const lines = new Set<string>(CORE_SHORTS.map((s) => TAG[s]));
+  for (const tag of facts.patternTags) {
+    if (gapCategory(tag) === 'possible debt line') lines.add(tag);
+  }
   // Each end against the end before (plan Task 6c Step 1).
   const raw: (Analysis['switches'][number] & { i: number })[] = [];
   let before: Set<string> | null = null;
   for (const [i, e] of ends.examined.entries()) {
     const now = new Set<string>(
-      CORE_SHORTS.filter(
-        (s) => facts.last.get(TAG[s])?.has(e.end) && !ignore.has(TAG[s]),
-      ),
+      [...lines]
+        .filter((tag) => facts.last.get(tag)?.has(e.end) && !ignore.has(tag))
+        .map(shortName),
     );
     if (before) {
       const prior = before;
@@ -2283,15 +2617,19 @@ function analyze(loaded: Loaded): Analysis | null {
     lease: LeaseFig,
     ch: Record<string, CheckOut>,
     tol: Tol,
-  ): Ctx => ({
-    fy: e.fy,
-    reading,
-    lease,
-    ch,
-    leaseIn: containLeases(ch),
-    tol,
-    yearEndOnly,
-  });
+  ): Ctx => {
+    const leaseIn = containLeases(ch);
+    return {
+      fy: e.fy,
+      reading,
+      lease,
+      ch,
+      leaseIn,
+      expand: makeExpander(ch, lease, leaseIn),
+      tol,
+      yearEndOnly,
+    };
+  };
   const evals: EndOut[] = [];
   for (const e of ends.examined) {
     const reading = lastReading(facts, e.end);
@@ -2312,10 +2650,8 @@ function analyze(loaded: Loaded): Analysis | null {
       lease,
       'tight',
     );
-    const routes = buildRoutes(
-      ctxOf(e, reading, lease, checks, 'filing'),
-      allowed,
-    );
+    const ctx = ctxOf(e, reading, lease, checks, 'filing');
+    const routes = buildRoutes(ctx, allowed);
     const routesTight: Record<string, number | null> = {};
     for (const r of buildRoutes(
       ctxOf(e, reading, lease, checksTight, 'tight'),
@@ -2352,13 +2688,26 @@ function analyze(loaded: Loaded): Analysis | null {
         if (a !== b) readingDiffs.push({ tag, last: a, own: b });
       }
     }
-    const accns = [
-      ...new Set(
-        [...reading.entries()]
-          .filter(([tag]) => routeTags.has(tag))
-          .map(([, f]) => f.accn),
-      ),
-    ].sort((a, b) => a.localeCompare(b));
+    const routeFacts = [...reading.entries()].filter(([tag]) =>
+      routeTags.has(tag),
+    );
+    const accns = [...new Set(routeFacts.map(([, f]) => f.accn))].sort((a, b) =>
+      a.localeCompare(b),
+    );
+    // The route tags read from another filing than the end's own (with no own
+    // filing, than the one most of them come from).
+    const byAccn = new Map<string, number>();
+    for (const [, f] of routeFacts) bump(byAccn, f.accn);
+    const mainAccn =
+      e.own?.accn ??
+      [...byAccn.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ??
+      '';
+    const mixTags =
+      accns.length > 1
+        ? routeFacts
+            .filter(([, f]) => f.accn !== mainAccn)
+            .map(([tag]) => shortName(tag))
+        : [];
     const early: EndOut['early'] = [];
     for (const [tag, f] of reading) {
       if (!routeTags.has(tag) || f.filed >= e.end) continue;
@@ -2384,10 +2733,12 @@ function analyze(loaded: Loaded): Analysis | null {
       ownLease,
       ownConflicts,
       accns,
+      mixTags,
       readingDiffs,
       early,
       gaps,
       noDebt: routes.every((r) => r.strict === null || r.strict === 0),
+      doubles: doubleCounts(routes, ctx),
     });
   }
   return {
@@ -2572,7 +2923,7 @@ function printFiler(a: Analysis, detailEnds: number): void {
   }
   log(`      also filed, not read: ${counts(others)}`);
   log(
-    '   -- tag switches (core debt tags, each end against the end before; tags filed at year-ends only left out):',
+    '   -- tag switches (the debt lines: the route tags but the leases, and every pattern tag that looks like a debt line; each end against the end before; tags filed at year-ends only left out):',
   );
   if (a.fyPairs.size > 0) {
     log(
@@ -2623,6 +2974,14 @@ function routeLine(ev: EndOut, r: RouteOut): string {
   return `${r.id} = ${mm(r.strict)} = ${r.formula}${tight}${marks}`;
 }
 
+/** The routes that can't build but give a total with their missing addend read as 0, with what was missing. */
+function asZeroOf(ev: EndOut): string {
+  return ev.routes
+    .filter((r) => r.strict === null && r.lenient !== null)
+    .map((r) => `${r.id} ${mm(r.lenient)} (${r.why ?? '?'})`)
+    .join('; ');
+}
+
 function printEnd(a: Analysis, ev: EndOut): void {
   const own = ev.own
     ? `own ${ev.own.form} ${ev.own.accn} filed ${ev.own.filed}`
@@ -2658,15 +3017,14 @@ function printEnd(a: Analysis, ev: EndOut): void {
     .filter((r) => r.strict === null)
     .map((r) => `${r.id} (${r.why ?? '?'})`);
   if (cant.length > 0) log(`      can't build: ${cant.join('; ')}`);
-  const asZero = ev.routes
-    .filter((r) => r.strict === null && r.lenient !== null)
-    .map((r) => `${r.id} ${mm(r.lenient)}`);
-  if (asZero.length > 0) {
-    log(`      a missing addend read as 0: ${asZero.join('; ')}`);
-  }
+  const asZero = asZeroOf(ev);
+  if (asZero !== '') log(`      a missing addend read as 0: ${asZero}`);
   const groups = groupTotals(ev.routes, 'filing');
   if (groups.length > 1) {
     log(`      ROUTES DISAGREE (FT): ${groupsText(groups)}`);
+  }
+  if (ev.doubles.length > 0) {
+    log(`      A FACT COUNTED TWICE: ${doubleText(ev.doubles)}`);
   }
   const ownRoutes = ev.ownRoutes;
   if (ownRoutes) {
@@ -2679,8 +3037,11 @@ function printEnd(a: Analysis, ev: EndOut): void {
         .map((d) => `${shortName(d.tag)} ${mm(d.last)} vs own ${mm(d.own)}`)
         .join('; ');
       const flag = mixed ? 'MIXED ' : '';
+      const other = mixed
+        ? `; from another filing: ${ev.mixTags.join(' ') || 'none'}`
+        : '';
       log(
-        `      ${flag}READINGS: last-filed from ${ev.accns.length} filing(s); tags that differ from the own filing: ${diffs || 'none'}; route totals: ${changed.join('; ') || 'same'}`,
+        `      ${flag}READINGS: last-filed from ${ev.accns.length} filing(s)${other}; tags that differ from the own filing: ${diffs || 'none'}; route totals: ${changed.join('; ') || 'same'}`,
       );
     }
   } else {
@@ -2719,6 +3080,9 @@ interface History {
   fy30Count: number;
   unbuiltRecent: string[];
   reasons: string;
+  /** The fiscal year-ends it can't build, every one EDGAR has. */
+  unbuiltFy: string[];
+  fyReasons: string;
 }
 
 function historyOf(a: Analysis): Record<string, History> {
@@ -2728,20 +3092,23 @@ function historyOf(a: Analysis): Record<string, History> {
   const fy30 = fy.slice(-ANNUAL_PERIODS);
   const builds = (e: EndOut, id: string): boolean =>
     e.routes.find((r) => r.id === id)?.strict != null;
+  const whyOf = (ends: EndOut[], id: string): string =>
+    tally(ends.map((e) => e.routes.find((r) => r.id === id)?.why ?? '?'));
   for (const id of a.allowed) {
     const unbuilt = recent.filter((e) => !builds(e, id));
+    const unbuiltFy = fy.filter((e) => !builds(e, id));
     out[id] = {
       oldest: a.evals.find((e) => builds(e, id))?.end ?? null,
       recentBuilt: recent.length - unbuilt.length,
       recentCount: recent.length,
-      fyBuilt: fy.filter((e) => builds(e, id)).length,
+      fyBuilt: fy.length - unbuiltFy.length,
       fyCount: fy.length,
       fy30Built: fy30.filter((e) => builds(e, id)).length,
       fy30Count: fy30.length,
       unbuiltRecent: unbuilt.map((e) => e.end),
-      reasons: tally(
-        unbuilt.map((e) => e.routes.find((r) => r.id === id)?.why ?? '?'),
-      ),
+      reasons: whyOf(unbuilt, id),
+      unbuiltFy: unbuiltFy.map((e) => e.end),
+      fyReasons: whyOf(unbuiltFy, id),
     };
   }
   return out;
@@ -2759,8 +3126,9 @@ function printHistory(a: Analysis): void {
     }
     const why = r.unbuiltRecent.length > 0 ? ` (${r.reasons})` : '';
     const unbuilt = listEnds(r.unbuiltRecent, 6);
+    const fyWhy = r.unbuiltFy.length > 0 ? ` (${r.fyReasons})` : '';
     log(
-      `      ${id}: oldest ${r.oldest}; newest ${r.recentCount}: ${r.recentBuilt} built; fiscal year-ends ${r.fyBuilt} of ${r.fyCount} (newest ${r.fy30Count}: ${r.fy30Built}); unbuilt in the newest ${r.recentCount}: ${unbuilt}${why}`,
+      `      ${id}: oldest ${r.oldest}; newest ${r.recentCount}: ${r.recentBuilt} built; fiscal year-ends ${r.fyBuilt} of ${r.fyCount} (newest ${r.fy30Count}: ${r.fy30Built}); unbuilt in the newest ${r.recentCount}: ${unbuilt}${why}; unbuilt fiscal year-ends: ${r.unbuiltFy.join(', ') || 'none'}${fyWhy}`,
     );
   }
   if (never.length > 0) log(`      never builds: ${never.join(' ')}`);
@@ -2798,8 +3166,22 @@ function summarizeFiler(a: Analysis, all: boolean): void {
       8,
     )}`,
   );
-  for (const e of all ? disagree : disagree.slice(-6)) {
+  for (const e of disagree) {
     log(`         ${e.end}: ${groupsText(groupTotals(e.routes, 'filing'))}`);
+  }
+  const doubled = a.evals.filter((e) => e.doubles.length > 0);
+  log(
+    `      a built route counts a fact twice at ${doubled.length} of ${a.evals.length} examined ends: ${listEnds(
+      doubled.map((e) => e.end),
+      8,
+    )}`,
+  );
+  for (const e of doubled) log(`         ${e.end}: ${doubleText(e.doubles)}`);
+  const mixedAll = a.evals.filter((e) => e.accns.length > 1);
+  if (mixedAll.length > 0) {
+    log(
+      `      over all ${a.evals.length} examined ends the last-filed reading mixes filings at ${mixedAll.length}, ${mixedAll[0]?.end} to ${mixedAll.at(-1)?.end}; the tags read from another filing than the end's own: ${tally(mixedAll.flatMap((e) => e.mixTags))}`,
+    );
   }
   log(
     `      the 1M tolerance changes a route total at ${tightChanges.length} of the newest ${recent.length}: ${listEnds(
@@ -2854,7 +3236,7 @@ function summarizeFiler(a: Analysis, all: boolean): void {
   log(`         by kind: ${counts(cats)}`);
 }
 
-/** Zero against missing (plan Task 6c Step 1), over the newest 48 ends. */
+/** Zero against missing (plan Task 6c Step 1), at every examined end: the newest 48 and every fiscal year-end. */
 function zeroAgainstMissing(a: Analysis): unknown[] {
   const out: unknown[] = [];
   const debtFacts: { tag: string; f: Fact }[] = [];
@@ -2864,7 +3246,7 @@ function zeroAgainstMissing(a: Analysis): unknown[] {
     }
   }
   const fmpIs = fmpIncomeStatements(a.loaded.filer.ticker);
-  for (const e of a.evals.filter((x) => x.noDebt && x.recent)) {
+  for (const e of a.evals.filter((x) => x.noDebt)) {
     const near = debtFacts
       .map((x) => ({ ...x, d: dayCount(e.end, x.f.end) }))
       .filter((x) => Math.abs(x.d) <= CARRY_DAYS)
@@ -2890,10 +3272,15 @@ function zeroAgainstMissing(a: Analysis): unknown[] {
     const nearText = near
       ? `${shortName(near.tag)} ${mm(near.f.value)} at ${near.f.end} (${near.d} days)`
       : 'none within 380 days either side';
+    const asZero = asZeroOf(e);
     const rec = {
       end: e.end,
       fy: e.fy,
+      recent: e.recent,
       routes: e.routes.map((r) => [r.id, r.strict]),
+      readAsZero: e.routes
+        .filter((r) => r.strict === null && r.lenient !== null)
+        .map((r) => [r.id, r.lenient, r.why]),
       nearestDebtFact: nearText,
       assets: assets?.value ?? null,
       edgarInterest: interest,
@@ -2901,8 +3288,9 @@ function zeroAgainstMissing(a: Analysis): unknown[] {
     };
     out.push(rec);
     const fmpText = fmp ? mm(fmp.interestExpense) : 'not saved';
+    const kind = e.recent ? '' : ', an older year-end';
     log(
-      `      ${e.end} ${e.fy ? 'FY' : 'Q'}: every route 0 or can't build; nearest debt fact ${nearText}; Assets ${assets ? mm(assets.value) : 'none'}; EDGAR interest ${interest.join(', ') || 'none'}; FMP interestExpense ${fmpText}`,
+      `      ${e.end} ${e.fy ? 'FY' : 'Q'}${kind}: every route 0 or can't build; read as 0: ${asZero || 'none builds'}; nearest debt fact ${nearText}; Assets ${assets ? mm(assets.value) : 'none'}; EDGAR interest ${interest.join(', ') || 'none'}; FMP interestExpense ${fmpText}`,
     );
   }
   return out;
@@ -3015,6 +3403,7 @@ function fmpComparison(): unknown[] {
     log(`   ${symbol}:`);
     const within1M = new Map<string, number>();
     const withinFT = new Map<string, number>();
+    const current1M = new Map<string, number>();
     const currentFT = new Map<string, number>();
     const gapIsFinance = new Map<string, number>();
     const leaseReadings: string[] = [];
@@ -3049,9 +3438,9 @@ function fmpComparison(): unknown[] {
       }
       for (const c of CURRENT_IDS) {
         const v = currentOf(ev, c);
-        if (v !== null && rec.st !== null && !differs(v, rec.st, 'filing')) {
-          bump(currentFT, c);
-        }
+        if (v === null || rec.st === null) continue;
+        if (!differs(v, rec.st, 'tight')) bump(current1M, c);
+        if (!differs(v, rec.st, 'filing')) bump(currentFT, c);
       }
       const finance = ev.lease.total;
       const operating = operatingLeaseAt(a.facts, ev.end);
@@ -3098,8 +3487,9 @@ function fmpComparison(): unknown[] {
     log(
       `      of ${quarters} quarters, routes within 1M of FMP's sum: ${counts(within1M)}`,
     );
+    log(`      within FT: ${counts(withinFT)}`);
     log(
-      `      within FT: ${counts(withinFT)}; current part within FT of FMP's shortTermDebt: ${counts(currentFT)}`,
+      `      current part against FMP's shortTermDebt: within 1M ${counts(current1M)}; within FT ${counts(currentFT)}`,
     );
     log(
       `      route − FMP's sum = EDGAR's finance lease (FT): ${counts(gapIsFinance)}; FMP's leases: ${tally(leaseReadings)}`,
@@ -3297,42 +3687,52 @@ function cikCoverage(): unknown[] {
   return out;
 }
 
-/** The tags each route reads, with the checks it reads: the request cost of fetching them one by one. */
-const ROUTE_DEPS: Record<string, { tags: Short[]; checks: string[] }> = {
-  c1: { tags: ['CMBC', 'STB', 'CP'], checks: ['CMBC=LTDC+FLLC', 'STB~CP'] },
-  c2: {
-    tags: ['DC', 'STB', 'CP'],
-    checks: ['DC~LTDC+STB+CP', 'DC~CMBC', 'STB~CP'],
-  },
+/**
+ * The tags each route reads, with the checks it reads: the request cost of
+ * fetching them one by one. Per route part: the lines whose makeup decides
+ * what it adds (each line's DECOMPOSE checks are read, and those of every
+ * line they name, as
+ * `containExtra` and n3's take-offs follow them down), the other tags it
+ * adds, and the lease checks it reads. c1 leaves out DC~CMBC and LTDC~CMBC:
+ * they only show ShortTermBorrowings beside the combined line, which changes
+ * its mark, not its total. n1 reads no check: the combined line holds the
+ * non-current lease by its name.
+ */
+const ROUTE_DEPS: Record<
+  string,
+  { lines: Short[]; tags: Short[]; checks: string[] }
+> = {
+  c1: { lines: ['CMBC'], tags: ['STB', 'CP'], checks: ['STB~CP'] },
+  c2: { lines: ['DC'], tags: ['STB', 'CP'], checks: ['STB~CP'] },
   c3: {
-    tags: ['LTDC', 'FLLC', 'STB', 'CP'],
-    checks: ['LTDC~CMBC', 'CMBC=LTDC+FLLC', 'STB~CP'],
+    lines: ['LTDC'],
+    tags: ['FLLC', 'STB', 'CP'],
+    checks: ['CMBC=LTDC+FLLC', 'STB~CP'],
   },
-  n1: { tags: ['CMB'], checks: [] },
-  n2: { tags: ['LTDN', 'FLLN'], checks: ['LTDN~CMB', 'CMB=LTDN+FLLN'] },
+  n1: { lines: [], tags: ['CMB'], checks: [] },
+  n2: { lines: ['LTDN'], tags: ['FLLN'], checks: ['CMB=LTDN+FLLN'] },
   n3: {
-    tags: ['LTD', 'LTDC', 'FLLN'],
-    checks: ['LTD=LTDC+LTDN', 'LTD~withLeases', 'LTDN~CMB', 'CMB=LTDN+FLLN'],
+    lines: ['LTD', 'LTDC'],
+    tags: ['FLLC', 'FLLN', 'STB', 'CP'],
+    checks: ['CMBC=LTDC+FLLC', 'CMB=LTDN+FLLN'],
   },
-  t1: { tags: ['DCLO', 'STB', 'CP'], checks: ['DCLO~parts', 'STB~CP'] },
-  t2: { tags: ['CMBT', 'STB', 'CP'], checks: ['CMBT~parts', 'STB~CP'] },
+  t1: { lines: ['DCLO'], tags: ['STB', 'CP'], checks: ['STB~CP'] },
+  t2: { lines: ['CMBT'], tags: ['STB', 'CP'], checks: ['STB~CP'] },
   t3: {
-    tags: ['DLS', 'FLL', 'FLLC', 'FLLN', 'STB', 'CP'],
-    checks: ['DLS~parts', 'STB~CP'],
+    lines: ['DLS'],
+    tags: ['FLL', 'FLLC', 'FLLN', 'STB', 'CP'],
+    checks: ['CMBC=LTDC+FLLC', 'CMB=LTDN+FLLN', 'STB~CP'],
   },
   t4: {
-    tags: ['LTD', 'FLL', 'FLLC', 'FLLN', 'STB', 'CP'],
-    checks: [
-      'LTD=LTDC+LTDN',
-      'LTD~withLeases',
-      'LTDC~CMBC',
-      'CMBC=LTDC+FLLC',
-      'LTDN~CMB',
-      'CMB=LTDN+FLLN',
-      'STB~CP',
-    ],
+    lines: ['LTD'],
+    tags: ['FLL', 'FLLC', 'FLLN', 'STB', 'CP'],
+    checks: ['CMBC=LTDC+FLLC', 'CMB=LTDN+FLLN', 'STB~CP'],
   },
-  t5: { tags: ['NP', 'SD', 'UD', 'LOC', 'LP', 'CP', 'STB'], checks: [] },
+  t5: {
+    lines: [],
+    tags: ['NP', 'SD', 'UD', 'LOC', 'LP', 'CP', 'STB'],
+    checks: [],
+  },
 };
 
 function termShorts(t: Term): Short[] {
@@ -3342,22 +3742,36 @@ function termShorts(t: Term): Short[] {
   return [t];
 }
 
+function checkTerms(id: string): Term[] {
+  const def = CHECK_BY_ID.get(id);
+  return def ? [def.lhs, ...def.candidates.flat(), ...def.optional] : [];
+}
+
 function routeTagSet(parts: readonly string[]): Set<Short> {
   const out = new Set<Short>();
+  const checks = new Set<string>();
+  const queue: Short[] = [];
   for (const part of parts) {
     const dep = ROUTE_DEPS[part];
     if (!dep) continue;
-    for (const s of dep.tags) out.add(s);
-    for (const id of dep.checks) {
-      const def = CHECK_BY_ID.get(id);
-      if (!def) continue;
-      const terms: Term[] = [
-        def.lhs,
-        ...def.candidates.flat(),
-        ...def.optional,
-      ];
-      for (const t of terms) for (const s of termShorts(t)) out.add(s);
+    for (const s of [...dep.lines, ...dep.tags]) out.add(s);
+    for (const id of dep.checks) checks.add(id);
+    queue.push(...dep.lines);
+  }
+  // Each line's makeup, followed down through the lines it names.
+  const seen = new Set<Short>();
+  for (let line = queue.shift(); line !== undefined; line = queue.shift()) {
+    if (seen.has(line)) continue;
+    seen.add(line);
+    for (const id of DECOMPOSE[line] ?? []) {
+      checks.add(id);
+      for (const t of checkTerms(id)) {
+        if (t in TAG) queue.push(t as Short);
+      }
     }
+  }
+  for (const id of checks) {
+    for (const t of checkTerms(id)) for (const s of termShorts(t)) out.add(s);
   }
   return out;
 }
@@ -3542,15 +3956,6 @@ interface FrameRow {
   end: string;
   val: number;
 }
-
-/**
- * A quarter's instant frame fills as its filings arrive, and the slowest 10-Q
- * is due 45 days after the quarter (non-accelerated filers). A quarter that
- * ended fewer days ago is fetched and printed but not sampled: on 2026-12-31
- * CY2026Q4I held 1 to 16 filers a tag, all with fiscal quarters ending in
- * November or December.
- */
-const FRAME_SETTLE_DAYS = 45;
 
 /** The calendar quarters to try, newest first, from today's, with each one's last day. */
 function framePeriods(count: number): { period: string; end: string }[] {
@@ -3790,7 +4195,9 @@ async function runFiler(f: Filer, detailEnds: number): Promise<void> {
   printFiler(a, detailEnds);
   summarizeFiler(a, detailEnds === DETAIL_ENDS);
   printHistory(a);
-  log(`   -- zero against missing (the newest ${QUARTERS}):`);
+  log(
+    `   -- zero against missing (every examined end: the newest ${QUARTERS} and every fiscal year-end):`,
+  );
   const z = zeroAgainstMissing(a);
   if (z.length === 0) {
     log('      none: some route builds a non-zero total at every one');
@@ -3798,44 +4205,45 @@ async function runFiler(f: Filer, detailEnds: number): Promise<void> {
   zeroByLabel.set(f.label, z);
 }
 
-function pickFacts(
-  r: Reading,
-  routeTags: Set<string>,
-): Record<string, unknown> {
+/** Every pattern tag's fact at one end (the route tags among them), as [value, accession, form, filed]. */
+function pickFacts(r: Reading, tags: Set<string>): Record<string, unknown> {
   return Object.fromEntries(
     [...r.entries()]
-      .filter(([tag]) => routeTags.has(tag))
+      .filter(([tag]) => tags.has(tag))
       .map(([tag, x]) => [tag, [x.value, x.accn, x.form, x.filed]]),
   );
 }
 
 function writeFiles(): void {
   const generatedAt = new Date().toISOString();
-  const inventory = analyses.map((a) => ({
-    label: a.loaded.filer.label,
-    cik: a.loaded.filer.cik,
-    name: a.facts.entityName,
-    group: a.loaded.filer.group,
-    sic: a.loaded.sic,
-    type: a.loaded.type,
-    typeWhy: a.loaded.typeWhy,
-    companyfacts: a.loaded.cf,
-    ends: a.ends.examined,
-    allEnds: a.ends.all,
-    fyEnds: a.ends.fyEnds,
-    inventory: a.inventory,
-    switches: a.switches,
-    yearEndOnly: Object.fromEntries(a.yearEndOnly),
-    facts: Object.fromEntries(
-      a.ends.examined.map((e) => {
-        const last = pickFacts(lastReading(a.facts, e.end), a.routeTags);
-        const own = e.own
-          ? pickFacts(ownReading(a.facts, e.end, e.own).reading, a.routeTags)
-          : null;
-        return [e.end, { last, own }];
-      }),
-    ),
-  }));
+  const inventory = analyses.map((a) => {
+    const tags = new Set([...a.facts.patternTags, ...a.routeTags]);
+    return {
+      label: a.loaded.filer.label,
+      cik: a.loaded.filer.cik,
+      name: a.facts.entityName,
+      group: a.loaded.filer.group,
+      sic: a.loaded.sic,
+      type: a.loaded.type,
+      typeWhy: a.loaded.typeWhy,
+      companyfacts: a.loaded.cf,
+      ends: a.ends.examined,
+      allEnds: a.ends.all,
+      fyEnds: a.ends.fyEnds,
+      inventory: a.inventory,
+      switches: a.switches,
+      yearEndOnly: Object.fromEntries(a.yearEndOnly),
+      facts: Object.fromEntries(
+        a.ends.examined.map((e) => {
+          const last = pickFacts(lastReading(a.facts, e.end), tags);
+          const own = e.own
+            ? pickFacts(ownReading(a.facts, e.end, e.own).reading, tags)
+            : null;
+          return [e.end, { last, own }];
+        }),
+      ),
+    };
+  });
   writeOut(
     'inventory.json',
     JSON.stringify({
@@ -3867,6 +4275,14 @@ function writeFiles(): void {
     analyses.map((a) => [a.loaded.filer.label, historyOf(a)]),
   );
   summary.zeroAgainstMissing = Object.fromEntries(zeroByLabel);
+  summary.doubleCounts = Object.fromEntries(
+    analyses.map((a) => [
+      a.loaded.filer.label,
+      a.evals
+        .filter((e) => e.doubles.length > 0)
+        .map((e) => ({ end: e.end, doubles: e.doubles })),
+    ]),
+  );
   writeOut(
     'summary.json',
     JSON.stringify({ generatedAt, ...summary }, null, 1),
@@ -3939,7 +4355,10 @@ log(
   `tolerances: 1M (a gap above $1M differs) and FT, Task 13b's FILING_TOLERANCE (above ${FILING_TOLERANCE.pct * 100}% of the larger and above $${FILING_TOLERANCE.usd / 1e6}M); amounts in $ millions`,
 );
 log(
-  'routes: c1 CMBC; c2 DC; c3 LTDC + current lease; n1 CMB; n2 LTDN + non-current lease; n3 LTD - LTDC + non-current lease; each pairing c+n; t1 DCLO; t2 CMBT; t3 DLS + lease; t4 LTD + lease; t5 (REIT) NP, SD, UD, LOC, LP, CP. Every current and total route adds STB and CP where tagged and not inside its line.',
+  'routes: c1 CMBC; c2 DC; c3 LTDC + current lease; n1 CMB; n2 LTDN + non-current lease; n3 LTD - LTDC + non-current lease, less the STB or CP that LTD holds beyond LTDC and, where LTD holds the leases, the current lease; each pairing c+n; t1 DCLO; t2 CMBT; t3 DLS + lease; t4 LTD + lease; t5 (REIT) NP, SD, UD, LOC, LP, CP. Every current and total route adds STB and CP where tagged and not inside its line, at any depth of the nesting. Read as 0, a pairing needs one of its two lines.',
+);
+log(
+  "double-count check: every built route's addends written as what they hold by the checks that hold at the end; a fact counted more than once prints as A FACT COUNTED TWICE",
 );
 const leaseOk =
   edgar.LEASE_TAGS_ASC842.join() === [TAG.FLL, TAG.FLLC, TAG.FLLN].join() &&
@@ -3980,6 +4399,13 @@ if (only === undefined) {
 
 await section('STOP', () => {
   summary.stop = stopTable();
+});
+await section('DOUBLE COUNTS', () => {
+  const hit = analyses.filter((a) => a.evals.some((e) => e.doubles.length > 0));
+  const ends = hit.flatMap((a) => a.evals.filter((e) => e.doubles.length > 0));
+  log(
+    `\n=== DOUBLE COUNTS: a built route counting one fact twice, at ${ends.length} examined ends of ${hit.length} filers: ${hit.map((a) => a.loaded.filer.label).join(', ') || 'none'} (each listed in its filer's summary) ===`,
+  );
 });
 await section('FMP', () => {
   summary.fmp = fmpComparison();
