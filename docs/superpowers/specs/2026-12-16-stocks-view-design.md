@@ -1679,6 +1679,224 @@ The plan's stop "FMP's `shortTermDebt` or `longTermDebt` already holds any surve
 - Schwab answers `/quotes?symbols=BRK%2FB` (the symbol sent URL-encoded, as Task 22 sends it) with the key `BRK/B` and numeric `lastPrice`, `netChange` and `tradeTime`, nothing under `errors`. This doesn't depend on the FMP plan.
 - The rest of the Basic answers (the price history's row cap and `to`, the split-adjusted close, the dividend-adjusted close for benchmarks, industry names, share basis, the universe signals) are preliminary and are recorded with the Ultimate run.
 
+### Phase 1a: SEC debt (2026-12-31)
+
+The probe is `scripts/_probe-stocks-sec-debt.ts` (plan Task 6c). It ran from the main checkout at 06:21 CT: 166 `data.sec.gov` requests in 45 s (67 sent, 99 from the disk cache of a run earlier that morning), no 403 and no 429, and no FMP call (the FMP side is Task 6b's saved free-key bodies). The limiter ran in its per-instance fallback (4 a second). Its output is in `docs/tmp/stocks-research/probe-out/sec-debt/` (gitignored, on the dev box only): `run.log`, `inventory.json`, `routes.json`, `summary.json`, `requests.json` and every SEC body, gzipped, under `raw/`. Amounts are in millions.
+
+- **The filers:** 69 entries. The plan's 29 named companies, with XOM and BLK each on two CIKs (BLK: 2012383, BlackRock, Inc., and 1364742, BlackRock Finance, Inc., its old parent; both typed `fee_financial` by hand, since SIC 6211 gives `lender_broker` and catalog §18 moves an asset manager to fee businesses), 18 tag-diverse filers and 20 random ones. The stop table joins each company's two CIKs, so it has 67 rows.
+- **Departure from the settled rule for the frames.** "The newest quarter that answers with data" was CY2026Q4I, but on 2026-12-31 it held 0 to 16 filers a tag, because the quarter ended that day. The probe skips a quarter that ended under 45 days ago (`FRAME_SETTLE_DAYS`, the 10-Q deadline) and read CY2026Q3I: 91, 205, 81, 363, 160 and 55 filers for the six tags, and 5,436 for `Assets`. The random sample is `mulberry32(20261231)` over those 5,436, sorted by CIK; it took 20 tries for 20 filers.
+- **Defined locally, since Task 13b isn't built:** `FILING_TOLERANCE` (more than 1% of the larger and more than $1M) and Task 13b's lease rule (the `FinanceLeaseLiability*` tags, else the pre-2019 `CapitalLeaseObligations*` ones; a fact within 7 days, else the newest earlier one within 380 days).
+- **What "built" means here.** Every addend present: the lease carry is allowed, nothing is read as 0. The routes use the `FILING_TOLERANCE` verdicts; where the 1M verdict would change a total, the end is listed. Routes whose totals agree within `FILING_TOLERANCE` print as one group with one value.
+- **The cross-check with Task 6a.** For the 19 lease-survey entries, this run's `companyfacts` projection gives the same value as Task 6a's `companyconcept` facts for every fact (6 to 433 a filer), with none changed, none missing and none new.
+
+#### Stop: 25 of 67 filers leave most of their newest 16 balance sheets unbuilt; one is a named company (BRK-B)
+
+The rule is the plan's: the newest 16 `Assets` ends, built by at least one route the filer's type may use, STOP when built × 2 < ends.
+
+| Named filers | Newest 16 built | Ends where routes that build disagree (newest 16) |
+| --- | --- | --- |
+| WMT, AAPL, AMZN, KR, TGT, CVS, KO, VZ, T, CMCSA, NVDA, JPM, TRV, PGR, O, SCHW, BLK (both CIKs), SO | 16 of 16 | none |
+| HD | 16 of 16 | 4: the year-ends 2023-01-29, 2024-01-28, 2025-02-02, 2026-02-01 |
+| UPS | 16 of 16 | 2: 2023-03-31, 2023-06-30 |
+| DAL | 16 of 16 | 7: 2024-03-31, 2024-06-30, 2024-09-30, 2025-06-30, 2026-03-31, 2026-06-30, 2026-09-30 |
+| UAL | 16 of 16 | 3: the year-ends 2023-12-31, 2024-12-31, 2025-12-31 |
+| DUK | 16 of 16 | 1: 2022-12-31 |
+| XOM (both CIKs) | 16 of 16 | 1: 2022-12-31 |
+| GOOGL | 16 of 16 | 3: the year-ends 2022-12-31, 2023-12-31, 2025-12-31 |
+| FDX | 15 of 16 (2026-09-30 unbuilt) | 1: 2026-05-31 |
+| COST | 12 of 16 (2023-09-03, 2023-11-26, 2024-02-18, 2024-05-12) | none |
+| META | 10 of 16 (2024-03-31, 2024-06-30, 2025-03-31, 2025-06-30, 2025-09-30, 2026-03-31) | none |
+| **BRK-B (STOP)** | **0 of 16** | none |
+
+- **BRK-B** tags no `us-gaap` debt balance at any end. Its `companyfacts` holds `dei`, `us-gaap`, `ffd` and `rxp` facts and no company extension tags, which is where its notes payable presumably sit (`unverified`). It does tag `InterestExpense` (3,253 for 2014), so its debt is missing, not zero.
+- **COST**'s four are the lease figure `missing` (no lease fact within 380 days before them), as the owner decided on 2026-12-21. `LongTermDebtCurrent` (about 1,080) is filed at each of them.
+- **FDX 2026-09-30.** It files `LongTermDebtCurrent` 2,051, the combined non-current line 17,304 and only the finance-lease total (1,718). The only route with both lines, c3 + n1, needs the current lease part, and the combined line already holds the non-current part, so the strict reading can't split it; read as 0 it gives 19,355, which is FMP's sum.
+- **META**'s six quarters tag only `LongTermDebtNoncurrent` (28,829 at 2025-03-31): no current line, no `LongTermDebt`. Every route's main line is a current line or a total, never `LongTermDebtNoncurrent`, so none builds even when a missing addend is read as 0.
+- **The samples.** 12 of the 18 tag-diverse filers are STOP (CNP-TOMZ, CNP-BNKK, LTNP-SUNE, LTNP-RLGT, LTNP-IDAI, SN-SM, SN-CIK1494877, NPC-OMC, NPC-TMGI, LOCC-FLUX, LOCC-DLTH, OLTDN-BCPC), and 12 of the 20 random ones (R-FBLG, R-UNCY, R-SWMR, R-CIK1684682, R-BID, R-DXCM, R-ONDS, R-NDLS, R-KRT, R-HYLN, R-SATT, R-YOU). Their unbuilt ends fall in three kinds:
+  - **Debt lines no route reads** (the coverage gap), at every or most unbuilt ends: convertible notes (CNP-TOMZ, R-DXCM, R-ONDS, R-SATT, R-FBLG), notes and loans payable (CNP-BNKK, LTNP-SUNE, NPC-TMGI, LOCC-DLTH), `LongTermNotesPayable` and `OtherLongTermDebtNoncurrent` (LTNP-RLGT, OLTDN-BCPC with `LongTermLineOfCredit`), `SeniorNotes` (SN-SM), and Digital Realty (SN-CIK1494877, a REIT by my knowledge), which files `SeniorNotes` beside `LineOfCredit`, `SecuredDebt` and `UnsecuredDebt`: the last three are t5's tags, but its SIC 6500 types it `general`, so t5 doesn't apply, and t5 doesn't read `SeniorNotes` anyway.
+  - **A route tag filed, but not a route's main line:** LTNP-IDAI (16 ends), R-NDLS (15), NPC-OMC (12), R-KRT (10), as at META.
+  - **No route tag and no other debt line at the end:** R-HYLN (16), R-UNCY (15), R-CIK1684682 (15), LOCC-FLUX (12), R-SWMR (4), R-BID (3, a SPAC). R-YOU's 14 carry only `LineOfCreditFacilityRemainingBorrowingCapacity`, an undrawn facility.
+- **The disagreements are below,** with what the nesting says about each.
+
+#### Route coverage
+
+Across the named filers (the nine pairings are for the 25 with a classified balance sheet; the totals for all 31 entries). The 48 and the fiscal year-ends are each filer's examined ends (the newest 48 and every older year-end):
+
+| Route | Newest 16 built | Filers built at all 16 | Newest 48 | Fiscal year-ends |
+| --- | ---: | ---: | ---: | ---: |
+| c1+n1 | 132 of 381 | 5 | 337 of 1,115 | 147 of 381 |
+| c1+n2 | 27 | 1 | 74 | 43 |
+| c1+n3 | 21 | 1 | 59 | 41 |
+| c2+n1 | 67 | 4 | 218 | 79 |
+| c2+n2 | 15 | 0 | 73 | 36 |
+| c2+n3 | 15 | 0 | 30 | 27 |
+| c3+n1 | 60 | 2 | 164 | 95 |
+| c3+n2 | 153 | 6 | 455 | 182 |
+| c3+n3 | 99 | 4 | 299 | 163 |
+| t1 | 50 of 477 | 1 | 137 of 1,403 | 91 of 482 |
+| t2 | 63 | 2 | 129 | 53 |
+| t3 | 52 | 3 | 174 | 57 |
+| t4 | 153 | 7 | 471 | 261 |
+| t5 (O only) | 16 of 16 | 1 | 48 of 48 | 16 of 16 |
+
+No route covers most filers by itself: the best, c3+n2 and t4, each build 153 of the newest-16 ends. Each filer builds by a route or two of its own, and some by none (BRK-B):
+
+| Routes that build the newest 16 | Filers |
+| --- | --- |
+| c3+n2 (and c3+n3, t4 where `LongTermDebt` is filed) | WMT (with t3 from `DebtLongtermAndShorttermCombinedAmount`), AAPL, AMZN, KR, DUK, COST (12), NVDA (t4 16, the pairings 14), META (t4 9, c3+n2 2) |
+| c1+n1 | TGT, HD, CVS, SO, FDX (15), UAL (9; c3+n2 at 10, mostly before its 2025 switch), KO (11; c3+n2 at 6, before its 2024 switch) |
+| c2+n1 | T, XOM (both CIKs), CMCSA (with t1), UPS (14, with t1) |
+| c3+n1 | VZ |
+| six pairings and t4 | DAL |
+| t2 | JPM, SCHW |
+| t3 | TRV, PGR |
+| t4 | BLK (both CIKs) |
+| t5 | O |
+| several, switching | GOOGL: c3+n1 10, c3+n2 9, t2 8, t4 4 |
+
+- **How far back.** Every examined fiscal year-end (up to 17 a filer, back to 2009) is built by some route, except at AAPL (14 of 18, oldest 2012), AMZN (15 of 17), COST (16 of 17), TGT (16 of 17), UPS (16 of 17), NVDA (14 of 17, oldest 2013), SCHW (11 of 17), META (4 of 14, oldest 2022) and BRK-B (none). GOOGL's 11 (from 2015) are all built. Per route and filer, the oldest end built and the ends left unbuilt are in `summary.json` (`history`).
+- **The samples.** Over the 38 sample entries, t4 builds 155 of 557 newest-16 ends, c3+n2 83 and c3+n3 79; no other route reaches 40.
+
+#### Where routes disagree, with the amounts
+
+- **HD, its year-ends** (four in the newest 16, five in all). c1 + n1 and t1 agree (`DebtAndCapitalLeaseObligations` = the combined current and non-current lines), and t4 is above them by 585 to 1,319 (2026-02-01: 55,772 against 56,824). HD's `LongTermDebt` 49,397 is 1,911 under the combined total 51,308, and its finance lease is 2,963, so `LongTermDebt` holds part of the lease or is a different measure (`unverified`). HD files `LongTermDebt` in 10-Ks only, so only year-ends can disagree.
+- **UPS, 2023-03-31 and 2023-06-30.** UPS tagged its whole debt under the combined non-current name: `LongTermDebtAndCapitalLeaseObligations` 22,188 = `LongTermDebtCurrent` 2,332 + `LongTermDebtNoncurrent` 19,856. So c1 + n1 and c3 + n1 count the current part twice (24,520 against c1 + n2's 22,485). From 2023-09-30 UPS files `DebtCurrent`, the combined line and `DebtAndCapitalLeaseObligations`, and `DebtAndCapitalLeaseObligations` = `DebtCurrent` + the combined line holds.
+- **DAL, seven quarters.** Its leases are in 10-Ks only, so the quarters carry the year-end lease, while the combined lines move each quarter. At 2026-09-30 the combined non-current line less `LongTermDebtNoncurrent` is 403, against the carried 572, and the routes split 12,741 (c3 + n1, c1 + n1) against 12,910 (c3 + n2, c3 + n3, t4, c1 + n2, c1 + n3). At the year-ends themselves the combined lines equal the plain lines plus the lease parts.
+- **UAL, three year-ends.** Its combined lines hold more than debt and finance leases: at 2025-12-31 the combined non-current line 20,562 is 3,014 over `LongTermDebtNoncurrent` 17,170 + the non-current finance lease 378, and the combined current line 4,426 is 234 over `LongTermDebtCurrent` + the current lease. The routes give 21,740 (c3 + n2), 21,974 (c1 + n2) and 24,754 (c3 + n1, c1 + n1). FMP's sum (24,892) is the combined lines'. From 2025-03-31 UAL's 10-Qs tag only the combined lines, so at the quarters only c1 + n1 builds.
+- **DUK, 2022-12-31.** `DebtAndCapitalLeaseObligations` 73,703 = `LongTermDebt` 69,751 + `ShortTermBorrowings` 3,952 exactly, so the lease sits inside `LongTermDebt`. No route gives 73,703: t1 adds `ShortTermBorrowings` again (77,655), because no check can show it inside (the only check sums `LongTermDebt`, the lease and the borrowings, and differs by the lease). The c3 routes and t4 add the current lease 153 as "unchecked" (73,856), while at `FILING_TOLERANCE` the non-current lease 611 reads as inside the combined line (611 is under 1% of 65,873), and at 1M as outside.
+- **XOM, 2022-12-31.** `DebtCurrent` 634 holds `LongTermDebtCurrent` 181, `CommercialPaper` 74 and 379 more (notes and loans payable). c1 + n1 and c3 + n1 leave the 379 out (40,814), and c2 + n1 adds the 74 a second time (41,267). `DebtCurrent` + the combined non-current line, 41,193, is neither.
+- **GOOGL, three year-ends.** At 2025-12-31 `LongTermDebt` 49,085 (from the 10-K) is 542 over `LongTermDebtCurrent` + `LongTermDebtNoncurrent` 48,543 (from a later filing), so c3 + n3 and t4 give 51,585 and c3 + n2 51,043. 2022-12-31 (c3 + n1 and t2 14,999 against c3 + n3 and t4 15,610) and 2023-12-31 (13,153 against t2's 14,746) also part.
+- **FDX, 2026-05-31.** 21,229 (c1 + n1, c3 + n1) against 25,587 (c1 + n3; c3 + n3, t1 and t4 give 25,714) against 27,058 (c1 + n2, c3 + n2). The 21,229 comes from the mixed reading below. The 10-K's own tags give t1 = t4 = 25,714, which is FMP's sum. The n2 routes are 1,344 over, the non-current lease: `LongTermDebtNoncurrent` 23,293 already holds it (the combined current line 1,676 + 23,293 = `DebtAndCapitalLeaseObligations` 24,969 = `LongTermDebt` 23,455 + the 1,514 lease).
+- **Older ends worth knowing.** T at 2021-12-31: `DebtCurrent` 24,620 holds `CommercialPaper` 6,586 and 10,100 more than the combined current line; no check matched any subset, so `CommercialPaper` was added to every route, unchecked: 165,531 (c1 + n1), 175,631 (t2, t4), 182,217 (c2 + n1). Over all examined ends, UPS disagrees at 36 of 53 (to 2023), XOM at 25 (2009–2022), DAL at 17, KR at 16 (2010–2017) and O at 13 (2011–2017); the dates are in the run log's per-filer summaries.
+- **The samples that disagree at most ends.** OLTDN-KMX at 16 of 16 (2026-11-30: 16,862 by c3 + n3 and t4 against 17,359 by c2 + n3 and t3; `DebtCurrent` 533 against `LongTermDebtCurrent` 18) and R-POOL at 15 of 16 (2026-09-30: 1,153 to 1,180, where `LongTermDebt` 1,146 equals `LongTermDebtNoncurrent`, not the sum with the current part, so n3 drops the current part). R-ADC's t5 (738, from `UnsecuredDebt` and `SecuredDebt`) leaves out its `SeniorNotes` 2,978, a tag t5 doesn't read.
+
+#### Tags, switches and nesting, per filer
+
+The tags at each named filer's newest balance sheet, and the nesting there at `FILING_TOLERANCE` (both tolerances agree unless a 1M difference is given). A relation marked "year-end" holds at the last fiscal year-end and is carried to the quarters, which can't check it. Each tag's ends, forms, first and last end and gaps are in `inventory.json` and the run log.
+
+| Filer (newest end) | Debt tags filed | Nesting | Switches |
+| --- | --- | --- | --- |
+| WMT (2026-10-31) | `LongTermDebtCurrent`, `…Noncurrent`, `ShortTermBorrowings`, `DebtLongtermAndShorttermCombinedAmount` (10-Qs only), finance leases; `LongTermDebt` mostly at 10-Ks | `DebtLongtermAndShorttermCombinedAmount` = current + non-current; `LongTermDebt` = the same (year-end) and leaves the leases out | `LongTermDebt` added at 9 year-ends and dropped at the quarter after |
+| AAPL (2026-09-26) | `LongTermDebtCurrent`, `…Noncurrent`, `LongTermDebt`, `CommercialPaper`; leases mostly at 10-Ks | `LongTermDebt` = current + non-current (1M: off by 4 to 47 at the quarters); no line to check `CommercialPaper` against | `LongTermDebtCurrent` and `…Noncurrent` from 2015-06-27 |
+| AMZN (2026-09-30) | `LongTermDebtCurrent`, `…Noncurrent`, `LongTermDebt`, `ShortTermBorrowings`, finance leases | `LongTermDebt` = current + non-current + `ShortTermBorrowings` (+555 at 2026-09-30; 1M: differs) and leaves the leases out | `ShortTermBorrowings` from 2022-06-30 |
+| COST (2026-11-22) | `LongTermDebtCurrent`, `…Noncurrent`; leases at 10-Ks only | nothing checkable | `LongTermDebt` dropped from 2022-08-28 |
+| KR (2026-11-07) | `LongTermDebtCurrent`, `…Noncurrent`, `LongTermDebt`, the combined current and non-current lines | `LongTermDebt` = current + non-current; combined = plain + lease, both parts (year-end) | combined lines dropped 2019-05-25 to 2026-08-15, back at 2026-11-07 |
+| TGT (2026-10-31) | the combined lines; `LongTermDebt` and leases at 10-Ks only | `LongTermDebt` is 2,058 under the combined lines (year-end; the lease is 2,113) | combined lines from 2017-01-28 |
+| HD (2026-11-01) | the combined lines, `CommercialPaper`, finance leases; `LongTermDebt` and `DebtAndCapitalLeaseObligations` at 10-Ks only | `DebtAndCapitalLeaseObligations` = the combined lines; `LongTermDebt` 1,911 under them (2026-02-01) | `ShortTermBorrowings` at 4 ends in 2024, from 10-Qs |
+| FDX (2026-09-30) | `LongTermDebtCurrent`, the combined non-current line, lease total | at 2026-05-31: `DebtAndCapitalLeaseObligations` = `LongTermDebt` + lease; `ShortTermBorrowings` = `CommercialPaper` (745, 750; 1M: differs); `LongTermDebtNoncurrent` 4,485 over the combined line | `LongTermDebtCurrent` from 2026-05-31; `CommercialPaper` and the combined current line dropped at 2026-09-30 |
+| UPS (2026-09-30) | `DebtCurrent`, the combined non-current line, `DebtAndCapitalLeaseObligations`, lease total | `DebtAndCapitalLeaseObligations` = `DebtCurrent` + the combined line | 2023-09-30: +`DebtCurrent`, +`DebtAndCapitalLeaseObligations`, −`LongTermDebtCurrent`, −`…Noncurrent`, −the combined current line |
+| DAL (2026-09-30) | `LongTermDebtCurrent`, `…Noncurrent`, `LongTermDebt`, the combined lines; leases at 10-Ks only | `LongTermDebt` = current + non-current; combined = plain + lease (year-end) | combined current line from 2021-09-30 |
+| UAL (2026-09-30) | the combined lines; leases | combined lines over plain + lease (above) | 2024-12-31: +combined lines; 2025-03-31: −`LongTermDebtCurrent`, −`…Noncurrent` |
+| CVS (2026-09-30) | the combined lines; `DebtAndCapitalLeaseObligations`, `ShortTermBorrowings` and `CommercialPaper` (both 0) at the year-end | `DebtAndCapitalLeaseObligations` = the combined lines (year-end) | 29 switch ends since 2010; `LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities` on and off from 2019-12-31 to 2023-03-31 |
+| KO (2026-10-02) | the combined lines, `…IncludingCurrentMaturities`; `CommercialPaper` at 10-Ks (1,495 at 2025-12-31) | `…IncludingCurrentMaturities` = the combined lines | 2024-06-28: +the combined lines, −`LongTermDebtCurrent`, −`…Noncurrent`, −`LongTermDebt` |
+| DUK (2026-03-31) | `LongTermDebtCurrent`, `…Noncurrent`, `ShortTermBorrowings`, leases; `LongTermDebt` at 10-Ks | `LongTermDebtNoncurrent` = the combined line, lease inside (year-end) | `LongTermDebt` dropped at the quarters from 2021-06-30 |
+| XOM (2026-09-30, CIK 2115436) | `DebtCurrent`, the combined non-current line; `CommercialPaper` at 10-Ks (non-zero at 16 of 17) | at 2022-12-31: `DebtCurrent` 379 over `LongTermDebtCurrent` + `CommercialPaper` | `LongTermDebtNoncurrent` dropped from 2018-03-31 (CIK 34088) |
+| VZ (2026-09-30) | `LongTermDebtCurrent`, the combined non-current line; `DebtCurrent`, `ShortTermBorrowings`, the combined current line, `…IncludingCurrentMaturities` and `DebtLongtermAndShorttermCombinedAmount` at 10-Ks | `DebtCurrent` = `LongTermDebtCurrent` = the combined current line + `ShortTermBorrowings`; the totals = their parts (all year-end) | `DebtCurrent` dropped at the quarters from 2020-03-31 |
+| T (2026-09-30) | `DebtCurrent`, the combined non-current line; `LongTermDebt`, `CommercialPaper` (0), the combined current line and `…IncludingCurrentMaturities` at 10-Ks | `DebtCurrent` = the combined current line; `…IncludingCurrentMaturities` = the combined lines; `LongTermDebt` 1,382 under them, the finance lease (year-end) | `DebtLongtermAndShorttermCombinedAmount` in 2022 only |
+| CMCSA (2026-09-30) | `DebtCurrent`, the combined non-current line, `DebtAndCapitalLeaseObligations` | `DebtAndCapitalLeaseObligations` = the two (±34 to 37; 1M: differs) | `CommercialPaper` on and off to 2017 |
+| NVDA (2026-10-25) | `LongTermDebtCurrent` (0), `…Noncurrent`, `LongTermDebt`, `DebtCurrent` (0); no lease tag since 2018 | `LongTermDebt` = current + non-current; `DebtCurrent` = `LongTermDebtCurrent` | the current lines dropped 2025-04-27, back 2025-10-26 |
+| GOOGL (2026-09-30) | `LongTermDebtCurrent`, `…Noncurrent`, `CommercialPaper`, leases | `LongTermDebt` 542 over the sum at 2025-12-31 | 13 switch ends; the combined lines come and go |
+| META (2026-09-30) | `LongTermDebtCurrent`, `…Noncurrent`; leases carried from 10-Ks | nothing checkable | `LongTermDebt` on and off since 2022 |
+| JPM (2026-09-30) | `…IncludingCurrentMaturities` 460,160, `ShortTermBorrowings` 71,339 | none can run | `ShortTermBorrowings` from 2017 |
+| TRV, PGR (2026-09-30) | `DebtLongtermAndShorttermCombinedAmount` (9,813 and 8,389); no lease fact within 380 days | none can run | — |
+| O (2026-09-30) | `NotesPayable` 26,452, `LoansPayable` 2,772, `CommercialPaper` 1,500, `SecuredDebt` 37; finance lease 165 | none can run | `CommercialPaper` from 2020-09-30 |
+| SCHW (2026-09-30) | `…IncludingCurrentMaturities` 23,808 | none can run | `CommercialPaper` dropped 2026-03-31 |
+| BLK (2026-09-30, CIK 2012383) | `LongTermDebt` 12,740; no lease fact | none can run | — |
+| SO (2026-03-31) | the combined lines, `ShortTermBorrowings`, finance leases (some quarters) | none can run | all three missing at five quarters of 2014–2015 |
+
+- **Where 1M and `FILING_TOLERANCE` part.** The 1M verdict would change a route total at AMZN (14 of the newest 48, `LongTermDebt` against the sum with `ShortTermBorrowings`), FDX (19; at 2026-05-31 `ShortTermBorrowings` 745 against `CommercialPaper` 750, so 1M adds both and the totals rise by 750), GOOGL (6), CVS, DUK and XOM (3 each), VZ and O (2), and UPS and T (1). Nowhere else among the named filers.
+- **Tags filed at year-ends only.** `CommercialPaper` added at a 10-K and dropped at the next quarter: KO (7 year-ends), TRV (8), CVS (2), NVDA (2), VZ (1); XOM's is non-zero at 16 of 17 year-ends. `ShortTermBorrowings` the same way: FDX (2), AMZN, JPM, CVS and SO (1 each). The routes leave such a tag out at the quarters after it (marked), as Step 5's open question asks.
+- **The pattern's false hits.** `LiabilitiesOtherThanLongtermDebtNoncurrent` (FDX, 29,570) and the `LineOfCreditFacility…Capacity` tags match the pattern and are listed as possible debt lines, but aren't debt. No tag outside the pattern was looked for.
+
+#### Ends whose tags come from different filings
+
+Over the 69 entries, 347 examined ends take their tags from more than one filing, and at 182 of them a route total differs from the one the period's own filing gives. 25 ends have no own filing under their CIK (XOM's new CIK and BLK's new CIK at their first ends among them). Many of the 182 are a 10-Q tagging a line the year-end's 10-K didn't, so the own filing can't build that route at all: 10 of WMT's 15 are t3 alone, since only 10-Qs tag `DebtLongtermAndShorttermCombinedAmount`. These change the total:
+
+- **A line from a later filing that changes the total (FDX, 2026-05-31).** The combined non-current line 18,808 and `LongTermDebtCurrent` 1,633 come from the 10-Q filed 2026-10-28; the 10-K filed 2026-07-20 tags neither. The last-filed reading gives c1 + n1 21,229. The 10-K's own tags give t1 = t4 = 25,714, which is FMP's sum. Why the 10-Q's comparative line is 4,485 under the 10-K's `LongTermDebtNoncurrent` isn't known (`unverified`).
+- **A zero tagged later for a period before the tag existed (WMT, 2018-04-30 to 2019-01-31).** Later filings tag `FinanceLeaseLiabilityCurrent` and `…Noncurrent` as 0 at those four pre-2019 ends. The lease rule takes the `FinanceLease*` tags first, so the last-filed reading's lease is 0 and c3 + n2 is 38,815 to 53,661, against the own filings' 46,343 to 60,991, which carry the `CapitalLeaseObligations*` lease (7,304 to 7,528 more).
+- **Restatements.** WMT at 2015-01-31: `LongTermDebtCurrent` 4,791 against the own filing's 4,810, `LongTermDebtNoncurrent` 40,889 against 41,086.
+- **A fact filed before its end (PMT, not in the saved run).** In the morning's first run (which sampled CY2026Q4I), PennyMac Mortgage's `LongTermDebt` at 2026-09-30 was 1,690 from a 10-Q filed 2024-10-30: PMT tags `LongTermDebt` at future dates (to 2030-09-30) as a schedule, and the projection keeps such a fact once its date arrives. The saved run flags any route-tag fact filed before its end; none of its 69 entries has one at an examined end.
+
+#### Ends where every route reads 0 or can't build
+
+Among the named filers, in the newest 48. "Debt fact" is a non-zero tag some route reads.
+
+| Filer | Ends | Debt fact | Interest expense (EDGAR) |
+| --- | --- | --- | --- |
+| AAPL | 2018-12-29 to 2019-09-28 (4) | `LongTermDebtCurrent` 9,772 to 13,529 at each end; the lease figure is missing (no lease tag before 2019-12-28) | 809 to 1,010 a quarter |
+| COST | 2023-09-03 to 2024-05-12 (4) | `LongTermDebtCurrent` about 1,080 at each; lease missing | 38 to 41 a quarter |
+| TGT | 6 quarters, 2015-05-02 to 2016-10-29 | none at the end; `LongTermDebtCurrent` at the year-ends 91 to 182 days away | 142 to 415 a quarter |
+| CVS | 5 quarters of 2015–2016 | `ShortTermBorrowings` (340 to 1,488) at 4 ends, `LongTermDebtCurrent` 91 days away at 1 | 137 to 288 a quarter |
+| DUK | 14 quarters, 2014-06-30 to 2018-09-30 | `LongTermDebtCurrent` (1,156 to 3,951) at each end | 402 to 518 a quarter |
+| NVDA | 2016-05-01, 2016-07-31 | the capital lease (9 and 8) only | 11 to 12 |
+| GOOGL | 9 quarters, 2017-03-31 to 2020-03-31 | `LongTermDebtNoncurrent` (3,937 to 3,960) only | 21 to 35 a quarter |
+| META | 38, from 2014-12-31 | at the end at 27 (the capital lease to 2016; `LongTermDebtNoncurrent` alone in 2022–2026), within 380 days at 8, none at 3 (2017-03-31 to 2017-09-30) | none at 29 |
+| SCHW | 23, 2014-12-31 to 2020-09-30 | the combined non-current line (1,899 to 8,526) or `ShortTermBorrowings` (300 to 15,000) alone at each end: a broker's total routes read neither by itself | 29 to 857 |
+| SO | 5 quarters, 2014-06-30 to 2015-09-30 | `ShortTermBorrowings` 90 to 181 days away | none |
+| FDX | 2026-09-30 | `LongTermDebtCurrent` 2,051 | no EDGAR interest tag; FMP `interestExpense` 66 |
+| BRK-B | all 48 | none within 380 days either side | `InterestExpense` at 21 of 48 (3,253 for 2014), none at 27 |
+
+- **Step 5's default against these.** B4 is "no debt" only with the period's balance sheet, no debt fact within 380 days either side, and interest expense 0 or missing. Among the named filers it reads "no debt" at 27 of BRK-B's ends, which is wrong: Berkshire has debt the routes can't see. It also reads "no debt" at META's three 2017 quarters, which looks right (Meta's first notes came in 2022, by my knowledge). Every other named end above reads `missing`.
+- **In the samples** the default reads "no debt" at R-YOU (23 ends: Clear Secure, with no debt tag and no interest tag at any of them), R-CIK1684682 (26), LTNP-SUNE (25), SN-SWKS (21, 2015 to 2020, before Skyworks' notes of 2021 by my knowledge), R-HYLN (18), R-SATT (17), LOCC-FLUX (13), R-ONDS and R-UNCY (5 each), CNP-BNKK (4), R-SWMR (4), R-BID (3) and one end each of SN-CIK1494877, NPC-PLNH and OLTDN-VRDN. SN-CIK1494877's (2025-12-31) is wrong: its debt is tagged under `SeniorNotes` and the like, which no route reads, and it has no interest fact at that end. FMP's `interestExpense` was saved for none of them.
+
+#### Against FMP
+
+Task 6b's five saved quarters (12 filers had FMP balance sheets; KR, HD, UPS, CVS, DUK and CMCSA got 402, and the extra and type filers weren't saved, apart from JPM):
+
+| Filer | Routes against FMP's `shortTermDebt` + `longTermDebt` | FMP's leases |
+| --- | --- | --- |
+| WMT | c3 + n2 and t3 over by EDGAR's finance lease at 5 of 5 (6,832 at 2026-10-31) | `capitalLeaseObligations` = finance + operating; `totalDebt` = the sum + those leases |
+| AAPL | over by about the finance lease at 5 of 5 (1,216 to 1,456), within `FILING_TOLERANCE` of it at 4 | finance + operating at 2, neither at 3 |
+| AMZN | over by 15,474 to 22,637: FMP's `shortTermDebt` is 0, and the routes hold the current debt, `ShortTermBorrowings` and the finance lease (2026-09-30: 6,827 + 380 + 14,495 = 21,702) | neither at 4 |
+| COST | over by the finance lease at 3 of 5 (about 1,400) | operating at 4 |
+| TGT | c1 + n1 = FMP within 1M at 5 of 5 | operating |
+| FDX | c1 + n1 = FMP at 3; at 2026-05-31 c3 + n3, t1 and t4 = 25,714; none builds 2026-09-30 | operating |
+| DAL | c1 + n1 within 1M at 3 of 5; at 2025-12-31 and 2026-09-30 FMP's current debt is over (below) | operating at 3 |
+| UAL | c1 + n1 within 1M at 4 of 5; 2025-12-31 within `FILING_TOLERANCE` | operating at 4 |
+| KO | c1 + n1 and t2 within `FILING_TOLERANCE` at 5 of 5 (FMP's current part 48 to 327 over) | zero at 4 |
+| XOM | c2 + n1 within 1M at 4 of 5; at 2025-12-31 FMP is 6,313 under (moved into its leases) | neither at 3 |
+| VZ | c3 + n1 within 1M at 3 of 5; at 2026-06-30 and 2026-09-30 FMP is over (below) | operating at 3 |
+| T | c2 + n1 within 1M at 4 of 5; at 2026-03-31 FMP counts the current debt twice (6,811 over) | operating at 4 |
+| JPM | t2 (496,558 to 532,953) against FMP's 942,378 to 1,237,871, 1.9 to 2.3 times; what FMP's lines hold isn't known | — |
+
+**VZ's and DAL's current-debt excess is their current operating lease, in the quarters where FMP moves it into `shortTermDebt`:**
+
+- VZ 2026-09-30: FMP 28,661 against c3 23,889, over by 4,772 = `OperatingLeaseLiabilityCurrent` 4,772 (0 left). 2026-06-30: over by 4,835 = 4,835 (0 left). In those two quarters FMP's `capitalLeaseObligationsCurrent` is 0. In the other three (2025-09-30 to 2026-03-31) FMP's `shortTermDebt` equals c3 and the operating lease sits in `capitalLeaseObligationsCurrent` instead.
+- DAL 2026-09-30: FMP 4,236 against c1 3,324, over by 912 = `OperatingLeaseLiabilityCurrent` 912 (0 left). 2025-12-31: over by 809 = 809 (0 left). In the other three quarters FMP's `shortTermDebt` equals c1; its `capitalLeaseObligationsCurrent` holds the operating lease at 2025-09-30 (743) and 2026-06-30 (869) and is 0 at 2026-03-31.
+
+#### The lag
+
+For every named filer with FMP data, FMP's newest period is EDGAR's newest balance sheet with debt tags: 0 days. Against each filer's newest periodic report in `submissions`, `companyfacts` is 0 days behind everywhere except:
+
+- **DUK** and **SO**, 183 days: their facts end 2026-03-31, while 10-Qs for 2026-06-30 and 2026-09-30 were filed (the newest on 2026-11-05). For DUK, decision 43 found the data under Duke Energy Progress (CIK 17797). SO's is likely the same multi-registrant filing (`unverified`).
+- **XOM (34088)**, 91 days: its 2026-06-30 10-Q is carried under the new CIK.
+- **How much the debt moves.** The largest quarter-to-quarter change in the five quarters before each filer's newest: NVDA 293.9% (2026-07-26), GOOGL 89.5% (2025-12-31), AMZN 66.9% (2026-03-31), BLK's old CIK 24.5%, PGR 21.6%, XOM −19.2% (2026-09-30), FDX 19.1% (2026-02-28, then −15.9%), SCHW −15.0%, WMT 12.8%, T 10.9%; the rest stay within 10%. XOM's `DebtCurrent` went 14,531, 10,139 and 4,523 over 2026's first three quarters, and AMZN's `LongTermDebtNoncurrent` 65,648 (2025-12-31), 119,074 (2026-03-31), 128,894 (2026-06-30) and 173,125 (2026-09-30).
+
+#### XOM's and BLK's CIKs
+
+- **XOM.** CIK 2115436 (ExxonMobil Holdings Corporation) carries debt tags at its 3 balance sheets, 2025-12-31 to 2026-09-30 (its own filing at 2). CIK 34088 (Exxon Mobil Corporation) carries them at all 53 examined ends, 2009-12-31 to 2026-03-31. They share 2025-12-31, where c2 + n1 is 43,537 under both. So the new CIK carries 2025-12-31 onward and the old one everything before.
+- **BLK.** CIK 2012383 (BlackRock, Inc.) carries them at 10 ends, 2023-12-31 to 2026-09-30; CIK 1364742 (BlackRock Finance, Inc.) at 51, 2009-12-31 to 2024-06-30. They share 2023-12-31, where t4 is 7,918 under both.
+
+#### Request cost, per lookup
+
+The subject and 28 peers at 8 a second. Each order fetches its route's tags, the tags its nesting checks read, the lease tags (six for the subject, the three ASC 842 ones for a peer), `Assets` and `AssetsCurrent`, and the subject keeps the combined line it fetches today:
+
+| Order | Debt and lease tags | Subject + per peer | Requests | Time |
+| --- | ---: | --- | ---: | ---: |
+| today | — | 9 + 5 | 149 | 18.6 s |
+| c1+n1 or c3+n1 | 6 | 13 + 10 | 293 | 36.6 s |
+| c1+n2, c2+n1 or c3+n2 | 8 (c2+n1: 6) | 14 + 11 | 322 | 40.3 s |
+| c1+n3, c2+n2, c3+n3 or t4 | 10 (c2+n2: 8) | 15 + 12 | 351 | 43.9 s |
+| c2+n3 or t2 | 11 | 16 + 13 | 380 | 47.5 s |
+| t3 | 12 | 17 + 14 | 409 | 51.1 s |
+| t1 | 13 | 18 + 15 | 438 | 54.8 s |
+| t5 | 7 | 16 + 12 | 352 | 44.0 s |
+| every pairing and t1–t4 | 14 | 19 + 16 | 467 | 58.4 s |
+| every route, t5 too | 19 | 24 + 21 | 612 | 76.5 s |
+
+- Reading "no debt" from EDGAR's four interest tags adds 4 a company; from FMP's `interestExpense`, none.
+- **`companyfacts` instead:** one request a company, 29 a lookup, 3.6 s of slots plus the transfer. Measured from this box on each body's first fetch: WMT 3.64 MB decoded in 383 ms, TGT 3.63 MB in 288 ms, COST 3.56 MB in 31 ms. Over all 69 bodies: median 3.07 MB, 90th percentile 4.34 MB, largest 7.88 MB; median 290 ms, 90th percentile 1,075 ms, slowest 2,889 ms. A lookup at the median is 88.9 MB decoded, about 8.4 s fetched one after another.
+
 ### REIT gains and impairments (2026-12-26)
 
 Read-only SEC probes for decision 42, before and after its spec review. Scripts, outputs and the extracts they read are in `docs/tmp/stocks-research/reit-tags/` (gitignored scratch):
