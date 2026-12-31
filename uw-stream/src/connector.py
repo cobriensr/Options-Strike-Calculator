@@ -16,6 +16,7 @@ import asyncio
 import random
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import orjson
@@ -27,6 +28,7 @@ import socket_stats
 import state as state_module
 from config import settings
 from logger_setup import log, rate_limited_log, scrub_log_tokens
+from market_calendar import feed_window_start
 from sentry_setup import capture_exception, capture_message
 from state import state
 
@@ -78,22 +80,33 @@ _RECONNECT_STORM_THRESHOLD = 5
 # over, read each time ``_maybe_alert_storm`` runs. It is not copied into a
 # constant here, so the two cannot drift apart.
 #
-# Why an hour. The test is ``state.reconnects_last_hour() >= threshold``, a
-# trailing 60-minute count. Once a burst crosses the threshold it stays crossed
-# until the burst ages out of that hour, and every reconnect in between tests
+# Why an hour. The test is a count over the trailing 60 minutes (less, just after
+# a feed window opens: below) against the threshold. Once a burst crosses it, it
+# stays crossed until the burst ages out of that hour, and every reconnect in
+# between tests
 # true again. On 2026-11-12 (6 shards, threshold 30) the count held from 17:32
 # to 18:05 UTC at about one reconnect a minute, peaking at 55, and with no
 # window that sent 30 events for one incident. A window as long as the count's
 # horizon makes the alert follow the evidence: every reconnect behind an alert
 # is older than the window when it ends, so a second alert needs a threshold's
 # worth of NEW reconnects in the hour after the first. A storm still going when
-# the window ends alerts again on its next reconnect; one that has stopped does
-# not. A shorter window would alert again on reconnects the first alert had
-# already counted.
+# the window ends alerts again on its next reconnect while a feed is expected;
+# one that has stopped does not. A shorter window would alert again on
+# reconnects the first alert had already counted.
 #
 # What it costs: a separate incident that starts inside the hour of an earlier
 # alert is not announced on its own. Its drops still log one line each and
 # show in /metrics' reconnects_last_hour.
+#
+# The feed window. A storm pages only while a futures feed is expected
+# (``market_calendar.feed_window_start``), and only reconnects since that
+# session opened count. With none expected (the daily break, the weekend, a
+# closed trade date) a count at the threshold is a throttled warning line,
+# ``reconnect_storm_off_hours``, and no more: it does not start the alert
+# window, so a storm that runs through the reopen alerts as soon as its
+# reconnects since the open reach the threshold. Without the since-open bound, a
+# weekend storm that ended just before the reopen would page on the first
+# routine drop after it.
 #
 # Process-wide, not per shard. The count and the threshold (this base times the
 # shard count) are both process-wide, and drops arrive as all-shard clusters
@@ -309,7 +322,7 @@ class Connector:
                 # UW outage produced one Sentry event per backoff cycle
                 # (~60s). Treat them like a connection drop: warning log +
                 # storm alert + backoff, no per-event capture. The storm
-                # alert at >=5 reconnects/hour still surfaces the incident.
+                # alert still surfaces the incident while a feed is expected.
                 websockets.InvalidHandshake,
             ) as exc:
                 state.set_connection(self.name, False)
@@ -814,20 +827,38 @@ class Connector:
         }
 
     def _maybe_alert_storm(self) -> None:
-        """Raise a Sentry error if reconnects pile up in the last hour.
+        """Raise a Sentry error if reconnects pile up while a futures feed is expected.
 
-        ``reconnects_last_hour`` is process-global, so with N sharded
-        connections it counts reconnects across ALL shards. Scale the threshold
-        by the shard count (``_RECONNECT_STORM_THRESHOLD`` per shard) so routine
-        independent per-shard reconnect churn doesn't trip a storm alert tuned
-        for a single socket — a real storm still crosses N*base quickly.
+        The reconnect times are process-global, so with N sharded connections the
+        count covers ALL shards. Scale the threshold by the shard count
+        (``_RECONNECT_STORM_THRESHOLD`` per shard) so routine independent
+        per-shard reconnect churn doesn't trip a storm alert tuned for a single
+        socket — a real storm still crosses N*base quickly.
+
+        Inside a feed window the count is the reconnects of the last
+        ``RECONNECT_HORIZON``, none from before the window opened; the event
+        carries it as ``reconnects_last_hour``. Outside one, a count at the
+        threshold over the plain horizon is one throttled warning line, with no
+        alert and no stamp.
 
         At most one alert per ``RECONNECT_HORIZON``, process-wide (see the
         "Storm alert window" comment right under ``_RECONNECT_STORM_THRESHOLD``,
         near the top). A check below the threshold does not start the window.
         """
-        count = state.reconnects_last_hour()
         threshold = _RECONNECT_STORM_THRESHOLD * max(1, len(settings.channel_shards))
+        now_utc = datetime.now(UTC)
+        start = feed_window_start(now_utc)
+        if start is None:
+            count = state.reconnects_last_hour()
+            if count >= threshold:
+                rate_limited_log.warning(
+                    scope="connector",
+                    kind="reconnect_storm_off_hours",
+                    message="reconnect storm while no futures feed is expected; no alert",
+                    extra={"count": count, "threshold": threshold},
+                )
+            return
+        count = state.reconnects_since(max(now_utc - state_module.RECONNECT_HORIZON, start))
         if count < threshold:
             return
         now = time.monotonic()

@@ -14,10 +14,11 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-# How far back ``reconnects_last_hour`` counts. The connector spaces its storm
-# alerts by this too (it reads ``RECONNECT_HORIZON`` in ``_maybe_alert_storm``),
-# so a reconnect behind one alert has aged out of the count by the time the next
-# may go out.
+# How far back ``reconnects_last_hour`` counts. The connector's storm count goes
+# no further back than this (nor than the open of the futures feed window), and it
+# spaces its storm alerts by this too (it reads ``RECONNECT_HORIZON`` in
+# ``_maybe_alert_storm``), so a reconnect behind one alert has aged out of the
+# count by the time the next may go out.
 RECONNECT_HORIZON = timedelta(hours=1)
 
 
@@ -254,7 +255,8 @@ class State:
     reconnect_times: deque[datetime] = field(default_factory=lambda: deque(maxlen=512))
     # ``time.monotonic()`` when the last reconnect-storm alert went out, None
     # before the first. One float for the whole process: the connector spaces
-    # alerts by ``RECONNECT_HORIZON`` against it, across every shard.
+    # alerts by ``RECONNECT_HORIZON`` against it, across every shard. A storm
+    # while no futures feed is expected sends no alert and leaves it alone.
     storm_alerted_at: float | None = None
     channels: dict[str, ChannelMetrics] = field(default_factory=dict)
     handlers: dict[str, HandlerMetrics] = field(default_factory=dict)
@@ -313,10 +315,13 @@ class State:
         """Record a shard connection's up/down state (keyed by shard name)."""
         self.connections[name] = connected
 
+    def reconnects_since(self, cutoff: datetime) -> int:
+        """Count reconnect events stamped at or after ``cutoff``."""
+        return sum(1 for ts in self.reconnect_times if ts >= cutoff)
+
     def reconnects_last_hour(self) -> int:
         """Count reconnect events that fell within ``RECONNECT_HORIZON`` (an hour)."""
-        cutoff = datetime.now(UTC) - RECONNECT_HORIZON
-        return sum(1 for ts in self.reconnect_times if ts >= cutoff)
+        return self.reconnects_since(datetime.now(UTC) - RECONNECT_HORIZON)
 
     def record_reconnect(self) -> None:
         self.reconnect_times.append(datetime.now(UTC))

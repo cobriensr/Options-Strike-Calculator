@@ -2286,7 +2286,8 @@ first finds the shard stuck until a trade frame arrives:
    300 s, whatever incident it is in and whichever rule asks (the silent-feed rule
    below shares the cooldown): at most 12 an hour per stuck shard. They
    count in `reconnects_last_hour` and towards the reconnect storm alert like
-   any other drop. The storm alert fires at 45 an hour with 9 shards, and the
+   any other drop. The storm alert fires at 45 an hour with 9 shards, while a
+   futures feed is expected (see Reconnect storm, under Operational notes), and the
    forced reconnects alone can reach that: 12 an hour for one stuck shard, 24
    with one stuck shard in each pair, and up to 48 if all four trade shards
    (`conn0`, `conn1`, `conn7`, `conn8`) are each stuck for part of the hour, a
@@ -2870,16 +2871,32 @@ alone (`err` is `null`).
   `forced` (the reason when the stuck-socket watchdog
   dropped the socket on purpose, `stuck_trade_socket` or `silent_trade_feed`,
   `null` otherwise). The token is scrubbed from
-  it. A Sentry error fires
-  when reconnects in the last hour, across all shards, reach 5 per shard
-  (45 with 9 shards, 35 with the mirror sockets off). It fires once per
-  incident: at most one an hour for the whole process
-  (the connector reads `RECONNECT_HORIZON` in `src/state.py`, the horizon the
-  count covers, so the two cannot differ), and a storm still going when the
-  hour ends alerts again. A second incident inside that hour
-  is not announced; its drops still log and show in `reconnects_last_hour`. A
-  temporary `ws-canary` Railway service measured which network hop resets these
-  connections, from 2026-10-29. It was removed on 2026-12-13 without a verdict.
+  it. A temporary `ws-canary` Railway service measured which network hop resets
+  these connections, from 2026-10-29. It was removed on 2026-12-13 without a
+  verdict.
+- **Reconnect storm.** A Sentry error, `uw-stream reconnect storm`, fires when
+  reconnects in the last hour, across all shards, reach 5 per shard (45 with 9
+  shards, 35 with the mirror sockets off), while a futures feed is expected. Only
+  reconnects since that feed window opened count. It fires once per incident: at
+  most one an hour for the whole process (the connector reads
+  `RECONNECT_HORIZON` in `src/state.py`, the horizon the count covers, so the two
+  cannot differ), and a storm still going when the hour ends alerts again, if a
+  feed is still expected. A second incident inside that hour is not announced;
+  its drops still log and show in `reconnects_last_hour`.
+  - **The feed window** is the CME equity futures session of a trade date
+    (`feed_window_start` in `src/market_calendar.py`): 17:00 CT on the evening
+    before to 16:00 CT on the date, 12:15 CT on an early-close date. A weekend
+    date and an NYSE closure have none. CME runs a short session on some of those
+    closures (MLK Day, for one), and a storm in it pages nobody.
+  - **Outside it** (the daily 16:00–17:00 CT break, the weekend, the evening
+    before a closed date), reconnects at the threshold write a
+    `reconnect_storm_off_hours` warning line, at most one a minute, plus a count
+    of those held back. They send nothing and don't use up the hour's alert, so a
+    storm that runs through the 17:00 reopen alerts once its reconnects since the
+    open reach the threshold.
+  - **The event's `reconnects_last_hour`** is the count the alert used, so for an
+    hour after a feed window opens it can be lower than `/metrics`'
+    `reconnects_last_hour`, which takes no account of the window.
 - **What reaches Sentry.** Four sources:
   - the service's explicit captures (`capture_exception`, `capture_message`
     in `src/sentry_setup.py`);

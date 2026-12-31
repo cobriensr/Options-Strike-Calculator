@@ -62,6 +62,17 @@ def _reset_state():
     state.storm_alerted_at = None
 
 
+def _open_feed_window(monkeypatch) -> None:
+    """Patch the feed window to one that opened a day ago.
+
+    Every test that expects a storm alert needs this: with the real calendar the
+    alert depends on when the test runs.
+    """
+    import connector as connector_mod
+
+    monkeypatch.setattr(connector_mod, "feed_window_start", lambda now: now - timedelta(days=1))
+
+
 @pytest.fixture(autouse=True)
 def _fresh_socket_stats(monkeypatch):
     """Every Connector registers its shard's stats; keep them out of other tests."""
@@ -591,6 +602,7 @@ async def test_storm_threshold_scales_with_shard_count(monkeypatch) -> None:
         channel_shards: ClassVar[list[list[str]]] = [["a"], ["b"], ["c"]]  # 3 shards
 
     monkeypatch.setattr(connector_mod, "settings", _FakeSettings())
+    _open_feed_window(monkeypatch)
 
     captured: list[str] = []
     monkeypatch.setattr(
@@ -654,6 +666,7 @@ def storm(monkeypatch):
         channel_shards: ClassVar[list[list[str]]] = [["a"]]
 
     monkeypatch.setattr(connector_mod, "settings", _FakeSettings())
+    _open_feed_window(monkeypatch)
     clock = _StormClock()
     monkeypatch.setattr(connector_mod, "time", clock)
     captured: list[tuple[str, dict[str, Any]]] = []
@@ -800,6 +813,97 @@ def test_the_storm_window_is_shared_by_every_shard(storm) -> None:
     assert len(storm.captured) == 1
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# The feed window: a storm pages only while a futures feed is expected, and only
+# its reconnects since that window opened count.
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def _off_hours_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    return [r for r in records if getattr(r, "kind", None) == "reconnect_storm_off_hours"]
+
+
+def test_with_no_feed_expected_a_storm_logs_one_line_and_pages_nobody(
+    storm, monkeypatch, service_log_records
+) -> None:
+    import connector as connector_mod
+
+    monkeypatch.setattr(connector_mod, "feed_window_start", lambda _now: None)
+    storm.reconnects(storm.threshold + 1)
+
+    storm.connector._maybe_alert_storm()
+    state.record_reconnect()
+    storm.connector._maybe_alert_storm()
+
+    assert storm.captured == []
+    # Unstamped, so a storm still going at the reopen does not wait out the hour.
+    assert state.storm_alerted_at is None
+    (line,) = _off_hours_lines(service_log_records)
+    assert line.levelno == logging.WARNING
+    assert (line.scope, line.count, line.threshold) == (
+        "connector",
+        storm.threshold + 1,
+        storm.threshold,
+    )
+
+
+def test_with_no_feed_expected_reconnects_below_the_threshold_log_nothing(
+    storm, monkeypatch, service_log_records
+) -> None:
+    import connector as connector_mod
+
+    monkeypatch.setattr(connector_mod, "feed_window_start", lambda _now: None)
+    storm.reconnects(storm.threshold - 1)
+
+    storm.connector._maybe_alert_storm()
+
+    assert _off_hours_lines(service_log_records) == []
+    assert storm.captured == []
+
+
+def test_after_a_reopen_only_the_reconnects_since_the_open_count(storm, monkeypatch) -> None:
+    """A weekend storm that ended before the open, then one routine drop, is over."""
+    import connector as connector_mod
+
+    monkeypatch.setattr(connector_mod, "feed_window_start", lambda now: now - timedelta(minutes=5))
+    now = datetime.now(UTC)
+    before_the_open = [now - timedelta(minutes=6 + 2 * i) for i in range(storm.threshold)]
+    state.reconnect_times.extend(before_the_open)
+    state.reconnect_times.append(now - timedelta(minutes=1))
+
+    storm.connector._maybe_alert_storm()
+
+    assert storm.captured == []
+
+    storm.reconnects(storm.threshold)
+    storm.connector._maybe_alert_storm()
+
+    ((msg, kwargs),) = storm.captured
+    assert msg == "uw-stream reconnect storm"
+    assert kwargs["context"]["reconnects_last_hour"] == storm.threshold + 1
+
+
+def test_a_long_open_feed_window_still_counts_only_the_last_hour(storm) -> None:
+    """The fixture's window opened a day ago: the hour is what bounds the count."""
+    state.reconnect_times.extend([datetime.now(UTC) - timedelta(minutes=61)] * storm.threshold)
+
+    storm.connector._maybe_alert_storm()
+
+    assert storm.captured == []
+
+
+def test_reconnects_since_counts_from_the_cutoff_on() -> None:
+    cutoff = datetime.now(UTC)
+    state.reconnect_times.clear()
+    state.reconnect_times.extend(
+        [cutoff - timedelta(microseconds=1), cutoff, cutoff + timedelta(seconds=1)]
+    )
+    try:
+        assert state.reconnects_since(cutoff) == 2
+    finally:
+        state.reconnect_times.clear()
+
+
 @pytest.mark.asyncio
 async def test_rapid_clean_closes_alert_once_however_many_reconnects(monkeypatch) -> None:
     """``run`` end to end: four times the threshold of clean closes, one alert."""
@@ -810,6 +914,7 @@ async def test_rapid_clean_closes_alert_once_however_many_reconnects(monkeypatch
         ws_url = "wss://example/socket"
 
     monkeypatch.setattr(connector_mod, "settings", _FakeSettings())
+    _open_feed_window(monkeypatch)
     captured: list[str] = []
     monkeypatch.setattr(
         connector_mod,
@@ -1004,6 +1109,7 @@ async def test_clean_close_storm_trips_alert(monkeypatch) -> None:
         ws_url = "wss://example/socket"
 
     monkeypatch.setattr(connector_mod, "settings", _FakeSettings())
+    _open_feed_window(monkeypatch)
 
     captured: list[str] = []
     monkeypatch.setattr(

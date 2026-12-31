@@ -28,8 +28,10 @@ shard stuck until a trade frame arrives:
   ``FORCED_RECONNECT_COOLDOWN_S`` (300 s), counted across incidents and shared with
   the silent-feed rule below (``_Watch.last_forced_at``). That is at most 12 an hour
   per stuck shard. The reconnect storm alert fires at 5 per shard
-  an hour (45 with 9 shards), and forced reconnects count towards it like any
-  other. Two stuck shards make 24 an hour at most, one from each pair. The four
+  an hour (45 with 9 shards), only while a futures feed is expected and counting
+  nothing from before that feed window opened (``connector._maybe_alert_storm``);
+  forced reconnects count towards it like any other.
+  Two stuck shards make 24 an hour at most, one from each pair. The four
   trade shards (two pairs) can alternate, a different one of each pair stuck from
   hour to hour, and then forced reconnects alone reach 48 an hour, over the 45: the
   storm alert can fire for them, and it is then telling the truth.
