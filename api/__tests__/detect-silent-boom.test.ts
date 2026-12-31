@@ -4055,7 +4055,7 @@ describe('detect-silent-boom handler', () => {
         ),
       );
 
-    it('seeds an alert 70 minutes back and not one 100 minutes back, so a spike 55 minutes after the first is not stored again', async () => {
+    it('seeds an alert 70 min 16 s back and not one 100 minutes back, so a spike 55 minutes after the first is not stored again', async () => {
       const inReach = 'MADE260507C00100000';
       const outOfReach = 'FAKE260507C00100000';
       // 08:50 CT and 08:20 CT, seen from a run at 10:00:16 CT.

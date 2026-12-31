@@ -741,12 +741,12 @@ export default withCronInstrumentation(
     const tierMonitorStartedAt = performance.now();
     // Repeat guard (spec 2026-12-30-lottery-cooldown-seed-fix.md, 1a): today's
     // stored fires that came under the cooldown after the chain's previous
-    // one, which the seed above is meant to stop. Two runs that overlap, or a
-    // print that lands late, could still write one. It is a statement of its
-    // own beside the tier query: a failed tier query is only logged, while a
-    // failed count also goes to Sentry, and running the two together keeps the
-    // step within one query's retry time. Its failure is held here, so the
-    // count can read null (unknown), never 0.
+    // one, which the seed above is meant to stop. Of the cron's own runs, only
+    // two that overlap can still write one. It is a statement of its own beside
+    // the tier query: a failed tier query is only logged, while a failed count
+    // also goes to Sentry, and running the two together keeps the step within
+    // one query's retry time. Its failure is held here, so the count can read
+    // null (unknown), never 0.
     const repeatsPromise = withDbRetry(
       () => db`
         SELECT option_chain_id, COUNT(*)::int AS repeats

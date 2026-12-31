@@ -48,6 +48,7 @@ import { config as loadEnv } from 'dotenv';
 import { neon } from '@neondatabase/serverless';
 import {
   detectSilentBoomFires,
+  SILENT_BOOM_BUCKET_MS,
   SILENT_BOOM_SPEC_V1,
   type ChainBucket,
 } from '../api/_lib/silent-boom.ts';
@@ -82,7 +83,10 @@ const APPLY = process.argv.includes('--apply');
 
 // Mirrors production cron — see api/cron/detect-silent-boom.ts.
 const SCAN_WINDOW_MIN = 35;
-const PRIOR_FIRE_LOOKBACK_MIN = 70;
+// As the cron seeds (2026-12-30-lottery-cooldown-seed-fix.md).
+const PRIOR_FIRE_LOOKBACK_MIN =
+  SCAN_WINDOW_MIN +
+  (SILENT_BOOM_SPEC_V1.cooldownBuckets * SILENT_BOOM_BUCKET_MS) / 60_000;
 
 // Direction-gate threshold (Phase 4 spec). STRICT > / < per production.
 const DIRECTION_GATE_T = 100_000_000;
