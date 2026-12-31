@@ -226,7 +226,7 @@ function reviewedFiles(root, head) {
   return Object.assign(tree, { ignored });
 }
 
-/** The files a range changed. `paths` holds both names of a rename. */
+/** The files a range changed, each with git's status letter. `paths` holds both names of a rename. */
 function changedFiles(root, base, head) {
   const fields = git(root, [
     'diff',
@@ -240,7 +240,7 @@ function changedFiles(root, base, head) {
   for (let i = 0; i < fields.length - 1;) {
     const names = /^[RC]/.test(fields[i]) ? 2 : 1;
     const paths = fields.slice(i + 1, i + 1 + names);
-    files.push({ path: paths.at(-1), paths });
+    files.push({ status: fields[i], path: paths.at(-1), paths });
     i += 1 + names;
   }
   return files;
@@ -479,9 +479,14 @@ function importedFile(root, head, tree, path) {
 
 function diffText(root, base, head, changed) {
   // Every name, old and new, by the rules before and after. The run stops: cutting such a file out of the diff was
-  // tried, and renames and swaps of a file for a folder still carried its lines.
-  const names = changed.flatMap((file) => file.paths);
-  const found = [base, head].flatMap((commit) => ignoredBy(commit, names));
+  // tried, and renames and swaps of a file for a folder still carried its lines. Each commit's names are asked about
+  // apart: asked together, a file that becomes a folder is taken for one, and a `!*/` rule then passes it.
+  const old = changed.filter((f) => f.status !== 'A').map((f) => f.paths[0]);
+  const now = changed.filter((f) => f.status !== 'D').map((f) => f.path);
+  const sides = old.join('\0') === now.join('\0') ? [old] : [old, now];
+  const found = [base, head].flatMap((commit) =>
+    sides.flatMap((names) => ignoredBy(commit, names)),
+  );
   refuseIgnored([...new Set(found)]);
   const tree = reviewedFiles(root, head);
   const before = filesAt(root, base);

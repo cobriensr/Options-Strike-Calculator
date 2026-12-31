@@ -1374,6 +1374,18 @@ describe('astra-review', { concurrency: 4 }, () => {
       },
     },
     {
+      // These rules let folders back in: `src/two`, a plain file, must not be judged as the folder it becomes.
+      change:
+        'replaces an ignored file with a folder, under rules that let folders in',
+      named: 'src/two',
+      base: { '.gitignore': '*\n!*/\n!*.ts\n!.gitignore\n' },
+      forced: { 'src/two': 'A plain file.\n' },
+      edit: (dir) => {
+        git(dir, 'rm', '-q', 'src/two');
+        write(dir, { 'src/two/a.ts': 'export const two = 2;\n' });
+      },
+    },
+    {
       // The rule goes with the file, so only the rules of the first commit match.
       change: 'deletes a folder with the rule that ignores its file',
       named: 'svc/secret.cfg',
