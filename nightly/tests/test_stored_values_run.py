@@ -2026,11 +2026,11 @@ def flat(i: int, **changes) -> ColumnFigures:
     return col(i, **stuck | {"total": float(i)} | changes)
 
 
-def stays_open(check, source, state, key, sessions) -> None:
+def stays_open(check, source, state, key, sessions, **kwargs) -> None:
     """A run for each of `sessions` leaves `key` open, and has nothing new to mail."""
     state.open[key].mailed = True
     for i in sessions:
-        result = check(source, state, i)
+        result = check(source, state, i, **kwargs)
         assert key in keys(result.still_open), i
 
 
@@ -2101,7 +2101,7 @@ def test_the_night_that_closes_a_finding_can_become_healthy(check):
     assert 41 not in found and 42 in found
 
 
-def test_only_the_findings_own_table_is_barred_and_only_from_when_it_was_raised(check):
+def test_only_the_findings_own_table_is_barred(check):
     source, state = Fake(A, B), run.State()
     check(source, state, 40)
     finding = Finding("made_up_a", "AAA", "", "silent", day(43), "")  # never passes on a feed
@@ -2109,11 +2109,11 @@ def test_only_the_findings_own_table_is_barred_and_only_from_when_it_was_raised(
 
     check(source, state, 43)
 
-    assert marked(state.tables["made_up_a"])["AAA", "price"] == [43]
+    assert marked(state.tables["made_up_a"])["AAA", "price"] == list(range(34, 44))
     assert marked(state.tables["made_up_b"])["AAA", "price"] == []
 
 
-def test_a_tape_run_keeps_its_session_off_the_healthy_list_too(check):
+def test_a_tape_run_keeps_its_sessions_off_the_healthy_list_too(check):
     source, state = Fake(FIRES), run.State()
     check(source, state, 40, tape=range(41))
     finding = Finding("made_up_fires", "AAA", "outcome", "never negative", day(40), "")
@@ -2121,7 +2121,9 @@ def test_a_tape_run_keeps_its_session_off_the_healthy_list_too(check):
 
     check(source, state, 41, tape=range(42))
 
-    assert marked(state.tables["made_up_fires"])["AAA", "outcome"] == [41]
+    got = marked(state.tables["made_up_fires"])
+    assert got["AAA", "outcome"] == list(range(32, 42))
+    assert got["AAA", "price"] == []
 
 
 @pytest.mark.parametrize(
@@ -2237,3 +2239,326 @@ def test_a_true_false_column_stuck_false_stays_open_over_thin_nights(check):
     stays_open(check, source, state, DEAD, range(41, 47))
 
     assert keys(check(source, state, 47).closed) == [DEAD]
+
+
+# -- a fault's own nights --------------------------------------------------------------
+
+ONE_THIN = {"rows": 300, "moments": 39, "zero_moments": 1}  # one all-zero moment, and few rows
+
+
+def zero_fault(sessions: Container[int], thin: Container[int] = (), **changes) -> Fake:
+    """`zero`'s single-moment fault on `sessions`; on the `thin` ones it can't be raised."""
+    source = Fake(A)
+    source.break_("made_up_a", from_(0), priced(ten_a_moment))
+    source.break_("made_up_a", sessions, priced(lambda i: ten_a_moment(i, zero_moments=1)))
+    source.break_("made_up_a", thin, priced(lambda i: ten_a_moment(i, **ONE_THIN | changes)))
+    return source
+
+
+def half_empty(column: str = "price", label: str = "AAA") -> Edit:
+    return lambda i, f: replace(f, columns={**f.columns, (label, column): col(i, empty=195)})
+
+
+def starts_at(i: int, table: Table = A) -> Fake:
+    """A source whose table has no rows to read before session `i`."""
+    source = Fake(table)
+    source.trimmed = {(table.name, before) for before in range(i)}
+    return source
+
+
+def healthy_of(state, column: str = "", label: str = "AAA") -> list[int]:
+    history = state.tables["made_up_a"]
+    series = history.columns[label, column] if column else history.groups[label]
+    return [SESSIONS.index(entry.session) for entry in series.healthy]
+
+
+def test_a_fault_whose_first_night_was_thin_stays_open(check):
+    source, state = zero_fault(from_(41), {41}), run.State()
+    check(source, state, 40)
+    assert check(source, state, 41).findings == ()
+    assert keys(check(source, state, 42).new) == [ZERO]
+
+    stays_open(check, source, state, ZERO, from_(43))
+
+
+def test_a_fault_whose_first_night_was_thin_closes_once_it_is_fixed(check):
+    source, state = zero_fault(range(41, 44), {41}), run.State()
+    check(source, state, 40)
+    check(source, state, 41)
+    assert keys(check(source, state, 42).new) == [ZERO]
+
+    stays_open(check, source, state, ZERO, (43,))
+
+    assert keys(check(source, state, 44).closed) == [ZERO]
+
+
+@pytest.mark.parametrize("fault", [46, 50])
+def test_a_fault_from_before_a_restarted_series_could_be_compared_stays_open(check, fault: int):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(fault), half_empty())
+    check(source, state, 40)
+    named = [restart("made_up_a", "price", since=41)]
+    check(source, state, 54, restarts=named)
+    assert state.open == {}
+    assert keys(check(source, state, 55, restarts=named).new) == [EMPTY]
+
+    stays_open(check, source, state, EMPTY, from_(56), restarts=named)
+
+    assert healthy_of(state, "price") == list(range(41, 46))
+
+
+def test_a_fault_in_a_newly_seeded_table_stays_open(check):
+    source, state = starts_at(26), run.State()
+    source.break_("made_up_a", from_(31), half_empty())
+    assert keys(check(source, state, 40).new) == [EMPTY]  # five healthy nights at last
+
+    stays_open(check, source, state, EMPTY, from_(41))
+
+
+def test_a_fault_in_a_group_that_is_new_to_its_table_stays_open(check):
+    source, state = Fake(A, groups=("AAA", "BBB")), run.State()
+    source.break_("made_up_a", range(41), without_group("BBB"))
+    source.break_("made_up_a", from_(46), half_empty(label="BBB"))
+    check(source, state, 54)
+    assert state.open == {}
+    key = ("made_up_a", "BBB", "price", "empty")
+    assert keys(check(source, state, 55).new) == [key]
+
+    stays_open(check, source, state, key, from_(56))
+
+    assert healthy_of(state, "price", "AAA")[-1] == 73  # the other group goes on
+
+
+def test_a_group_findings_nights_stay_out_of_its_columns_too(check):
+    source, state = starts_at(26), run.State()
+    source.break_("made_up_a", from_(31), thinned())
+    assert keys(check(source, state, 40).new) == [FEW]
+
+    stays_open(check, source, state, FEW, from_(41))
+
+    assert healthy_of(state) == healthy_of(state, "price") == list(range(26, 31))
+
+
+def test_a_whole_table_findings_nights_stay_out_of_every_series(check):
+    source, state = Fake(made_up("made_up_a", "events", must=())), run.State()
+    source.break_("made_up_a", range(41, 44), lambda i, f: replace(f, groups={}, columns={}))
+    check(source, state, 42)
+    key = ("made_up_a", "*", "", "silent")
+    assert keys(check(source, state, 43).new) == [key]
+    assert keys(check(source, state, 44).closed) == [key]
+
+    check(source, state, 60)
+
+    # The good nights that still waited when it was raised are lost: the accepted cost.
+    for series, last_before in (("*", 33), ("AAA", 33)):
+        assert healthy_of(state, label=series)[-8:] == [last_before, *range(44, 51)]
+    assert healthy_of(state, "price")[-8:] == [30, *range(44, 51)]  # no entry on 41 to 43
+
+
+def test_a_late_tape_from_an_open_group_findings_nights_never_becomes_healthy(check):
+    source, state = Fake(TAPED), run.State()
+    source.break_("made_up_taped", only_session(41), thinned())
+    check(source, state, 41, tape=range(38))
+    assert keys(check(source, state, 42, tape=range(38)).closed) == [("made_up_taped", *FEW[1:])]
+
+    check(source, state, 43, tape=range(44))  # 38 to 42 come with it
+
+    # The nights that waited in the group while it was open, and not the one that closed it.
+    got = marked(state.tables["made_up_taped"])
+    for column in ("", "price", "outcome"):
+        assert got["AAA", column] == list(range(34, 42))
+
+
+def frozen_in_a_young_table(check):
+    """Stuck from 41 on, thinly on 41 itself. With few healthy nights, one stuck night among
+    them switches `frozen` off."""
+    source, state = starts_at(26), run.State()
+    source.break_("made_up_a", from_(41), priced(flat))
+    source.break_("made_up_a", {41}, priced(lambda i: flat(i, rows=8, moments=8)))
+    check(source, state, 40)
+    assert check(source, state, 41).findings == ()
+    assert keys(check(source, state, 42).new) == [FROZEN]
+    return source, state
+
+
+def test_a_refill_of_a_faults_first_night_does_not_make_it_healthy(check):
+    source, state = frozen_in_a_young_table(check)
+    stays_open(check, source, state, FROZEN, range(43, 50))
+
+    check(source, state, 50, refilled=(41, 41))  # it is next to leave `recent`
+
+    stays_open(check, source, state, FROZEN, from_(51))
+
+
+def test_a_refill_leaves_an_open_findings_healthy_nights_as_they_were(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(46), half_empty())
+    check(source, state, 45)
+    check(source, state, 60)
+    series = state.tables["made_up_a"].columns["AAA", "price"]
+    before = healthy_of(state, "price"), sessions_of(series)
+
+    check(source, state, 60, refilled=(20, 45))  # another column's backfill, say
+
+    assert (healthy_of(state, "price"), sessions_of(series)) == before
+    stays_open(check, source, state, EMPTY, from_(61))
+    assert healthy_of(state, "price") == before[0]
+
+
+def test_a_refill_longer_than_the_wait_does_not_make_a_faults_nights_healthy(check):
+    source, state = frozen_in_a_young_table(check)
+    stays_open(check, source, state, FROZEN, range(43, 60))
+
+    result = check(source, state, 60, refilled=(41, 60))
+
+    assert result.closed == ()
+    stays_open(check, source, state, FROZEN, from_(61))
+
+
+def test_a_refill_of_a_young_table_goes_by_the_healthy_nights_it_had(check):
+    """The refill takes all six out before it puts them back, and 30 is not one of them."""
+    source, state = starts_at(26), run.State()
+    source.break_("made_up_a", {30}, wrong_day())
+    check(source, state, 41)
+    source.edits.clear()  # repaired
+    source.break_("made_up_a", from_(42), priced(flat))
+    assert keys(check(source, state, 42).new) == [FROZEN]
+    check(source, state, 50)
+    held = healthy_of(state, "price")
+    assert held == [26, 27, 28, 29, 31, 32]
+
+    check(source, state, 50, refilled=(26, 50))
+
+    assert healthy_of(state, "price") == held
+
+
+def test_a_refill_that_finds_no_rows_drops_the_columns_old_entry(check):
+    source, state = Fake(A), run.State()
+    check(source, state, 40)
+    source.break_("made_up_a", {35}, lambda i, f: replace(f, columns={}))
+
+    check(source, state, 40, refilled=(34, 35))
+
+    series = state.tables["made_up_a"].columns["AAA", "price"]
+    assert sessions_of(series) == [i for i in range(11, 41) if i != 35]
+
+
+def test_a_finding_raised_after_a_refill_goes_by_todays_healthy_nights(check):
+    source, state = starts_at(31), run.State()
+    source.break_("made_up_a", from_(46), priced(flat))
+    check(source, state, 40)
+    check(source, state, 40, refilled=(40, 40))  # with none healthy yet
+    check(source, state, 45)
+    assert keys(check(source, state, 46).new) == [FROZEN]
+
+    stays_open(check, source, state, FROZEN, from_(47))
+
+    assert healthy_of(state, "price") == list(range(31, 37))
+
+
+def test_a_finding_raised_late_in_a_refill_bars_the_nights_it_had_moved_out(check):
+    source, state = Fake(A), run.State()
+    check(source, state, 40)
+    check(source, state, 60)
+    source.break_("made_up_a", {31, *from_(61)}, half_empty())
+    check(source, state, 60, refilled=(30, 31))  # 51 and 52 had left `recent` by then
+    assert EMPTY in state.open
+    held = healthy_of(state, "price")
+    assert held[-1] == 50 and 31 not in held
+
+    stays_open(check, source, state, EMPTY, from_(61))
+
+    assert healthy_of(state, "price") == held
+
+
+def test_a_restart_while_a_finding_is_open_keeps_the_faults_nights_out(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(41), half_empty())
+    check(source, state, 40)
+    assert keys(check(source, state, 41).new) == [EMPTY]
+    stays_open(check, source, state, EMPTY, range(42, 50))
+
+    # The re-read has five healthy nights only at its end, so it flags few of the bad ones.
+    stays_open(
+        check,
+        source,
+        state,
+        EMPTY,
+        from_(50),
+        restarts=[restart("made_up_a", "price", since=36)],
+    )
+
+    assert healthy_of(state, "price") == list(range(36, 41))
+
+
+def now_and_then(i: int) -> ColumnFigures:
+    """One value on one night in four, and nothing on the others."""
+    return empty_col(i) if i % 4 else flat(i, total=390.0, size=1.0)
+
+
+def test_a_dead_column_closes_on_the_first_value_after_a_quiet_stretch(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(0), priced(now_and_then))
+    source.break_("made_up_a", range(40, 54), emptied())
+    check(source, state, 45)
+    assert state.open == {}
+    assert keys(check(source, state, 46).new) == [DEAD]
+
+    stays_open(check, source, state, DEAD, range(47, 56))
+
+    assert keys(check(source, state, 56).closed) == [DEAD]
+    for i in from_(57):
+        assert check(source, state, i).new == ()
+
+
+def test_a_dead_column_stays_open_when_only_zeros_come_back(check):
+    source, state = starts_at(31), run.State()
+    source.break_("made_up_a", range(41), emptied())
+    source.break_("made_up_a", from_(41), priced(zero_col))
+    assert keys(check(source, state, 40).new) == [DEAD]
+
+    stays_open(check, source, state, DEAD, from_(41))
+
+
+def test_a_stuck_column_stays_open_over_an_empty_night_and_closes_after_nine(check):
+    source, state = starts_at(31), run.State()
+    source.break_("made_up_a", from_(0), priced(lambda i: flat(i, total=390.0, size=1.0)))
+    source.break_("made_up_a", {41, *range(44, 53)}, emptied())
+    assert keys(check(source, state, 40).new) == [DEAD]
+
+    stays_open(check, source, state, DEAD, range(41, 53))
+
+    # The accepted cost: the same value after nine empty nights closes it, for ten nights.
+    assert keys(check(source, state, 53).closed) == [DEAD]
+    assert check(source, state, 61).new == ()
+    assert keys(check(source, state, 62).new) == [DEAD]
+
+
+@pytest.mark.parametrize("fault", [31, 41])
+@pytest.mark.parametrize("thin", [{30}, set()], ids=["held back on 30", "a good night on 30"])
+def test_a_seeds_night_zero_was_held_back_on_hides_no_fault(check, fault: int, thin: set):
+    source, state = zero_fault(from_(fault), thin), run.State()
+    first = max(fault, 40)
+    if first > 40:
+        assert check(source, state, 40).findings == ()
+    assert keys(check(source, state, first).new) == [ZERO]
+
+    stays_open(check, source, state, ZERO, from_(first + 1))
+
+    assert (30 in healthy_of(state, "price")) == (30 not in thin)
+
+
+def test_a_thin_night_with_no_all_zero_moment_still_becomes_healthy(check):
+    source, state = zero_fault((), {30}, zero_moments=0), run.State()
+
+    check(source, state, 40)
+
+    assert healthy_of(state, "price")[-1] == 30
+
+
+def test_a_night_held_back_on_an_accepted_zero_still_becomes_healthy(check):
+    source, state = zero_fault((), {30}), run.State()
+
+    check(source, state, 40, accepted=[accept("made_up_a", "zero", "price")])
+
+    assert healthy_of(state, "price")[-1] == 30

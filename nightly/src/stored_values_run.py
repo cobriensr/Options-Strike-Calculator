@@ -32,6 +32,7 @@ from stored_values_judge import (
     PAIR_SESSIONS,
     RECENT_SESSIONS,
     SLOW_RULES,
+    Entry,
     Finding,
     Series,
     TableHistory,
@@ -294,15 +295,34 @@ def _every_series(history: TableHistory) -> list[Series]:
     return [*history.groups.values(), *history.columns.values()]
 
 
-def _forget(history: TableHistory, session: date) -> None:
+def _remember(history: TableHistory) -> None:
+    """Keep each series' lists as they are before the first refilled session is judged."""
     for series in _every_series(history):
-        series.recent = [entry for entry in series.recent if entry.session != session]
-        series.healthy = [entry for entry in series.healthy if entry.session != session]
+        series.before = Series([*series.recent], [*series.healthy])
+
+
+def _forget(history: TableHistory, session: date) -> None:
+    """Drop a session that is judged again. `before.healthy` alone still says it was there."""
+
+    def without(entries: list[Entry]) -> list[Entry]:
+        return [entry for entry in entries if entry.session != session]
+
+    for series in _every_series(history):
+        series.recent, series.healthy = without(series.recent), without(series.healthy)
+        if series.before is not None:
+            series.before.recent = without(series.before.recent)
 
 
 def _in_date_order(series: Series) -> None:
-    """Split the entries by date again into the latest and the healthy ones before them."""
-    entries = sorted([*series.healthy, *series.recent], key=lambda entry: entry.session)
+    """After refilled sessions: split the entries by date again into the latest and the healthy
+    ones before them. A flagged entry that those sessions pushed out of `recent` is put back,
+    or a healthy one would take its place there and an open finding would then flag it."""
+    entries = [*series.healthy, *series.recent]
+    if series.before is not None:
+        held = {entry.session for entry in entries}
+        entries += [entry for entry in series.before.recent if entry.session not in held]
+        series.before = None
+    entries.sort(key=lambda entry: entry.session)
     series.recent = entries[-RECENT_SESSIONS:]
     older = entries[:-RECENT_SESSIONS]
     healthy = [entry for entry in older if not (entry.flagged or entry.early_close)]
@@ -502,7 +522,9 @@ class _Run:
                     history.seed_through = due.seed_through
                 self._drop_waiting(name, item.session, history)
                 if item.refilled:
-                    refilled = True
+                    if not refilled:
+                        refilled = True
+                        _remember(history)
                     _forget(history, item.session)
                 figures = _for_judge(figures, restarting)
                 if item.plain:
@@ -513,6 +535,7 @@ class _Run:
             if refilled:  # they were pushed last, whatever their dates
                 for series in _every_series(self.state.tables[name]):
                     _in_date_order(series)
+                self._bar(name)  # one can have left `recent` before a refilled session raised it
 
     def _judge(
         self,
@@ -540,10 +563,14 @@ class _Run:
             for finding in outcome.findings:
                 self._raise(finding)
             self._close_passed(outcome.passed, item.session)
-        # After the closing, so the night that closes a finding can be healthy.
+        self._bar(table.name)  # after the closing, so the night that closes one can be healthy
+
+    def _bar(self, table: str) -> None:
+        """Keep the healthy lists as they are under each open finding of the table. A session
+        from before a finding's `first`, refilled or with a late tape, is no exception."""
         for entry in self.state.open.values():
-            if entry.finding.table == table.name and item.session >= entry.first:
-                bar_healthy(history, entry.finding, item.session)
+            if entry.finding.table == table:
+                bar_healthy(self.state.tables[table], entry.finding)
 
     # -- restarts -------------------------------------------------------------
 
@@ -675,6 +702,7 @@ class _Run:
                 if session in tape:
                     judge_session(table, figures, rebuilt, self.exemptions, tape=True)
         _take_over(restart, rebuilt, history)
+        self._bar(table.name)  # a finding may be open since before the restart
         del self.state.restarting[key], self.unfinished[key]
         self.state.restarts_done.add(key)
 

@@ -4,17 +4,18 @@ A history holds one series of past figures for each group of a table and one for
 of each group. A session's figures are pushed onto them, judged by the rules, and what a
 finding counted is flagged. A session is healthy, and joins the list that normal is taken
 from, once it is `RECENT_SESSIONS` old, unflagged and not an early close. The wait lets a
-rule that needs several sessions flag the first bad ones before they count as normal. A rule
-that compares with normal runs once the list holds `MIN_HEALTHY` sessions it can use, and
-"usual" is their median.
+rule that needs several sessions flag the first bad ones before they count as normal. Two
+more things are flagged: a night that only a floor kept `zero` from being raised on
+(`_Check.held`), and every session still waiting in a series that an open finding covers
+(`bar_healthy`), so that a fault's own nights do not become normal. A rule that compares with
+normal runs once the list holds `MIN_HEALTHY` sessions it can use, and "usual" is their
+median.
 
 A judgment also says which rules it passed: each rule that ran on a series, had what it needs
 to give an answer and found nothing. A rule that was skipped, short of history or values, or
 hidden by an earlier one of its ladder is neither a finding nor passed, so it closes nothing.
 Nor is one that found nothing only because of a floor or a shortened day (`_Check.proves`),
-or `size` by a value past every healthy session that it could not raise. While a finding is
-open, `bar_healthy` keeps its series' sessions off the healthy list, so that what is wrong
-does not become usual.
+or `size` by a value past every healthy session that it could not raise.
 
 `judge_ratio` and `judge_pairs` judge the two named rules, from their own reads.
 
@@ -147,6 +148,9 @@ class Series[F]:
 
     recent: list[Entry[F]] = field(default_factory=list)
     healthy: list[Entry[F]] = field(default_factory=list)
+    # The run layer's, never saved: both lists as they were before the refilled sessions it is
+    # judging, which pass through `recent` whatever their dates.
+    before: Series[F] | None = None
 
     def push(self, entry: Entry[F]) -> None:
         self.recent.append(entry)
@@ -181,6 +185,7 @@ class _Check(NamedTuple):
     hit: _Hit | None
     way: str = ""  # which way a `size` moved: "up" or "down"
     proves: bool = True  # False: it found nothing, but that is no sign the series is healthy
+    held: bool = False  # True: a floor kept the rule from raising it, so tonight isn't healthy
 
 
 _CheckKey = tuple[str, str, Rule]  # (group, column, rule); the column is "" but for `size`
@@ -584,8 +589,10 @@ def _ladder(
     """The rules of which a column gets one finding a session, in the order they are tried,
     each only when it has what it needs to answer. `size` is worked out ahead, because most
     of a table's groups may have to move with it. `zero` is not passed while only its floor on
-    rows per moment holds it back, nor `dead column` while the nights that hold values still
-    hold a dead form, a rare flag or not."""
+    rows per moment holds it back, and that night can't become healthy. `dead column` is not
+    passed while the nights that hold values still hold a dead form, a rare flag or not, except
+    on the first night with a value after empty ones, when it is not zero: a column that has a
+    value now and then may always have the same one."""
     recent = series.recent
     tonight = recent[-1].figures
     healthy = [entry.figures for entry in series.healthy]
@@ -595,7 +602,7 @@ def _ladder(
         zero_note = partial(_zero_note, healthy=healthy, small=small)
         zero = _share_check("zero", recent, zero_note, small)
         if not zero.hit and _zero_held_back(tonight, healthy, small):
-            zero = _Check(None, proves=False)
+            zero = _Check(None, proves=False, held=True)
         if zero.hit or tonight.rows > tonight.empty:  # no value, no share of zeros
             yield "zero", zero
         if table.kind != "events":
@@ -610,8 +617,10 @@ def _ladder(
         form = _dead_form(window, boolean)
         note = f"{form} for {RECENT_SESSIONS} sessions"
         hit = _Hit("dead column", note, RECENT_SESSIONS) if form else None
-        held = _dead_form([found for found in window if found.rows > found.empty], False)
-        yield "dead column", _Check(hit, proves=held is None)
+        valued = [found for found in window if found.rows > found.empty]
+        still = _dead_form(valued, False)
+        back = still == "one value" and len(valued) == 1 and valued[0] is tonight
+        yield "dead column", _Check(hit, proves=still is None or back)
 
 
 # ---------------------------------------------------------------------------
@@ -702,17 +711,23 @@ def _comparable(rule: Rule, found: GroupRows | ColumnFigures) -> bool:
     return rule != "size" or _has_size(found)
 
 
-def bar_healthy(history: TableHistory, finding: Finding, session: date) -> None:
-    """Flag `session` in every series the open `finding` covers, so that what is still wrong
-    never becomes usual and closes it. A series with fewer than `MIN_HEALTHY` healthy entries
-    the rule can compare with goes on taking them: a restart can leave a series like that,
-    and then its finding could never close."""
+def bar_healthy(history: TableHistory, finding: Finding) -> None:
+    """Flag every session that waits in `recent` in every series the open `finding` covers, so
+    that its healthy list stays as it is and what is wrong never becomes usual and closes it.
+    All of them, because a fault can start on a night that could not show it. That costs the
+    good nights that were waiting when the fault began.
+
+    A series with fewer than `MIN_HEALTHY` healthy entries the rule can compare with goes on
+    taking them: a restart can leave a series like that, and then its finding could never
+    close. While refilled sessions are judged, one that was healthy before them stays so."""
     if finding.rule in _NO_SERIES_RULES:
         return
     for series in _covered(history, finding.group, finding.column):
-        usable = sum(_comparable(finding.rule, entry.figures) for entry in series.healthy)
+        healthy = (series.before or series).healthy
+        usable = sum(_comparable(finding.rule, entry.figures) for entry in healthy)
         if usable >= MIN_HEALTHY:
-            _flag(series, (session,))
+            waiting = {entry.session for entry in series.recent}
+            _flag(series, waiting - {entry.session for entry in healthy})
 
 
 def _session_flagged(history: TableHistory, label: str, session: date) -> bool:
@@ -737,9 +752,10 @@ def judge_session(
 
     `history` changes in place. An accepted finding is dropped before anything is flagged, and
     its rule is not passed either. `tape` judges the table's `tape_columns` and nothing else;
-    without it they are left out. A tape column's session starts flagged when the run without
-    `tape` flagged it for the column's group or for the table, only while that session is still
-    in `recent`: the tape run has to come before `RECENT_SESSIONS` later sessions are judged.
+    without it they are left out. A tape column's session starts flagged when it is flagged for
+    the column's group or for the table, by a finding or by `bar_healthy` while one was open,
+    only while that session is still in `recent`: the tape run has to come before
+    `RECENT_SESSIONS` later sessions are judged.
     """
     session = figures.session
     early_close = session.isoformat() in EARLY_CLOSE_DATES
@@ -769,13 +785,17 @@ def judge_session(
 
     def report(group: str, column: str, checks: Iterable[tuple[Rule, _Check]]) -> _Hit | None:
         """Try the rules in order: note each that found nothing, and add the first hit that
-        isn't accepted to the findings and return it. The rules after it are not tried."""
+        isn't accepted to the findings and return it. The rules after it are not tried. A night
+        that a rule was held back on is flagged, unless the finding would have been accepted."""
         for rule, check in checks:
+            note = check.hit.note if check.hit else ""
+            finding = Finding(table.name, group, column, rule, session, note)
             if check.hit is None:
                 if check.proves:
-                    passed.add((table.name, group, column, rule))
+                    passed.add(finding.key)
+                if check.held and not exemptions.accepted(finding):
+                    _flag(history.columns[group, column], (session,))
                 continue
-            finding = Finding(table.name, group, column, rule, session, check.hit.note)
             if not exemptions.accepted(finding):
                 findings.append(finding)
                 return check.hit

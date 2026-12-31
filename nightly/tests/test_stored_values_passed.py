@@ -39,6 +39,7 @@ from tests._stored_values import (
     names,
     night,
     one_column,
+    one_value_col,
     positive_col,
     rows,
     zero_col,
@@ -457,6 +458,71 @@ def test_a_moments_form_held_by_its_floor_does_not_pass_zero(usual, tonight, pas
     assert ("zero" in passed_of(got, "AAA", "price")) is passes
 
 
+ONE_THIN = {"rows": 300, "moments": 39, "zero_moments": 1}  # one all-zero moment, and few rows
+
+
+@pytest.mark.parametrize(
+    ("usual", "tonight", "flagged"),
+    [
+        pytest.param({}, ONE_THIN, [20], id="held back by the rows at each moment"),
+        pytest.param({}, ONE_THIN | {"zero_moments": 0}, [], id="as thin, no all-zero moment"),
+        pytest.param({"rows": 1950}, ONE_THIN, [], id="a column that is always under ten rows"),
+        pytest.param(
+            {"rows": 6, "moments": 2, "negative": 1},
+            {"rows": 3, "moments": 3, "zero": 1, "zero_moments": 1},
+            [20],
+            id="a small column",
+        ),
+    ],
+)
+def test_a_night_zero_was_held_back_on_never_becomes_healthy(usual, tonight, flagged: list):
+    history = TableHistory()
+    nights = one_column(lambda i: ten_a_moment(i, **usual), 20)
+    found = ten_a_moment(20, **(usual | tonight))
+
+    got = last(FEED, [*nights, night(20, columns={("AAA", "price"): found})], history=history)
+
+    assert got.findings == []
+    assert marked(history) == {("AAA", ""): [], (WHOLE, ""): [], ("AAA", "price"): flagged}
+
+
+def test_a_night_held_back_on_an_accepted_zero_can_become_healthy():
+    history = TableHistory()
+    nights = one_column(ten_a_moment, 20)
+    held = night(20, columns={("AAA", "price"): ten_a_moment(20, **ONE_THIN)})
+
+    got = last(FEED, [*nights, held], accepting(FEED, "zero"), history=history)
+
+    assert "zero" not in passed_of(got, "AAA", "price")
+    assert marked(history)["AAA", "price"] == []
+
+
+def test_a_night_zero_was_held_back_on_still_gets_the_rules_after_it():
+    stuck = ten_a_moment(20, **ONE_THIN | {"low": 1.0, "high": 1.0})
+
+    got = last(FEED, [*one_column(ten_a_moment, 20), night(20, columns={("AAA", "price"): stuck})])
+
+    assert names(got.findings) == [("AAA", "price", "frozen")]
+
+
+@pytest.mark.parametrize(
+    ("latest", "passes"),
+    [
+        pytest.param([one_value_col], True, id="the first value back"),
+        pytest.param([zero_col], False, id="only zeros back"),
+        pytest.param([one_value_col, one_value_col], False, id="two nights of one value"),
+        pytest.param([one_value_col, empty_col], False, id="the value was the night before"),
+    ],
+)
+def test_the_first_value_after_an_empty_stretch_passes_dead_column(latest: list, passes: bool):
+    figures = [empty_col] * (10 - len(latest)) + latest
+
+    got = last(FEED, one_column(lambda i: figures[i](i), 10))
+
+    assert got.findings == []
+    assert ("dead column" in passed_of(got, "AAA", "price")) is passes
+
+
 @pytest.mark.parametrize("rule", ["empty", "zero"])
 @pytest.mark.parametrize(
     ("count", "passes"), [pytest.param(4, False, id="holds"), pytest.param(0, True, id="well")]
@@ -496,10 +562,9 @@ def barred(
     group: str = "AAA",
     column: str = "",
     rule: str = "few rows",
-    session: int = 20,
 ) -> set[tuple[str, str]]:
-    """The series with a flagged entry once an open finding has barred `session`."""
-    bar_healthy(history, Finding(FEED.name, group, column, rule, day(0), ""), day(session))
+    """The series with a flagged entry once an open finding has barred what waits in them."""
+    bar_healthy(history, Finding(FEED.name, group, column, rule, day(0), ""))
     return {key for key, flagged in marked(history).items() if flagged}
 
 
@@ -527,11 +592,12 @@ def barred(
         ),
     ],
 )
-def test_an_open_finding_bars_one_session_of_every_series_it_covers(group, column, rule, covered):
+def test_an_open_finding_bars_every_waiting_session_it_covers(group, column, rule, covered):
     history = judged_nights()
 
     assert barred(history, group, column, rule) == covered
-    assert {at for flagged in marked(history).values() for at in flagged} == {20}
+    for key, flagged in marked(history).items():
+        assert flagged == (list(range(11, 21)) if key in covered else [])
 
 
 @pytest.mark.parametrize(
@@ -547,7 +613,7 @@ def test_a_finding_with_no_session_series_bars_nothing(column: str, rule: str):
     [pytest.param(14, False, id="four healthy"), pytest.param(15, True, id="five healthy")],
 )
 def test_a_series_short_of_healthy_nights_goes_on_taking_them(count: int, bars: bool):
-    got = barred(judged_nights(count), "AAA", "price", "zero", session=count - 1)
+    got = barred(judged_nights(count), "AAA", "price", "zero")
 
     assert bool(got) is bars
 
@@ -556,15 +622,15 @@ def test_size_counts_only_the_healthy_nights_that_have_a_size():
     history = judged_nights(15)
     history.columns["AAA", "price"].healthy[0].figures = zero_col(0)
 
-    assert barred(history, "AAA", "price", "size", session=14) == set()
-    assert barred(history, "AAA", "price", "zero", session=14) == {("AAA", "price")}
+    assert barred(history, "AAA", "price", "size") == set()
+    assert barred(history, "AAA", "price", "zero") == {("AAA", "price")}
 
 
 def test_a_group_counts_only_the_healthy_nights_with_rows():
     history = judged_nights(15)
     history.groups["AAA"].healthy[0].figures = GroupRows(rows=0)
 
-    assert ("AAA", "") not in barred(history, session=14)
+    assert ("AAA", "") not in barred(history)
 
 
 TICKERS = tuple(f"T{n:02d}" for n in range(12))
