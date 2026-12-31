@@ -233,6 +233,8 @@
     "scripts/_lib/vega-spike-repair-cli.test.ts",
     "scripts/streaming-parity-dump.ts",
     "scripts/_lib/streaming-parity-cut.ts",
-    "scripts/_lib/streaming-parity-cut.test.ts"
+    "scripts/_lib/streaming-parity-cut.test.ts",
+    "scripts/_lib/streaming-parity-tape.ts",
+    "scripts/_lib/streaming-parity-tape.test.ts"
   ]
 }

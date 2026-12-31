@@ -775,8 +775,11 @@ export const RULES = Object.freeze(
     },
     {
       pattern: 'api/__tests__/fixtures/*.json',
-      tests: ['scripts/_lib/streaming-parity-cut.test.ts'],
-      why: 'streaming-parity-cut.test.ts reads lottery-streaming-parity.json from this folder with readFileSync, to hold inCutStudy to its inCut table',
+      tests: [
+        'scripts/_lib/streaming-parity-cut.test.ts',
+        'scripts/_lib/streaming-parity-tape.test.ts',
+      ],
+      why: 'both read lottery-streaming-parity.json from this folder with readFileSync: the cut test holds inCutStudy to its inCut table, and the tape test holds the fires read from a tape to its days',
     },
     // vercel-build-file-set reads the files the Vercel build compiles and the
     // ones .vercelignore strips: src/, api/ and e2e/, index.html, .vercelignore.
