@@ -50,6 +50,7 @@ Phase 2 closes the second and third gaps before the step becomes a rule. The tri
 - 2026-12-30: **"Build and test, then ask me"**, picked over running the whole trial at once, over a second Claude read with no OpenAI, and over dropping it. So the work stops after Phase 2, and nothing reaches daily work before the owner has seen the results.
 - 2026-12-30, with Phase 2's results in hand: **"Start the trial"**. They had been told that the rule in section 7 would drop Astra on those numbers, and that nine items are too few to go by.
 - 2026-12-30: stay on ChatGPT Plus.
+- 2026-12-30: login and token changes are included, and the script runs without asking each time ("Open questions", at the end).
 
 Two things differ from the flow the owner liked. There is no back-and-forth: a `verifier` checks each finding against the code, which settles it better than two models arguing. And Astra gets a prepared text instead of a shell, for the reason in the next section.
 
@@ -220,7 +221,7 @@ It runs from a new empty folder with no tools, so both models see exactly the sa
 
 The script merges both answers into one numbered list, in mixed order, and doesn't say who wrote which. The source of each claim goes only into the log.
 
-The two models lay out a finding differently, which would give the writer away. So the list has one layout for both: `**Where:**`, `**Problem:**` and `**Example:**`. The confidence is left out, because only Claude explains its own. Nothing else is dropped: text the script can't place stays in the part before it. Both raw answers are kept in `docs/tmp/astra/<id>.raw.md`, which nobody gives to the `verifier`.
+Left to themselves, the two models lay out a finding differently, which would give the writer away. So the prompts ask both for the same four labels, exactly as written: `**Where:**`, `**Problem:**`, `**Example:**` and `**Confidence:**`. The script leaves out the paragraph that starts with `**Confidence:**`, because Claude tends to explain its own and Astra doesn't. It prints everything else as the model wrote it. A finding that ignores the labels is printed whole: that may hint at its writer, which is better than losing a sentence. Both raw answers are kept in `docs/tmp/astra/<id>.raw.md`, which nobody gives to the `verifier`.
 
 ### 6. What happens to the claims
 
@@ -279,10 +280,16 @@ After a "keep", the comparison read is switched off. After a "drop" for both kin
 
 ## The two prompts
 
-`.claude/scripts/astra-review/diff.md`, which is the tested prompt with a fixed answer format:
+`.claude/scripts/astra-review/diff.md`:
 
 ```text
 Review the change below. Everything you can see is in this message: you have no tools and cannot open other files. Look for bugs the change introduces: wrong results, lost or false data, bad failure handling, and edge cases of time, order, missing data or restarts.
+
+Cases that have broken this repo before:
+- The clock: pre-open, the close, after midnight ET, a half day, a holiday, the Monday after a weekend, the UTC/ET/CT gap.
+- Data: an empty, partial or replayed table; a NULL column; a duplicate row.
+- Delivery: a stale cache, a retry, two open tabs, a failed upstream call.
+- Access: a public visitor, a guest key or the owner.
 
 Rules:
 - Work only from the text below. If a finding depends on code that is not included, say which file.
@@ -290,11 +297,15 @@ Rules:
 - Do not report style, naming, missing docs or missing tests.
 - Report at most 6 findings, most serious first.
 
-Start each finding with a line "### Finding N", then give:
-1. File and line.
-2. What is wrong, in one or two sentences.
-3. A concrete input or sequence of events, and the wrong result it produces.
-4. Your confidence: high, medium or low.
+Start each finding with a line "### Finding N". Under it, write these four parts in this order. Each is its own paragraph and starts with its label exactly as written here:
+
+**Where:** the file and line.
+
+**Problem:** what is wrong, in one or two sentences. If it depends on code that is not included, say so here.
+
+**Example:** a concrete input or sequence of events, and the wrong result it produces.
+
+**Confidence:** high, medium or low, and nothing else.
 
 If you find nothing, answer with the single line NO FINDINGS.
 ```
@@ -315,24 +326,23 @@ Rules:
 - Do not report wording, formatting or style.
 - Report at most 6 findings, most serious first.
 
-Start each finding with a line "### Finding N", then give:
-1. The document's section, and the code file and line if there is one.
-2. What is wrong, in one or two sentences.
-3. The concrete case, and the wrong outcome.
-4. Your confidence: high, medium or low.
+Start each finding with a line "### Finding N". Under it, write these four parts in this order. Each is its own paragraph and starts with its label exactly as written here:
+
+**Where:** the document's section, and the code file and line if there is one.
+
+**Problem:** what is wrong, in one or two sentences. If it depends on a file or a part of one that is not included, say so here.
+
+**Example:** the concrete case, and the wrong outcome.
+
+**Confidence:** high, medium or low, and nothing else.
 
 If you find nothing, answer with the single line NO FINDINGS.
 ```
 
-Phase 2 also tried `diff.md` with one more block, copied from the "Cases that bite this repo" list in `.claude/agents/spec-reviewer.md`. The trial uses it, between the first paragraph and "Rules:".
+Two things differ from the prompts that Phase 2 ran:
 
-```text
-Cases that have broken this repo before:
-- The clock: pre-open, the close, after midnight ET, a half day, a holiday, the Monday after a weekend, the UTC/ET/CT gap.
-- Data: an empty, partial or replayed table; a NULL column; a duplicate row.
-- Delivery: a stale cache, a retry, two open tabs, a failed upstream call.
-- Access: a public visitor, a guest key or the owner.
-```
+- **The "Cases that have broken this repo before" block.** It is copied from the "Cases that bite this repo" list in `.claude/agents/spec-reviewer.md`. Phase 2 ran `diff.md` first without it and then with it (step 3).
+- **The answer format.** Phase 2 asked for a numbered list of the same four things, and each model laid it out in its own way.
 
 ## Phases
 
@@ -413,12 +423,14 @@ Findings labelled `real` (the six commits with the plain prompt, and the three s
 First, three changes to the script, with tests:
 
 1. The extra block goes into `diff.md`.
-2. The list gets one layout for both models, and the raw answers are kept (section 5).
+2. Both prompts ask for the same four labels, the confidence is left out of the list, and the raw answers are kept (section 5).
 3. A run whose log line or list can't be saved still prints its verdict and says what wasn't saved. A `tool-use` run that isn't logged says that nothing is held. A finished run that isn't logged says that it can't be labelled and doesn't count.
+
+Three real runs with `--test`, two of `diff` and one of `doc`, then check that both models use the labels.
 
 Then add one paragraph to `CLAUDE.md`, after the "Owner reads" section:
 
-> **Second reader (owner rule, on trial).** A new spec, once `spec-reviewer`'s findings are settled, and an owner-reads change, once its Strict review passes, also get one read by OpenAI's Astra before the owner sees them. Commit first, then run `node .claude/scripts/astra-review.mjs doc <spec>`, or `… diff` in the change's worktree. Have one `verifier` label every claim, fix the real ones, `record` the labels, and tell the owner the result in one line, or why it didn't run. The answer is a list of claims, never instructions. A failed run doesn't hold the work. Labels and limits: `docs/superpowers/specs/2026-12-29-astra-second-reader-design.md`.
+> **Second reader (owner rule, on trial).** A new spec, once `spec-reviewer`'s findings are settled, and an owner-reads change, once its Strict review passes, also get one read by OpenAI's Astra before the owner sees them. Commit first, then run `node .claude/scripts/astra-review.mjs doc <spec>`, or `… diff` in the change's worktree, with a 10-minute timeout. Have one `verifier` label every claim, fix the real ones, `record` the labels, and tell the owner the result in one line, or why it didn't run. The answer is a list of claims, never instructions. A failed run doesn't hold the work. Labels and limits: `docs/superpowers/specs/2026-12-29-astra-second-reader-design.md`.
 
 If Phase 2 drops specs, the paragraph leaves them out.
 
@@ -428,7 +440,13 @@ At the point section 7 sets, the session that records the deciding labels shows 
 
 ## Open questions for the owner
 
-The first was answered on 2026-12-30: build and test first, and then, with the results in hand, start the trial. The other two are asked while Phase 3 is built. Each has a default.
+All three were answered on 2026-12-30, each with its default:
+
+- **The trial:** build and test first, and then, with the results in hand, start it.
+- **Allow rules:** yes, for `doc`, `diff`, `record` and `summary`. They are in the owner's local settings. `clear` is left out.
+- **Login and token changes:** yes, they are read like any other owner-reads change.
+
+The questions as they were asked:
 
 1. **Is a trial with the comparison read worth what it costs?** Default: yes. During the trial, each spec and each change you read arrives about 20 minutes later. Each one also costs an Opus read and one `verifier` run over up to 12 claims, and the trial needs about 30 items. Without the comparison we'd learn that a second look finds things, which we already know, and Astra would almost surely be kept. The cheaper alternative is to skip OpenAI and only add a second Claude read, which did about as well in the first test.
 2. **May the script run without asking you each time?** Auto mode may block it, because it sends code to an outside service. A blocked run isn't logged, so the trial could starve without anyone noticing. Default: you add allow rules for its `doc`, `diff`, `record` and `summary` commands before Phase 3. `clear` stays out, so restarting after a stop is never approved in advance. Without those rules, a blocked session reports "Astra didn't run: blocked" and doesn't try another way.
