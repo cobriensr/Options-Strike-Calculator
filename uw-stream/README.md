@@ -661,7 +661,8 @@ ticks with the same ticker and millisecond, and the handler keeps both (spec:
   millisecond itself if no row holds it (the tick's own `ts`, since UW stamps
   whole milliseconds), else 1 µs later, and so on up to 999 µs. `raw_payload`
   keeps UW's `time`. A shifted row stays inside its millisecond, so a sum over
-  a `ts` range does not change.
+  a `ts` range does not change, except a range that ends with `<=` on that
+  millisecond (`scripts/_lib/fire-flow-correction.ts`).
 - **No free slot** is not expected. The tick is dropped, and an error goes to
   Sentry (`component=net_flow`, `kind=same_ms_lost`, at most once a minute).
   The same goes for a tick whose slot turns out to be taken in all 3 insert
@@ -681,8 +682,10 @@ to `[kept, repeats, lost]`.
 
 A repeat counts our own re-runs as well as UW's resends. A hold retry, a
 split's sub-call or a chunk replayed after a lost reply counts every row that
-had already landed, up to a whole batch (5,000) at once. So leave out the
-minutes with a held or split `net_flow` flush when reading the counts.
+had already landed, up to a whole batch (5,000) at once. So when reading the
+counts, leave out the minutes with a held or split `net_flow` flush, and those
+with a `db transient error; retrying` line whose `label` is
+`bulk_insert_returning_keys:ws_net_flow_per_ticker` (a replayed chunk).
 
 The net-flow rollup has one edge with a shifted tick: see "A shifted tick"
 under Rollups.

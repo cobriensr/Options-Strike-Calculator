@@ -362,10 +362,12 @@ async def _run_reporter(sampled: _Sampled, reported: _Reported) -> None:
     one's. The yield stays out of ``_report``, which must not await.
 
     A report that raises is logged and the loop moves on to the next boundary.
-    ``_report`` consumes nothing until its line is logged, so a failed pass
-    leaves every baseline and interval field as it was, and the next line
-    carries both minutes. Nothing here retries or waits on the failed pass, so
-    one failure cannot hold up the minutes after it.
+    A raise before the reset consumes nothing, so every baseline and interval
+    field stays as it was and the next line carries both minutes. A raise from
+    the ``net_flow same-ms`` line comes after the reset: the minute line is out,
+    and only that minute's per-ticker numbers are lost. Both log
+    ``pipeline stats report failed``. Nothing here retries or waits on the
+    failed pass, so one failure cannot hold up the minutes after it.
     """
     now = datetime.now(UTC)
     while True:
