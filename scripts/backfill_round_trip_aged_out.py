@@ -866,8 +866,8 @@ def _check_day(own: list[tuple], refusals: list[Refusal]) -> None:
 def _check_v5(day: DayData, references: list[DayData], refusals: list[Refusal]) -> None:
     """V5: the tape route against the cron on the valued Silent Boom alerts of the
     date and its reference days, pooled, in any hour. It gates only a date with a
-    Silent Boom target: another date has no Silent Boom row to write. Such a date
-    cannot be judged without the reference days."""
+    Silent Boom target: another date has no Silent Boom row to write.
+    A date with a target cannot be judged without the reference days."""
     print(
         "V5: the fulltape route against the cron's stored values on Silent Boom alerts"
     )
@@ -1229,7 +1229,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         metavar='DATE,DATE',
         help='the two reference days of --date, one before it and one after: a target '
         'hour it cannot judge alone is pooled with theirs, and V5 pools their Silent '
-        'Boom alerts. Only with --source fulltape and --validate or --apply',
+        'Boom alerts. A date with a Silent Boom target needs them, or --apply refuses '
+        'it (exit 12). Only with --source fulltape and --validate or --apply',
     )
     parser.add_argument(
         '--out',
