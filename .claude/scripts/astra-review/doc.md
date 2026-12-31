@@ -11,10 +11,14 @@ Rules:
 - Do not report wording, formatting or style.
 - Report at most 6 findings, most serious first.
 
-Start each finding with a line "### Finding N", then give:
-1. The document's section, and the code file and line if there is one.
-2. What is wrong, in one or two sentences.
-3. The concrete case, and the wrong outcome.
-4. Your confidence: high, medium or low.
+Start each finding with a line "### Finding N". Under it, write these four parts in this order. Each is its own paragraph and starts with its label exactly as written here:
+
+**Where:** the document's section, and the code file and line if there is one.
+
+**Problem:** what is wrong, in one or two sentences. If it depends on a file or a part of one that is not included, say so here.
+
+**Example:** the concrete case, and the wrong outcome.
+
+**Confidence:** high, medium or low, and nothing else.
 
 If you find nothing, answer with the single line NO FINDINGS.

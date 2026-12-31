@@ -859,192 +859,22 @@ const answered = (answer) => FINDING.test(answer) || NOTHING.test(answer);
 
 // --- one layout for every claim --------------------------------------------------------------------------------------
 
-// The two models lay a finding out differently, which would tell a reader who wrote it. So each claim is printed under
-// the same labels, without its confidence. Nothing else is dropped: text with no place of its own stays in the part
-// before it, or in the first part when nothing comes before it.
+// Both prompts ask for the same labels, so only the confidence is left out: one model tends to explain its own. A
+// finding that ignores the labels is printed whole. That may hint at its writer, which is better than losing a sentence.
 
-const PARTS = ['Where', 'Problem', 'Example'];
-const RATING = PARTS.length; // the part number of the confidence, which is left out
-/**
- * A part's label, and not a bold name that only starts with one, such as `**Section 4**`. The groups are the three
- * parts in order, then a qualifier, as in "Example (restart)".
- */
-const PART_LABEL =
-  /^(?:\*\*)?(?:(file and lines?|files?|location|where|section)|(what is wrong|problem|issue)|(examples?|concrete (?:cases?|example|input)|cases?|input|sequence(?: of events)?|scenario))( \([^)]*\))?(?::\*{0,2}|\.\*\*|\*\*(?=\s*(?::|—|–|- |$)))\s*(?:[:—–-]\s+)?/i;
-/** The confidence label with a level or nothing after it, so that a sentence about confidence is not one. */
-const CONFIDENCE =
-  /^(?:\*\*)?(?:your )?confidence(?: level)?(?:\*\*)?\s*(?::|—|–|- )\s*(?:\*\*)?\s*(?:(?:very )?(?:high|medium|moderate|low)\b|certain\b|\d+ ?%|$)/i;
-/** `4. High.`: a rating with no label, in the numbered layout. */
-const BARE_LEVEL = /^(?:\*\*)?(?:high|medium|low)(?:\*\*)?(?:[.(]| [—–]|$)/i;
-/** A code block's opening fence. A line such as ```x``` is inline code, not a fence. */
-const FENCE = /^( *)(`{3,}(?=[^`]*$)|~{3,})/;
-/** A line that starts a block of its own: a list item, a fence, a heading, a table or a quote. */
-const BLOCK = /^(?:[-*+] |\d+[.)] |```|~~~|#|\||>)/;
-
-/** For each line: null outside a code block (its opening fence too), else the indent of that fence. */
-function codeIndents(lines) {
-  let open = null;
-  return lines.map((line) => {
-    if (open) {
-      const { indent, mark } = open;
-      const rest = line.trim();
-      if (rest.startsWith(mark) && /^(?:`+|~+)$/.test(rest)) open = null;
-      return indent;
-    }
-    const number = /^[1-4]\. /.exec(line)?.[0] ?? '';
-    const fence = FENCE.exec(line.slice(number.length));
-    if (fence)
-      open = { indent: number.length + fence[1].length, mark: fence[2] };
-    return null;
-  });
-}
-
-/** What a line starts, or null: `part` is an index of PARTS, or RATING. `rest` is the line without number and label. */
-function startOf(line, numbered) {
-  const mark = numbered ? /^([1-4])\. +/.exec(line) : null;
-  const rest = mark ? line.slice(mark[0].length) : line;
-  const number = mark ? Number(mark[1]) : 0;
-  if (CONFIDENCE.test(rest) || (number === 4 && BARE_LEVEL.test(rest)))
-    return { part: RATING };
-  const label = PART_LABEL.exec(rest);
-  if (label) {
-    const part = label.slice(1, 4).findIndex(Boolean);
-    const qualifier = label[4] ? `${label[4].trim()} ` : '';
-    const text = `${qualifier}${rest.slice(label[0].length)}`;
-    return { part, number, labelled: true, rest: text };
-  }
-  if (number === 0 || number > PARTS.length) return null;
-  return { part: number - 1, number, labelled: false, rest };
-}
-
-/** A sentence's first word with a capital, unless it reads as a name in code. */
-const capitalized = (sentence) =>
-  sentence.replace(/^[a-z](?=[a-z]*[ ,])/, (first) => first.toUpperCase());
-
-/** A blank line before what comes next, unless there is one. */
-const gap = (rows) => {
-  if (rows.at(-1)?.trim()) rows.push('');
-};
-
-/** The lines of a finding under each of PARTS, and those before the first. */
-function partsOf(lines) {
-  const numbered = /^1\. /.test(lines[0]);
-  const code = codeIndents(lines);
-  const starts = lines.map((line, i) =>
-    code[i] === null ? startOf(line, numbered) : null,
-  );
-  const exampleNamed = starts.some((start) => start?.part === 2);
-  const parts = PARTS.map(() => []);
-  const lead = [];
-  const opened = new Set();
-  let into = lead; // where a line with no place of its own goes
-  let number = 0; // of the last part, in the numbered layout
-  let listed = 0; // of the last item of a numbered list inside that part
-  let rating = null; // set inside the confidence
-
-  /** A part with no label of its own, which only a new paragraph can start. */
-  const unnamed = (line, i) => {
-    if (code[i] !== null || (i > 0 && lines[i - 1].trim() !== '')) return null;
-    const example =
-      !opened.has(2) &&
-      !exampleNamed &&
-      /^for (?:example|instance), +/i.exec(line);
-    if (example)
-      return { part: 2, rest: capitalized(line.slice(example[0].length)) };
-    // In the bold-label layout the problem is the paragraph after the place.
-    const problem =
-      !numbered &&
-      !opened.has(1) &&
-      into === parts[0] &&
-      into.some((row) => row.trim()) &&
-      line.trim() !== '' &&
-      !/^\s/.test(line) &&
-      !BLOCK.test(line);
-    return problem ? { part: 1, rest: line } : null;
-  };
-
-  for (const [i, line] of lines.entries()) {
-    let start = starts[i];
-    // A part starts at its label when it has not started yet, or at the next number, unless that number carries on a
-    // list inside the part before.
-    const carriesOn = listed > 0 && start?.number === listed + 1;
-    if (
-      start &&
-      start.part !== RATING &&
-      !(start.labelled && !opened.has(start.part)) &&
-      (start.number !== number + 1 || carriesOn)
-    ) {
-      listed = start.number || listed;
-      start = null;
-    }
-    start ??= unnamed(line, i);
-
-    if (start?.part === RATING) {
-      rating = { broken: false };
-      continue;
-    }
-    if (rating && !start) {
-      if (line.trim() === '') {
-        rating.broken = true;
-        continue;
-      }
-      // Its explanation: indented under it, or running straight on from it.
-      if (/^\s{2}/.test(line) || (!rating.broken && !BLOCK.test(line)))
-        continue;
-      gap(into);
-    }
-    rating = null;
-
-    if (start) {
-      number = start.number || number;
-      listed = 0;
-      opened.add(start.part);
-      into = parts[start.part];
-      gap(into);
-      into.push(start.rest);
-    } else {
-      // A numbered item's further lines are indented under its number.
-      const indent = numbered ? Math.min(code[i] ?? 3, 3) : 0;
-      into.push(line.replace(new RegExp(`^ {0,${indent}}`), ''));
-    }
-  }
-  return { lead, parts };
-}
-
-/** The rest of a `### Finding N` line, without a confidence rating. */
-function titleOf(heading) {
-  const title = heading
-    .replace(
-      /\s*\((?:confidence:? *(?:high|medium|low)|(?:high|medium|low) confidence)\)/i,
-      '',
-    )
-    .trim();
-  return CONFIDENCE.test(title) ? '' : title;
-}
-
-/**
- * A finding, from the end of its `### Finding N` on, under the labels of PARTS. A part with no text is left out, and a
- * finding with nothing to put under any label is printed as written.
- */
-function layout(finding) {
-  const [heading, ...after] = finding.split('\n');
-  const title = titleOf(heading);
-  const body = after.join('\n').trim();
-  const { lead, parts } = partsOf(body.split(/\r?\n/));
-  parts[0] = [title, '', ...lead, ...parts[0]];
-  const labelled = PARTS.flatMap((name, i) => {
-    const text = parts[i].join('\n').trim();
-    if (!text) return [];
-    return `**${name}:**${BLOCK.test(text) ? '\n\n' : ' '}${text}`;
-  });
-  return labelled.join('\n\n') || [title, body].filter(Boolean).join('\n\n');
-}
+/** The confidence paragraph and the blank lines around it: it ends at a blank line, a line starting `**`, or the end. */
+const CONFIDENCE = /\n*^\*\*Confidence:\*\*.*(?:\n(?!\*\*|[ \t]*$).*)*\n*/gm;
+/** What stands before a label that starts a line, to be made one blank line. */
+const BEFORE_LABEL = /\s*\n(?=\*\*(?:Where|Problem|Example):\*\*)/g;
 
 const findingsIn = (answer) =>
   answer
+    .replace(/\r\n/g, '\n')
     .split(/^###[ \t]*Finding\b[ \t]*\d*[ \t]*[.:)—–-]*/m)
     .slice(1)
-    .map(layout);
+    .map((finding) =>
+      finding.replace(CONFIDENCE, '\n\n').replace(BEFORE_LABEL, '\n\n').trim(),
+    );
 
 // --- whether each read can be used -----------------------------------------------------------------------------------
 

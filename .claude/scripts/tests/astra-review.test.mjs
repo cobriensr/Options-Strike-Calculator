@@ -381,6 +381,22 @@ async function claimsFor(...findings) {
 
 const md = (...rows) => rows.join('\n');
 
+/** How both prompts ask for a finding, with what each says after its first three labels. */
+const asked = (where, problem, example) =>
+  md(
+    'Start each finding with a line "### Finding N". Under it, write these four parts in this order. Each is its own paragraph and starts with its label exactly as written here:',
+    '',
+    `**Where:** ${where}`,
+    '',
+    `**Problem:** ${problem}`,
+    '',
+    `**Example:** ${example}`,
+    '',
+    '**Confidence:** high, medium or low, and nothing else.',
+    '',
+    'If you find nothing, answer with the single line NO FINDINGS.',
+  );
+
 // --- reading the text that was sent ----------------------------------------------------------------------------------
 
 const HEADINGS = [
@@ -454,6 +470,15 @@ describe('astra-review', { concurrency: 4 }, () => {
           '',
           'Rules:',
           '',
+        ),
+      ),
+    );
+    assert.ok(
+      codex.input.includes(
+        asked(
+          'the file and line.',
+          'what is wrong, in one or two sentences. If it depends on code that is not included, say so here.',
+          'a concrete input or sequence of events, and the wrong result it produces.',
         ),
       ),
     );
@@ -555,26 +580,42 @@ describe('astra-review', { concurrency: 4 }, () => {
 
   // --- one layout for every claim ------------------------------------------------------------------------------------
 
-  test('a finding with bold labels and a numbered one print the same way, with no confidence', async () => {
-    const [bold, numberedOne] = await claimsFor(
-      md(
-        '**File:** `src/f0.ts:1`',
-        '',
-        'The sum is wrong.',
-        '',
-        '**Example:** Two and two give five.',
-        '',
-        '**Confidence:** High',
-      ),
-      md(
-        '1. **File and line:** `src/f1.ts:2`',
-        '2. **What is wrong:** The total drops a row.',
-        '3. **Example:** One row goes in, none comes out.',
-        '4. **Confidence:** medium. The drop is certain, its rate is not.',
-      ),
-    );
-    assert.equal(
-      bold,
+  test('two answers with the four labels print in one layout, with no confidence and nothing else missing', async () => {
+    const dir = changedRepo();
+    const bin = standins({
+      codex: {
+        answer: md(
+          '### Finding 1',
+          '',
+          '**Where:** `src/f0.ts:1`',
+          '',
+          '**Problem:** The sum is wrong.',
+          '',
+          '**Example:** Two and two give five.',
+          '',
+          '**Confidence:** high',
+        ),
+      },
+      // No blank lines between the labels, and the confidence explained over two lines.
+      claude: {
+        answer: md(
+          '### Finding 1',
+          '**Where:** `src/f1.ts:2`',
+          '**Problem:** The total drops a row.',
+          '**Example:** One row goes in, none comes out.',
+          '**Confidence:** medium. The drop is certain.',
+          'Its rate depends on a job that is left out.',
+        ),
+      },
+    });
+    const r = await run(dir, ['diff'], { bin });
+    expectRan(r);
+    const claims = r.list
+      .split(/^### Claim \d+\n\n/m)
+      .slice(1)
+      .map((claim) => claim.trimEnd())
+      .sort();
+    assert.deepEqual(claims, [
       md(
         '**Where:** `src/f0.ts:1`',
         '',
@@ -582,9 +623,6 @@ describe('astra-review', { concurrency: 4 }, () => {
         '',
         '**Example:** Two and two give five.',
       ),
-    );
-    assert.equal(
-      numberedOne,
       md(
         '**Where:** `src/f1.ts:2`',
         '',
@@ -592,496 +630,92 @@ describe('astra-review', { concurrency: 4 }, () => {
         '',
         '**Example:** One row goes in, none comes out.',
       ),
-    );
+    ]);
   });
 
-  test('"For example" with no label starts the example, unless one is labelled', async () => {
-    const [bare, labelled, fenced] = await claimsFor(
-      md(
-        '**File and line:** `src/f0.ts:3`',
-        '',
-        'The flag is ignored. For example, this stays here.',
-        '',
-        'For example, with the flag off, nothing changes.',
-        '',
-        '**Confidence:** High.',
-      ),
-      md(
-        '**File:** `src/f1.ts`',
-        '',
-        '**Problem:** The age is wrong.',
-        '',
-        'For example, a stale value looks new.',
-        '',
-        '**Example:** A value from Monday is shown on Friday.',
-      ),
-      // Only the first such paragraph outside a code block is the label, and a name in code keeps its letters.
-      md(
-        '**File:** `src/f2.ts`',
-        '',
-        'The log is wrong.',
-        'For example, on the same paragraph.',
-        '',
-        '```',
-        '',
-        'For example, this is code.',
-        '```',
-        '',
-        'For instance, row_count is empty at 08:00.',
-        '',
-        'For example, with the flag on, too.',
-      ),
-    );
-    assert.equal(
-      fenced,
-      md(
-        '**Where:** `src/f2.ts`',
-        '',
-        '**Problem:** The log is wrong.',
-        'For example, on the same paragraph.',
-        '',
-        '```',
-        '',
-        'For example, this is code.',
-        '```',
-        '',
-        '**Example:** row_count is empty at 08:00.',
-        '',
-        'For example, with the flag on, too.',
-      ),
-    );
-    assert.equal(
-      bare,
-      md(
-        '**Where:** `src/f0.ts:3`',
-        '',
-        '**Problem:** The flag is ignored. For example, this stays here.',
-        '',
-        '**Example:** With the flag off, nothing changes.',
-      ),
-    );
-    assert.equal(
-      labelled,
-      md(
-        '**Where:** `src/f1.ts`',
-        '',
-        '**Problem:** The age is wrong.',
-        '',
-        'For example, a stale value looks new.',
-        '',
-        '**Example:** A value from Monday is shown on Friday.',
-      ),
-    );
-  });
-
-  test('a numbered line inside an example or a code block is not a new part', async () => {
-    const [numberedOne, bold] = await claimsFor(
-      md(
-        '1. **File and line:** `src/f0.ts:4`',
-        '2. **What is wrong:** Two things:',
-        '1. the count is read twice;',
-        '2. the sum stays put.',
-        '3. **Example:** This log:',
-        '   ```text',
-        '   1. open',
-        '     2. close',
-        '   ```',
-        '```text',
-        '3. open',
-        '  two spaces in',
-        '4. Confidence: high',
-        '**Confidence:** low',
-        '```',
-        '4. The third open is counted.',
-        '4. **Confidence:** high',
-      ),
-      md(
-        '**File:** `src/f1.ts`',
-        '',
-        'The retry has no cap.',
-        '',
-        '**Example:**',
-        '',
-        '1. The call fails.',
-        '2. It is retried for ever.',
-        '   - with no pause',
-      ),
-    );
-    assert.equal(
-      numberedOne,
-      md(
-        '**Where:** `src/f0.ts:4`',
-        '',
-        '**Problem:** Two things:',
-        '1. the count is read twice;',
-        '2. the sum stays put.',
-        '',
-        '**Example:** This log:',
-        '```text',
-        '1. open',
-        '  2. close',
-        '```',
-        '```text',
-        '3. open',
-        '  two spaces in',
-        '4. Confidence: high',
-        '**Confidence:** low',
-        '```',
-        '4. The third open is counted.',
-      ),
-    );
-    assert.equal(
-      bold,
-      md(
-        '**Where:** `src/f1.ts`',
-        '',
-        '**Problem:** The retry has no cap.',
-        '',
-        '**Example:**',
-        '',
-        '1. The call fails.',
-        '2. It is retried for ever.',
-        '   - with no pause',
-      ),
-    );
-  });
-
-  test('a list inside a numbered part keeps its numbers, however far it counts', async () => {
-    const [inProblem, inPlace] = await claimsFor(
-      md(
-        '1. **File and line:** `src/f0.ts:6`',
-        '2. **What is wrong:** Three things:',
-        '1. one row is read twice;',
-        '2. one is skipped;',
-        '3. one is lost.',
-        '3. **Example:** Nothing is saved.',
-      ),
-      md(
-        '1. **File and line:** Two places:',
-        '1. `src/f1.ts`',
-        '2. the job that calls it',
-        '2. **What is wrong:** Both round down.',
-        '3. A total of 1.5 is saved as 1.',
-      ),
-    );
-    assert.equal(
-      inProblem,
-      md(
-        '**Where:** `src/f0.ts:6`',
-        '',
-        '**Problem:** Three things:',
-        '1. one row is read twice;',
-        '2. one is skipped;',
-        '3. one is lost.',
-        '',
-        '**Example:** Nothing is saved.',
-      ),
-    );
-    assert.equal(
-      inPlace,
-      md(
-        '**Where:** Two places:',
-        '1. `src/f1.ts`',
-        '2. the job that calls it',
-        '',
-        '**Problem:** Both round down.',
-        '',
-        '**Example:** A total of 1.5 is saved as 1.',
-      ),
-    );
-  });
-
-  test('the confidence goes with its explanation, and text after it stays with the part before', async () => {
-    const [numberedOne, bold] = await claimsFor(
-      md(
-        '1. **File and line:** `src/f0.ts:5`',
-        '2. **What is wrong:** The day is read in UTC.',
-        '3. **Example:** At 19:00 CT it is already tomorrow.',
-        '4. **Confidence:** high on the read,',
-        'low on the rate.',
-        '   One script that calls it was not read.',
-        '',
-        '   It may pass a date of its own.',
-        '',
-        'The nightly job reads it the same way.',
-      ),
-      md(
-        '**File:** `src/f1.ts`',
-        '',
-        'The lock is never freed.',
-        '',
-        '**Confidence:** Medium. A script that is left out could change it.',
-        '- and this list is not part of it.',
-        '',
-        'A restart frees it.',
-      ),
-    );
-    assert.equal(
-      numberedOne,
-      md(
-        '**Where:** `src/f0.ts:5`',
-        '',
-        '**Problem:** The day is read in UTC.',
-        '',
-        '**Example:** At 19:00 CT it is already tomorrow.',
-        '',
-        'The nightly job reads it the same way.',
-      ),
-    );
-    assert.equal(
-      bold,
-      md(
-        '**Where:** `src/f1.ts`',
-        '',
-        '**Problem:** The lock is never freed.',
-        '',
-        '- and this list is not part of it.',
-        '',
-        'A restart frees it.',
-      ),
-    );
-  });
-
-  test('each way of writing the confidence is left out, and a sentence about confidence stays', async () => {
-    const ratings = [
-      '**Confidence:** High',
-      '**Confidence: High.**',
-      '**Confidence** — High.',
-      '**Confidence — High.**',
-      'Confidence: high on the cause, low on the rate.',
-      '**Confidence:** Medium-high.',
-      '**Your confidence:** low',
-      '**Confidence:** 80%',
-      '**Confidence:**\n   high',
-    ];
-    const bare = [
-      '4. High.',
-      '4. **Confidence: High** for the wrong total. Not the rest.',
-    ];
-    const claims = await claimsFor(
-      ...ratings.map(
-        (rating, i) => `**File:** \`src/f${i}.ts\`\n\nOff by one.\n\n${rating}`,
-      ),
-      ...bare.map(
-        (rating, i) =>
-          `1. \`src/f${ratings.length + i}.ts\`\n2. Off by one.\n${rating}`,
-      ),
-    );
-    claims.forEach((claim, i) =>
-      assert.equal(
-        claim,
-        `**Where:** \`src/f${i}.ts\`\n\n**Problem:** Off by one.`,
-        [...ratings, ...bare][i],
-      ),
-    );
-
-    const [kept] = await claimsFor(
-      md(
-        '**File:** `src/f0.ts`',
-        '',
-        'Confidence intervals use n, not n - 1.',
-        '',
-        '**Confidence:** values above 1 are stored.',
-      ),
-    );
-    assert.equal(
-      kept,
+  test('only the confidence paragraph goes: what follows it stays', async () => {
+    const [blank, labelled, middle] = await claimsFor(
       md(
         '**Where:** `src/f0.ts`',
         '',
-        '**Problem:** Confidence intervals use n, not n - 1.',
+        '**Confidence:** high',
         '',
-        '**Confidence:** values above 1 are stored.',
+        'See the caller too.',
       ),
-    );
-  });
-
-  test('a bold name is not a label, a label’s own words stay, and every label is known', async () => {
-    const [section, other, files] = await claimsFor(
-      md(
-        '1. **Section 9**, line 12, and **Tests**. `src/f0.ts`',
-        '2. **What is wrong:** The rule is too loose.',
-        '3. **Example (cold start):** The count is lost.',
-        '   - Nothing is sent.',
-        '',
-        '   **Example (warm start):** The count is late.',
-        '4. **Confidence:** low',
-      ),
-      md(
-        '1. **Location** — `src/f1.ts`',
-        '2. **Problem:** The rows repeat.',
-        '3. **Concrete cases:**',
-        '   - the first;',
-        '     - the nested one;',
-        '   - the second.',
-        '4. **Confidence** — High.',
-      ),
-      md(
-        '**Files:**',
-        '',
-        '- `src/f2.ts`',
-        '',
-        '- `src/g.ts`',
-        '',
-        'Both write the row.',
-        '',
-        '**Sequence:** One writes, then the other.',
-        '',
-        '**Input:** two rows.',
-      ),
-    );
-    assert.equal(
-      section,
-      md(
-        '**Where:** **Section 9**, line 12, and **Tests**. `src/f0.ts`',
-        '',
-        '**Problem:** The rule is too loose.',
-        '',
-        '**Example:** (cold start) The count is lost.',
-        '- Nothing is sent.',
-        '',
-        '**Example (warm start):** The count is late.',
-      ),
-    );
-    assert.equal(
-      other,
       md(
         '**Where:** `src/f1.ts`',
         '',
+        '**Confidence:** high',
+        '**Note:** The caller has it too.',
+      ),
+      md(
+        '**Where:** `src/f2.ts`',
+        '',
+        '**Confidence:** low. It is a guess.',
+        '',
         '**Problem:** The rows repeat.',
-        '',
-        '**Example:**',
-        '',
-        '- the first;',
-        '  - the nested one;',
-        '- the second.',
       ),
     );
     assert.equal(
-      files,
-      md(
-        '**Where:**',
-        '',
-        '- `src/f2.ts`',
-        '',
-        '- `src/g.ts`',
-        '',
-        '**Problem:** Both write the row.',
-        '',
-        '**Example:** One writes, then the other.',
-        '',
-        '**Input:** two rows.',
-      ),
+      blank,
+      md('**Where:** `src/f0.ts`', '', 'See the caller too.'),
+    );
+    assert.equal(
+      labelled,
+      md('**Where:** `src/f1.ts`', '', '**Note:** The caller has it too.'),
+    );
+    assert.equal(
+      middle,
+      md('**Where:** `src/f2.ts`', '', '**Problem:** The rows repeat.'),
     );
   });
 
-  test('a finding of no known shape, or with a part missing, loses nothing', async () => {
-    const [
-      unknown,
-      partial,
-      titled,
-      rated,
-      onlyRated,
-      ratedTitle,
-      reversed,
-      spread,
-    ] = await claimsFor(
+  test('a finding without that exact label at the start of a line is printed whole', async () => {
+    const findings = [
       md(
-        'The cache in `src/f0.ts` is never cleared.',
+        '**Where:** `src/f0.ts`',
         '',
-        'A second run reads the first run’s rows.',
+        '**Problem:** Rows are mislabeled.',
+        'Confidence: low rows are sent as high.',
+        'The label **Confidence:** is printed twice.',
       ),
       md(
-        '1. `src/f1.ts:9`',
-        '',
-        'See the caller too.',
-        '2. The flag is ignored.',
+        '1. `src/f1.ts:1`',
+        '2. The total is short.',
+        '3. Nothing is saved.',
+        '4. Your confidence: high.',
       ),
-      md(
-        ': The total is short (confidence: medium)',
-        '',
-        '**File:** `src/f2.ts`',
-      ),
-      md(
-        ': (high confidence)',
-        'Before any label.',
-        '',
-        '**Problem:** `src/f3.ts` drops a row.',
-      ),
-      '**Confidence:** high that `src/f4.ts` drops the last row.',
-      md(': Confidence: low', '', '1. `src/f5.ts`'),
-      md(
-        '**Problem:** The rows repeat.',
-        '',
-        '**File:** `src/f6.ts`',
-        '',
-        'Seen twice.',
-      ),
-      md(
-        '**File:**',
-        '',
-        '`src/f7.ts:1`',
-        '',
-        '    const sum = 0;',
-        '',
-        'The sum is off.',
-      ),
-    );
-    assert.equal(ratedTitle, '**Where:** `src/f5.ts`');
-    assert.equal(
-      reversed,
-      md(
-        '**Where:** `src/f6.ts`',
-        '',
-        'Seen twice.',
-        '',
-        '**Problem:** The rows repeat.',
-      ),
+      md('- **Where:** `src/f2.ts`', '- **Confidence:** low'),
+      md('The sum in `src/f3.ts` is wrong.', '', 'Confidence: medium'),
+    ];
+    assert.deepEqual(await claimsFor(...findings), findings);
+  });
+
+  test('a title after the finding number stays', async () => {
+    const [spaced, packed] = await claimsFor(
+      md(': The total is short', '', '**Where:** `src/f0.ts`'),
+      md(': The sum is off', '**Where:** `src/f1.ts`'),
     );
     assert.equal(
-      spread,
-      md(
-        '**Where:** `src/f7.ts:1`',
-        '',
-        '    const sum = 0;',
-        '',
+      spaced,
+      md('The total is short', '', '**Where:** `src/f0.ts`'),
+    );
+    assert.equal(packed, md('The sum is off', '', '**Where:** `src/f1.ts`'));
+  });
+
+  test('an answer with CRLF line ends loses its whole confidence paragraph', async () => {
+    const [claim] = await claimsFor(
+      [
+        '**Where:** `src/f0.ts`',
         '**Problem:** The sum is off.',
-      ),
-    );
-    assert.equal(
-      unknown,
-      md(
-        '**Where:** The cache in `src/f0.ts` is never cleared.',
         '',
-        'A second run reads the first run’s rows.',
-      ),
+        '**Confidence:** low. A script',
+        'that is left out could change it.',
+      ].join('\r\n'),
     );
     assert.equal(
-      partial,
-      md(
-        '**Where:** `src/f1.ts:9`',
-        '',
-        'See the caller too.',
-        '',
-        '**Problem:** The flag is ignored.',
-      ),
-    );
-    assert.equal(
-      titled,
-      md('**Where:** The total is short', '', '`src/f2.ts`'),
-    );
-    assert.equal(
-      rated,
-      md(
-        '**Where:** Before any label.',
-        '',
-        '**Problem:** `src/f3.ts` drops a row.',
-      ),
-    );
-    // Nothing would be left, so it is printed as written.
-    assert.equal(
-      onlyRated,
-      '**Confidence:** high that `src/f4.ts` drops the last row.',
+      claim,
+      md('**Where:** `src/f0.ts`', '', '**Problem:** The sum is off.'),
     );
   });
 
@@ -1587,17 +1221,17 @@ describe('astra-review', { concurrency: 4 }, () => {
     await refused(['doc', 'docs/new.md']);
 
     git(dir, 'reset', '-q');
-    write(dir, { 'docs/plan.md': 'The plan.\n', 'src/b.ts': 'four\n' });
+    write(dir, { 'docs/plan.md': 'The plan.\n', 'src/b.ts': 'dirty-edit\n' });
     await refused(['diff']);
     const doc = await run(dir, ['doc', 'docs/plan.md']);
     expectRan(doc);
-    assert.doesNotMatch(doc.sent, /four/);
+    assert.doesNotMatch(doc.sent, /dirty-edit/);
 
     // A range that ends before HEAD can't miss an uncommitted change.
     const old = await run(dir, ['diff', '--head', older]);
     expectRan(old);
     assert.match(old.sent, /\+two/);
-    assert.doesNotMatch(old.sent, /three|four/);
+    assert.doesNotMatch(old.sent, /three|dirty-edit/);
   });
 
   test('a usage error exits 2, sends nothing and is not logged', async () => {
@@ -1970,6 +1604,15 @@ describe('astra-review', { concurrency: 4 }, () => {
     );
     assert.ok(text.startsWith(prompt.trimEnd()));
     assert.doesNotMatch(text, /Cases that have broken this repo/);
+    assert.ok(
+      text.includes(
+        asked(
+          "the document's section, and the code file and line if there is one.",
+          'what is wrong, in one or two sentences. If it depends on a file or a part of one that is not included, say so here.',
+          'the concrete case, and the wrong outcome.',
+        ),
+      ),
+    );
     assert.ok(
       text.includes(`\n# The document: docs/plan.md\n\n${numbered(doc)}\n`),
     );

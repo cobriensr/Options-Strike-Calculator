@@ -12,10 +12,14 @@ Rules:
 - Do not report style, naming, missing docs or missing tests.
 - Report at most 6 findings, most serious first.
 
-Start each finding with a line "### Finding N", then give:
-1. File and line.
-2. What is wrong, in one or two sentences.
-3. A concrete input or sequence of events, and the wrong result it produces.
-4. Your confidence: high, medium or low.
+Start each finding with a line "### Finding N". Under it, write these four parts in this order. Each is its own paragraph and starts with its label exactly as written here:
+
+**Where:** the file and line.
+
+**Problem:** what is wrong, in one or two sentences. If it depends on code that is not included, say so here.
+
+**Example:** a concrete input or sequence of events, and the wrong result it produces.
+
+**Confidence:** high, medium or low, and nothing else.
 
 If you find nothing, answer with the single line NO FINDINGS.
