@@ -120,7 +120,7 @@ but are never judged, because the bucket they would be judged on is incomplete
 ```text
 Upstash lease ─┐
                ▼
-UW WS → N sharded Connectors (≤45 channels each) → receive queue → Router → per-handler queue → handler → multi-row INSERT … ON CONFLICT → Neon
+UW WS → N sharded Connectors (≤45 channels each) → receive queue → Router → per-handler queue → handler → INSERT … SELECT … FROM unnest(…) ON CONFLICT → Neon
                                                                      ↘ join-ack filter
                           health (/healthz, /metrics) · subscription watchdog · Sentry
 ```
@@ -208,9 +208,19 @@ Single asyncio process:
 3. **Router** (`src/router.py`): parses `[channel, payload]` frames from
    the shared receive queue, drops join acks, and dispatches to handler
    queues.
-4. **Handlers** (`src/handlers/`): batch, transform, and write with
-   chunked multi-row `INSERT … ON CONFLICT` (not `COPY`, not
-   `executemany`).
+4. **Handlers** (`src/handlers/`): batch, transform, and write each batch
+   as one `INSERT … SELECT … FROM unnest(…) ON CONFLICT` statement
+   (`src/db.py`, not `COPY`, not `executemany`), with one array parameter
+   per column, so its text is the same for every batch size. Each table's
+   column types are read from `pg_catalog` on its first write and kept for
+   the process, and read again after a write to that table fails with a
+   Postgres error that is not transient. A table with an array column
+   (`interval_ba_alerts`, `interval_ba_live_settings`) keeps multi-row
+   `VALUES`, chunked when a batch passes the parameter limit, as does a
+   write to a column whose type is not a built-in scalar. The first write to
+   each table logs `db insert path` with the `table`, the `path` (`unnest`
+   or `values`) and the `reason`. The Periscope snapshot has its own
+   `VALUES` writer (`upsert_periscope_snapshot`).
 5. **Health** (`src/health.py`): aiohttp on `$PORT`.
    - `/healthz` returns 200 `ok` when data arrived in the last 5 minutes,
      200 `starting` during the first 5 minutes before any message, and
