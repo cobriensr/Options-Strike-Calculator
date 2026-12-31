@@ -384,3 +384,196 @@ describe('createChainDetector streaming', () => {
     expect(run(ticks, { dte: 8 })).toEqual([]);
   });
 });
+
+describe('createChainDetector streaming: the entry wait', () => {
+  /** The fifth print of the burst, at a price of its own. */
+  const TRIGGER_MS = ct('10:00:04');
+  const TRIGGER_PRICE = 0.55;
+
+  /** A detector with a fire triggered at `TRIGGER_MS` and no print after it. */
+  function waitingDetector() {
+    const detector = detectorFor();
+    const ticks = [
+      ...burst(ct('10:00:00'), 4),
+      print(TRIGGER_MS, { price: TRIGGER_PRICE }),
+    ];
+    for (const tick of ticks) expect(detector.push(tick)).toEqual([]);
+    return detector;
+  }
+
+  /** The same detector, once `expire` has let the fire go. */
+  function expiredDetector() {
+    const detector = waitingDetector();
+    expect(detector.expire(TRIGGER_MS + 10_000)).toHaveLength(1);
+    return detector;
+  }
+
+  it('streaming: the next print 4 s after the trigger is the entry, not provisional', () => {
+    const detector = waitingDetector();
+    const next = print(TRIGGER_MS + 4000, { price: 0.62 });
+
+    expect(detector.push(next)).toMatchObject([
+      {
+        kind: 'fire',
+        entryProvisional: false,
+        fire: {
+          triggerTimeCt: new Date(TRIGGER_MS),
+          entryTimeCt: next.executedAt,
+          entryPrice: 0.62,
+        },
+      },
+    ]);
+    // Nothing is left waiting.
+    expect(detector.expire(TRIGGER_MS + 10_000)).toEqual([]);
+  });
+
+  it('streaming: expire at trigger + 10 s emits a provisional fire with the trigger print', () => {
+    const detector = waitingDetector();
+
+    expect(detector.expire(TRIGGER_MS + 10_000)).toMatchObject([
+      {
+        kind: 'fire',
+        entryProvisional: true,
+        fire: {
+          triggerTimeCt: new Date(TRIGGER_MS),
+          entryTimeCt: new Date(TRIGGER_MS),
+          entryPrice: TRIGGER_PRICE,
+        },
+      },
+    ]);
+    // It goes out once: a later tick of the clock and finish() add nothing.
+    expect(detector.expire(TRIGGER_MS + 11_000)).toEqual([]);
+    expect(detector.finish()).toEqual([]);
+  });
+
+  it('streaming: expire at trigger + 9.999 s emits nothing', () => {
+    const detector = waitingDetector();
+
+    expect(detector.expire(TRIGGER_MS + 9999)).toEqual([]);
+    // Still waiting: the next print is its entry.
+    expect(detector.push(print(TRIGGER_MS + 12_000))).toMatchObject([
+      { kind: 'fire', entryProvisional: false },
+    ]);
+  });
+
+  it('streaming: a next print 45 s after the trigger emits one entry event, whose fire has the new entry and the same trigger fields', () => {
+    const detector = waitingDetector();
+    const [given] = detector.expire(TRIGGER_MS + 10_000);
+    const next = print(TRIGGER_MS + 45_000, {
+      price: 0.8,
+      underlyingPrice: 105,
+    });
+
+    expect(detector.push(next)).toStrictEqual([
+      {
+        kind: 'entry',
+        fire: { ...given!.fire, entryTimeCt: next.executedAt, entryPrice: 0.8 },
+      },
+    ]);
+    // The fire already given out is left as it was.
+    expect(given!.fire.entryPrice).toBe(TRIGGER_PRICE);
+    // Only that print: the one after it is nobody's entry.
+    expect(detector.push(print(TRIGGER_MS + 46_000))).toEqual([]);
+    expect(detector.finish()).toEqual([]);
+  });
+
+  it('streaming: a next print exactly 60_000 ms after the trigger emits the entry event', () => {
+    const detector = expiredDetector();
+
+    expect(
+      detector.push(print(TRIGGER_MS + 60_000, { price: 0.7 })),
+    ).toMatchObject([
+      {
+        kind: 'entry',
+        fire: {
+          entryTimeCt: new Date(TRIGGER_MS + 60_000),
+          entryPrice: 0.7,
+        },
+      },
+    ]);
+  });
+
+  it('streaming: a next print 61 s after the trigger emits no entry event', () => {
+    for (const lateMs of [60_001, 61_000]) {
+      const detector = expiredDetector();
+
+      expect(detector.push(print(TRIGGER_MS + lateMs))).toEqual([]);
+      // The provisional entry is final.
+      expect(detector.finish()).toEqual([]);
+    }
+  });
+
+  it('streaming: a tick that passes every gate 3 s after a waiting trigger does not fire', () => {
+    const detector = waitingDetector();
+    const passing = print(TRIGGER_MS + 3000);
+
+    const events = [...detector.push(passing), ...detector.finish()];
+
+    // Only the waiting fire comes out, with that print as its entry.
+    expect(events).toMatchObject([
+      {
+        kind: 'fire',
+        fire: {
+          triggerTimeCt: new Date(TRIGGER_MS),
+          entryTimeCt: passing.executedAt,
+        },
+      },
+    ]);
+  });
+
+  it('streaming: a fire expire emitted still holds the cooldown from its trigger', () => {
+    const detector = expiredDetector();
+    // Every print from the fifth of the burst on passes the gates.
+    const later = [
+      ...burst(TRIGGER_MS + 100_000, 5),
+      print(TRIGGER_MS + 299_999),
+      print(TRIGGER_MS + 300_000),
+    ];
+
+    const events = later.flatMap((tick) => detector.push(tick));
+    events.push(...detector.finish());
+
+    expect(triggerTimes(events.map((event) => event.fire))).toEqual([
+      TRIGGER_MS + 300_000,
+    ]);
+  });
+
+  it('streaming: a dropped print neither replaces a provisional entry nor ends its wait', () => {
+    const detector = expiredDetector();
+
+    expect(detector.push(print(TRIGGER_MS + 20_000, { size: 0 }))).toEqual([]);
+    expect(detector.push(print(TRIGGER_MS + 21_000, { price: 0 }))).toEqual([]);
+
+    expect(
+      detector.push(print(TRIGGER_MS + 30_000, { price: 0.7 })),
+    ).toMatchObject([{ kind: 'entry', fire: { entryPrice: 0.7 } }]);
+  });
+
+  it('streaming: finish() emits a waiting fire with the trigger print', () => {
+    const detector = waitingDetector();
+
+    expect(detector.finish()).toMatchObject([
+      {
+        kind: 'fire',
+        entryProvisional: false,
+        fire: {
+          triggerTimeCt: new Date(TRIGGER_MS),
+          entryTimeCt: new Date(TRIGGER_MS),
+          entryPrice: TRIGGER_PRICE,
+        },
+      },
+    ]);
+    expect(detector.expire(TRIGGER_MS + 10_000)).toEqual([]);
+  });
+
+  it('streaming: a fire canFire refused comes out of neither expire nor a later print', () => {
+    const detector = detectorFor({ canFire: () => false });
+    for (const tick of burst(ct('10:00:00'), 5)) {
+      expect(detector.push(tick)).toEqual([]);
+    }
+
+    expect(detector.expire(TRIGGER_MS + 10_000)).toEqual([]);
+    expect(detector.push(print(TRIGGER_MS + 30_000))).toEqual([]);
+    expect(detector.finish()).toEqual([]);
+  });
+});

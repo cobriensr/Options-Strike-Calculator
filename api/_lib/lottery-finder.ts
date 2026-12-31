@@ -50,6 +50,18 @@ export const LOTTERY_WINDOW_MIN = 5;
 export const SCAN_WINDOW_MIN = 7;
 
 /**
+ * How long after its trigger, on the wall clock, a `streaming` fire waits for
+ * its next print before `expire` emits it with a provisional entry.
+ */
+export const ENTRY_WAIT_MS = 10_000;
+
+/**
+ * The most trade time after its trigger at which the next print still replaces
+ * a provisional entry.
+ */
+export const ENTRY_REPLACE_CAP_MS = 60_000;
+
+/**
  * Mode A V3 ticker list (intraday 0DTE scalp universe + SPY/IWM/SPXW).
  *
  * Curation methodology: see docs/tmp/ticker-discovery-audit-2026-05-06.md.
@@ -498,9 +510,16 @@ export type ChainDetectorEvent =
 export interface ChainDetector {
   /** Take the chain's next print, in `executedAt` order. */
   push(tick: OptionTradeTick): ChainDetectorEvent[];
-  /** Tell the detector the time. Returns [] in `slice`: it has no wall clock. */
+  /**
+   * Tell the detector the time: a fire that has waited `ENTRY_WAIT_MS` since
+   * its trigger comes out with a provisional entry. Returns [] in `slice`: it
+   * has no wall clock.
+   */
   expire(nowMs: number): ChainDetectorEvent[];
-  /** No more prints: a waiting fire takes its trigger print as its entry. */
+  /**
+   * No more prints: a waiting fire takes its trigger print as its entry, and a
+   * provisional entry is final.
+   */
   finish(): ChainDetectorEvent[];
 }
 
@@ -510,10 +529,16 @@ function usableSpot(tick: OptionTradeTick): number | null {
   return spot == null || spot <= 0 ? null : spot;
 }
 
+/** `fire` with `print` as its entry. */
+function withEntry(fire: LotteryFire, print: OptionTradeTick): LotteryFire {
+  return { ...fire, entryTimeCt: print.executedAt, entryPrice: print.price };
+}
+
 /**
  * The v4 detector as a stepper over one chain's prints for one day. A print
  * that passes every gate triggers a fire, which comes out once its entry is
  * known: the next print pushed, or at `finish()` the trigger print itself.
+ * `streaming` doesn't wait that long (below).
  *
  * In `slice`, a fire whose entry price is not positive is dropped and starts
  * no cooldown. Its fires carry `alertSeq` 0 and `minutesSincePrevFire` 0:
@@ -522,6 +547,11 @@ function usableSpot(tick: OptionTradeTick): number | null {
  * In `streaming`:
  * - A print without a positive size and price is dropped, and is no fire's
  *   entry.
+ * - A fire still waiting when `expire` finds it `ENTRY_WAIT_MS` old comes out
+ *   with its trigger print as a provisional entry. The next print replaces
+ *   that entry, in an `entry` event, if it executed at most
+ *   `ENTRY_REPLACE_CAP_MS` after the trigger; if not, the entry is final.
+ * - A fire's cooldown runs from its trigger, waiting or provisional included.
  * - The OI is the largest seen so far, and nothing fires while it is 0.
  * - The cumulative gate reads the day's volume inside the cron's reach, from
  *   7 min before the first scan end through the last, and 0 outside it.
@@ -566,6 +596,9 @@ export function createChainDetector(
   // The triggered fire whose entry isn't known yet; its trigger print stands
   // in for the entry until the next print arrives.
   let waiting: LotteryFire | null = null;
+  // `streaming`: the fire `expire` emitted with that stand-in, until the next
+  // print. At most one of the two is set.
+  let provisional: LotteryFire | null = null;
 
   // `streaming` only: the kept prints of the last 7 min, oldest first, for the
   // cron's slice. Apart from the window: it holds pre-spot prints too.
@@ -736,16 +769,28 @@ export function createChainDetector(
    * without one the trigger print. A fire whose entry has no positive price
    * never happened, so it starts no cooldown.
    */
-  const settle = (next?: OptionTradeTick): ChainDetectorEvent[] => {
+  const settle = (
+    next?: OptionTradeTick,
+    entryProvisional = false,
+  ): ChainDetectorEvent[] => {
     if (waiting == null) return [];
-    const fire: LotteryFire =
-      next == null
-        ? waiting
-        : { ...waiting, entryTimeCt: next.executedAt, entryPrice: next.price };
+    const fire = next == null ? waiting : withEntry(waiting, next);
     waiting = null;
     if (fire.entryPrice <= 0) return [];
     lastFireTs = fire.triggerTimeCt.getTime();
-    return [{ kind: 'fire', fire, entryProvisional: false }];
+    return [{ kind: 'fire', fire, entryProvisional }];
+  };
+
+  /** `next`, the print after a provisional entry, replaces it inside the cap. */
+  const replaceEntry = (
+    fire: LotteryFire,
+    next: OptionTradeTick,
+  ): ChainDetectorEvent[] => {
+    provisional = null;
+    const sinceTriggerMs =
+      next.executedAt.getTime() - fire.triggerTimeCt.getTime();
+    if (sinceTriggerMs > ENTRY_REPLACE_CAP_MS) return [];
+    return [{ kind: 'entry', fire: withEntry(fire, next) }];
   };
 
   return {
@@ -753,9 +798,10 @@ export function createChainDetector(
       // `streaming` applies the study loader's size and price filters; the
       // caller has dropped canceled and repeated prints.
       if (streaming != null && !(tick.size > 0 && tick.price > 0)) return [];
-      // Resolve before evaluating: this print is the waiting fire's entry, and
-      // whether that fire stands decides this print's cooldown.
-      const events = settle(tick);
+      // Resolve before evaluating: this print is the entry of the fire before
+      // it, and whether a waiting fire stands decides this print's cooldown.
+      const events =
+        provisional == null ? settle(tick) : replaceEntry(provisional, tick);
       cumVol += tick.size;
       if (streaming != null) keep(tick);
       if (spotAtFirst === undefined) {
@@ -768,7 +814,13 @@ export function createChainDetector(
       waiting = triggerAt(tick);
       return events;
     },
-    expire: () => [],
+    expire(nowMs) {
+      // `slice` has no wall clock.
+      if (streaming == null || waiting == null) return [];
+      if (nowMs - waiting.triggerTimeCt.getTime() < ENTRY_WAIT_MS) return [];
+      provisional = waiting;
+      return settle(undefined, true);
+    },
     finish: () => settle(),
   };
 }
