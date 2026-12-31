@@ -351,6 +351,8 @@ describe('classifyPath', () => {
     ['scripts/_lib/full-gate-record.mjs', 'global'],
     ['scripts/_lib/full-gate-record.test.mjs', 'global'],
     ['scripts/_lib/prettier-text.mjs', 'global'],
+    ['scripts/_lib/full-gate-push.mjs', 'global'],
+    ['scripts/_lib/pushed-paths.mjs', 'global'],
     // guarded: files outside the JS tree that a JS test reads
     ['nightly/src/constants.py', 'guarded'],
     ['nightly/src/main.py', 'guarded'],
@@ -494,8 +496,10 @@ describe('the _lib modules the global gate scripts import', () => {
         'scripts/_lib/chain-shell.mjs',
         'scripts/_lib/coverage-floor.mjs',
         'scripts/_lib/deps-sync.mjs',
+        'scripts/_lib/full-gate-push.mjs',
         'scripts/_lib/full-gate-record.mjs',
         'scripts/_lib/prettier-text.mjs',
+        'scripts/_lib/pushed-paths.mjs',
         'scripts/_lib/gate-lock.mjs',
         'scripts/_lib/gate-runner.mjs',
         'scripts/_lib/git-run.mjs',
@@ -3394,8 +3398,10 @@ describe('branchHint and branchReminder', () => {
     "review-gate: this is a branch gate, not the full one. If this is the branch's last commit, stop it and run `npm run review -- --full` instead.";
   const reminder = (named, verb) =>
     `review-gate: before the push, run \`npm run review -- --full\`, which ${named} ${verb}. After a dependency or config change, run it now: this gate runs few of the tests such a change can break.`;
+  const COVERED =
+    "review-gate: a recorded full gate already covers this branch's gate and config files as they are now, so the push needs no other unless one of them changes.";
 
-  it('says nothing for a plan that is not a branch plan', () => {
+  it('says nothing for a plan that is not a branch plan, covered or not', () => {
     for (const plan of [
       planFor(['api/x.ts']),
       planFor(['package.json']),
@@ -3403,13 +3409,35 @@ describe('branchHint and branchReminder', () => {
       onTopic(['api/x.ts']),
       onTopic(['package.json'], { full: true }),
     ]) {
-      expect(branchHint(plan), plan.paths.join()).toBe('');
-      expect(branchReminder(plan), plan.paths.join()).toBe('');
+      for (const covered of [false, true]) {
+        const label = `${plan.paths.join()} covered: ${covered}`;
+        expect(branchHint(plan, { covered }), label).toBe('');
+        expect(branchReminder(plan, { covered }), label).toBe('');
+      }
     }
   });
 
-  it('hints that the last commit of a branch should run the full gate', () => {
-    expect(branchHint(onTopic(['package.json']))).toBe(HINT);
+  it.each([
+    ['nothing is said of the record', undefined],
+    ['the record does not cover it', { covered: false }],
+  ])(
+    'hints that the last commit of a branch should run the full gate when %s',
+    (_when, options) => {
+      expect(branchHint(onTopic(['package.json']), options)).toBe(HINT);
+    },
+  );
+
+  it('gives no hint once a recorded full gate covers the branch', () => {
+    expect(branchHint(onTopic(['package.json']), { covered: true })).toBe('');
+  });
+
+  it('says once a recorded full gate covers the branch that the push needs no other', () => {
+    const plan = onTopic(['vite.config.ts', 'package.json']);
+
+    expect(branchReminder(plan, { covered: true })).toBe(COVERED);
+    expect(branchReminder(plan, { covered: false })).toBe(
+      reminder('package.json, vite.config.ts', 'need'),
+    );
   });
 
   it('names the paths that need the full gate, and no other', () => {

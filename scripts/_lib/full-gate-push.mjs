@@ -25,6 +25,9 @@
  * and read the objects as they are pushed (AS_PUSHED). A git failure, or a
  * record that can't be read, throws, which pre-push.mjs turns into a refusal.
  *
+ * A branch gate asks the same comparison (fullGateCovers) before it tells its
+ * session to run a full gate, so that it and this guard agree.
+ *
  * Spec: docs/superpowers/specs/2026-12-30-gate-reach-and-branch-gates-design.md,
  * 2.3 and Phase 3.
  */
@@ -52,7 +55,7 @@ const UNTESTED =
 const ALSO_RAN =
   "The closest full gate also ran with these, which the push doesn't have that way. Before the next one, commit them, take them out, or, if they came from main, rebase onto origin/main:";
 const WAY_OUT =
-  'Run `npm run review -- --full`, then push again. A clean `git revert` of a commit on main needs no gate, unless the push has a merge commit: then rebase onto origin/main first.';
+  'Run `npm run review -- --full` in a checkout of the pushed commit, then push again. A clean `git revert` of a commit on main needs no gate, unless the push has a merge commit or drops a commit of main: then rebase onto origin/main first.';
 
 /**
  * A git call for which exit 1 is an answer too: its status and stdout. Any
@@ -225,17 +228,17 @@ function usableRecords(env) {
  * What the closest record missed: the fewest paths of any, the newer record's
  * on a tie, none when a record covers the push; null when there is no record.
  * A record misses a path of `needed`, or of its own list, that differs between
- * its tree and the pushed commit.
+ * its tree and `treeish`.
  *
  * @param {string[]} needed
- * @param {string} localOid
+ * @param {string} treeish The commit a push sends, or a tree.
  * @param {NodeJS.ProcessEnv} env
  * @returns {string[] | null}
  */
-function closestMiss(needed, localOid, env) {
+function closestMiss(needed, treeish, env) {
   let closest = null;
   for (const { tree, paths } of usableRecords(env)) {
-    const differs = new Set(diffPaths([tree, localOid], env));
+    const differs = new Set(diffPaths([tree, treeish], env));
     const missed = [...new Set([...needed, ...paths])].filter((file) =>
       differs.has(file),
     );
@@ -243,6 +246,21 @@ function closestMiss(needed, localOid, env) {
     if (closest.length === 0) break;
   }
   return closest;
+}
+
+/**
+ * Whether one recorded full gate covers `files` as `treeish` holds them: the
+ * guard's own comparison, for a branch gate to ask before it tells a session to
+ * run a full gate (scripts/review-gate.mjs). Throws where `closestMiss` does: a
+ * git failure, or a record that can't be read.
+ *
+ * @param {string[]} files The paths that need a full gate.
+ * @param {string} treeish A commit or a tree.
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {boolean}
+ */
+export function fullGateCovers(files, treeish, env) {
+  return closestMiss(files, treeish, env)?.length === 0;
 }
 
 const listed = (paths) => paths.map((file) => `  ${file}`);

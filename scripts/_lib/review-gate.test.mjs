@@ -1156,6 +1156,14 @@ describe('the plan record, seal and readMarker', () => {
       },
     );
 
+    it('name the shape of a plan, its branch flag among it, for a corrupt record', () => {
+      writeFileSync(planFile(repo), JSON.stringify({ plan: {} }));
+
+      expect(() => readPlanRecord()).toThrow(
+        'expected { plan: { full, areas, extraTests, paths, reason, branch?: true } }.',
+      );
+    });
+
     it('keep branch: true of a branch plan, and give no such key to any other', () => {
       const branchPlan = buildPlan({
         paths: ['.gitattributes'],

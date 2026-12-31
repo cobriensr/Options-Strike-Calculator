@@ -18,10 +18,17 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { main as fullGatePush } from './full-gate-push.mjs';
 import {
   QUEUE_VERSION,
   SMALL_HOLD_CAP_MS,
@@ -72,7 +79,11 @@ import {
   TIME_LIMITS_FILE,
   WARM_STAMP,
 } from './review-gate.mjs';
-import { makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
+import {
+  cleanEnv,
+  makeTempDir,
+  setupScratchGit,
+} from './scratch-git.fixtures.mjs';
 
 setupScratchGit();
 setupGateChildren();
@@ -411,8 +422,9 @@ function branchChain(repo) {
  * A `--require` preload for a gate child that makes each of its git calls whose
  * arguments start with those of PRELOAD_FAIL_GIT (a JSON list) exit 128, as git
  * does when it cannot answer; with PRELOAD_THROW_GIT set, those calls throw an
- * error that is not git's. It does not reach the chain's children. Returns its
- * path.
+ * error that is not git's. With PRELOAD_TRACE_GIT set, it appends the arguments
+ * of each git call to that file, one JSON list a line. It does not reach the
+ * chain's children. Returns its path.
  */
 function gitPreload() {
   const dir = makeTempDir('review-gate-git-preload-');
@@ -421,8 +433,11 @@ function gitPreload() {
     'preload.cjs',
     [
       "const childProcess = require('node:child_process');",
+      "const { appendFileSync } = require('node:fs');",
       'const real = childProcess.spawnSync;',
       'childProcess.spawnSync = (command, args, options) => {',
+      '  const trace = process.env.PRELOAD_TRACE_GIT;',
+      "  if (command === 'git' && trace) appendFileSync(trace, JSON.stringify(args) + '\\n');",
       "  const want = JSON.parse(process.env.PRELOAD_FAIL_GIT ?? 'null');",
       "  if (command === 'git' && want && want.every((word, i) => args[i] === word)) {",
       '    if (process.env.PRELOAD_THROW_GIT) throw new Error("made-up crash");',
@@ -1755,6 +1770,144 @@ describe('review-gate run', () => {
 
     const sealedPlan = () =>
       JSON.parse(readFileSync(markerFile(repo), 'utf8')).plan;
+
+    /** What a branch gate says last when a recorded full gate covers it. */
+    const COVERED =
+      "review-gate: a recorded full gate already covers this branch's gate and config files as they are now, so the push needs no other unless one of them changes.";
+
+    /**
+     * branchChain after a full gate passed over GLOBAL_CHANGE, which is then
+     * committed: the record now covers the branch.
+     */
+    function gatedBranch() {
+      const chain = branchChain(repo);
+      write(repo, ...GLOBAL_CHANGE);
+      git(repo, 'add', '--', '.gitattributes');
+      expect(runCli(repo, chain.env, ['--full']).status).toBe(0);
+      expect(claudeCommit(repo).status).toBe(0);
+      expect(records()).toHaveLength(1);
+      return chain;
+    }
+
+    /**
+     * The full-gate push check over a push of HEAD to the remote's main: its
+     * exit code. It is what the line a branch gate prints has to agree with.
+     */
+    function pushCheck() {
+      const tip = git(repo, 'rev-parse', 'HEAD');
+      const remote = git(repo, 'rev-parse', 'refs/remotes/origin/main');
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        return fullGatePush({
+          pushText: `refs/heads/topic ${tip} refs/heads/main ${remote}\n`,
+          env: cleanEnv({
+            GIT_DIR: path.join(repo, '.git'),
+            GIT_WORK_TREE: repo,
+          }),
+        });
+      } finally {
+        errors.mockRestore();
+      }
+    }
+
+    it('gives no hint, and says the push needs no other full gate, while a recorded one covers its gate files', () => {
+      const { env } = gatedBranch();
+      write(repo, 'api/made-up.ts', 'export const made = 1;\n');
+      git(repo, 'add', '--', 'api/made-up.ts');
+
+      const result = runCli(repo, env);
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      const lines = result.stdout.trimEnd().split('\n');
+      expect(lines[0]).toMatch(/^review-gate: plan branch\+global\+app /);
+      expect(result.stdout).not.toContain('stop it and run');
+      expect(lines.at(-1)).toBe(COVERED);
+      expect(claudeCommit(repo).status).toBe(0);
+      expect(pushCheck()).toBe(0);
+    });
+
+    it('asks for the full gate again once a gate file is edited after the recorded one', () => {
+      const { env } = gatedBranch();
+      // Not committed while the gate runs: the hint reads the working tree and
+      // the reminder the sealed one, and HEAD, which the record covers, is
+      // neither.
+      write(repo, '.gitattributes', '# made up, again\n');
+
+      const result = runCli(repo, env);
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      const lines = result.stdout.trimEnd().split('\n');
+      expect(lines[0]).toMatch(HINT);
+      expect(lines.at(-1)).toMatch(REMINDER);
+      git(repo, 'add', '--', '.gitattributes');
+      expect(claudeCommit(repo).status).toBe(0);
+      expect(pushCheck()).toBe(1);
+    });
+
+    it.each([
+      [
+        'the record cannot be read',
+        () => {
+          const file = path.join(repo, '.git', 'gate-full-seals.jsonl');
+          rmSync(file);
+          mkdirSync(file);
+        },
+        {},
+      ],
+      [
+        'git cannot compare with the record',
+        () => {},
+        { PRELOAD_FAIL_GIT: '["--no-replace-objects","diff"]' },
+      ],
+    ])(
+      'asks for the full gate, and keeps the exit code, when %s',
+      (_why, breakIt, extraEnv) => {
+        const { env } = gatedBranch();
+        breakIt();
+
+        const result = run(
+          repo,
+          process.execPath,
+          ['--require', gitPreload(), CLI, 'run'],
+          { ...env, ...extraEnv },
+        );
+
+        expect(result.stderr).toBe('');
+        expect(result.status).toBe(0);
+        const lines = result.stdout.trimEnd().split('\n');
+        expect(lines[0]).toMatch(HINT);
+        expect(lines.at(-1)).toMatch(REMINDER);
+      },
+    );
+
+    it.each([
+      ['a branch plan', GLOBAL_CHANGE, true],
+      ['an app plan', ['api/made-up.ts', 'export const made = 1;\n'], false],
+    ])(
+      'looks up the record of full gates only for a branch plan: %s',
+      (_what, change, looksUp) => {
+        const { env, bin } = branchChain(repo);
+        write(repo, ...change);
+        const trace = path.join(bin, 'git-calls.txt');
+
+        const result = run(
+          repo,
+          process.execPath,
+          ['--require', gitPreload(), CLI, 'run'],
+          { ...env, PRELOAD_TRACE_GIT: trace },
+        );
+
+        expect(result.status).toBe(0);
+        const calls = readFileSync(trace, 'utf8')
+          .trimEnd()
+          .split('\n')
+          .map((line) => JSON.parse(line));
+        // The snapshot of the working tree it would compare the record with.
+        expect(calls.some((args) => args[0] === 'add')).toBe(looksUp);
+      },
+    );
 
     it('runs the whole app chain for a global file, and says after it that the full gate is still to come', () => {
       const { mergeBase, env, ran } = branchChain(repo);

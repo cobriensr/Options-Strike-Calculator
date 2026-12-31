@@ -72,7 +72,7 @@ import { STAGES, VITEST_STAGES } from './gate-stages.mjs';
  *   both whatever `extraTests` holds, since each `gate-select` walk finds its
  *   own tests at run time. The plan line carries it in brackets, but the plan
  *   record the seal reads does not: `readPlanRecord` rebuilds the plan from
- *   named fields, and the seal keeps `{ full, areas }`.
+ *   named fields, and the seal keeps `{ full, areas }`, and `branch` too.
  * @property {string[]} paths The changed paths: normalized, unique, sorted.
  * @property {string} reason Why the plan is full when the changed paths
  *   aren't the cause: `--full`, `CI` or `git could not list the changes`.
@@ -153,9 +153,11 @@ const TESTED_AREAS = Object.freeze(['scripts', 'guarded', 'app']);
  * two modules of scripts/check-tooling-syntax.mjs (`chain-shell`,
  * `tooling-syntax`), the two walks that say which tests a change reaches
  * (`spawn-reach`, and `import-closure`, which it follows imports with: a wrong
- * walk selects too few tests, so an edit to one runs them all), and the record
+ * walk selects too few tests, so an edit to one runs them all), the record
  * of full gates with the Prettier step it judges an edit by (`full-gate`,
- * `prettier-text`).
+ * `prettier-text`), and the pre-push guards' reading of a push
+ * (`pushed-paths`), which review-gate.mjs loads through full-gate-push.mjs to
+ * ask what the record covers.
  * gate-plan.test.mjs reads those scripts' imports and fails when one isn't
  * global, so the list can't drift.
  */
@@ -182,6 +184,7 @@ const GATE_LIB_PREFIXES = [
   'import-closure',
   'full-gate',
   'prettier-text',
+  'pushed-paths',
 ];
 
 /**
@@ -1701,13 +1704,16 @@ export function formatPlanLine(plan, { mergeBase }) {
 /**
  * What `npm run review` says before it queues for a branch plan, so that the
  * gate of a branch's last commit can be stopped for the full one. '' for any
- * other plan.
+ * other plan, and for a branch plan that a recorded full gate covers: there is
+ * nothing to stop it for.
  *
  * @param {Plan} plan
+ * @param {{ covered?: boolean }} [record] `covered` is whether one recorded
+ *   full gate covers the paths that need one (fullGateCovers).
  * @returns {string}
  */
-export function branchHint(plan) {
-  if (plan.branch !== true) return '';
+export function branchHint(plan, { covered = false } = {}) {
+  if (plan.branch !== true || covered) return '';
   return (
     'review-gate: this is a branch gate, not the full one. If this is the ' +
     "branch's last commit, stop it and run `npm run review -- --full` instead."
@@ -1716,13 +1722,22 @@ export function branchHint(plan) {
 
 /**
  * What a branch gate says last: the changed paths that need a full gate before
- * the push, up to five by name. '' for any other plan.
+ * the push, up to five by name, or, when a recorded full gate covers them
+ * already, that the push needs no other. '' for any other plan.
  *
  * @param {Plan} plan
+ * @param {{ covered?: boolean }} [record] As `branchHint` takes it.
  * @returns {string}
  */
-export function branchReminder(plan) {
+export function branchReminder(plan, { covered = false } = {}) {
   if (plan.branch !== true) return '';
+  if (covered) {
+    return (
+      "review-gate: a recorded full gate already covers this branch's gate " +
+      'and config files as they are now, so the push needs no other unless ' +
+      'one of them changes.'
+    );
+  }
   const needing = plan.paths.filter(needsFullGate);
   const shown = 5;
   const named = needing.slice(0, shown).join(', ');

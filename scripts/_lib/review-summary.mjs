@@ -4,9 +4,10 @@
  * few error lines of a failed stage. Pure text in, text out: the CLI wrapper is
  * scripts/review-summary.mjs.
  *
- * The run prints its plan before anything else of its own (`review-gate: plan
- * scripts [scripts-vitest], ...`, see gate-plan.mjs), and the stages that plan
- * does not run (`stagesFor`, which reads the Vitest stages in the brackets) are
+ * The run prints its plan before any stage output (`review-gate: plan scripts
+ * [scripts-vitest], ...`, see gate-plan.mjs). Ahead of it come only waiting
+ * lines and, from a branch gate, its hint. The stages that plan does not run
+ * (`stagesFor`, which reads the Vitest stages in the brackets) are
  * `skipped (not in this plan)`. That is decided first, from the plan alone: a
  * stage the plan left out is neither a `pass`, which a later stage that ran
  * would otherwise give it, nor `not reached`, which says the run stopped short.
@@ -77,7 +78,7 @@
  * floor line: the scripts tests are not reached, and the `review-gate stage
  * failed:` line is their detail, since nothing else in the log says why.
  *
- * An `app` plan runs each Vitest stage through `gate-select`
+ * An `app` plan and a branch plan run each Vitest stage through `gate-select`
  * (scripts/gate-select.mjs), and a `scripts` plan runs its scripts stage through
  * it; the summary reads its lines too. Its count
  * line (`gate-select: 11 of 914 test files selected ...`) opens the stage's zone
@@ -176,14 +177,14 @@ const VITEST_FAIL = /^ FAIL {2}(\S.*)$/;
 const VITEST_UNHANDLED = /^Vitest caught \d+ unhandled errors?\b/;
 const VITEST_COVERAGE_ERROR = /^ERROR: (?:Coverage|Uncovered) /;
 // What `node scripts/gate-select.mjs <stage>` (scripts/gate-select.mjs and
-// scripts/_lib/gate-select.mjs) prints for a Vitest stage of an `app` or a
-// `scripts` plan. The count line, on stdout, opens the stage's output ahead of
-// Vitest's own banner (`gate-select: 11 of 914 test files selected (9 by import
-// graph, 2 by rule); coverage on 1 changed files`; the scripts stage adds `by
-// spawned script`, or gives its reason for running them all), and is all a
-// stage that selected nothing prints. The run-all notice (`gate-select: more
-// than half the test files are selected, so all of them run`), of the app stage
-// only, is also stdout, and not a failure.
+// scripts/_lib/gate-select.mjs) prints for a Vitest stage of an `app`, a
+// branch or a `scripts` plan. The count line, on stdout, opens the stage's
+// output ahead of Vitest's own banner (`gate-select: 11 of 914 test files
+// selected (9 by import graph, 2 by rule); coverage on 1 changed files`; the
+// scripts stage adds `by spawned script`, or gives its reason for running them
+// all), and is all a stage that selected nothing prints. The run-all notice
+// (`gate-select: more than half the test files are selected, so all of them
+// run`), of the app stage only, is also stdout, and not a failure.
 // Every other `gate-select:` line is a failure and ends the run, on stderr, so
 // it allows the `npm : ` PowerShell puts on the first one: a rule that matches
 // no test file (before any count line), a stage it does not know, no plan on

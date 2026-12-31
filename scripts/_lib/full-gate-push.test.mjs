@@ -18,7 +18,7 @@
 import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { main } from './full-gate-push.mjs';
+import { fullGateCovers, main } from './full-gate-push.mjs';
 import { addFullSeal, FULL_SEALS_FILE } from './full-gate-record.mjs';
 import { git as moduleGit, runGit } from './git-run.mjs';
 import {
@@ -59,7 +59,7 @@ const UNTESTED =
 const ALSO_RAN =
   "The closest full gate also ran with these, which the push doesn't have that way. Before the next one, commit them, take them out, or, if they came from main, rebase onto origin/main:";
 const WAY_OUT =
-  'Run `npm run review -- --full`, then push again. A clean `git revert` of a commit on main needs no gate, unless the push has a merge commit: then rebase onto origin/main first.';
+  'Run `npm run review -- --full` in a checkout of the pushed commit, then push again. A clean `git revert` of a commit on main needs no gate, unless the push has a merge commit or drops a commit of main: then rebase onto origin/main first.';
 
 /** A package.json whose `version` and `zod` lines sit far apart. */
 const PACKAGE = [
@@ -468,6 +468,59 @@ describe('the record', () => {
     gated(base, []);
 
     expect(runMain([pushLine(tip, base)])).toEqual(PASSES);
+  });
+});
+
+describe('fullGateCovers', () => {
+  /** What git runs with for the scratch repo, as `runMain` gives it. */
+  const env = () =>
+    cleanEnv({ GIT_DIR: path.join(repo, '.git'), GIT_WORK_TREE: repo });
+  const covers = (files, treeish) => fullGateCovers(files, treeish, env());
+
+  it('is true when one record holds the files as a commit, or its tree, has them', () => {
+    const tip = commitOn(repo, base, {
+      'package.json': pkg('1.0.1'),
+      'api/x.ts': 'export const x = 2;\n',
+    });
+    gated(tip, ['package.json']);
+
+    expect(covers(['package.json'], tip)).toBe(true);
+    expect(covers(['package.json'], treeOf(tip))).toBe(true);
+  });
+
+  it('is false when a file differs from what the record holds', () => {
+    gated(commitOn(repo, base, { 'package.json': pkg('1.0.1') }), [
+      'package.json',
+    ]);
+    const tip = commitOn(repo, base, { 'package.json': pkg('1.0.2') });
+
+    expect(covers(['package.json'], tip)).toBe(false);
+  });
+
+  it('is false with no record', () => {
+    const tip = commitOn(repo, base, { 'package.json': pkg('1.0.1') });
+
+    expect(covers(['package.json'], tip)).toBe(false);
+  });
+
+  it("is false when a path on the record's own line differs, asked about or not", () => {
+    gated(
+      commitOn(repo, base, {
+        'package.json': pkg('1.0.1'),
+        'vite.config.ts': 'export default { theirs: true };\n',
+      }),
+      ['package.json', 'vite.config.ts'],
+    );
+    const tip = commitOn(repo, base, { 'package.json': pkg('1.0.1') });
+
+    expect(covers(['package.json'], tip)).toBe(false);
+  });
+
+  it('throws when the record cannot be read', () => {
+    const tip = commitOn(repo, base, { 'package.json': pkg('1.0.1') });
+    mkdirSync(recordFile());
+
+    expect(() => covers(['package.json'], tip)).toThrow(/EISDIR/);
   });
 });
 

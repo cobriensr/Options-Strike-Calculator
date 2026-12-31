@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Run one Vitest stage of an `app` or `scripts` plan over the tests the plan's
- * changed files reach, instead of over every test:
+ * Run one Vitest stage of an `app`, `scripts` or branch plan over the tests the
+ * plan's changed files reach, instead of over every test:
  *
  *   node scripts/gate-select.mjs vitest          the app run (`src/`, `api/`),
  *       with coverage on the changed files and the per-file floor

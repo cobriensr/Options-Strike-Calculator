@@ -25,7 +25,10 @@
  *          On a branch other than main, a change that needs a full gate (a
  *          `global` or unknown path) gets a branch plan instead, which runs
  *          the `app` chain: the run says so before it queues, and after a
- *          passing chain which paths need a full gate before the push.
+ *          passing chain which paths need a full gate before the push. When a
+ *          recorded full gate already covers those paths as they are
+ *          (full-gate-push.mjs), it says nothing before the queue, and after
+ *          the chain that the push needs no other.
  *          `--full` (`npm run review -- --full`), `npm run review --full`
  *          (npm hands that on as `npm_config_full=true`, not as an
  *          argument), or `CI=true` in the environment makes the plan full.
@@ -72,6 +75,7 @@
  */
 import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
+import { fullGateCovers } from './_lib/full-gate-push.mjs';
 import { notOnRecord, recordFullGate } from './_lib/full-gate-record.mjs';
 import { changedPaths, onBranch } from './_lib/gate-changes.mjs';
 import {
@@ -91,6 +95,7 @@ import {
   isNothingToCheck,
   isSmallPlan,
   laneOf,
+  needsFullGate,
   shouldClearCaches,
 } from './_lib/gate-plan.mjs';
 import { releaseLock, runGate } from './_lib/gate-runner.mjs';
@@ -232,6 +237,29 @@ function branchPlanAllowed() {
   } catch (err) {
     if (err instanceof GitError) return false;
     throw err;
+  }
+}
+
+/**
+ * Whether one recorded full gate already covers the paths of a branch plan that
+ * need one, as the tree `treeOf` gives holds them; false for any other plan,
+ * without asking. Any error counts as not covered, and none is thrown: the
+ * lines this picks are advice, the gate's exit code is for its checks, and the
+ * push guard reads the same record and refuses what it can't check. A wrong
+ * "not covered" costs a full gate nobody needed, and a throw would fail a gate
+ * whose checks passed.
+ *
+ * @param {Plan} plan
+ * @param {() => string} treeOf The tree to ask about, read only when needed.
+ * @returns {boolean}
+ */
+function coveredByRecord(plan, treeOf) {
+  if (plan.branch !== true) return false;
+  try {
+    const needing = plan.paths.filter(needsFullGate);
+    return fullGateCovers(needing, treeOf(), process.env);
+  } catch {
+    return false;
   }
 }
 
@@ -551,7 +579,9 @@ async function runQueued({
         stampWarm(worktree);
       }
       // Last, so it is the line a person reads once the gate has passed.
-      const reminder = branchReminder(plan);
+      const reminder = branchReminder(plan, {
+        covered: coveredByRecord(plan, () => readMarker().tree),
+      });
       if (reminder !== '') console.log(reminder);
     }
     return code;
@@ -578,7 +608,8 @@ async function runQueued({
  *    way, so two gates cannot each hold one and wait for the other.
  * 1. The plan is made next, with no lock: a plan with nothing to check seals
  *    at once and never waits behind another gate. A branch gate prints here
- *    that it is one and not the full gate (branchHint).
+ *    that it is one and not the full gate (branchHint), unless a recorded full
+ *    gate covers its paths as the working tree holds them (coveredByRecord).
  * 2. Otherwise the gate queues: for the small lane when the plan is small
  *    (isSmallPlan), for the gate lock when it is not. Once it holds the lock
  *    the plan is made again, since a wait of up to 120 min can leave the
@@ -612,7 +643,8 @@ async function runQueued({
  * 5. Two records (spec: 2026-12-28-app-plans-small-lane-design.md, Design 2
  *    and 6). A chain that passes under a full, a branch or an `app` plan
  *    leaves the warm stamp, and a branch gate then says, last, to run the full
- *    one before the push (branchReminder). A gate that queued for a lock adds
+ *    one before the push, or that a recorded one covers the tree it sealed
+ *    (branchReminder). A gate that queued for a lock adds
  *    one line to the gate-runs ledger as its run returns or throws, with the
  *    commit checked out then, each lock it held and, under the ones a chain
  *    ran, its cap, its time-limit failures and its other failures. A gate
@@ -649,7 +681,9 @@ async function runPlan(flags) {
     const early = currentPlan(flags);
     if (isNothingToCheck(early.plan)) return sealWithoutChain(early);
     // Before the queue, so a branch's last gate can be stopped in time.
-    const hint = branchHint(early.plan);
+    const hint = branchHint(early.plan, {
+      covered: coveredByRecord(early.plan, workingTree),
+    });
     if (hint !== '') console.log(hint);
 
     // Both names before either lock, so a name that cannot be made fails

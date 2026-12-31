@@ -1,7 +1,7 @@
 /**
  * gate-select: run only the tests a change reaches, through Vitest's Node API.
  * The CLI is scripts/gate-select.mjs, which `npm run review` runs for the
- * Vitest stages of an `app` or `scripts` plan.
+ * Vitest stages of an `app`, `scripts` or branch plan.
  * Specs: docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design 3, and
  * 2026-12-30-gate-reach-and-branch-gates-design.md, Part 1, in the same folder.
  *

@@ -2471,17 +2471,31 @@ describe('a branch plan (the app plan logs, hand-made with the lines a branch ga
 
   /**
    * `name`'s log as the branch gate for `file` would have left it: its hint
-   * ahead of its plan line, and its reminder last.
+   * ahead of its plan line, and its reminder last. With `covered`, a recorded
+   * full gate covers the branch, so there is no hint and the last line says so.
    */
-  function branchLog(name, file) {
+  function branchLog(name, file, { covered = false } = {}) {
     const lines = fixture(name).split('\n');
     const at = lines.findIndex((l) => l.startsWith('review-gate: plan app '));
     expect(at, `no app plan line in ${name}`).toBeGreaterThanOrEqual(0);
     const plan = planOf(file);
     lines[at] = formatPlanLine(plan, { mergeBase: '2fee9bc82' });
-    lines.splice(at, 0, branchHint(plan));
-    return `${lines.join('\n')}${branchReminder(plan)}\n`;
+    const hint = branchHint(plan, { covered });
+    if (hint !== '') lines.splice(at, 0, hint);
+    return `${lines.join('\n')}${branchReminder(plan, { covered })}\n`;
   }
+
+  it.each(PLANS)(
+    'passes all ten stages for %s when a recorded full gate covers it',
+    (_what, file) => {
+      const log = branchLog('pass-app-plan.txt', file, { covered: true });
+      expect(log).toContain('\nreview-gate: a recorded full gate already');
+      expect(log).not.toContain('this is a branch gate');
+
+      expect(statusesOf(log)).toEqual(expectedStatuses(10, false));
+      expect(summarizeReviewLog(log).ok).toBe(true);
+    },
+  );
 
   it.each(PLANS)(
     'passes all ten stages for %s, the hint and the reminder among its lines',

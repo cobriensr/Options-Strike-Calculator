@@ -537,7 +537,7 @@ export function readPlanRecord() {
   if (!isRecord(data) || !isPlan(data.plan)) {
     throw new Error(
       `corrupt plan record ${file}: expected { plan: { full, areas, ` +
-        `extraTests, paths, reason } }. ${REWRITE_HINT}`,
+        `extraTests, paths, reason, branch?: true } }. ${REWRITE_HINT}`,
     );
   }
   const { full, areas, extraTests, paths, reason } = data.plan;
