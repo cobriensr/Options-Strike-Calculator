@@ -85,7 +85,8 @@ class HandlerMetrics:
     updated, parsed from asyncpg's ``"INSERT 0 N"`` status string. The
     delta ``write_attempted - write_count`` is the dedup rate — useful
     for spotting upstream replays (e.g. UW reconnect bursts) without
-    digging through Postgres logs.
+    digging through Postgres logs. ``net_flow`` counts the keys its
+    inserts return instead.
 
     **``futures_trades`` is the exception.** That handler AGGREGATES —
     it folds ~1.2M trade prints/day into ~8.6k 1-minute bars — so its
@@ -171,6 +172,22 @@ class HandlerMetrics:
     nothing. Like ``filtered`` it is not backpressure, so it is never part of
     ``drop_count``. Cumulative, and 0 for every other handler.
 
+    ``same_ms_kept``, ``same_ms_repeats`` and ``same_ms_lost`` count what ``net_flow``'s
+    same-millisecond rule did with a tick
+    (docs/superpowers/specs/2026-12-30-net-flow-same-ms-ticks-design.md):
+    ``same_ms_kept``, ticks written k µs after their millisecond because another tick
+    held it; ``same_ms_repeats``, rows not written because a stored row, or an earlier
+    one of the flush, has the same ticker, millisecond and amounts, which counts UW's
+    resends and our own re-runs alike (a hold retry, a split's sub-call, a chunk
+    replayed after a lost reply); and ``same_ms_lost``, rows given up for want of a
+    slot, which also send a Sentry error. All three are cumulative and stay 0 for every
+    other handler. ``same_ms_by_ticker`` holds ``[kept, repeats, lost]`` per ticker for
+    the minute so far; it is bounded by the joined tickers. A ``_flush`` that raises
+    after its first insert committed has stored leads ``write_count`` never counts, and
+    the lost path then counts the whole batch in ``lost_rows`` and in the
+    ``flush failed`` capture though its leads are stored. The hold's retry or the split
+    finds those leads as repeats.
+
     The flush stats separate a slow Neon write, an exhausted pool and a blocked
     event loop when trades land late. ``flushes``, ``flush_rows`` and
     ``flush_seconds`` are cumulative: ``_safe_flush`` times each ``_flush`` call
@@ -213,6 +230,10 @@ class HandlerMetrics:
     held_rows: int = 0
     held_since: str | None = None
     held_retries: int = 0
+    same_ms_kept: int = 0
+    same_ms_repeats: int = 0
+    same_ms_lost: int = 0
+    same_ms_by_ticker: dict[str, list[int]] = field(default_factory=dict)
 
 
 @dataclass

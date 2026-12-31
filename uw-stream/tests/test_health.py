@@ -17,6 +17,7 @@ import hmac
 import json
 import logging
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -680,16 +681,28 @@ def _isolated_channel_handler_state():
 
 
 def _net_flow_rows(n: int) -> list[tuple]:
-    """``n`` rows as ``NetFlowHandler._flush`` reads them: full width, with a tick stamp.
+    """``n`` made-up rows as ``NetFlowHandler._flush`` reads them, a second apart.
 
-    The handler takes each row's ``ts`` for its write mark, so a 1-tuple stand-in
-    would fail the flush with an IndexError. Nothing else in the row matters to the
-    counters these tests check.
+    The handler groups each row by ticker and millisecond, compares its four amounts and
+    takes its ``ts`` for the write mark, so each row is full width with real values.
     """
     from handlers.net_flow import _COLUMNS
 
-    stamp = datetime(2026, 12, 11, 14, 30, tzinfo=UTC)
-    return [tuple(stamp if name == "ts" else None for name in _COLUMNS)] * n
+    first = datetime(2026, 12, 11, 14, 30, tzinfo=UTC)
+    values = {
+        "net_call_prem": Decimal("1716.00"),
+        "net_call_vol": 6,
+        "net_put_prem": Decimal("1990.00"),
+        "net_put_vol": 17,
+        "raw_payload": {},
+    }
+    return [
+        tuple(
+            {"ticker": "SPY", "ts": first + timedelta(seconds=i), **values}[name]
+            for name in _COLUMNS
+        )
+        for i in range(n)
+    ]
 
 
 async def test_metrics_reports_handler_counters_under_handlers(
@@ -702,10 +715,20 @@ async def test_metrics_reports_handler_counters_under_handlers(
     import db
     from handlers.net_flow import NetFlowHandler
 
-    async def _one_conflict_skip(*, rows, **_kwargs) -> int:
-        return len(rows) - 1
+    skipped: list[tuple] = []
 
-    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", _one_conflict_skip)
+    async def _one_conflict_skip(*, rows, **_kwargs) -> set[tuple]:
+        skipped.extend(rows[-1:])
+        return {(row[0], row[1]) for row in rows[:-1]}
+
+    async def _read_the_skipped_row_back(*_args) -> list[dict]:
+        # Stored with equal amounts, so it is a repeat and nothing more is written.
+        from handlers.net_flow import _COLUMNS
+
+        return [dict(zip(_COLUMNS, row, strict=True)) for row in skipped]
+
+    monkeypatch.setattr(db, "bulk_insert_returning_keys", _one_conflict_skip)
+    monkeypatch.setattr(db, "fetch", _read_the_skipped_row_back)
     monkeypatch.setattr(settings, "ws_queue_size", 1)
     monkeypatch.setattr(settings, "ws_backpressure_policy", "drop_newest")
     # Two flushes, 0.25 s and 1.5 s by the handlers.base clock (only that module's
@@ -720,13 +743,13 @@ async def test_metrics_reports_handler_counters_under_handlers(
     await h.enqueue({"seq": 2})  # queue full → drop_newest → drop_count 1
     await h._safe_flush(_net_flow_rows(3))  # attempted 3, written 2
 
-    async def _statement_cancelled(**_kwargs) -> int:
+    async def _statement_cancelled(**_kwargs) -> set[tuple]:
         # 57014, not a TimeoutError: an outage error starts the flush hold on this handler,
         # which keeps the batch and retries it, so nothing would be lost.
         raise asyncpg.exceptions.QueryCanceledError("canceling statement due to statement timeout")
 
-    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", _statement_cancelled)
-    await h._safe_flush([(4,), (5,)])  # attempted 5, written 2, lost 2
+    monkeypatch.setattr(db, "bulk_insert_returning_keys", _statement_cancelled)
+    await h._safe_flush(_net_flow_rows(2))  # attempted 5, written 2, lost 2
 
     resp = await metrics(_StubRequest({"X-Metrics-Token": _TOKEN}))  # type: ignore[arg-type]
     body = await _read_json(resp)
@@ -879,10 +902,10 @@ async def test_metrics_reports_the_flush_stats_and_both_queue_high_waters(
     import db
     from handlers.net_flow import NetFlowHandler
 
-    async def _landed(*, rows, **_kwargs) -> int:
-        return len(rows)
+    async def _landed(*, rows, **_kwargs) -> set[tuple]:
+        return {(row[0], row[1]) for row in rows}
 
-    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", _landed)
+    monkeypatch.setattr(db, "bulk_insert_returning_keys", _landed)
     ticks = iter([5.0, 5.123456])
     monkeypatch.setattr(handlers.base, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
     monkeypatch.setattr(state, "receive_queue_hwm", 9)

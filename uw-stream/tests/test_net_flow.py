@@ -1,10 +1,11 @@
-"""Unit tests for NetFlowHandler: ``_transform``, the ``flushed_through`` write mark and the placement rule.
+"""Unit tests for NetFlowHandler: ``_transform``, ``_flush``, the write mark and the placement rule.
 
-The DB write itself is mocked at the ``db`` module (its real behavior is
-covered by test_db_bulk.py and by parity-soak during the Net Flow rollout).
-These tests verify the payload-to-row mapping, type coercion and rejection
-logic at the handler boundary, when ``_flush`` moves the write mark, and where
-the same-millisecond rule (pure functions) puts a row.
+The database is mocked at the ``db`` module (its real behavior is covered by
+test_db_bulk.py and by parity-soak during the Net Flow rollout). These tests
+verify the payload-to-row mapping, type coercion and rejection logic at the
+handler boundary, when ``_flush`` moves the write mark, where the
+same-millisecond rule (pure functions) puts a row, and what ``_flush`` inserts,
+reads, counts and reports while it applies the rule.
 """
 
 from __future__ import annotations
@@ -12,8 +13,9 @@ from __future__ import annotations
 import copy
 import json
 import logging
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -32,7 +34,7 @@ from conftest import (
 from handlers import net_flow
 from handlers.net_flow import _COLUMNS, NetFlowHandler
 from logger_setup import JsonFormatter, rate_limited_log
-from state import state
+from state import HandlerMetrics, state
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "net_flow_sample.json"
 
@@ -686,11 +688,96 @@ def _row(
     return row
 
 
+class FakeNetFlowDb:
+    """``db.bulk_insert_returning_keys`` and ``db.fetch`` over one dict of stored rows.
+
+    ``stored`` maps (ticker, ts) to a record, with the premiums rounded as NUMERIC(18, 2)
+    rounds them. ``inserts`` holds the rows of every insert call and ``reads`` every read's
+    (sql, tickers, millisecond starts). To script an outcome, set ``before_insert``, which
+    runs before insert call number n (counted from 0) and may raise or seed a row, or add n
+    to ``lost_replies``: that call stores its rows but returns no key, as a chunk replayed
+    after a lost reply does. Also used by the flush hold and isolation suites.
+    """
+
+    def __init__(self) -> None:
+        self.stored: dict[tuple[str, datetime], dict] = {}
+        self.inserts: list[list[tuple]] = []
+        self.reads: list[tuple[str, list[str], list[datetime]]] = []
+        self.before_insert: Callable[[int, list[tuple]], None] | None = None
+        self.lost_replies: set[int] = set()
+
+    def install(self, monkeypatch) -> None:
+        monkeypatch.setattr(db, "bulk_insert_returning_keys", self.insert)
+        monkeypatch.setattr(db, "fetch", self.fetch)
+
+    def seed(
+        self,
+        ts: datetime,
+        ticker: str = "SPY",
+        *,
+        ncp: str = "1716.00",
+        ncv: int = 6,
+        npp: str = "1990.00",
+        npv: int = 17,
+    ) -> None:
+        """Store a row, as another writer would have."""
+        self.stored[ticker, ts] = self._record(ticker, ts, Decimal(ncp), ncv, Decimal(npp), npv)
+
+    @staticmethod
+    def _record(ticker, ts, ncp, ncv, npp, npv) -> dict:
+        cent = Decimal("0.01")
+        return {
+            "ticker": ticker,
+            "ts": ts,
+            "net_call_prem": ncp.quantize(cent, rounding=ROUND_HALF_UP),
+            "net_call_vol": ncv,
+            "net_put_prem": npp.quantize(cent, rounding=ROUND_HALF_UP),
+            "net_put_vol": npv,
+        }
+
+    async def insert(self, *, table, columns, rows, conflict_cols) -> set[tuple]:
+        assert (table, columns, conflict_cols) == (
+            "ws_net_flow_per_ticker",
+            _COLUMNS,
+            ["ticker", "ts"],
+        )
+        call = len(self.inserts)
+        self.inserts.append(list(rows))
+        if self.before_insert is not None:
+            self.before_insert(call, rows)
+        added = set()
+        for row in rows:
+            fields = dict(zip(columns, row, strict=True))
+            key = (fields["ticker"], fields["ts"])
+            if key not in self.stored:  # ON CONFLICT DO NOTHING
+                fields.pop("raw_payload")
+                self.stored[key] = self._record(*fields.values())
+                added.add(key)
+        return set() if call in self.lost_replies else added
+
+    async def fetch(self, label, sql, tickers, starts) -> list[dict]:
+        self.reads.append((sql, tickers, starts))
+        asked: dict[str, list[datetime]] = {}
+        for ticker, start in zip(tickers, starts, strict=True):
+            asked.setdefault(ticker, []).append(start)
+        one_ms = timedelta(milliseconds=1)
+        return [
+            record
+            for (ticker, ts), record in self.stored.items()
+            if any(start <= ts < start + one_ms for start in asked.get(ticker, []))
+        ]
+
+
+def _inserted_keys(rows: list[tuple]) -> set[tuple]:
+    """The (ticker, ts) keys ``bulk_insert_returning_keys`` returns when it writes every row."""
+    return {(row[_COLUMNS.index("ticker")], row[_COLUMNS.index("ts")]) for row in rows}
+
+
 @pytest.fixture
 def insert(monkeypatch) -> AsyncMock:
-    """``db.bulk_insert_ignore_conflict`` mocked at the module boundary: every row written."""
-    mock = AsyncMock(side_effect=lambda **kwargs: len(kwargs["rows"]))
-    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", mock)
+    """``db.bulk_insert_returning_keys`` mocked at the module boundary: every row written."""
+    mock = AsyncMock(side_effect=lambda **kwargs: _inserted_keys(kwargs["rows"]))
+    monkeypatch.setattr(db, "bulk_insert_returning_keys", mock)
     return mock
 
 
@@ -707,7 +794,8 @@ async def test_flushed_through_takes_newest_ts_after_a_successful_flush(handler,
     assert handler.flushed_through == _T_NEWEST
     assert written == 2  # what the insert returned still goes back to _safe_flush
     insert.assert_awaited_once()
-    assert insert.await_args.kwargs["rows"] is rows
+    # The caller's tuples, not copies of them (the leads go in a new list).
+    assert _ids(insert.await_args.kwargs["rows"]) == _ids(rows)
 
 
 async def test_flushed_through_never_moves_back(handler, insert):
@@ -782,9 +870,9 @@ async def test_the_cap_reads_the_clock_when_the_insert_returns(handler, wall_clo
 
     async def slow_insert(**kwargs):
         wall_clock.now.return_value = later  # the clock moves on while the insert runs
-        return len(kwargs["rows"])
+        return _inserted_keys(kwargs["rows"])
 
-    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", slow_insert)
+    monkeypatch.setattr(db, "bulk_insert_returning_keys", slow_insert)
 
     await handler._flush([_row(_NOW + timedelta(minutes=3))])
 
@@ -798,8 +886,21 @@ async def test_flushed_through_is_one_value_across_tickers(handler, insert):
 
 
 async def test_flushed_through_counts_rows_the_insert_skipped_as_conflicts(handler, monkeypatch):
-    # ON CONFLICT DO NOTHING wrote none of them; a row for each is already in the table.
-    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", AsyncMock(return_value=0))
+    # ON CONFLICT DO NOTHING wrote none of them; the read finds each already in the table
+    # with equal amounts, so both are repeats.
+    monkeypatch.setattr(db, "bulk_insert_returning_keys", AsyncMock(return_value=set()))
+    stored = [
+        {
+            "ticker": "SPY",
+            "ts": ts,
+            "net_call_prem": Decimal("1716.00"),
+            "net_call_vol": 6,
+            "net_put_prem": Decimal("1990.00"),
+            "net_put_vol": 17,
+        }
+        for ts in (_T_NEWEST, _T_OLDER)
+    ]
+    monkeypatch.setattr(db, "fetch", AsyncMock(return_value=stored))
 
     written = await handler._flush([_row(_T_NEWEST), _row(_T_OLDER)])
 
@@ -825,7 +926,7 @@ async def test_flushed_through_unchanged_when_the_flush_raises(
         await handler._flush([_row(before)])
     assert handler.flushed_through == before
     monkeypatch.setattr(
-        db, "bulk_insert_ignore_conflict", AsyncMock(side_effect=TimeoutError("command_timeout"))
+        db, "bulk_insert_returning_keys", AsyncMock(side_effect=TimeoutError("command_timeout"))
     )
 
     # _flush lets the error out; Handler._safe_flush is what reports it and carries on.
@@ -842,7 +943,7 @@ async def test_flushed_through_is_unchanged_through_safe_flush_when_the_write_fa
     # this handler, which keeps the batch and retries it, so nothing would fail here.
     monkeypatch.setattr(
         db,
-        "bulk_insert_ignore_conflict",
+        "bulk_insert_returning_keys",
         AsyncMock(
             side_effect=asyncpg.exceptions.QueryCanceledError(
                 "canceling statement due to statement timeout"
@@ -1066,3 +1167,325 @@ def test_functions_leave_their_inputs_unchanged():
 
     assert (rows, stored) == before
     assert (_ids(rows), _ids(stored)) == ids
+
+
+# --- ``_flush`` runs the rule: the inserts, the read, the rounds and the counts ---
+
+
+@pytest.fixture
+def fake_db(monkeypatch) -> FakeNetFlowDb:
+    fake = FakeNetFlowDb()
+    fake.install(monkeypatch)
+    return fake
+
+
+@pytest.fixture
+def counts() -> Iterator[Callable[[], HandlerMetrics]]:
+    """``net_flow``'s counters, from an emptied handlers map that is put back after."""
+    saved = dict(state.handlers)
+    state.handlers.clear()
+    yield lambda: state.handler("net_flow")
+    state.handlers.clear()
+    state.handlers.update(saved)
+
+
+def _same_ms(metrics: HandlerMetrics) -> tuple[int, int, int]:
+    return metrics.same_ms_kept, metrics.same_ms_repeats, metrics.same_ms_lost
+
+
+def _keys(fake: FakeNetFlowDb) -> list[tuple[str, datetime]]:
+    return sorted(fake.stored)
+
+
+async def test_two_differing_ticks_in_one_flush_land_at_k0_and_k1(handler, fake_db, counts):
+    await handler._safe_flush([_row(_MS, ncv=1), _row(_MS, ncv=2)])
+
+    assert _keys(fake_db) == [("SPY", _MS), ("SPY", _us(1))]
+    assert fake_db.stored["SPY", _us(1)]["net_call_vol"] == 2
+    assert _same_ms(counts()) == (1, 0, 0)
+    assert counts().write_count == 2
+
+
+async def test_an_exact_repeat_in_one_flush_is_written_once(handler, fake_db, counts):
+    written = await handler._flush([_row(_MS), _row(_MS)])
+
+    assert written == 1
+    assert _keys(fake_db) == [("SPY", _MS)]
+    assert _same_ms(counts()) == (0, 1, 0)
+
+
+async def test_a_clash_with_a_stored_row_takes_the_first_free_slot(handler, fake_db, counts):
+    fake_db.seed(_MS, ncv=1)
+    fake_db.seed(_us(1), ncv=2)
+
+    written = await handler._flush([_row(_MS, ncv=3)])
+
+    assert written == 1
+    assert fake_db.stored["SPY", _us(2)]["net_call_vol"] == 3
+    assert _same_ms(counts()) == (1, 0, 0)
+
+
+async def test_a_stored_equal_row_is_a_repeat(handler, fake_db, counts):
+    # Stored at a later slot, as a shifted row is, with the premium the column rounded. A row
+    # read by the wrong column would not compare equal.
+    fake_db.seed(_MS, ncv=1)
+    fake_db.seed(_us(1), ncp="1716.01")
+    before = copy.deepcopy(fake_db.stored)
+
+    written = await handler._flush([_row(_MS, ncp="1716.005")])
+
+    assert written == 0
+    assert fake_db.stored == before
+    assert len(fake_db.inserts) == 1  # the lead's; nothing was placed
+    assert _same_ms(counts()) == (0, 1, 0)
+
+
+async def test_the_resend_burst_writes_one_row(handler, fake_db, counts):
+    # Spec, "How" step 2: B is stored at slot 0; a flush then brings A, and B again.
+    fake_db.seed(_MS, "SPX", ncv=8)
+
+    written = await handler._flush([_row(_MS, "SPX"), _row(_MS, "SPX", ncv=8)])
+
+    assert written == 1
+    assert {key: row["net_call_vol"] for key, row in fake_db.stored.items()} == {
+        ("SPX", _MS): 8,
+        ("SPX", _us(1)): 6,
+    }
+    assert _same_ms(counts()) == (1, 1, 0)
+
+
+async def test_a_rerun_of_a_landed_flush_writes_nothing(handler, fake_db, counts):
+    rows = [_row(_MS, ncv=1), _row(_MS, ncv=2), _row(_us(1000), ncv=1)]
+    assert await handler._flush(rows) == 3
+    landed = copy.deepcopy(fake_db.stored)
+    assert _same_ms(counts()) == (1, 0, 0)
+
+    written = await handler._flush(rows)
+
+    assert written == 0
+    assert fake_db.stored == landed
+    assert _same_ms(counts()) == (1, 3, 0)  # every row, the shifted one included
+
+
+async def test_a_replayed_lead_is_a_repeat_with_no_second_insert_and_no_error(
+    handler, fake_db, counts, sentry_alerts
+):
+    # A chunk replayed after a lost reply: stored, but left out of RETURNING.
+    fake_db.lost_replies = {0}
+
+    written = await handler._flush([_row(_MS)])
+
+    assert written == 0
+    assert _keys(fake_db) == [("SPY", _MS)]
+    assert len(fake_db.inserts) == 1
+    assert len(fake_db.reads) == 1
+    assert _same_ms(counts()) == (0, 1, 0)
+    assert sentry_alerts.events == []
+
+
+async def test_a_row_that_loses_its_slot_is_placed_again(handler, fake_db, counts, sentry_alerts):
+    def another_writer_takes_slot_1(call: int, _rows: list[tuple]) -> None:
+        if call == 1:  # the second insert, after the read
+            fake_db.seed(_us(1), ncv=99)
+
+    fake_db.before_insert = another_writer_takes_slot_1
+
+    written = await handler._flush([_row(_MS, ncv=1), _row(_MS, ncv=2)])
+
+    assert written == 2
+    assert fake_db.stored["SPY", _us(2)]["net_call_vol"] == 2
+    assert (len(fake_db.reads), len(fake_db.inserts)) == (2, 3)
+    assert _same_ms(counts()) == (1, 0, 0)  # counted once, when it landed
+    assert sentry_alerts.events == []
+
+
+async def test_a_row_that_loses_its_slot_three_times_is_lost_and_reported(
+    handler, fake_db, counts, sentry_alerts
+):
+    def another_writer_takes_every_asked_slot(call: int, rows: list[tuple]) -> None:
+        if call >= 1:
+            for row in rows:
+                fake_db.seed(row[_TS], ncv=1000 + call)
+
+    fake_db.before_insert = another_writer_takes_every_asked_slot
+    rows = [_row(_MS, ncv=1), _row(_MS, ncv=2)]
+
+    written = await handler._flush(rows)
+
+    assert written == 1  # the lead
+    assert (len(fake_db.reads), len(fake_db.inserts)) == (3, 4)
+    assert all(row["net_call_vol"] != 2 for row in fake_db.stored.values())
+    assert _same_ms(counts()) == (0, 0, 1)
+    assert sentry_alerts.kinds == ["same_ms_lost"]
+    _, event = sentry_alerts.events[0]
+    assert event["level"] == "error"
+    assert event["tags"] == {"component": "net_flow", "kind": "same_ms_lost"}
+    assert handler.flushed_through == _MS  # a lost row does not hold the mark back
+
+
+async def test_a_row_placed_on_the_first_slot_is_not_counted_kept(handler, fake_db, counts):
+    # Kept means written at k >= 1. A pending row finds slot 0 free only if the first insert
+    # skipped it and the read then shows nothing there, which one table cannot do, so the
+    # rounds are called directly.
+    written = await handler._place_pending([_row(_MS)])
+
+    assert written == 1
+    assert _keys(fake_db) == [("SPY", _MS)]
+    assert _same_ms(counts()) == (0, 0, 0)
+
+
+async def test_no_clash_and_no_skip_is_one_insert_call_and_no_read(handler, fake_db, counts):
+    written = await handler._flush([_row(_MS), _row(_us(1000)), _row(_MS, "QQQ")])
+
+    assert written == 3
+    assert len(fake_db.inserts) == 1
+    assert fake_db.reads == []
+    assert _same_ms(counts()) == (0, 0, 0)
+    assert counts().same_ms_by_ticker == {}
+
+
+async def test_no_free_slot_is_lost_and_reported(handler, fake_db, counts, sentry_alerts):
+    for k in range(1000):
+        fake_db.seed(_us(k), ncv=100 + k)
+
+    written = await handler._flush([_row(_MS, ncv=1)])
+
+    assert written == 0
+    assert len(fake_db.inserts) == 1  # no second insert: nothing was placed
+    assert len(fake_db.stored) == 1000
+    assert _same_ms(counts()) == (0, 0, 1)
+    assert sentry_alerts.kinds == ["same_ms_lost"]
+
+
+async def test_the_read_has_the_pinned_shape_and_chunks_at_500_pairs(handler, fake_db):
+    # 501 milliseconds, each already holding its tick, and one differing follower: 502
+    # pending rows over 501 distinct pairs.
+    rows = [_row(_us(1000 * i)) for i in range(501)]
+    for i in range(501):
+        fake_db.seed(_us(1000 * i))
+
+    await handler._flush([*rows, _row(_MS, ncv=7)])
+
+    assert [len(tickers) for _, tickers, _ in fake_db.reads] == [500, 1]
+    assert [len(starts) for _, _, starts in fake_db.reads] == [500, 1]
+    asked = [pair for _, t, s in fake_db.reads for pair in zip(t, s, strict=True)]
+    assert asked == [("SPY", _us(1000 * i)) for i in range(501)]
+    for sql, _, _ in fake_db.reads:
+        assert sql == net_flow._SAME_MS_READ_SQL
+    sql = net_flow._SAME_MS_READ_SQL
+    assert "unnest(" in sql
+    assert "w.ts >= k.ms" in sql
+    assert "interval '1 millisecond'" in sql
+    assert "date_trunc" not in sql
+    assert " ".join(sql.split()) == (
+        "SELECT w.ticker, w.ts, w.net_call_prem, w.net_call_vol, w.net_put_prem, w.net_put_vol "
+        "FROM unnest($1::text[], $2::timestamptz[]) AS k(ticker, ms) "
+        "JOIN ws_net_flow_per_ticker w ON w.ticker = k.ticker AND w.ts >= k.ms "
+        "AND w.ts < k.ms + interval '1 millisecond'"
+    )
+
+
+async def test_a_sub_ms_iso_stamp_lands_at_a_free_slot_and_a_resend_is_a_repeat(
+    handler, fake_db, counts
+):
+    # An empty millisecond: slot 0, not the stamp's own microseconds.
+    assert await handler._flush([_row(_us(456))]) == 1
+    assert _keys(fake_db) == [("SPY", _MS)]
+    assert await handler._flush([_row(_us(456))]) == 0
+    # Slot 0 holds another tick: the next free slot, inside the same millisecond.
+    assert await handler._flush([_row(_us(456), ncv=7)]) == 1
+    assert _keys(fake_db) == [("SPY", _MS), ("SPY", _us(1))]
+    assert await handler._flush([_row(_us(456), ncv=7)]) == 0
+    assert _same_ms(counts()) == (1, 2, 0)
+
+
+@pytest.mark.parametrize("failing", ["read", "second insert"])
+async def test_a_read_or_second_insert_that_raises_surfaces_and_leaves_flushed_through(
+    handler, fake_db, monkeypatch, counts, failing
+):
+    # A statement timeout (57014), not a TimeoutError: an outage error starts the flush hold.
+    error = asyncpg.exceptions.QueryCanceledError("canceling statement due to statement timeout")
+    if failing == "read":
+        monkeypatch.setattr(db, "fetch", AsyncMock(side_effect=error))
+    else:
+
+        def raise_on_the_second(call: int, _rows: list[tuple]) -> None:
+            if call == 1:
+                raise error
+
+        fake_db.before_insert = raise_on_the_second
+    fake_db.seed(_MS, ncv=1)  # the lead clashes, so there is something to read and place
+
+    with patch("sentry_setup.capture_exception") as capture:
+        await handler._safe_flush([_row(_MS), _row(_MS, ncv=7)])
+
+    capture.assert_called_once()
+    assert capture.call_args.args[0] is error  # the flush reached the call that fails
+    assert handler.flushed_through is None
+    assert counts().lost_rows == 2
+
+
+async def test_in_flush_repeats_are_not_counted_by_an_attempt_whose_first_insert_raised(
+    handler, fake_db, counts
+):
+    def refuse(_call: int, _rows: list[tuple]) -> None:
+        raise TimeoutError("command_timeout")
+
+    fake_db.before_insert = refuse
+
+    with pytest.raises(TimeoutError):
+        await handler._flush([_row(_MS), _row(_MS)])
+
+    assert _same_ms(counts()) == (0, 0, 0)
+
+
+async def test_same_ms_by_ticker_counts_kept_repeats_and_lost_per_ticker(handler, fake_db, counts):
+    for k in range(1000):
+        fake_db.seed(_us(k), "IWM", ncv=100 + k)
+    rows = [
+        _row(_MS, "SPY", ncv=1),  # two more SPY ticks of this millisecond are kept
+        _row(_MS, "SPY", ncv=2),
+        _row(_MS, "SPY", ncv=3),
+        *[_row(_MS, "QQQ")] * 4,  # three repeats
+        _row(_MS, "IWM"),  # no slot left
+        _row(_MS, "SPX", ncv=1),  # one kept, one repeat
+        _row(_MS, "SPX", ncv=2),
+        _row(_MS, "SPX", ncv=2),
+    ]
+
+    await handler._flush(rows)
+
+    assert counts().same_ms_by_ticker == {
+        "SPY": [2, 0, 0],
+        "QQQ": [0, 3, 0],
+        "IWM": [0, 0, 1],
+        "SPX": [1, 1, 0],
+    }
+    assert _same_ms(counts()) == (3, 4, 1)
+
+    await handler._flush([_row(_MS, "SPY", ncv=1)])  # cumulative across flushes
+
+    assert counts().same_ms_by_ticker["SPY"] == [2, 1, 0]
+    assert _same_ms(counts()) == (3, 5, 1)
+
+
+async def test_rows_with_no_clash_are_unchanged_byte_for_byte(handler, fake_db):
+    rows = [_row(_MS), _row(_MS, "QQQ"), _row(_us(1000)), _row(_us(1000), "QQQ")]
+
+    await handler._flush(rows)
+
+    (handed,) = fake_db.inserts
+    assert _ids(handed) == _ids(rows)  # the same tuple objects, in order
+
+
+async def test_flush_leaves_its_input_unchanged_after_a_shift(handler, fake_db):
+    fake_db.seed(_MS, ncv=99)  # the lead is skipped and both ticks are shifted
+    rows = [_row(_MS, ncv=1), _row(_MS, ncv=2)]
+    before = copy.deepcopy(rows)
+    ids = _ids(rows)
+
+    assert await handler._flush(rows) == 2
+    assert (rows, _ids(rows)) == (before, ids)
+
+    assert await handler._flush(rows) == 0
+    assert (rows, _ids(rows)) == (before, ids)

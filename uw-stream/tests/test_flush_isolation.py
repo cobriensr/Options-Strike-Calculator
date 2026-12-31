@@ -49,6 +49,7 @@ from handlers.night_hold import NightHoldHandler
 from sentry_setup import CAPTURE_THROTTLE_S
 from state import state
 from tests.handler_scan import assert_table_has_every_handler, handler_classes
+from tests.test_net_flow import FakeNetFlowDb
 from tests.write_clock import assert_the_same_rows, spy_mark_written
 
 _exc = asyncpg.exceptions
@@ -1523,7 +1524,9 @@ _ISOLATE_TABLE: dict[str, tuple[bool, str]] = {
     ),
     "handlers.net_flow.NetFlowHandler": (
         True,
-        "DO NOTHING insert, then flushed_through moves forward: halves in order act as two batches",
+        "insert with RETURNING, plus a read and a second insert on a clash, so a row a landed "
+        "write stored comes back as a repeat; then flushed_through moves forward: halves in "
+        "order act as two batches",
     ),
     "handlers.gex_strike_expiry.GexStrikeExpiryHandler": (
         True,
@@ -1789,9 +1792,10 @@ async def test_net_flow_split_moves_the_mark_to_the_newest_row_written(
         if any(row[vol_at] > 2**31 - 1 for row in rows):
             raise _exc.DataError("invalid input for query argument: value out of int32 range")
         written.extend(row[ts_at] for row in rows)
-        return len(rows)
+        ticker_at = _NET_FLOW_COLUMNS.index("ticker")
+        return {(row[ticker_at], row[ts_at]) for row in rows}
 
-    monkeypatch.setattr(db, "bulk_insert_ignore_conflict", insert)
+    monkeypatch.setattr(db, "bulk_insert_returning_keys", insert)
     assert h.flushed_through is None
 
     await h._safe_flush(rows)
@@ -1803,6 +1807,70 @@ async def test_net_flow_split_moves_the_mark_to_the_newest_row_written(
     _, context = _split_failure(reports, channel="net_flow")
     assert (context["batch_size"], context["lost_rows"], context["stop_reason"]) == (8, 1, "done")
     assert context["sample"] == str(rows[bad])[:500]
+
+
+@pytest.mark.parametrize("bad_row_is", ["a lead", "a follower, after the leads landed"])
+async def test_net_flow_split_separating_a_lead_and_its_follower_stores_both_once(
+    reports, monkeypatch, bad_row_is
+):
+    """Review Focus 2: a split halves a batch so a lead and the follower of its millisecond
+    land in different sub-calls, and each is stored once.
+
+    The bad row is refused by the insert. Either it is a lead, so the first call stores
+    nothing and the split's left half stores the lead; or it is a follower, so the first
+    call's lead insert already stored both leads when its second insert failed, and the
+    halves find them as repeats.
+    """
+    h = NetFlowHandler()
+    first = int(datetime(2026, 12, 11, 14, 30, 0, tzinfo=UTC).timestamp() * 1000)
+
+    def tick(offset_ms: int, ncv: int) -> tuple:
+        row = h._transform(
+            {
+                "ticker": "SPY",
+                "net_call_prem": "1716.00",
+                "net_call_vol": ncv,
+                "net_put_prem": "1990.00",
+                "net_put_vol": 17,
+                "time": first + offset_ms,
+            }
+        )
+        assert row is not None
+        return row
+
+    lead, other, follower = tick(1000, 1), tick(0, 2), tick(1000, 3)
+    # The bad row sits last, in the follower's half. An integer column cannot hold it, so
+    # asyncpg's bind refuses it (DataError); `_transform` now bounds the volume, so it is
+    # built by hand.
+    bad = tick(2000 if bad_row_is == "a lead" else 0, 4)
+    vol_at = _NET_FLOW_COLUMNS.index("net_call_vol")
+    bad = (*bad[:vol_at], 10**12, *bad[vol_at + 1 :])
+    store = FakeNetFlowDb()
+    store.install(monkeypatch)
+
+    def refuse_the_bad_row(_call: int, rows: list[tuple]) -> None:
+        if any(row[vol_at] > 2**31 - 1 for row in rows):
+            raise _exc.DataError("invalid input for query argument: value out of int32 range")
+
+    store.before_insert = refuse_the_bad_row
+
+    await h._safe_flush([lead, other, follower, bad])
+
+    ts_at = _NET_FLOW_COLUMNS.index("ts")
+    assert sorted((ts, row["net_call_vol"]) for (_, ts), row in store.stored.items()) == [
+        (other[ts_at], 2),
+        (lead[ts_at], 1),
+        (lead[ts_at] + timedelta(microseconds=1), 3),
+    ]
+    metrics = state.handler(h.name)
+    assert (metrics.write_attempted, metrics.lost_rows) == (4, 1)
+    assert (metrics.same_ms_kept, metrics.same_ms_lost) == (1, 0)
+    # The leads that landed in the failed first call are repeats in the left half.
+    assert metrics.same_ms_repeats == (0 if bad_row_is == "a lead" else 2)
+    assert metrics.write_count == (3 if bad_row_is == "a lead" else 1)
+    _, context = _split_failure(reports, channel="net_flow")
+    assert (context["batch_size"], context["lost_rows"], context["stop_reason"]) == (4, 1, "done")
+    assert context["sample"] == str(bad)[:500]
 
 
 async def test_an_iv_handler_split_loses_only_the_bad_row(reports, monkeypatch):

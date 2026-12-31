@@ -37,9 +37,12 @@ from handlers.interpolated_iv import SPXInterpolatedIvHandler
 from handlers.interval_ba import IntervalBAHandler, SPXWIntervalBAHandler
 from handlers.iv_feed import IvFeedHandler
 from handlers.iv_term_structure import SPXIvTermStructureHandler, SPXWIvTermStructureHandler
+from handlers.net_flow import _COLUMNS as _NET_FLOW_COLUMNS
+from handlers.net_flow import NetFlowHandler
 from handlers.option_trades import OptionTradesHandler
 from state import state
 from tests.handler_scan import assert_table_has_every_handler, handler_classes
+from tests.test_net_flow import FakeNetFlowDb
 from tests.write_clock import assert_the_same_rows, spy_mark_written
 from utils import timestamps
 
@@ -1961,7 +1964,8 @@ _HOLD_TABLE: dict[str, tuple[bool, str]] = {
     "handlers.off_lit_trades.OffLitTradesHandler": (True, "DO NOTHING insert"),
     "handlers.net_flow.NetFlowHandler": (
         True,
-        "DO NOTHING insert; flushed_through moves on success",
+        "insert with RETURNING, plus a read and a second insert on a clash, so a landed "
+        "row comes back as a repeat; flushed_through moves on success",
     ),
     "handlers.gex_strike_expiry.GexStrikeExpiryHandler": (
         True,
@@ -2151,8 +2155,16 @@ async def test_an_opted_in_flush_leaves_its_rows_unchanged_when_run_again(
         writes.append(list(rows))  # what the database helper was handed, as a copy
         return len(rows)
 
+    store = FakeNetFlowDb()  # keeps what net_flow wrote, so its second run finds repeats
+
+    async def record_returning(**kwargs):
+        await record(**kwargs)
+        return await store.insert(**kwargs)
+
     monkeypatch.setattr(db, "bulk_insert_ignore_conflict", record)
     monkeypatch.setattr(db, "bulk_upsert_replace", record)
+    monkeypatch.setattr(db, "bulk_insert_returning_keys", record_returning)
+    monkeypatch.setattr(db, "fetch", store.fetch)
     before = copy.deepcopy(rows)  # deep: an edit to a row's payload dict shows too
     identities = [id(row) for row in rows]
 
@@ -2211,8 +2223,16 @@ async def test_a_real_handler_holds_a_timed_out_batch_and_writes_it_once(
         during_retry["stamp"] = getattr(h, stamp) if stamp is not None else None
         return len(rows)
 
+    store = FakeNetFlowDb()
+
+    async def times_out_once_returning(**kwargs):
+        await times_out_once(**kwargs)  # raises the first time, having stored nothing
+        return await store.insert(**kwargs)
+
     monkeypatch.setattr(db, "bulk_insert_ignore_conflict", times_out_once)
     monkeypatch.setattr(db, "bulk_upsert_replace", times_out_once)
+    monkeypatch.setattr(db, "bulk_insert_returning_keys", times_out_once_returning)
+    monkeypatch.setattr(db, "fetch", store.fetch)
 
     await h._safe_flush(rows)
 
@@ -2291,3 +2311,65 @@ async def test_interval_ba_loses_a_failed_batch_and_keeps_observing(reports, pau
     first, second = tick_writes
     assert {row[0] for row in first} == {UUID(int=1), UUID(int=2)}
     assert {row[0] for row in second} == {UUID(int=3), UUID(int=4)}  # not the lost ones again
+
+
+@pytest.mark.parametrize(
+    "stored_before_the_raise", [False, True], ids=["rolled-back", "reply-lost"]
+)
+async def test_net_flow_hold_retry_after_the_second_insert_raised_writes_nothing_twice(
+    stored_before_the_raise, reports, pauses, monkeypatch
+):
+    """Review Focus 4: a net_flow flush makes two inserts, and the second raises an outage
+    error once. The hold's retry runs the whole ``_flush`` again: the leads the first attempt
+    landed come back as repeats, each tick is stored once, and ``flushed_through`` moves only
+    after the retry returns. Parametrized over whether the failed insert stored its row."""
+    monkeypatch.setattr(timestamps, "_now_ms", lambda: _CLOCK_MS)
+    base = json.loads((_FIXTURES / "net_flow_sample.json").read_text())
+    h = NetFlowHandler()
+    lead = h._transform(base)
+    follower = h._transform({**base, "net_call_vol": 99})  # the same millisecond
+    later = h._transform({**base, "time": base["time"] + 1000})
+    h.flushed_through = _BEFORE_THE_OUTAGE
+    store = FakeNetFlowDb()
+    store.install(monkeypatch)
+    marks: list[datetime] = []  # the mark each insert call saw
+    outage = _outage()
+
+    async def second_insert_raises(**kwargs):
+        marks.append(h.flushed_through)
+        second = len(marks) == 2
+        if second and not stored_before_the_raise:
+            raise outage
+        keys = await store.insert(**kwargs)
+        if second:
+            raise outage
+        return keys
+
+    monkeypatch.setattr(db, "bulk_insert_returning_keys", second_insert_raises)
+
+    await h._safe_flush([lead, follower, later])
+
+    ts_at = _NET_FLOW_COLUMNS.index("ts")
+    stamp = lead[ts_at]
+    assert sorted(
+        (ticker, ts, row["net_call_vol"]) for (ticker, ts), row in store.stored.items()
+    ) == [
+        ("TSLA", stamp, 6),
+        ("TSLA", stamp + timedelta(microseconds=1), 99),
+        ("TSLA", later[ts_at], 6),
+    ]
+    assert pauses.seconds == [1.0]  # one wait, then the retry landed
+    assert marks == [_BEFORE_THE_OUTAGE] * len(marks)  # no insert call saw it move
+    assert h.flushed_through == later[ts_at]
+    m = state.handler(h.name)
+    # The leads landed in the failed attempt, so write_count never counts them; the follower
+    # counts only when the retry is what stored it.
+    kept = 0 if stored_before_the_raise else 1
+    repeats = 3 if stored_before_the_raise else 2
+    assert (m.lost_rows, m.write_attempted, m.write_count) == (0, 3, kept)
+    assert (m.same_ms_kept, m.same_ms_repeats, m.same_ms_lost) == (kept, repeats, 0)
+    assert (m.held_rows, m.held_since) == (0, None)
+    assert [message for message, _ in reports.messages] == [
+        "uw-stream flush held: database unavailable"
+    ]
+    assert reports.errors == []
