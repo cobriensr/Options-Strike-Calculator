@@ -471,6 +471,9 @@ def test_on_an_early_close_the_last_row_is_expected_three_hours_sooner(
     got = judge_all(FEED, early_close_nights(healthy, partial(half_day, last_min=last_min)))
 
     assert names(got[-1]) == [("AAA", "", rule) for rule in raised]
+    assert [finding.note for finding in got[-1]] == ["last row 31 min earlier than usual"] * len(
+        raised
+    )
 
 
 @pytest.mark.parametrize(
@@ -760,6 +763,30 @@ def test_copied_in_a_small_group_flags_the_group_and_its_columns() -> None:
     }
 
 
+def two_tickers(i: int, *, es_repeats: int | None = None) -> SessionFigures:
+    """Two one-row groups of three columns. ES holds session `es_repeats`'s values if given."""
+    held = {"ES": one_row(i if es_repeats is None else es_repeats), "NQ": one_row(i)}
+    return SessionFigures(
+        day(i),
+        {ticker: found.groups[""] for ticker, found in held.items()},
+        {
+            (ticker, name): figures
+            for ticker, found in held.items()
+            for (_, name), figures in found.columns.items()
+        },
+    )
+
+
+def test_copied_in_a_small_group_is_judged_for_each_group_on_its_own() -> None:
+    nights = [two_tickers(i) for i in range(30)] + [two_tickers(30, es_repeats=29)]
+
+    got = judge_all(DAILY, nights)
+
+    assert got[:30] == [[]] * 30
+    assert names(got[30]) == [("ES", "", "copied")]
+    assert got[30][0].note == "same as the session before (3 columns)"
+
+
 def test_an_accepted_copied_of_a_small_group_is_not_reported() -> None:
     history = TableHistory()
 
@@ -1043,13 +1070,17 @@ def test_few_rows_is_under_half_the_usual(row_count: int, raised: list) -> None:
     assert names(got) == [("AAA", "", rule) for rule in raised]
 
 
+LATE = ("started late", "first row 31 min later than usual")
+STOPPED = ("stopped early", "last row 31 min earlier than usual")
+
+
 @pytest.mark.parametrize(
     ("changes", "raised"),
     [
         pytest.param({"first_min": 600}, [], id="30 min late"),
-        pytest.param({"first_min": 601}, ["started late"], id="31 min late"),
+        pytest.param({"first_min": 601}, [LATE], id="31 min late"),
         pytest.param({"last_min": 929}, [], id="30 min early"),
-        pytest.param({"last_min": 928}, ["stopped early"], id="31 min early"),
+        pytest.param({"last_min": 928}, [STOPPED], id="31 min early"),
         pytest.param({"first_min": 500}, [], id="an early start"),
         pytest.param({"last_min": 1100}, [], id="a late end"),
     ],
@@ -1060,7 +1091,24 @@ def test_a_feed_is_thirty_minutes_from_its_usual_times(changes: dict, raised: li
 
     [got] = after_healthy(FEED, partial(session, **changes), healthy=session)
 
-    assert names(got) == [("AAA", "", rule) for rule in raised]
+    assert [(finding.group, finding.rule, finding.note) for finding in got] == [
+        ("AAA", *found) for found in raised
+    ]
+
+
+def test_a_time_note_rounds_the_minutes_up() -> None:
+    """First and last minutes by turns over 12 healthy sessions, so each usual one ends in .5
+    and tonight is 30.5 minutes from it."""
+
+    def healthy(i: int) -> SessionFigures:
+        return night(i, groups={"AAA": rows(i, first_min=570 + i % 2, last_min=959 - i % 2)})
+
+    def bad(i: int) -> SessionFigures:
+        return night(i, groups={"AAA": rows(i, first_min=601, last_min=928)})
+
+    [got] = after_healthy(FEED, bad, healthy=healthy, count=21)
+
+    assert [(finding.rule, finding.note) for finding in got] == [LATE, STOPPED]
 
 
 @pytest.mark.parametrize(
@@ -1513,6 +1561,21 @@ def test_size_is_past_three_times_every_healthy_session(size: float, note: str |
     )
 
 
+@pytest.mark.parametrize(
+    ("ratio", "text"),
+    [
+        pytest.param(0.01, "under 0.1", id="a hundredth"),
+        pytest.param(0.049, "under 0.1", id="just under the switch"),
+        pytest.param(0.051, "0.1", id="just over the switch"),
+    ],
+)
+def test_a_size_that_would_print_as_nothing_says_under_a_tenth(ratio: float, text: str) -> None:
+    """The usual size is 1.25, so `ratio` of it is what the note counts."""
+    [got] = after_healthy(FEED, lambda i: priced(i, col(i, size=1.25 * ratio)))
+
+    assert [finding.note for finding in got] == [f"{text}x its usual size"]
+
+
 @pytest.mark.parametrize(("present", "raised"), [(9, []), (10, ["size"])])
 def test_the_one_night_size_needs_ten_values(present: int, raised: list) -> None:
     figures = {"rows": present, "moments": present, "zero": 0, "size": 7.5}
@@ -1636,7 +1699,7 @@ def test_a_one_row_column_that_changes_size_is_found_on_the_third_bad_day() -> N
     got = after_healthy(PLAIN, bad, healthy=one_row, count=30, times=3)
 
     assert [names(found) for found in got] == [[], [], [("", "vix", "size")]]
-    # the median of 42, 420, 430, 440 and 46 is 420, and the usual is 43
+    # the median of 40, 41, 420, 430 and 440 is 420, and the usual is 43
     assert got[2][0].note == "9.8x its usual size over 5 sessions"
 
 

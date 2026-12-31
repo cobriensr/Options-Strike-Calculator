@@ -257,7 +257,8 @@ def _group_checks(
 ) -> Iterator[tuple[Rule, _Check]]:
     """`few rows`, `started late` and `stopped early` for a group with rows tonight. On an
     early close the usual rows and last minute shrink with the cash session, and `cme` tables
-    are left alone."""
+    are left alone. A time note rounds its minutes up, so it never names the minutes that are
+    still allowed."""
     closed = _closed_early(session)
     if table.kind == "events" or table.sampled or (table.cut == "cme" and closed):
         return
@@ -276,13 +277,13 @@ def _group_checks(
     first = _usual(found.first_min for found in healthy if found.first_min is not None)
     if first is not None and tonight.first_min is not None:
         late = tonight.first_min - first
-        note = f"first row {late:.0f} min later than usual"
+        note = f"first row {math.ceil(late)} min later than usual"
         hit = _Hit("started late", note) if late > TIME_DRIFT_MINUTES else None
         yield "started late", _Check(hit)
     last = _usual(found.last_min for found in healthy if found.last_min is not None)
     if last is not None and tonight.last_min is not None:
         early = last - closed - tonight.last_min
-        note = f"last row {early:.0f} min earlier than usual"
+        note = f"last row {math.ceil(early)} min earlier than usual"
         hit = _Hit("stopped early", note) if early > TIME_DRIFT_MINUTES else None
         yield "stopped early", _Check(hit)
 
@@ -435,6 +436,8 @@ def _has_size(found: ColumnFigures) -> bool:
 
 def _size_moved(ratio: float, over: str, sessions: int) -> _Check:
     text = f"{ratio:.1f}".removesuffix(".0")
+    if text == "0":
+        text = "under 0.1"  # a 100x drop in units must not read like an all-zero column
     hit = _Hit("size", f"{text}x its usual size{over}", sessions)
     return _Check(hit, "up" if ratio > 1 else "down")
 
