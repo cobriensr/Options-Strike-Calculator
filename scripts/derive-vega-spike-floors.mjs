@@ -6,12 +6,15 @@
  * and prints a paste-ready snippet for api/_lib/constants.ts.
  * Reads the all-expiries series only (`expiry IS NULL`), the one
  * monitor-vega-spike judges: the 0DTE rows in the same table are left out.
+ * Reads regular-session bars only, the minutes the monitor judges: 09:30 ET
+ * to before the close, which is 13:00 ET on a half day.
  *
  * Usage:
  *   DATABASE_URL="postgresql://..." node scripts/derive-vega-spike-floors.mjs
  */
 
 import { neon } from '@neondatabase/serverless';
+import { EARLY_CLOSE_DATES } from '../src/data/marketHours.ts';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 
@@ -23,6 +26,9 @@ if (!DATABASE_URL) {
 const sql = neon(DATABASE_URL);
 const TICKERS = ['SPY', 'QQQ'];
 const MIN_BARS = 100;
+// The half days and their close hours (ET), for the session filter.
+const HALF_DAYS = [...EARLY_CLOSE_DATES.keys()];
+const HALF_DAY_CLOSE_HOURS = [...EARLY_CLOSE_DATES.values()];
 
 // ── Format for display ──────────────────────────────────────
 
@@ -64,8 +70,13 @@ async function main() {
         percentile_cont(0.999) WITHIN GROUP (ORDER BY abs(dir_vega_flow::numeric)) AS p999,
         max(abs(dir_vega_flow::numeric)) AS max_abs,
         count(*) AS n_bars
-      FROM vega_flow_etf
+      FROM vega_flow_etf AS f
+      LEFT JOIN unnest(${HALF_DAYS}::date[], ${HALF_DAY_CLOSE_HOURS}::int[])
+        AS half(date, close_hour) USING (date)
       WHERE ticker = ${ticker} AND expiry IS NULL
+        AND (timestamp AT TIME ZONE 'America/New_York')::time >= TIME '09:30'
+        AND (timestamp AT TIME ZONE 'America/New_York')::time
+            < make_time(COALESCE(half.close_hour, 16), 0, 0)
     `;
 
     const row = rows.at(-1);

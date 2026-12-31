@@ -193,6 +193,10 @@
       "reason": "one-shot .mjs cleanup that deletes duplicate Periscope slots for 2026-05-08; port to TypeScript per owner preference 2026-11-13"
     },
     {
+      "file": "scripts/derive-vega-spike-floors.mjs",
+      "reason": "read-only .mjs that prints percentiles of vega_flow_etf; a candidate only because it imports src/ market hours; port to TypeScript per owner preference 2026-11-13"
+    },
+    {
       "file": "scripts/grade-periscope-day.mjs",
       "reason": "legacy .mjs CLI that inserts periscope_grades rows and imports api/ code; port to TypeScript per owner preference 2026-11-13"
     },
@@ -211,10 +215,6 @@
     {
       "file": "scripts/replay-lottery-fires-2026-05-18.ts",
       "reason": "fails the scripts type-check: takeitRow omits spot_at_trigger. Plan 2026-10-29-lottery-phase-b-e.md E1 (shared replay writer) replaces it"
-    },
-    {
-      "file": "scripts/replay-spike-detection.mjs",
-      "reason": "one-shot .mjs replay that inserts and updates vega_spike_events; port to TypeScript per owner preference 2026-11-13"
     },
     {
       "file": "scripts/takeit-rollback.mjs",

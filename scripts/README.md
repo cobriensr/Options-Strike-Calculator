@@ -37,6 +37,15 @@ Recurring:
   npx tsx scripts/repair-iv-single-reading.ts --undo-file docs/tmp/iv-single-reading/backup-all-<time>.json --apply
   ```
 
+- **Rebuild of the vega spike history**: `repair-vega-spikes.ts` makes `vega_spike_events` from 2026-04-29 to 2026-12-30 hold what `monitor-vega-spike`'s rule finds in each session's finished regular-session bars, and fills the missing forward returns with the enrich cron's own code. A dry run first, then `--apply` (it backs the range up), then `--check`; `--undo-file` puts the range back. It refuses 08:15–15:30 CT on a weekday and 18:00–05:00 CT. See its header.
+
+  ```bash
+  npx tsx scripts/repair-vega-spikes.ts --plan-out docs/tmp/vega-spike-repair/plan.json
+  npx tsx scripts/repair-vega-spikes.ts --apply --plan docs/tmp/vega-spike-repair/plan.json --backup-out docs/tmp/vega-spike-repair/backup.json
+  npx tsx scripts/repair-vega-spikes.ts --check
+  npx tsx scripts/repair-vega-spikes.ts --undo-file docs/tmp/vega-spike-repair/backup.json --apply
+  ```
+
 ### Analysis (`analyze_*`, `analyze-*`)
 
 EDA and statistical analyses (Python `analyze_*`, TypeScript `analyze-*`). Outputs land in `docs/tmp/` or are summarized into specs. Usually one-off: once a finding is captured in a spec, the script can be considered done unless underlying data changes.
@@ -126,7 +135,7 @@ Self-contained pipeline for end-of-day flow stratification. Writes to its own `o
 - **Full Tape and EOD flow ingest**: `download-fulltape.sh`, `ingest-fulltape.py`, `upload-fulltape-to-r2.py`, `ingest-flow.py`.
 - **DB**: `migrate-db.ts` runs `migrateDb()` against `DATABASE_URL`.
 - **Infra**: `check-py-outdated.sh` (outdated Python packages, local or `--remote`).
-- **Replays**: `replay-lottery-fires-*.ts`, `replay-silent-boom-*.ts`, `replay-spike-detection.mjs`: production-parity re-runs for specific corrupted or missed days.
+- **Replays**: `replay-lottery-fires-*.ts`, `replay-silent-boom-*.ts`: production-parity re-runs for specific corrupted or missed days.
 - **Recompute**: `recompute_peak_from_parquet.py`, `recompute_lottery_hold_minutes.py`, `recompute_silent_boom_hold_minutes.py`.
 - **Docs**: `add-spec-status-headers.mjs` (wrote the spec front-matter `status:`).
 - **One-off probes**: 29 `_probe-*.ts` / `_dump-*.ts` files, read-only and throwaway by design.
