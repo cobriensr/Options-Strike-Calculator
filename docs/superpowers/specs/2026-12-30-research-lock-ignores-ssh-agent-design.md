@@ -95,7 +95,7 @@ CI's ML Quality Gate is the agent test's first Linux run, unless the WSL fallbac
 
 ## Open questions
 
-1. **Should `init-signer` and `lock` refuse a key that has no passphrase?** Owner, from the review on 2026-12-30.
+1. **Should `init-signer` and `lock` refuse a key that has no passphrase?** Owner, from the review on 2026-12-30. **Answered 2026-12-30: no check.** The README rule and O4 cover it.
    - Default: no. The README says the key needs a passphrase, and the owner's key got one on 2026-12-30.
    - The option: before signing, refuse when `ssh-keygen -y -P "" -f <key>` exits 0. That call is captured and timed, uses no agent and shows no prompt. Its behavior is from memory of OpenSSH and has not been run here.
    - Its cost: one more ssh-keygen process on every lock, in a test file (`test_research_ledger_lock.py`) that is already at its cap of 40 real processes.
