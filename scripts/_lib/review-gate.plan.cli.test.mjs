@@ -33,19 +33,23 @@ import { NOTHING_TO_CHECK, laneOf } from './gate-plan.mjs';
 import {
   CLI,
   FAST_CAP_MS,
+  FULL_PLAN,
   MARKER,
   RAN_MARKER_CHAIN,
   chainShell,
   cleanups,
   fastCapPreload,
   forBash,
+  gate,
   git,
   initRepo,
   levelWithOrigin,
   lingerPreload,
   markerFile,
+  planFile,
   planLine,
   readHolderLine,
+  recordPlan,
   review,
   run,
   runCli,
@@ -588,6 +592,12 @@ describe('review-gate run', () => {
         { PRELOAD_FAIL_WRITE: PLAN_FILE },
         'EBUSY: resource busy or locked, open',
       ],
+      // The temp index `workingTree` copies for a full plan's starting tree.
+      [
+        'taking the starting tree',
+        { PRELOAD_FAIL_RM: '.tmp' },
+        'EBUSY: resource busy or locked, rmdir',
+      ],
     ])(
       'gives the lock back when %s fails, before the error ends the run',
       async (_label, env, message) => {
@@ -651,6 +661,156 @@ describe('review-gate run', () => {
       ]);
       await expectLockFree();
       expect(failing.child.exitCode).toBeNull();
+    });
+  });
+
+  describe('the record of full gates', () => {
+    const recordFile = () => path.join(repo, '.git', 'gate-full-seals.jsonl');
+
+    /** The lines of the record; none before the first. */
+    const records = () =>
+      existsSync(recordFile())
+        ? readFileSync(recordFile(), 'utf8')
+            .trimEnd()
+            .split('\n')
+            .map((line) => JSON.parse(line))
+        : [];
+
+    /** A full chain that seals through the real CLI. */
+    const SEALING_STEPS =
+      'node scripts/review-gate.mjs clear && node scripts/review-gate.mjs seal';
+
+    /**
+     * A repo whose `review:steps` is `steps`, level with origin/main but for a
+     * change to package.json. Returns the env a run needs.
+     */
+    function sealingRepo(steps = SEALING_STEPS) {
+      const { env } = partialChain(repo, steps);
+      write(
+        repo,
+        'package.json',
+        JSON.stringify({
+          name: 'scratch-changed',
+          scripts: { 'review:steps': steps },
+        }),
+      );
+      return env;
+    }
+
+    /** The plan record of the run that just ended. */
+    const planRecord = () => JSON.parse(readFileSync(planFile(repo), 'utf8'));
+
+    it('adds one line for a passing full gate, under the tree its marker holds', () => {
+      const env = sealingRepo();
+
+      const result = runCli(repo, env, ['--full']);
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      const { tree } = JSON.parse(readFileSync(markerFile(repo), 'utf8'));
+      expect(records()).toEqual([
+        expect.objectContaining({ v: 1, tree, paths: ['package.json'] }),
+      ]);
+      // The record's line follows the sealed line.
+      expect(result.stdout).toMatch(
+        new RegExp(
+          `review-gate: sealed tree ${tree} \\(HEAD [0-9a-f]{40}\\)\\n` +
+            `review-gate: full gate on record for the push \\(tree ${tree.slice(0, 9)}\\)\\n`,
+        ),
+      );
+      // Nothing changed under the chain: the tree it started from is the same.
+      expect(planRecord().startTree).toBe(tree);
+    });
+
+    it('takes the starting tree before the chain: a global file the chain writes leaves no line', () => {
+      const env = sealingRepo(
+        'node scripts/review-gate.mjs clear && ' +
+          "node -e \"require('fs').appendFileSync('eslint.config.ts', 'x')\" && " +
+          'node scripts/review-gate.mjs seal',
+      );
+
+      const result = runCli(repo, env, ['--full']);
+
+      expect(result.status).toBe(0);
+      expect(existsSync(markerFile(repo))).toBe(true);
+      expect(result.stdout).toContain(
+        'review-gate: this full gate is NOT on record for the push: eslint.config.ts changed while it ran.',
+      );
+      expect(records()).toEqual([]);
+    });
+
+    it('adds no line for a full chain that fails', () => {
+      const env = sealingRepo(
+        'node scripts/review-gate.mjs clear && node chain.cjs && node scripts/review-gate.mjs seal',
+      );
+
+      const result = runCli(repo, { ...env, CHAIN_EXIT: '1' }, ['--full']);
+
+      expect(result.status).toBe(1);
+      expect(result.stdout).toContain('chain ran in');
+      expect(records()).toEqual([]);
+    });
+
+    it('adds no line, takes no starting tree and says nothing of either for a passing plan that is not full', () => {
+      const { env } = partialChain(repo);
+      write(repo, ...SPAWN_CHANGE);
+
+      const result = runCli(repo, env);
+
+      expect(result.status).toBe(0);
+      // The sealed line is the last one: not even an empty line follows it.
+      expect(result.stdout).toMatch(
+        /review-gate: sealed tree [0-9a-f]{40} \(HEAD [0-9a-f]{40}\)\n$/,
+      );
+      expect(planRecord()).not.toHaveProperty('startTree');
+      expect(records()).toEqual([]);
+    });
+
+    it('keeps the line to one line when the error it quotes has many', () => {
+      const { env } = partialChain(
+        repo,
+        'node scripts/review-gate.mjs clear && ' +
+          "node -e \"require('fs').writeFileSync('vite.config.ts', 'export default [];\\n')\" && " +
+          'node scripts/review-gate.mjs seal',
+      );
+      // Prettier answers a file it cannot parse with a many-line code frame.
+      write(repo, 'vite.config.ts', 'export default {;\n');
+
+      const result = runCli(repo, env, ['--full']);
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(result.stdout).toMatch(
+        /review-gate: this full gate is NOT on record for the push: [^\n]+\(1:\d+\)\. Run `npm run review -- --full` again before you push a file that needs one\.\n$/,
+      );
+      expect(records()).toEqual([]);
+    });
+
+    it('still passes and seals when the record cannot be written, and says so on stdout', () => {
+      const env = sealingRepo();
+      mkdirSync(recordFile());
+
+      const result = runCli(repo, env, ['--full']);
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(existsSync(markerFile(repo))).toBe(true);
+      expect(result.stdout).toMatch(
+        /^review-gate: this full gate is NOT on record for the push: EISDIR: [^\n]+\. Run `npm run review -- --full` again before you push a file that needs one\.$/m,
+      );
+    });
+
+    it('says the starting tree is unknown, and adds no line, for a seal whose plan record has none', () => {
+      recordPlan(repo, FULL_PLAN);
+
+      const result = gate(repo, 'seal', { npm_lifecycle_event: 'review' });
+
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain(
+        'review-gate: this full gate is NOT on record for the push: the tree it started from is unknown.',
+      );
+      expect(records()).toEqual([]);
     });
   });
 

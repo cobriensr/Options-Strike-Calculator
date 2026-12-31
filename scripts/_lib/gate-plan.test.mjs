@@ -23,6 +23,7 @@ import {
 import {
   AREAS,
   AREA_PATTERNS,
+  FULL_ONLY_AREAS,
   NOTHING_TO_CHECK,
   READS_ONLY_COVERED,
   READS_ONLY_TEMP,
@@ -38,6 +39,7 @@ import {
   isSmallPlan,
   laneOf,
   matchesPath,
+  needsFullGate,
   normalizePath,
   parsePlanLine,
   rulesFor,
@@ -202,6 +204,30 @@ describe('AREAS and SEALED_AREAS', () => {
   });
 });
 
+describe('needsFullGate', () => {
+  it('covers the areas only a full review checks, frozen', () => {
+    expect(FULL_ONLY_AREAS).toEqual(['global', 'unknown']);
+    expect(Object.isFrozen(FULL_ONLY_AREAS)).toBe(true);
+  });
+
+  it.each([
+    ['package.json', true],
+    ['scripts\\review-gate.mjs', true],
+    ['scripts/_lib/full-gate-record.mjs', true],
+    ['notes.txt', true],
+    ['.claude/launch.json', true],
+    ['src/utils/x.ts', false],
+    ['scripts/x.mjs', false],
+    ['docs/a.md', false],
+    ['.claude/hooks/x.sh', false],
+    ['ml/src/x.py', false],
+    ['.github/workflows/ci.yml', false],
+    ['audit-ci.jsonc', false],
+  ])('%s: %s', (filePath, needs) => {
+    expect(needsFullGate(filePath)).toBe(needs);
+  });
+});
+
 describe('matchesPath', () => {
   it.each([
     // dir/** is a prefix test, so a dot segment can't stop it
@@ -310,6 +336,9 @@ describe('classifyPath', () => {
     ['scripts/_lib/npm-sweep.test.mjs', 'global'],
     ['scripts/_lib/sync-spawn.mjs', 'global'],
     ['scripts/_lib/sync-deps.test.mjs', 'global'],
+    ['scripts/_lib/full-gate-record.mjs', 'global'],
+    ['scripts/_lib/full-gate-record.test.mjs', 'global'],
+    ['scripts/_lib/prettier-text.mjs', 'global'],
     // guarded: files outside the JS tree that a JS test reads
     ['nightly/src/constants.py', 'guarded'],
     ['nightly/src/main.py', 'guarded'],
@@ -453,6 +482,8 @@ describe('the _lib modules the global gate scripts import', () => {
         'scripts/_lib/chain-shell.mjs',
         'scripts/_lib/coverage-floor.mjs',
         'scripts/_lib/deps-sync.mjs',
+        'scripts/_lib/full-gate-record.mjs',
+        'scripts/_lib/prettier-text.mjs',
         'scripts/_lib/gate-lock.mjs',
         'scripts/_lib/gate-runner.mjs',
         'scripts/_lib/git-run.mjs',

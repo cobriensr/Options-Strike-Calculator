@@ -9,7 +9,8 @@
  * tree object of the whole working tree (tracked, modified and untracked,
  * minus gitignored) as review saw it, and the plan the review ran: whether it
  * was full, and which areas it checked. The plan itself is handed from `run`
- * to `seal` in a second file beside the marker, `review-gate-plan.json`. An app
+ * to `seal` in a second file beside the marker, `review-gate-plan.json`, with,
+ * for a full plan, the tree the chain started from. An app
  * chain in the small lane can ask to leave it with a third,
  * `review-gate-leave-lane.json`, which gate-select writes (spec:
  * docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md, Design 5).
@@ -53,7 +54,12 @@ import {
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { changedPaths } from './gate-changes.mjs';
-import { AREAS, SEALED_AREAS, classifyPath } from './gate-plan.mjs';
+import {
+  AREAS,
+  FULL_ONLY_AREAS,
+  SEALED_AREAS,
+  classifyPath,
+} from './gate-plan.mjs';
 import { git } from './git-run.mjs';
 
 /** @typedef {import('./gate-plan.mjs').Plan} Plan */
@@ -205,7 +211,7 @@ export function appendGateRun(commonDir, entry) {
  * @param {string} file
  * @returns {any[]}
  */
-function jsonLinesIn(file) {
+export function jsonLinesIn(file) {
   let text;
   try {
     text = readFileSync(file, 'utf8');
@@ -322,7 +328,7 @@ export function cachesWarm({ worktree, cwd }) {
 }
 
 /** A full SHA-1 or SHA-256 object id. */
-const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+export const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 
 /**
  * `git rev-parse --git-path <name>`, made absolute. Git prints it relative
@@ -432,7 +438,7 @@ function readJsonFile(file, what) {
  * @param {unknown} value
  * @returns {value is Record<string, unknown>}
  */
-function isRecord(value) {
+export function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
@@ -440,7 +446,7 @@ function isRecord(value) {
  * @param {unknown} value
  * @returns {value is string[]}
  */
-function isStringList(value) {
+export function isStringList(value) {
   return (
     Array.isArray(value) && value.every((item) => typeof item === 'string')
   );
@@ -484,21 +490,26 @@ function isPlan(value) {
  * beside the marker. `run` writes it once it holds the lock, before the chain
  * starts, so the plan is the one the chain ran. `lane` is written only when it
  * is `'app'`, for an app chain in the small lane, where gate-select checks its
- * selection against the lane's limits.
+ * selection against the lane's limits. `startTree` is the `workingTree` the
+ * chain of a full plan starts from, written only when given.
  *
- * @param {{ plan: Plan, lane?: string | null }} record
+ * @param {{ plan: Plan, lane?: string | null, startTree?: string }} record
  */
-export function writePlanRecord({ plan, lane }) {
+export function writePlanRecord({ plan, lane, startTree }) {
+  /** @type {{ plan: Plan, lane?: string, startTree?: string }} */
   const record = lane === 'app' ? { plan, lane } : { plan };
+  if (startTree) record.startTree = startTree;
   writeFileSync(gitPath(PLAN_FILE), `${JSON.stringify(record, null, 2)}\n`);
 }
 
 /**
  * The plan of the run in progress, or null when no run has recorded one.
- * Throws on a record it can't trust, so `seal` fails closed. `lane` is `'app'`
- * for an app chain in the small lane, else null.
+ * Throws on a plan it can't trust, so `seal` fails closed. `lane` is `'app'`
+ * for an app chain in the small lane, else null. `startTree` is null when the
+ * record holds none, or something that is not an object id: it goes into git's
+ * argv, and without one the gate only stays off the record of full gates.
  *
- * @returns {{ plan: Plan, lane: 'app' | null } | null}
+ * @returns {{ plan: Plan, lane: 'app' | null, startTree: string | null } | null}
  */
 export function readPlanRecord() {
   const file = gitPath(PLAN_FILE);
@@ -511,9 +522,14 @@ export function readPlanRecord() {
     );
   }
   const { full, areas, extraTests, paths, reason } = data.plan;
+  const { startTree } = data;
   return {
     plan: { full, areas, extraTests, paths, reason },
     lane: data.lane === 'app' ? 'app' : null,
+    startTree:
+      typeof startTree === 'string' && OBJECT_ID.test(startTree)
+        ? startTree
+        : null,
   };
 }
 
@@ -606,11 +622,29 @@ function assertPlanStillHolds(plan) {
 }
 
 /**
- * Record the working tree that `npm run review` just passed on, and the plan
- * it ran. The tree comes from a copy of the worktree's index (which keeps
+ * The tree object of the whole working tree (tracked, modified and untracked,
+ * minus gitignored), written from a copy of the worktree's index (which keeps
  * git's stat cache, so unchanged files aren't re-hashed) with `git add -A`
  * run into it. The real index is never touched, and the copy is deleted even
  * on failure.
+ *
+ * @returns {string}
+ */
+export function workingTree() {
+  const tempIndex = gitPath(`review-gate-index-${process.pid}.tmp`);
+  try {
+    copyFileSync(gitPath('index'), tempIndex);
+    const env = { ...process.env, GIT_INDEX_FILE: tempIndex };
+    git(['add', '-A'], env);
+    return git(['write-tree'], env).trim();
+  } finally {
+    rmSync(tempIndex, { force: true });
+  }
+}
+
+/**
+ * Record the working tree that `npm run review` just passed on (`workingTree`),
+ * and the plan it ran.
  *
  * Refuses unless npm runs it as part of the `review` script, so an agent
  * can't write the marker without running the review, and unless `run` left a
@@ -639,16 +673,7 @@ export function seal() {
   }
   const { plan } = record;
 
-  const tempIndex = gitPath(`review-gate-index-${process.pid}.tmp`);
-  let tree;
-  try {
-    copyFileSync(gitPath('index'), tempIndex);
-    const env = { ...process.env, GIT_INDEX_FILE: tempIndex };
-    git(['add', '-A'], env);
-    tree = git(['write-tree'], env).trim();
-  } finally {
-    rmSync(tempIndex, { force: true });
-  }
+  const tree = workingTree();
   if (!plan.full) assertPlanStillHolds(plan);
 
   /** @type {Marker} */
@@ -828,13 +853,6 @@ const UNCHECKED_AREAS = Object.freeze(
 export function needsMarker(staged) {
   return staged.some((file) => !UNCHECKED_AREAS.includes(classifyPath(file)));
 }
-
-/**
- * The areas that only a full review covers: `global` is the gate's own tooling
- * and the files every check reads, and `unknown` is a path no area names. A
- * review that was not full never claims either.
- */
-const FULL_ONLY_AREAS = Object.freeze(['global', 'unknown']);
 
 /** The fixed ending of every block `decidePlanCoverage` gives. */
 const COVERAGE_FIX =

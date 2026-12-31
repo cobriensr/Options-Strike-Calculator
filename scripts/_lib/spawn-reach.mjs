@@ -149,6 +149,8 @@ export const DECLARED_SPAWNS = Object.freeze({
   // at .githooks, so its commits run pre-commit.
   'scripts/_lib/format-staged.test.mjs': PRE_COMMIT,
   // Commits in a repo from initRepo.
+  'scripts/_lib/full-gate-record.test.mjs': PRE_COMMIT,
+  // Commits in a repo from initRepo.
   'scripts/_lib/review-gate.test.mjs': PRE_COMMIT,
   // Commits in a repo from initRepo.
   'scripts/_lib/review-gate.cli.test.mjs': PRE_COMMIT,

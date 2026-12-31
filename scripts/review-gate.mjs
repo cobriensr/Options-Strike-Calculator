@@ -30,11 +30,15 @@
  *          trusted from an earlier gate. It does so once it has the lock, not
  *          while the gate ahead may still be using the caches. Every chain
  *          starts without the last run's `coverage/` folder, and `seal` reads
- *          the plan from a record `run` writes just before the chain.
+ *          the plan from a record `run` writes just before the chain, with,
+ *          for a full plan, the working tree the chain starts from.
  *   clear  `review:steps` runs it first: drop this worktree's marker, so a
  *          failed run leaves none.
  *   seal   `review:steps` runs it last: record the working tree the review
  *          passed on, and the plan it ran. Refused outside `npm run review`.
+ *          A full plan's gate then goes on the record of full gates
+ *          (full-gate-record.mjs), and a second line says whether it did; one
+ *          that did not has passed all the same (exit 0).
  *   stage <id>
  *          `review:steps` runs it before a step whose output review-summary
  *          has to tell from the step before it (the scripts tests, which
@@ -62,6 +66,7 @@
  */
 import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
+import { notOnRecord, recordFullGate } from './_lib/full-gate-record.mjs';
 import { changedPaths } from './_lib/gate-changes.mjs';
 import {
   acquireGateLock,
@@ -99,10 +104,12 @@ import {
   planFlags,
   readFailures,
   readMarker,
+  readPlanRecord,
   readTimeLimits,
   seal,
   stagedPaths,
   timeLimitsPath,
+  workingTree,
   writePlanRecord,
   writeWarmStamp,
 } from './_lib/review-gate.mjs';
@@ -183,6 +190,26 @@ function readScripts() {
  */
 function sealedLine({ tree, head }) {
   return `review-gate: sealed tree ${tree} (HEAD ${head})`;
+}
+
+/**
+ * Put the full gate that just sealed `tree` on the record of full gates, and
+ * print whether it got there (nothing for a plan that is not full). It never
+ * throws: the gate has passed, so a record that fails costs a later gate, not
+ * this one. The line goes to stdout, failure or not, and holds the first line
+ * of the error.
+ *
+ * @param {{ tree: string }} marker
+ */
+async function noteFullGate({ tree }) {
+  try {
+    const { plan, startTree } = readPlanRecord();
+    const { line } = await recordFullGate({ tree, plan, startTree });
+    if (line !== '') console.log(line);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.log(notOnRecord(message.split(/\r?\n/, 1)[0]).line);
+  }
 }
 
 /**
@@ -445,7 +472,11 @@ async function runQueued({
     const stepsCmd = chainFor(plan, scripts);
     if (shouldClearCaches(plan)) clearCaches(worktree);
     rmSync(path.join(worktree, 'coverage'), { recursive: true, force: true });
-    writePlanRecord({ plan });
+    // What a full gate starts from, for the record of full gates. A failure
+    // here stops the gate now: `seal` would fail on the same call, after the
+    // whole chain.
+    const startTree = plan.full ? workingTree() : undefined;
+    writePlanRecord({ plan, startTree });
     // Before the lock is handed over: from then on only runGate gives it back.
     const env = {
       ...lane.env,
@@ -668,8 +699,10 @@ const COMMANDS = new Map([
   ],
   [
     'seal',
-    () => {
-      console.log(sealedLine(seal()));
+    async () => {
+      const marker = seal();
+      console.log(sealedLine(marker));
+      await noteFullGate(marker);
       return 0;
     },
   ],

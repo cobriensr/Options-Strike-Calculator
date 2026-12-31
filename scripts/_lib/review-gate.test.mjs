@@ -93,6 +93,7 @@ import {
   readTimeLimits,
   seal,
   timeLimitsPath,
+  workingTree,
   writeLeaveRequest,
   writePlanRecord,
   writeWarmStamp,
@@ -926,18 +927,50 @@ describe('the plan record, seal and readMarker', () => {
       reason: plan.reason,
     };
 
+    /** What `readPlanRecord` gives for a record with no lane and no start tree. */
+    const PLAIN = { plan: recorded, lane: null, startTree: null };
+
     it('keep the plan in this worktree git dir, and read back what was written', () => {
       writePlanRecord({ plan });
 
       expect(existsSync(path.join(adminDir(repo), PLAN_FILE))).toBe(true);
-      expect(readPlanRecord()).toEqual({ plan: recorded, lane: null });
+      expect(readPlanRecord()).toEqual(PLAIN);
     });
 
     it('keep the lane of an app chain in the small lane', () => {
       writePlanRecord({ plan, lane: 'app' });
 
-      expect(readPlanRecord()).toEqual({ plan: recorded, lane: 'app' });
+      expect(readPlanRecord()).toEqual({ ...PLAIN, lane: 'app' });
     });
+
+    it.each([
+      ['a SHA-1 tree id', 'a'.repeat(40)],
+      ['a SHA-256 tree id', 'b'.repeat(64)],
+    ])('keep the tree a gate started from: %s', (_label, startTree) => {
+      writePlanRecord({ plan, startTree });
+
+      expect(readPlanRecord()).toEqual({ ...PLAIN, startTree });
+    });
+
+    it('write no start tree when none is given', () => {
+      writePlanRecord({ plan });
+
+      const written = JSON.parse(readFileSync(planFile(repo), 'utf8'));
+      expect(written).not.toHaveProperty('startTree');
+    });
+
+    it.each([
+      ['a ref name', 'HEAD'],
+      ['a number', 7],
+      ['an option', '--output=x'],
+    ])(
+      'read a start tree that is no object id (%s) as null: it goes to git',
+      (_label, startTree) => {
+        writeFileSync(planFile(repo), JSON.stringify({ plan, startTree }));
+
+        expect(readPlanRecord().startTree).toBeNull();
+      },
+    );
 
     it.each([
       ['no lane', undefined],
@@ -949,7 +982,7 @@ describe('the plan record, seal and readMarker', () => {
 
       const written = JSON.parse(readFileSync(planFile(repo), 'utf8'));
       expect(written).not.toHaveProperty('lane');
-      expect(readPlanRecord()).toEqual({ plan: recorded, lane: null });
+      expect(readPlanRecord()).toEqual(PLAIN);
     });
 
     it('read a lane it does not know as null', () => {
@@ -977,7 +1010,7 @@ describe('the plan record, seal and readMarker', () => {
       writePlanRecord({ plan: FULL_PLAN, lane: 'app' });
       writePlanRecord({ plan });
 
-      expect(readPlanRecord()).toEqual({ plan: recorded, lane: null });
+      expect(readPlanRecord()).toEqual(PLAIN);
     });
 
     it.each([
@@ -1066,6 +1099,27 @@ describe('the plan record, seal and readMarker', () => {
       expect(existsSync(leaveFile())).toBe(false);
       expect(readLeaveRequest()).toBeNull();
       expect(() => clearLeaveRequest()).not.toThrow();
+    });
+  });
+
+  describe('workingTree', () => {
+    it('is the tree seal seals: every change and untracked file, no ignored one, and no temp index left', () => {
+      write(repo, 'a.txt', 'changed\n');
+      write(repo, 'untracked.txt', 'u\n');
+      write(repo, 'ignored.txt', 'i\n');
+      const staged = git(repo, 'diff', '--cached', '--name-only');
+
+      const tree = workingTree();
+
+      expect(
+        git(repo, 'ls-tree', '-r', '--name-only', tree).split('\n'),
+      ).toEqual(['.gitignore', 'a.txt', 'b.txt', 'untracked.txt']);
+      expect(git(repo, 'show', `${tree}:a.txt`)).toBe('changed');
+      // The real index is as it was.
+      expect(git(repo, 'diff', '--cached', '--name-only')).toBe(staged);
+      expect(leftoverTempIndexes()).toEqual([]);
+      recordFor(null, { full: true });
+      expect(seal().tree).toBe(tree);
     });
   });
 

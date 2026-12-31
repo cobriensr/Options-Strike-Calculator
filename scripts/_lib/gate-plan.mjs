@@ -111,6 +111,15 @@ export const SEALED_AREAS = Object.freeze([
 ]);
 
 /**
+ * The areas that only a full review covers: `global` is the gate's own tooling
+ * and the files every check reads, and `unknown` is a path no area names. A
+ * review that was not full never claims either (review-gate.mjs,
+ * decidePlanCoverage), and the record of full gates lists the changed paths
+ * that are in them (full-gate-record.mjs).
+ */
+export const FULL_ONLY_AREAS = Object.freeze(['global', 'unknown']);
+
+/**
  * The areas whose plan always runs a Vitest stage: a `scripts` change runs the
  * scripts one, whose tests `gate-select` finds, a `guarded` file has a RULES
  * row, and an `app` change runs both `gate-select` walks. A plan that is not
@@ -133,9 +142,11 @@ const TESTED_AREAS = Object.freeze(['scripts', 'guarded', 'app']);
  * it alone would never run the app's Vitest, and one that throws there would
  * pass its own gate), the test of scripts/sync-deps.mjs (`sync-deps`), the
  * two modules of scripts/check-tooling-syntax.mjs (`chain-shell`,
- * `tooling-syntax`) and the two walks that say which tests a change reaches
+ * `tooling-syntax`), the two walks that say which tests a change reaches
  * (`spawn-reach`, and `import-closure`, which it follows imports with: a wrong
- * walk selects too few tests, so an edit to one runs them all).
+ * walk selects too few tests, so an edit to one runs them all), and the record
+ * of full gates with the Prettier step it judges an edit by (`full-gate`,
+ * `prettier-text`).
  * gate-plan.test.mjs reads those scripts' imports and fails when one isn't
  * global, so the list can't drift.
  */
@@ -160,6 +171,8 @@ const GATE_LIB_PREFIXES = [
   'tooling-syntax',
   'spawn-reach',
   'import-closure',
+  'full-gate',
+  'prettier-text',
 ];
 
 /**
@@ -747,6 +760,9 @@ export const READS_ONLY_COVERED = Object.freeze([
   // Runs scripts/format-staged.mjs and the pre-commit hook over scratch repos:
   // spawn-reach.mjs follows both. Reads package.json: global.
   'scripts/_lib/format-staged.test.mjs',
+  // Copies full-gate-record.mjs and the modules it imports into a temp dir, and
+  // runs them there over scratch repos: global.
+  'scripts/_lib/full-gate-record.test.mjs',
   // Child processes import scripts/_lib/gate-lock.mjs: global.
   'scripts/_lib/gate-lock.test.mjs',
   // Copies its scripts/_lib/gate-select-fixtures folder into temp dirs, and runs
@@ -917,6 +933,16 @@ export function classifyPath(filePath) {
     ),
   );
   return area ?? 'unknown';
+}
+
+/**
+ * Whether only a full review checks `filePath` (FULL_ONLY_AREAS).
+ *
+ * @param {string} filePath As `classifyPath` takes it.
+ * @returns {boolean}
+ */
+export function needsFullGate(filePath) {
+  return FULL_ONLY_AREAS.includes(classifyPath(filePath));
 }
 
 /** Ascending string order: the one ordering a plan's lists use. */

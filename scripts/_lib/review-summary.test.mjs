@@ -270,6 +270,20 @@ describe('a passing run (real log)', () => {
   });
 });
 
+describe('a full gate record line after the seal', () => {
+  it.each([
+    'review-gate: full gate on record for the push (tree 4c2e1abe7)',
+    'review-gate: this full gate is NOT on record for the push: package.json changed while it ran. Run `npm run review -- --full` again before you push a file that needs one.',
+  ])('leaves every stage pass: %s', (line) => {
+    const log = `${fixture('pass.txt').trimEnd()}\n${line}\n`;
+
+    expect(statusesOf(log)).toEqual(expectedStatuses(10, false));
+    const summary = summarizeReviewLog(log);
+    expect(summary.ok).toBe(true);
+    expect(summary.lines.at(-1)).toMatch(/^review-gate: sealed tree /);
+  });
+});
+
 describe('a passing run on a warm Prettier cache', () => {
   // `prettier --write --cache` prints `<file> 0ms (unchanged) (cached)` for a
   // file it skipped (prettier's legacy-cli.mjs, the `isCacheExists` branch):
