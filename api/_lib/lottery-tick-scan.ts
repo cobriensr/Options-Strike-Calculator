@@ -32,7 +32,7 @@
 
 import type { getDb } from './db.js';
 import { withDbRetry } from './db.js';
-import type { OptionTradeTick } from './lottery-finder.js';
+import { LOTTERY_SPEC_V4, type OptionTradeTick } from './lottery-finder.js';
 
 type DbSql = ReturnType<typeof getDb>;
 
@@ -49,13 +49,12 @@ export const SCAN_WINDOW_MIN = 7;
 // gates on cntWindowMin (≥5 prints in the rolling window).
 export const PER_CHAIN_MIN_PRINTS = 5;
 
-// Prior-fires lookback for the cooldown seed. The detector cooldown is
-// 5 minutes; we look back 10 to absorb clock skew and any retried cron
-// run. That doesn't cover the whole reach: the 7-min scan window plus the
-// 5-min cooldown reaches 12 min back, so a fire 10 to 12 min before the
-// scan end is not seeded, though a tick at the front of the window can
-// still fall within its cooldown.
-export const PRIOR_FIRE_LOOKBACK_MIN = 10;
+// Prior-fires lookback for the cooldown seed, in minutes: the whole reach of
+// the slice. Its first tick can be SCAN_WINDOW_MIN before the scan end, and a
+// stored fire blocks that tick while it is less than the cooldown older, so a
+// fire this far back can still block one.
+export const PRIOR_FIRE_LOOKBACK_MIN =
+  SCAN_WINDOW_MIN + LOTTERY_SPEC_V4.cooldownMin;
 
 /** How many times a slice that overflows Neon's response cap may be halved. */
 export const MAX_SPLIT_DEPTH = 3;

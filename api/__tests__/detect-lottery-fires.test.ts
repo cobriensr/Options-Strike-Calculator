@@ -1,7 +1,18 @@
 // @vitest-environment node
 
-import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
+import { PGlite } from '@electric-sql/pglite';
 import { mockRequest, mockResponse, cronHealthEvent } from './helpers';
+import { applyMigration } from './pglite-migrations';
 import type { AnchorLegs, AnchorRequest } from '../_lib/anchor-legs.js';
 import type { SpreadLeg } from '../../src/types/spread-legs.js';
 import {
@@ -38,8 +49,10 @@ const LOTTERY_ROUTES = {
   winRates: /AVG\(daily_rate\)/,
   // The tick scan: one query per one-minute slice, TICK_SLICES in parallel.
   ticks: /FROM ws_option_trades/,
-  // The cooldown seed: latest trigger per chain in the last 10 minutes.
+  // The cooldown seed: latest trigger per chain in the last 12 minutes.
   priorFires: /MAX\(trigger_time_ct\)/,
+  // The repeat guard: today's stored fires under the cooldown apart.
+  repeats: /LAG\(trigger_time_ct\)/,
   // Take-It prefetch: recent lottery fires, and recent Silent Boom alerts.
   recentFires: /trigger_time_ct AS fire_time/,
   recentSilentBoom: /FROM silent_boom_alerts/,
@@ -663,6 +676,7 @@ describe('detect-lottery-fires handler', () => {
       spotExposures: 1,
       insert: 1,
       tierMonitor: 1,
+      repeats: 1,
     });
   });
 
@@ -1883,6 +1897,7 @@ describe('detect-lottery-fires handler', () => {
       strikeExposures: 1,
       insert: 1,
       tierMonitor: 1,
+      repeats: 1,
     });
   });
 
@@ -1908,11 +1923,12 @@ describe('detect-lottery-fires handler', () => {
     });
     // No chain qualifies: no flow series, no macro, no INSERT. Only the scan,
     // the seed query (it started with the scan, before this was known; its
-    // answer is unused) and the monitor run.
+    // answer is unused) and the monitor step's two queries run.
     expect(router.counts()).toEqual({
       ticks: TICK_SLICES,
       priorFires: 1,
       tierMonitor: 1,
+      repeats: 1,
     });
   });
 
@@ -1939,6 +1955,7 @@ describe('detect-lottery-fires handler', () => {
       ticks: TICK_SLICES,
       priorFires: 1,
       tierMonitor: 1,
+      repeats: 1,
     });
     expect(extractAllInsertBinds(mockSql, 'lottery_finder_fires')).toEqual([]);
   });
@@ -1968,11 +1985,12 @@ describe('detect-lottery-fires handler', () => {
     // The fire was detected but the mode classifier dropped it as
     // OUT_OF_UNIVERSE, so there is no flow series, macro lookup or INSERT.
     // Only the scan, the prior-fires lookup (the chain passed min-prints) and
-    // the post-loop tier monitor ran.
+    // the post-loop monitor step ran.
     expect(router.counts()).toEqual({
       ticks: TICK_SLICES,
       priorFires: 1,
       tierMonitor: 1,
+      repeats: 1,
     });
   });
 
@@ -2104,11 +2122,12 @@ describe('detect-lottery-fires handler', () => {
     });
     // The cooldown suppresses the fire before it reaches the flow series, the
     // macro queries or the INSERT: only the scan, the prior-fires seed and
-    // the post-loop tier monitor ran.
+    // the post-loop monitor step ran.
     expect(router.counts()).toEqual({
       ticks: TICK_SLICES,
       priorFires: 1,
       tierMonitor: 1,
+      repeats: 1,
     });
   });
 
@@ -5488,7 +5507,7 @@ describe('detect-lottery-fires handler', () => {
       );
       // The seed and both Take-It lookbacks count back from the same instant.
       expect(router.calls('priorFires').map((c) => c.params)).toEqual([
-        [GUARD.today, SCAN_END, 10],
+        [GUARD.today, SCAN_END, 12],
       ]);
       expect(router.calls('recentFires').map((c) => c.params)).toEqual([
         [GUARD.today, SCAN_END, 35],
@@ -5786,7 +5805,12 @@ describe('detect-lottery-fires handler', () => {
         expect(Sentry.captureException).toHaveBeenCalledWith(sliceError);
         // Not read as a smaller window: nothing after the scan ran.
         const ran = router.ran();
-        for (const route of ['flowSeries', 'insert', 'tierMonitor'] as const) {
+        for (const route of [
+          'flowSeries',
+          'insert',
+          'tierMonitor',
+          'repeats',
+        ] as const) {
           expect(ran).not.toContain(route);
         }
         expect(Sentry.captureMessage).toHaveBeenCalledWith(
@@ -5862,6 +5886,238 @@ describe('detect-lottery-fires handler', () => {
           cronHealthEvent('detect-lottery-fires', 'cron-exception'),
         );
       });
+    });
+  });
+
+  // The router only matches SQL text, so these answer the cooldown seed and the
+  // repeat count by running the statement the cron sent on pglite, against
+  // lottery_finder_fires as migration #110 builds it.
+  describe('cooldown seed and repeat guard, on the real SQL', () => {
+    const SCAN_END = '2026-05-01T14:00:00.000Z';
+    const MINUTE = 60_000;
+    const ago = (ms: number): string =>
+      new Date(Date.parse(SCAN_END) - ms).toISOString();
+    const SNDK_CHAIN = 'SNDK260501C01175000';
+    const TSLA_CHAIN = 'TSLA260501C01175000';
+
+    let pg: PGlite;
+
+    beforeAll(async () => {
+      pg = await PGlite.create();
+      await applyMigration(pg, 110);
+    }, 120_000);
+
+    afterAll(async () => {
+      await pg.close();
+    });
+
+    beforeEach(async () => {
+      await pg.query('TRUNCATE lottery_finder_fires RESTART IDENTITY');
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date(SCAN_END));
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function storeFire(
+      chain: string,
+      triggerIso: string,
+      date = GUARD.today,
+    ): Promise<void> {
+      await pg.query(
+        `INSERT INTO lottery_finder_fires (
+           date, trigger_time_ct, entry_time_ct, option_chain_id,
+           underlying_symbol, option_type, strike, expiry, dte,
+           trigger_vol_to_oi_window, trigger_vol_to_oi_cum, trigger_iv,
+           trigger_delta, trigger_ask_pct, trigger_window_size,
+           trigger_window_prints, entry_price, open_interest, spot_at_first,
+           alert_seq, flow_quad, tod, mode, reload_tagged,
+           cheap_call_pm_tagged)
+         VALUES (
+           $1, $2, $2, $3, 'SNDK', 'C', 100, '2026-05-01', 0,
+           1, 1, 1, 1, 1, 1, 1, 1, 1, 100, 1, 'call_ask', 'MID',
+           'A_intraday_0DTE', false, false)`,
+        [date, triggerIso, chain],
+      );
+    }
+
+    // Runs the route's statement on pglite and keeps every row it returned.
+    function runOnPglite(route: 'priorFires' | 'repeats'): unknown[] {
+      const returned: unknown[] = [];
+      router.on(route, async (call) => {
+        const { rows } = await pg.query(call.text, call.params);
+        returned.push(...rows);
+        return rows;
+      });
+      return returned;
+    }
+
+    // The fireable stream moved to the front of the slice, 1 s apart from
+    // scanEnd - 7 min: its 5th print clears every gate.
+    const frontOfSlice = (ticker: string, chain: string) =>
+      streamFor(ticker, chain).map((t, i) => ({
+        ...t,
+        executed_at: ago(7 * MINUTE - i * 1000),
+      }));
+
+    it('seeds a fire 11 minutes back and not one 13 minutes back', async () => {
+      // The slice's first print is 7 min before scanEnd and the cooldown is 5,
+      // so a fire up to 12 min back can still block a print. Two chains: on
+      // one, MAX would hide whether the older row was read.
+      await storeFire(SNDK_CHAIN, ago(11 * MINUTE));
+      await storeFire(TSLA_CHAIN, ago(13 * MINUTE));
+      stageTicks([
+        ...frontOfSlice('SNDK', SNDK_CHAIN),
+        ...frontOfSlice('TSLA', TSLA_CHAIN),
+      ]);
+      const seeded = runOnPglite('priorFires');
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      expect(seeded).toEqual([
+        expect.objectContaining({ option_chain_id: SNDK_CHAIN }),
+      ]);
+      expect(res._json).toMatchObject({ priorSeeds: 1 });
+    });
+
+    it.each([
+      // The trigger is 4 min 4 s after the stored fire: inside the cooldown.
+      [11, 0],
+      // 6 min after it. The stream does pass every gate, so the zero above is
+      // the cooldown's doing.
+      [13, 1],
+    ])(
+      'with a stored fire %i min back, writes %i fire(s) for a front-of-slice trigger',
+      async (minutesBack, written) => {
+        await storeFire(SNDK_CHAIN, ago(minutesBack * MINUTE));
+        stageTicks(frontOfSlice('SNDK', SNDK_CHAIN));
+        router.on('insert', [{ id: 42 }]);
+        runOnPglite('priorFires');
+
+        const res = mockResponse();
+        await handler(authorizedReq(), res);
+
+        expect(res._status).toBe(200);
+        expect(res._json).toMatchObject({
+          totalFires: written,
+          inserted: written,
+        });
+        expect(router.calls('insert')).toHaveLength(written);
+      },
+    );
+
+    it('warns under one fingerprint a day, naming the count and five chains, when stored fires are under 300 s apart', async () => {
+      // Six chains with one repeat each (240 s), and one with two (100 s): 8
+      // repeats on 7 chains. The warning names the five worst.
+      const chains = [1, 2, 3, 4, 5, 6, 7].map((n) => `MADE260501C0000${n}000`);
+      for (const chain of chains.slice(0, 6)) {
+        await storeFire(chain, ago(30 * MINUTE));
+        await storeFire(chain, ago(26 * MINUTE));
+      }
+      const worst = chains[6]!;
+      await storeFire(worst, ago(30 * MINUTE));
+      await storeFire(worst, ago(30 * MINUTE - 100_000));
+      await storeFire(worst, ago(30 * MINUTE - 200_000));
+      runOnPglite('repeats');
+      // Four prints: below the floor, so nothing fires and only the guard warns.
+      stageTicks(fireableSndkStream().slice(0, 4));
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      const named = [worst, ...chains.slice(0, 4)];
+      expect(mockSentryCaptureMessage).toHaveBeenCalledTimes(1);
+      expect(mockSentryCaptureMessage).toHaveBeenCalledWith(
+        `detect-lottery-fires: 8 repeat fire(s) stored today, under 5 min after the chain's previous fire: ${named.join(', ')}`,
+        {
+          level: 'warning',
+          fingerprint: [
+            'detect-lottery-fires',
+            'cooldown-repeat',
+            '2026-05-01',
+          ],
+          tags: {
+            'cron.job': 'detect-lottery-fires',
+            'cron.anomaly': 'cooldown-repeat',
+          },
+          extra: { cooldownRepeatsToday: 8, chains: named },
+        },
+      );
+      expect(logger.warn).toHaveBeenCalledWith(
+        { cooldownRepeatsToday: 8, chains: named },
+        'detect-lottery-fires: stored fires inside the cooldown',
+      );
+      // The guard reports; it doesn't fail or degrade the run.
+      expect(res._json).toMatchObject({
+        status: 'success',
+        cooldownRepeatsToday: 8,
+      });
+      expect(vi.mocked(reportCronRun).mock.calls[0]![1]).toMatchObject({
+        cooldownRepeatsToday: 8,
+      });
+      expect(AXIOM_TOP_LEVEL_KEYS.has('cooldownRepeatsToday')).toBe(false);
+    });
+
+    it('raises nothing when no chain has two fires under 300 s apart today', async () => {
+      // Exactly 300 s, then 600 s, on one chain (a 300 s gap is allowed: the
+      // detector blocks only under it). Another chain 60 s after its first
+      // fire. A pair 60 s apart yesterday.
+      await storeFire(SNDK_CHAIN, ago(20 * MINUTE));
+      await storeFire(SNDK_CHAIN, ago(15 * MINUTE));
+      await storeFire(SNDK_CHAIN, ago(5 * MINUTE));
+      await storeFire(TSLA_CHAIN, ago(19 * MINUTE));
+      await storeFire(TSLA_CHAIN, '2026-04-30T15:00:00.000Z', '2026-04-30');
+      await storeFire(TSLA_CHAIN, '2026-04-30T15:01:00.000Z', '2026-04-30');
+      runOnPglite('repeats');
+      stageTicks(fireableSndkStream().slice(0, 4));
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      expect(res._json).toMatchObject({
+        status: 'success',
+        cooldownRepeatsToday: 0,
+      });
+      expect(mockSentryCaptureMessage).not.toHaveBeenCalled();
+    });
+
+    it('reports a failed repeat count, says it is unknown and finishes the run', async () => {
+      const failure = new Error('repeat count down');
+      router.on('repeats', failure);
+      router.on('tierMonitor', [
+        { score: 5, qas: 13, direction_gated: false, inversion_quintile: 3 },
+      ]);
+      router.on('insert', [{ id: 42 }]);
+      stageTicks(fireableSndkStream());
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      // The fire is written, the tier monitor still answered, and the count is
+      // null: never 0, which would read as "no repeats".
+      expect(res._status).toBe(200);
+      expect(res._json).toMatchObject({
+        status: 'success',
+        rows: 1,
+        feedTier1: 1,
+        cooldownRepeatsToday: null,
+      });
+      expect(Sentry.captureException).toHaveBeenCalledWith(failure, {
+        level: 'warning',
+        fingerprint: ['detect-lottery-fires', 'cooldown-repeat-count-failed'],
+        tags: {
+          'cron.job': 'detect-lottery-fires',
+          'cron.anomaly': 'cooldown-repeat-count-failed',
+        },
+      });
+      expect(logger.warn).toHaveBeenCalledWith(
+        { err: failure },
+        'detect-lottery-fires: cooldown repeat count failed (non-fatal)',
+      );
+      expect(mockSentryCaptureMessage).not.toHaveBeenCalled();
     });
   });
 });

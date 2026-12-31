@@ -32,6 +32,7 @@ import {
   PRIOR_FIRE_LOOKBACK_MIN,
   scanLotteryTicks,
 } from '../_lib/lottery-tick-scan.js';
+import { LOTTERY_SPEC_V4 } from '../_lib/lottery-finder.js';
 import {
   anchorKey,
   applyClusterBonus,
@@ -135,7 +136,8 @@ export default withCronInstrumentation(
     //                   parallel), candles, GexBot, Take-It scoring, INSERT
     //   insert, candles summed over the per-fire loop, so both are inside
     //                   pass2
-    //   tierMonitor     the post-loop feed-tier query
+    //   tierMonitor     the post-loop feed-tier query and the repeat count,
+    //                   run together
     //   total           handler start to the end, including untimed glue
     //                   such as grouping rows
     // tickScan and seeds start together, and takeitPrefetch with them or soon
@@ -227,9 +229,11 @@ export default withCronInstrumentation(
     const scanPromise = timed('tickScan', () => scanLotteryTicks(db, scanEnd));
 
     // 2. The cooldown seed: every chain's latest fire in the last
-    //    PRIOR_FIRE_LOOKBACK_MIN minutes, so successive cron runs don't
-    //    re-qualify the next tick within the 5-min window. Without this, the
-    //    in-memory cooldown in detectChainFires resets each invocation and
+    //    PRIOR_FIRE_LOOKBACK_MIN minutes (12: the scan window plus the
+    //    cooldown, so every stored fire that can block a tick of the slice),
+    //    so successive cron runs don't re-qualify the next tick within the
+    //    5-min window. Without this, the in-memory cooldown in
+    //    detectChainFires resets each invocation and
     //    the same logical trigger emits 2-7 rows with slightly later
     //    trigger_time_ct values — bypassing the unique index. It can't wait
     //    for the scan to learn which chains qualify, so it asks for all of
@@ -735,6 +739,38 @@ export default withCronInstrumentation(
     let feedTier2 = 0;
     let feedTier3 = 0;
     const tierMonitorStartedAt = performance.now();
+    // Repeat guard (spec 2026-12-30-lottery-cooldown-seed-fix.md, 1a): today's
+    // stored fires that came under the cooldown after the chain's previous
+    // one, which the seed above is meant to stop. Two runs that overlap, or a
+    // print that lands late, could still write one. It is a statement of its
+    // own beside the tier query: a failed tier query is only logged, while a
+    // failed count also goes to Sentry, and running the two together keeps the
+    // step within one query's retry time. Its failure is held here, so the
+    // count can read null (unknown), never 0.
+    const repeatsPromise = withDbRetry(
+      () => db`
+        SELECT option_chain_id, COUNT(*)::int AS repeats
+        FROM (
+          SELECT option_chain_id,
+                 trigger_time_ct - LAG(trigger_time_ct) OVER (
+                   PARTITION BY option_chain_id ORDER BY trigger_time_ct
+                 ) AS gap
+          FROM lottery_finder_fires
+          WHERE date = ${ctx.today}::date
+        ) g
+        WHERE gap < ${LOTTERY_SPEC_V4.cooldownMin}::int * INTERVAL '1 minute'
+        GROUP BY option_chain_id
+        ORDER BY repeats DESC, option_chain_id
+      `,
+      2,
+      10_000,
+    ).then(
+      (rows) => ({
+        ok: true as const,
+        rows: rows as { option_chain_id: string; repeats: number }[],
+      }),
+      (err: unknown) => ({ ok: false as const, err }),
+    );
     try {
       const todays = (await withDbRetry(
         () => db`
@@ -780,7 +816,47 @@ export default withCronInstrumentation(
         'detect-lottery-fires: feed-tier monitor query failed (non-fatal)',
       );
     }
+    const repeats = await repeatsPromise;
     stageMs.tierMonitor = msSince(tierMonitorStartedAt);
+
+    let cooldownRepeatsToday: number | null = null;
+    if (repeats.ok) {
+      cooldownRepeatsToday = repeats.rows.reduce((n, r) => n + r.repeats, 0);
+      if (cooldownRepeatsToday > 0) {
+        const chains = repeats.rows.slice(0, 5).map((r) => r.option_chain_id);
+        const detail = { cooldownRepeatsToday, chains };
+        ctx.logger.warn(
+          detail,
+          'detect-lottery-fires: stored fires inside the cooldown',
+        );
+        // The date is in the fingerprint: one issue a day, not one a minute.
+        Sentry.captureMessage(
+          `detect-lottery-fires: ${cooldownRepeatsToday} repeat fire(s) stored today, under ${LOTTERY_SPEC_V4.cooldownMin} min after the chain's previous fire: ${chains.join(', ')}`,
+          {
+            level: 'warning',
+            fingerprint: ['detect-lottery-fires', 'cooldown-repeat', ctx.today],
+            tags: {
+              'cron.job': 'detect-lottery-fires',
+              'cron.anomaly': 'cooldown-repeat',
+            },
+            extra: detail,
+          },
+        );
+      }
+    } else {
+      ctx.logger.warn(
+        { err: repeats.err },
+        'detect-lottery-fires: cooldown repeat count failed (non-fatal)',
+      );
+      Sentry.captureException(repeats.err, {
+        level: 'warning',
+        fingerprint: ['detect-lottery-fires', 'cooldown-repeat-count-failed'],
+        tags: {
+          'cron.job': 'detect-lottery-fires',
+          'cron.anomaly': 'cooldown-repeat-count-failed',
+        },
+      });
+    }
 
     // Candle and flow-series problems leave columns null on the row; the
     // fire itself is written. Each kind is reported once per run, with its
@@ -922,6 +998,7 @@ export default withCronInstrumentation(
         feedTier1,
         feedTier2,
         feedTier3,
+        cooldownRepeatsToday,
         priorSeeds: priorByChain.size,
         gexHits,
         gexMisses,
@@ -1009,6 +1086,8 @@ export default withCronInstrumentation(
         feedTier1,
         feedTier2,
         feedTier3,
+        // A new key, so it lands in Axiom `meta`. null: the count query failed.
+        cooldownRepeatsToday,
         priorSeeds: priorByChain.size,
         gexHits,
         gexMisses,
