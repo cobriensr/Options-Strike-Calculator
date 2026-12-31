@@ -32,6 +32,8 @@ The owner approved this table as written:
 | global config (package files, `vite.config`, tsconfig, test setup) | the full suite, as today |
 | a mix | the union of the rows it touches |
 
+**Note 2026-12-31:** the global config row, and Design 1's rule that a `global` or unknown path gets the full plan, now hold on `main` only. On a branch the commits before the last get a branch gate, and one full gate runs before the push. See `2026-12-30-gate-reach-and-branch-gates-design.md`, Part 2.
+
 In the owner's words: "ml isnt vitest, its python, docs dont touch vitest and scripts shouldn't be tested with src and api." Cross-area edges are to be listed explicitly, not guessed. One example: a `scripts/` test that reads `api/` files as text has to run when `api/` changes. The owner also asked for the pre-steps to be cached.
 
 ## Facts (read from the code and installed packages, 2026-12-04)

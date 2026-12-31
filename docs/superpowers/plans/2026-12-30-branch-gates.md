@@ -114,7 +114,7 @@ export function addFullSeal(commonDir, entry) // void
 export async function recordFullGate({ tree, plan, startTree }) // { recorded: boolean, line: string }
 ```
 
-- [ ] **Step 1: Write the failing tests for the file itself** (`full-gate-record.test.mjs`)
+- [x] **Step 1: Write the failing tests for the file itself** (`full-gate-record.test.mjs`)
 
 | Case                                                                           | Expected                                                       |
 | ------------------------------------------------------------------------------ | -------------------------------------------------------------- |
@@ -124,7 +124,7 @@ export async function recordFullGate({ tree, plan, startTree }) // { recorded: b
 | The path is a folder, so it can't be read                                      | Throws                                                         |
 | Two worktrees of one scratch repo                                              | A line added from one is read from the other (same common dir) |
 
-- [ ] **Step 2: Write the failing tests for `recordFullGate`,** in a scratch repo with an `origin/main` (`levelWithOrigin` in `review-gate.fixtures.mjs`)
+- [x] **Step 2: Write the failing tests for `recordFullGate`,** in a scratch repo with an `origin/main` (`levelWithOrigin` in `review-gate.fixtures.mjs`)
 
 | During the run                                                                         | Recorded                                         |
 | -------------------------------------------------------------------------------------- | ------------------------------------------------ |
@@ -138,18 +138,18 @@ export async function recordFullGate({ tree, plan, startTree }) // { recorded: b
 | `origin/main` is missing, so `changedPaths()` is null                                  | No                                               |
 | `startTree` is null                                                                    | No                                               |
 
-- [ ] **Step 3: Write the failing CLI tests** (`review-gate.plan.cli.test.mjs`)
+- [x] **Step 3: Write the failing CLI tests** (`review-gate.plan.cli.test.mjs`)
   - A passing `run --full` with a `package.json` change adds one line, whose `tree` is the marker's.
   - A chain that fails adds none, and neither does a passing plan that is not full.
   - The record file's path is a folder: the gate still exits 0 and seals, stdout holds the "NOT on record" line, and stderr is empty.
   - A `seal` of a full plan whose plan record has no start tree exits 0, prints "NOT on record" with `the tree it started from is unknown`, and adds no line.
   - `review-summary` over a passing full log that ends with either new line still reads every stage as `pass`.
-- [ ] **Step 4: Run them, and watch them fail**
+- [x] **Step 4: Run them, and watch them fail**
 
 Run: `npm run test:scripts -- scripts/_lib/full-gate-record.test.mjs`
 Expected: FAIL, cannot find module `./full-gate-record.mjs`
 
-- [ ] **Step 5: Implement**
+- [x] **Step 5: Implement**
   - `runQueued` takes `workingTree()` just before `writePlanRecord`, for a full plan only. A failure there stops the gate before its chain: the same call would fail at the seal, 27 minutes later.
   - `recordFullGate` lists the paths of `changedPaths()` that `needsFullGate`. It compares the two trees with `git diff --name-only --no-renames -z <start> <end>`, keeps the paths that `needsFullGate`, and checks each: the blob at the end must equal `prettierText` of the blob at the start. It imports Prettier only when there is a path to check, and only for an extension in `EXTENSIONS`. Any other difference counts as an edit.
   - `addFullSeal` reads the lines, keeps the last 99, adds the new one, writes a temp file beside the target and renames it. Only a full gate writes here, and it holds the main lock, so there is one writer. Say so in its comment.
@@ -168,12 +168,12 @@ review-gate: this full gate is NOT on record for the push: <why>. Run `npm run r
 
 - `format-staged.mjs` calls `prettierText` with the `prettier` it loads itself, so a missing Prettier fails the way it does today.
 - Add the prefixes `full-gate` and `prettier-text`. `EXTENSIONS` moves so that no gate module imports `format-staged.mjs`, which would then need a prefix of its own.
-- [ ] **Step 6: Run the touched test files, then the gate.** `format-staged.test.mjs` passes unedited, and so does every `stderr` assertion in `review-gate*.test.mjs`.
+- [x] **Step 6: Run the touched test files, then the gate.** `format-staged.test.mjs` passes unedited, and so does every `stderr` assertion in `review-gate*.test.mjs`.
 
 Run: `npm run review -- --full`
 Expected: exit 0, and the log's last lines hold `full gate on record for the push`.
 
-- [ ] **Step 7: Make two commits** under that one gate: `refactor(format): Move the Prettier step into a module of its own` (`prettier-text.mjs` and `format-staged.mjs`), then `feat(gate): Record every full gate so a push can be checked against it`
+- [x] **Step 7: Make two commits** under that one gate: `refactor(format): Move the Prettier step into a module of its own` (`prettier-text.mjs` and `format-staged.mjs`), then `feat(gate): Record every full gate so a push can be checked against it`
 
 ---
 
@@ -203,7 +203,7 @@ export function diffPaths(revs, env)      // string[]: `git diff --name-only --n
 export function main({ pushText, env })   // 0 | 1
 ```
 
-- [ ] **Step 1: Write the failing tests** (`full-gate-push.test.mjs`), over `seededRepo`, `commitOn`, `mergeOn` and `pushLine` from `push-repo.fixtures.mjs`. Lines are added with `addFullSeal`, and a tree id comes from `git rev-parse <commit>^{tree}`.
+- [x] **Step 1: Write the failing tests** (`full-gate-push.test.mjs`), over `seededRepo`, `commitOn`, `mergeOn` and `pushLine` from `push-repo.fixtures.mjs`. Lines are added with `addFullSeal`, and a tree id comes from `git rev-parse <commit>^{tree}`.
 
 | Push                                                                       | Result                                            |
 | -------------------------------------------------------------------------- | ------------------------------------------------- |
@@ -230,7 +230,7 @@ export function main({ pushText, env })   // 0 | 1
 | The record file's path is a folder                                         | Throws (`pre-push.mjs` turns that into a refusal) |
 | The local commit is an id this clone doesn't have, so `git diff` fails     | Throws                                            |
 
-- [ ] **Step 2: Write the failing tests for reverts,** with real `git revert` commits of commits already on the remote's main, and no record
+- [x] **Step 2: Write the failing tests for reverts,** with real `git revert` commits of commits already on the remote's main, and no record
 
 | Push                                                                                      | Result                                |
 | ----------------------------------------------------------------------------------------- | ------------------------------------- |
@@ -247,39 +247,40 @@ export function main({ pushText, env })   // 0 | 1
 | A revert of a merge commit                                                                | 1                                     |
 | A clean revert, while `git merge-tree` exits 128 (mock only that call in `./git-run.mjs`) | Throws, and is not read as a conflict |
 
-- [ ] **Step 3: Extend `pre-push.test.mjs`:** `PUSH_GUARDS` names, in order: `nightly-push-window`, `uw-stream-push-window`, `full-gate-push`. Push a `package.json` change through the real hook (`hookedPush`): refused with no record, accepted with one. An older case in any test that pushes a path in no area through the hook moves to a path the guard ignores.
-- [ ] **Step 4: Run them, and watch them fail**
+- [x] **Step 3: Extend `pre-push.test.mjs`:** `PUSH_GUARDS` names, in order: `nightly-push-window`, `uw-stream-push-window`, `full-gate-push`. Push a `package.json` change through the real hook (`hookedPush`): refused with no record, accepted with one. An older case in any test that pushes a path in no area through the hook moves to a path the guard ignores.
+- [x] **Step 4: Run them, and watch them fail**
 
 Run: `npm run test:scripts -- scripts/_lib/full-gate-push.test.mjs`
 Expected: FAIL, cannot find module `./full-gate-push.mjs`
 
-- [ ] **Step 5: Implement the rule.** For each of `pushesToMain`:
+- [x] **Step 5: Implement the rule.** For each of `pushesToMain`:
   1. `base` is `remote`, or `git merge-base origin/main <local>` for a new main. `needed` is `diffPaths([base, local])` filtered by `needsFullGate`. None: go on to the next push.
   2. Drop the paths a clean revert explains (below). None left: go on.
   3. Read the records from `git rev-parse --path-format=absolute --git-common-dir`, newest first. Drop the ones whose tree is gone, asked in one `git cat-file --batch-check`.
   4. For each record, a mismatch is a path in `needed` or in its own `paths` that `diffPaths([record.tree, local])` lists. No mismatch: covered, stop there. Otherwise keep the record with the fewest, the newer one on a tie.
   5. Nothing covers it: print the refusal and return 1.
-- [ ] **Step 6: Implement the revert exemption.** If no commit in `remote..local` has the revert line, skip all of it. Otherwise a path is exempt when at least one commit in the range changes it against its first parent, and each such commit `c` passes all of these:
+- [x] **Step 6: Implement the revert exemption.** If no commit in `remote..local` has the revert line, skip all of it. Otherwise a path is exempt when at least one commit in the range changes it against its first parent, and each such commit `c` passes all of these:
   - its message has exactly one match of `/^This reverts commit ([0-9a-f]{40})\b/gm`, and it has one parent;
   - the target `t` has one parent, is an ancestor of the remote's main, and has no such line itself;
   - `git --no-replace-objects merge-tree --write-tree -z --name-only --no-messages --merge-base=<t> <c>^ <t>^` exits 0 or 1. Its output is a tree id, then the conflicted paths, each ended by a NUL (probed 2026-12-30, git 2.55). The path is not among the conflicted ones, and `diffPaths([<that tree>, c])` doesn't list it.
   - Any other exit is a git failure, and throws.
-- [ ] **Step 7: Write the refusal.** A block with no paths is left out, and the first block's second sentence is left out when there is no record at all:
+  - (as built) No path is exempt unless the push is a straight line: the remote's main is an ancestor of the pushed commit, and no commit in between is a merge (`revertedPaths` in `scripts/_lib/full-gate-push.mjs`). Off that line a change can be in no commit of its own.
+- [x] **Step 7: Write the refusal.** (as built) A block with no paths is left out. The first line keeps its second sentence whenever it lists files, also when there is no record at all:
 
 ```text
-full-gate-push: push to main refused. These files need a full gate, and no recorded one ran on them as they are pushed:
+full-gate-push: push to main refused. These files still need a full gate, run on all of the push's gate and config files together:
   package.json
 The closest full gate also ran with these, which the push doesn't have that way. Before the next one, commit them, take them out, or, if they came from main, rebase onto origin/main:
   stray.txt
-Run `npm run review -- --full`, then push again. A clean `git revert` of a commit on main needs no gate.
+Run `npm run review -- --full`, then push again. A clean `git revert` of a commit on main needs no gate, unless the push has a merge commit: then rebase onto origin/main first.
 ```
 
-- [ ] **Step 8: Update the texts**
+- [x] **Step 8: Update the texts**
   - `.githooks/pre-push` header: the third guard, that it has no override, and the line for a missing node, which becomes `pre-push: node not found, push guards skipped`. (The push scan refuses such a push anyway.) Two tests hold the old line: `pre-push.test.mjs` and `nightly-push-window.test.mjs`.
   - `scripts/README.md`: the record under the `review-gate.mjs` entry, and the guard where it lists `pre-push`'s checks. Include the limit: the guard that runs is the one in the checkout that pushes.
   - The texts that name what stops while `core.hooksPath` is off, which gain "the full-gate push check": `private-content-push.sh` (the comment above `hooks_off`, and `hooks_off`), its copy in `private-content.hook.test.mjs`, and `scripts/README.md`, "Push scan setup".
   - `nightly/README.md`: with no `node`, the hook lets the push through "with every push guard skipped", not "both". The file is not on the nightly watch paths, so the push needs no window.
-- [ ] **Step 9: Run the touched files and the gate, then make two commits** under it: `refactor(push): Share the parsing of git's pre-push lines` (`pushed-paths.mjs`), then `feat(gate): Refuse a push whose gate files no full gate tested`
+- [x] **Step 9: Run the touched files and the gate, then make two commits** under it: `refactor(push): Share the parsing of git's pre-push lines` (`pushed-paths.mjs`), then `feat(gate): Refuse a push whose gate files no full gate tested`
 
 **After the task review, the controller pushes Tasks 1 and 2.** The new guard checks that very push, against the record Task 2's gate wrote. Then tell the user and the other sessions, `feat/stored-values` and `feat/cron-monitor-trim` by name: a branch with an unpushed `global` change whose full gate ran before this has no record, and needs one more.
 
@@ -295,7 +296,7 @@ Run `npm run review -- --full`, then push again. A clean `git revert` of a commi
 
 - Produces: `READS_ONLY_SPAWNED` in place of `READS_ONLY_COVERED`. Its premise: each entry is a spawn test that reads repo paths only to run a script, which `spawn-reach.mjs` follows.
 
-- [ ] **Step 1: Write the failing test:** a table of path → tests `rulesFor([path])` must hold. The first seven rows come from Part 1's proof run (its list 2). The rest were found by search, because the proof covered only the `scripts` config and didn't log `cpSync`.
+- [x] **Step 1: Write the failing test:** a table of path → tests `rulesFor([path])` must hold. The first seven rows come from Part 1's proof run (its list 2). The rest were found by search, because the proof covered only the `scripts` config and didn't log `cpSync`.
 
 | Path                                                                                                                             | Tests                                                                                                                                                                                                                                  |
 | -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -311,19 +312,21 @@ Run `npm run review -- --full`, then push again. A clean `git revert` of a commi
 | `setup.ts`, `db-guard.ts`, `net-guard.ts` in `src/__tests__/`                                                                    | `api/__tests__/no-database-guard.test.ts`, whose nested Vitest run loads them                                                                                                                                                          |
 | `scripts/_lib/gate-select-fixtures/**`                                                                                           | `gate-select.cli`, which copies the folder with `cpSync`                                                                                                                                                                               |
 
-- [ ] **Step 2: Write the failing guard test:** every `READS_ONLY_SPAWNED` entry is in `SCRIPTS_SPAWN_TEST_FILES`. (`spawn-closure-guard.test.mjs` already fails a spawn test there that neither names its script, declares it nor gives a reason.)
-- [ ] **Step 3: Run them, and watch them fail**
+(as built) The `net-guard.ts` row also names `src/__tests__/no-network-guard.jsdom.test.ts`, which gets the network block through `setup.ts` and not by an import.
+
+- [x] **Step 2: Write the failing guard test:** every `READS_ONLY_SPAWNED` entry is in `SCRIPTS_SPAWN_TEST_FILES`. (`spawn-closure-guard.test.mjs` already fails a spawn test there that neither names its script, declares it nor gives a reason.)
+- [x] **Step 3: Run them, and watch them fail**
 
 Run: `npm run test:scripts -- scripts/_lib/gate-plan.test.mjs`
 Expected: FAIL on the missing rows and the missing export
 
-- [ ] **Step 4: Add the rows,** each with its `why`. A test that gains a row leaves the `READS_ONLY` list, which the guard "in one place only" checks. These 11 stay: `build-output`, `coverage-floor`, `gate-lock`, `gate-time-limits-reporter.spawn`, `prune-worktrees`, `review-gate.cli`, `session-status.cli`, `spec-review-check.cli`, `sync-deps`, `tooling-syntax`, `watch-deploy.cli`. Add the new spawn tests to `SPAWN_RULE_TESTS`; its test names them.
-- [ ] **Step 5: Check the rows against the proof run.** Copy `F:\dev\strike-calculator\docs\tmp\gate-scripts-reach-2026-12-30\proof` to a scratch folder and run its `compare.mjs` there (it reads this worktree's code).
+- [x] **Step 4: Add the rows,** each with its `why`. A test that gains a row leaves the `READS_ONLY` list, which the guard "in one place only" checks. These 11 stay: `build-output`, `coverage-floor`, `gate-lock`, `gate-time-limits-reporter.spawn`, `prune-worktrees`, `review-gate.cli`, `session-status.cli`, `spec-review-check.cli`, `sync-deps`, `tooling-syntax`, `watch-deploy.cli`. Add the new spawn tests to `SPAWN_RULE_TESTS`; its test names them.
+- [x] **Step 5: Check the rows against the proof run.** Copy `F:\dev\strike-calculator\docs\tmp\gate-scripts-reach-2026-12-30\proof` to a scratch folder and run its `compare.mjs` there (it reads this worktree's code).
 
 Expected: list 2, the `global` gaps, is empty.
 
-- [ ] **Step 6: Search for readers the proof could not see,** and put the result in the report as a table: each test file in `src/`, `api/` and `scripts/_lib/` that holds a `global` file's name in a quoted string, and why it needs a row, or doesn't (the name is in a scratch repo, a message or a comment; or the import graph or the walk finds it). Add any row that is missing.
-- [ ] **Step 7: Run the gate and commit** `feat(gate): Name the tests that read the gate's own files`
+- [x] **Step 6: Search for readers the proof could not see,** and put the result in the report as a table: each test file in `src/`, `api/` and `scripts/_lib/` that holds a `global` file's name in a quoted string, and why it needs a row, or doesn't (the name is in a scratch repo, a message or a comment; or the import graph or the walk finds it). Add any row that is missing.
+- [x] **Step 7: Run the gate and commit** `feat(gate): Name the tests that read the gate's own files`
 
 ---
 
@@ -350,7 +353,7 @@ export function branchHint(plan)     // string, '' when the plan is not a branch
 export function branchReminder(plan) // string, '' when the plan is not a branch plan
 ```
 
-- [ ] **Step 1: Write the failing tests for `onBranch`,** in scratch repos
+- [x] **Step 1: Write the failing tests for `onBranch`,** in scratch repos
 
 | `HEAD`                                                                                            | Result            |
 | ------------------------------------------------------------------------------------------------- | ----------------- |
@@ -362,7 +365,7 @@ export function branchReminder(plan) // string, '' when the plan is not a branch
 | A linked worktree on `topic`, with the main checkout on `main`                                    | true              |
 | Not a repository                                                                                  | Throws `GitError` |
 
-- [ ] **Step 2: Write the failing tests for the plan**
+- [x] **Step 2: Write the failing tests for the plan**
 
 | `buildPlan` input                                                         | Expected                                                           |
 | ------------------------------------------------------------------------- | ------------------------------------------------------------------ |
@@ -382,13 +385,13 @@ And for the rest:
 - `parsePlanLine` is null for `branch` or `branch+global` without brackets, with one stage in the brackets, and for `global+branch`.
 - A plan with a `global` area and neither `full` nor `branch` still gives the `review:steps` chain (the case is there today; keep it).
 - `shouldClearCaches` is true for a branch plan with any one of `package.json`, `package-lock.json`, `eslint.config.ts`, `.prettierrc`, `.prettierignore`, `vite.config.ts` or `tsconfig.api.json`, and false for one with only `.gitattributes`, `scripts/_lib/gate-plan.mjs` or `notes.txt`.
-- [ ] **Step 3: Write the failing `review-summary` tests:** a made-up log of each of the two plans with a failing `scripts/` test shows `scripts tests` as `fail` and no stage as skipped. A passing log that holds the hint and the reminder shows every stage as `pass`.
-- [ ] **Step 4: Run them, and watch them fail**
+- [x] **Step 3: Write the failing `review-summary` tests:** a made-up log of each of the two plans with a failing `scripts/` test shows `scripts tests` as `fail` and no stage as skipped. A passing log that holds the hint and the reminder shows every stage as `pass`.
+- [x] **Step 4: Run them, and watch them fail**
 
 Run: `npm run test:scripts -- scripts/_lib/gate-plan.test.mjs scripts/_lib/gate-changes.git.test.mjs`
 Expected: FAIL on `onBranch` and the `branch` field
 
-- [ ] **Step 5: Implement**
+- [x] **Step 5: Implement**
   - `onBranch`: `git symbolic-ref --quiet HEAD` gives the ref, or exits 1 for a detached `HEAD` (any other exit is a `GitError`). When detached, read `rebase-merge/head-name`, then `rebase-apply/head-name`, through `git rev-parse --git-path`. Checked 2026-12-30: a stopped rebase of `topic` has `refs/heads/topic` in the first. A ref counts when it starts with `refs/heads/` and is not `refs/heads/main`.
   - `runsEverything` stays true for `full`, and for a `global` area unless `plan.branch === true`. `stagesFor`, `chainFor`, `isNothingToCheck` and the plan's `vitest` field treat a branch plan as an `app` one. Test the field as `plan.branch === true`.
   - A deleted or renamed `global` module does not make a branch gate run every `scripts/` test: `scriptsRunAllReason` (`gate-select.mjs`) looks only at the `scripts` area. Leave it so, and say it in the comment on the branch plan: the full gate before the push covers it.
@@ -399,7 +402,7 @@ review-gate: this is a branch gate, not the full one. If this is the branch's la
 review-gate: before the push, run `npm run review -- --full`, which package.json, vite.config.ts need. After a dependency or config change, run it now: this gate runs few of the tests such a change can break.
 ```
 
-- [ ] **Step 6: Run the gate and commit** `feat(gate): Plan a branch gate for a change that needs a full one`
+- [x] **Step 6: Run the gate and commit** `feat(gate): Plan a branch gate for a change that needs a full one`
 
 ---
 
@@ -415,7 +418,7 @@ review-gate: before the push, run `npm run review -- --full`, which package.json
 - Consumes: everything Task 4 produces.
 - Produces: `decidePlanCoverage({ staged, plan, onBranch })`; the marker's plan, the plan record, the gate-runs line and the lock holder's line each with `branch: true` for a branch gate and no such key otherwise; `head` on every gate-runs line, a commit id, or null when it can't be read. App-lane's Task 6 reads `plan.branch === true` in `laneKind`, and `holder.branch === true` from `tryGateLock`.
 
-- [ ] **Step 1: Write the failing unit tests** (`review-gate.test.mjs`)
+- [x] **Step 1: Write the failing unit tests** (`review-gate.test.mjs`)
 
 | Staged                      | Marker's plan                                      | On a branch | Commit                                                           |
 | --------------------------- | -------------------------------------------------- | ----------- | ---------------------------------------------------------------- |
@@ -428,7 +431,7 @@ review-gate: before the push, run `npm run review -- --full`, which package.json
 - A marker and a plan record with `branch: true` keep it through `readMarker` and `readPlanRecord`. One without it has no such key. `branch: 'yes'` is corrupt, and throws.
 - `seal` for a branch plan throws `files changed during the run: …` when a new `global` path appears, and when a new `unknown` one does, also for a plan whose `areas` are empty.
 - In `gate-lock.test.mjs`, beside the cases for `full`: a holder given `branch: true` writes it, and `tryGateLock` hands back `full: false, branch: true`. A holder given none, or `branch: false`, writes no such key. A line whose `branch` is not `true` (`'true'`, `1`, `null`) is read as having none. `onWait`'s holder keeps its three fields.
-- [ ] **Step 2: Write the failing CLI tests**
+- [x] **Step 2: Write the failing CLI tests**
   - On `topic`, with a changed `.gitattributes`: a plain `run` prints the hint before it queues, the `plan branch+global` line, and the reminder last. While its chain runs, the holder's line has `branch: true`. It seals with `branch: true`, writes the warm stamp and a gate-runs line with `branch: true` and the checked-out commit as `head`, and adds no line to `gate-full-seals.jsonl`. `claudeCommit` then succeeds.
   - The same with only `notes.txt`: the chain runs, and the plan is not sealed as nothing to check.
   - The chain fails: no reminder.
@@ -437,12 +440,12 @@ review-gate: before the push, run `npm run review -- --full`, which package.json
   - A rebase of `topic` stopped on a conflict in `.gitattributes`: `run` gives a branch plan, and the hook accepts the commit.
   - `run --full` on `topic`: a full plan, no hint, no reminder, and a line on record.
   - A branch gate with `package.json` changed starts without `.cache/`, and one with only `.gitattributes` keeps it.
-- [ ] **Step 3: Run them, and watch them fail**
+- [x] **Step 3: Run them, and watch them fail**
 
 Run: `npm run test:scripts -- scripts/_lib/review-gate.test.mjs scripts/_lib/review-gate.plan.cli.test.mjs`
 Expected: FAIL on the plan line and the blocked commits
 
-- [ ] **Step 4: Implement**
+- [x] **Step 4: Implement**
   - `currentPlan` passes `onBranch()`. A `GitError` from it counts as `false`, which gives today's full plan. Any other error is thrown.
   - `check` passes `onBranch()` and lets a `GitError` through, so the commit is blocked.
   - `runPlan` prints the hint from the early plan, before it queues, because stopping then saves the wait as well. `runQueued` prints the reminder from the plan it ran, on exit code 0 only.
@@ -450,8 +453,9 @@ Expected: FAIL on the plan line and the blocked commits
   - The warm stamp also goes down after a branch gate that passed, whatever its `areas`: its chain type-checks src and api.
   - `head` is `git rev-parse HEAD` as the ledger line is made. A failure there gives null and never changes the exit code.
   - `scripts/README.md`: what a branch gate is, when a plan is one, and what the commit hook accepts.
-- [ ] **Step 5: Run the full gate and commit** `feat(gate): Run a branch gate on a branch, and the full one before its push`
-- [ ] **Step 6: Run one real branch gate,** a plain `npm run review` on the committed tree (it differs from `origin/main` in gate files, so it is one). Report its queue time, its run time, the test counts of both `gate-select` lines, and what `review-summary` prints.
+- [x] **Step 5: Run the full gate and commit** `feat(gate): Run a branch gate on a branch, and the full one before its push`
+  - (as built) It became two commits under that one gate, to stay at five files each: `54e5e22a9` (the seal, the hook's rule and the lock) and `ae9e7b184` (the wiring, with the subject above). `4ca068271` went in ahead of them with Task 4's review minors.
+- [x] **Step 6: Run one real branch gate,** a plain `npm run review` on the committed tree (it differs from `origin/main` in gate files, so it is one). Report its queue time, its run time, the test counts of both `gate-select` lines, and what `review-summary` prints.
 
 Expected: exit 0. This branch changes the gate itself, so more than 10 min is no failure (spec, "Why"). Report the number either way.
 

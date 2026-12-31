@@ -2,7 +2,11 @@
 
 **Goal:** a gate runs only the `scripts/` tests its change can reach, and a branch that touches the gate's own files runs the full gate once, before its push, instead of on every commit.
 
-**Status:** APPROVED by the owner, 2026-12-30. Part 1 is built (plan: `docs/superpowers/plans/2026-12-30-gate-scripts-reach.md`). Part 2 isn't.
+**Status:** APPROVED by the owner, 2026-12-30. Part 1 is built (plan: `docs/superpowers/plans/2026-12-30-gate-scripts-reach.md`). Part 2 is built (plan: `docs/superpowers/plans/2026-12-30-branch-gates.md`); its week's measure (Phase 5) is still to come.
+
+- The record of full gates and the push check (that plan's Tasks 1 and 2) are on `main` since 2026-12-31 03:02 CT (`959b6fd0f`).
+- Branch gates are built, and go live with the push that carries this note.
+- The first real branch gate (2026-12-31 05:58 CT, on the branch that built Part 2, whose code changes were all to the gate's own files) took 6 min 2 s and ran 27 of 177 `scripts/` test files and 0 of 928 app test files. The full gate on the same tree took 13 min 11 s. That is one run, not the week's measure.
 
 ## Owner decisions
 
@@ -196,6 +200,7 @@ Rules and walks can be wrong about what a child process loads, so check them aga
 - **Before the push,** the branch needs one passing full gate: `npm run review -- --full`. Its seal covers the last commit too, so that commit needs no branch gate first.
 - **On `main`,** nothing changes. A commit made on `main` ships with the next session's push, so its gate stays full.
 - **"On a branch" means** `HEAD` is a branch other than `main`. A detached `HEAD` counts as `main`, except during a rebase, when the branch's name comes from git's rebase state. (Whether git runs `pre-commit` after a rebase conflict was not tested. Read this way, it doesn't matter.)
+  - As built, `main` is matched without regard to case: on Windows, `git switch Main` puts `HEAD` on `refs/heads/Main`, and commits there move `main`.
 - `--full`, `CI=true` and a git failure still make a full plan anywhere.
 
 ### 2.2 What a branch gate can miss
@@ -241,6 +246,7 @@ It ships before branch plans do, so loosening the commit check never opens a way
 - **A clean revert goes out at once,** as CLAUDE.md requires. A path is exempt when both of these hold for every commit in the push that changes it, so a bad conflict resolution that brings back an old file doesn't pass as a revert:
   - the commit carries git's own `This reverts commit <sha>` line, for a commit already on `origin/main` that is not itself a revert;
   - the path's content is what git gets by undoing that commit at that point with no conflict in the path (`git merge-tree`). Comparing with the file's old content instead would refuse most reverts, since later commits often touch the same file.
+  - As built, no path is exempt unless the push is also a straight line on top of the remote's `main`: that `main` is an ancestor of the pushed commit, and no pushed commit is a merge. Off that line a change can be in no commit of its own, such as a merge that keeps one side, so checking each commit would miss it.
 - **A revert with a conflict in one of these files needs a full gate,** as its commit does today, because the content was fixed by hand. Of the 160 commits on `main` since 12-04 that touch such a file, 102 could be undone ten commits later with no conflict in one. That counts each commit alone. Undoing a run of commits newest first conflicts less.
 - **Errors:** a git failure or an unreadable record refuses the push. A recorded tree that git has pruned (after about two weeks) counts as no record.
 - **There is no override.** The commit hook has none for these files today either, and the way out is one full gate.
