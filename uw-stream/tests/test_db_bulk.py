@@ -1,4 +1,4 @@
-"""Unit tests for the multi-row INSERT path in src/db.py.
+"""Unit tests for the bulk insert paths in src/db.py.
 
 Phase 2 of the uw-stream-hardening spec replaced asyncpg's
 ``executemany`` (N separate prepared-statement runs in one transaction)
@@ -6,7 +6,8 @@ with a single multi-row INSERT per chunk built by
 ``_build_multi_row_insert``. These tests cover the builder, the
 chunker, and the two public ``bulk_insert_*`` helpers that wrap them —
 verifying we issue one ``conn.execute`` per chunk instead of one per
-row.
+row. A table that can take it is now written with one unnest statement
+instead; ``TestUnnestInsert`` covers that path.
 """
 
 from __future__ import annotations
@@ -14,9 +15,11 @@ from __future__ import annotations
 import asyncio
 import re
 import socket
+from collections import deque
 from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from ipaddress import ip_network
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -2509,12 +2512,13 @@ class TestUnnestInsert:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "value",
-        [[1], (1,), {"k": 1}, {1}, frozenset({1})],
-        ids=["list", "tuple", "dict", "set", "frozenset"],
+        [[1], (1,), {"k": 1}, {1}, frozenset({1}), range(1), deque([1]), {"k": 1}.values()],
+        ids=["list", "tuple", "dict", "set", "frozenset", "range", "deque", "dict_values"],
     )
     async def test_a_list_in_a_scalar_column_is_row_data(self, value):
-        """asyncpg reads a list inside an array parameter as a sub-array and ``unnest``
-        flattens it, so ``[x]`` would be written as ``x``."""
+        """asyncpg reads any sized iterable but text, bytes and a mapping inside an array
+        parameter as a sub-array (a tuple it takes for a record) and ``unnest`` flattens
+        it, so ``[x]`` would be written as ``x``."""
         conn = _catalog_conn(*_SCALAR_AB)
 
         with pytest.raises(asyncpg.exceptions.DataError) as raised:
@@ -2523,6 +2527,22 @@ class TestUnnestInsert:
         assert "row 1, column b" in str(raised.value)
         assert db.is_row_data_error(raised.value)
         conn.execute.assert_not_awaited()
+
+    def test_single_values_pass_through(self):
+        """asyncpg reads each of these as one value: text and bytes, though sized and
+        iterable, a network, which is only iterable, and a bit string, only sized."""
+        values = [
+            "ab",
+            b"ab",
+            bytearray(b"ab"),
+            memoryview(b"ab"),
+            ip_network("10.0.0.0/30"),
+            asyncpg.BitString("101"),
+        ]
+
+        _, arrays = db._build_unnest_insert("t", ["a"], ["text"], [(value,) for value in values])
+
+        assert arrays == [values]
 
     def test_a_column_named_like_the_ordinal_is_refused(self):
         with pytest.raises(ValueError, match="uw_unnest_ord"):
@@ -2712,6 +2732,22 @@ class TestUnnestInsert:
             await _write(conn)
 
         conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_dropped_connection_in_the_catalog_read_is_retried(self):
+        """The failed read is not cached: the retry reads the catalog again, so the
+        table does not stay on ``VALUES`` for the life of the process."""
+        conn = _catalog_conn()
+        conn.fetch = AsyncMock(
+            side_effect=[asyncpg.exceptions.ConnectionDoesNotExistError("gone"), list(_SCALAR_AB)]
+        )
+
+        with patch("db.asyncio.sleep", new=AsyncMock()):
+            await _write(conn)
+
+        assert conn.fetch.await_count == 2
+        assert conn.execute.await_count == 1
+        assert " FROM unnest(" in conn.execute.await_args.args[0]
 
     @pytest.mark.asyncio
     async def test_huge_batch_is_one_bare_statement(self):

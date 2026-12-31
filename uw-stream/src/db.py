@@ -16,7 +16,15 @@ import asyncio
 import re
 import socket
 import time
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+    Sized,
+)
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -572,10 +580,13 @@ _UNNEST_ORDINAL: Final = "uw_unnest_ord"
 # ``jsonb[]`` encoding never matters.
 _JSON_CAST_TYPES: Final = ("json", "jsonb")
 
-# What no other column may hold. asyncpg reads a list or a set inside an array
-# parameter as a sub-array and ``unnest`` flattens it, so ``[x]`` would be written
-# as ``x``. The scalar codec of a ``VALUES`` parameter refuses such a value.
-_CONTAINER_TYPES: Final = (list, tuple, dict, set, frozenset)
+# No other column may hold a sized iterable, apart from these four. asyncpg reads one
+# inside an array parameter as a sub-array and ``unnest`` flattens it, so ``[x]``
+# would be written as ``x`` (``_is_sub_array_iterable`` in its ``array.pyx``). It
+# takes a tuple and a mapping as single values, but they are refused too: neither
+# belongs in a scalar column. A ``VALUES`` parameter of a text or number column
+# refuses all of these.
+_SINGLE_VALUE_ITERABLES: Final = (str, bytes, bytearray, memoryview)
 
 
 @dataclass(frozen=True, slots=True)
@@ -647,9 +658,10 @@ def _build_unnest_insert(
     ``_unnest_cast_types``; ``suffix`` is appended as in ``_build_multi_row_insert``.
 
     Raises ``ValueError`` for a row of the wrong width. A value the arrays cannot
-    carry (a json value orjson cannot dump, or a container in any other column)
-    raises ``asyncpg.exceptions.DataError``, as asyncpg's encoder does for a bad
-    ``VALUES`` parameter, so it counts as row data (``is_row_data_error``).
+    carry (a json value orjson cannot dump, or in any other column a sized iterable
+    that is not text or bytes) raises ``asyncpg.exceptions.DataError``, as asyncpg's
+    encoder does for a bad ``VALUES`` parameter, so it counts as row data
+    (``is_row_data_error``).
     """
     _validate_identifier(table, kind="table")
     for column in columns:
@@ -675,7 +687,11 @@ def _build_unnest_insert(
             params.append(f"${position}::text[]")
             continue
         for i, value in enumerate(values):
-            if isinstance(value, _CONTAINER_TYPES):
+            if (
+                isinstance(value, Iterable)
+                and isinstance(value, Sized)
+                and not isinstance(value, _SINGLE_VALUE_ITERABLES)
+            ):
                 raise asyncpg.exceptions.DataError(
                     f"row {i}, column {column}: a {type(value).__name__} in a scalar column"
                 )
