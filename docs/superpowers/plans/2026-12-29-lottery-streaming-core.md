@@ -103,7 +103,7 @@
 - Modify: `api/_lib/lottery-tick-scan.ts`, `api/cron/detect-lottery-fires.ts`, `scripts/test_cumvol_engine.py`, `.github/workflows/ci.yml`
 
 **Interfaces:**
-- Produces: `export const PER_CHAIN_MIN_PRINTS = 5;` and `export const PRIOR_FIRE_LOOKBACK_MIN = 10;` in `api/_lib/lottery-tick-scan.ts`, beside `SCAN_WINDOW_MIN`, written in exactly that form, because `_ts_const` in `scripts/test_cumvol_engine.py` matches `const NAME = (\d+);`.
+- Produces: `export const PER_CHAIN_MIN_PRINTS = 5;` and `export const PRIOR_FIRE_LOOKBACK_MIN = 10;` in `api/_lib/lottery-tick-scan.ts`, beside `SCAN_WINDOW_MIN`, written in exactly that form, because `_ts_const` in `scripts/test_cumvol_engine.py` matches `const NAME = (\d+);`. Superseded 2026-12-31 by the cooldown seed fix: `PRIOR_FIRE_LOOKBACK_MIN` is now `SCAN_WINDOW_MIN + LOTTERY_SPEC_V4.cooldownMin` (12), and `SCAN_WINDOW_MIN` is declared in `lottery-finder.ts`; see the constants table.
 
 - [ ] **Step 1:** Point `test_walk_constants_are_lives` at `REPO_ROOT / 'api' / '_lib' / 'lottery-tick-scan.ts'`. Run `PY -m pytest scripts/test_cumvol_engine.py -q -k walk_constants`. Expect FAIL, since the constants aren't there yet.
 - [ ] **Step 2:** Move both constants, with their comments, into `lottery-tick-scan.ts`, and import them in the cron.
