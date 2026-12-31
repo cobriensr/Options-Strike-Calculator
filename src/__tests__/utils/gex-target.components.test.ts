@@ -635,6 +635,21 @@ describe('clarity', () => {
       0,
     );
   });
+
+  it('returns the size of a put-heavy value such as -0.553', () => {
+    expect(clarity(makeFeatures({ callRatio: -0.553 }))).toBe(0.553);
+  });
+
+  // A size above 1 is a row stored on the old scale (gross volume over net
+  // volume): no reading. The neutral 0.5 zeroes the composite's clarity term,
+  // so the row can neither raise nor lower a score. Negative values are the
+  // most common kind in the stored history.
+  it.each([1.5, 4, 199, -1.5, -4, -199])(
+    'returns the neutral 0.5 when callRatio is %s (an old-scale row)',
+    (callRatio) => {
+      expect(clarity(makeFeatures({ callRatio }))).toBe(0.5);
+    },
+  );
 });
 
 // ── proximity (C.3.6) ────────────────────────────────────────

@@ -110,19 +110,28 @@ function computeVannaNet(row: GexStrikeRow, mode: Mode): number {
 }
 
 /**
- * Compute the call-vs-put volume ratio for a strike. Always reads the
- * volume columns regardless of mode — clarity is intrinsically a
- * today's-flow concept, and using OI here would nuke intraday signal
- * on days where call OI happens to dwarf put OI or vice versa.
+ * Compute the call-vs-put volume ratio for a strike: the call share of
+ * its gamma volume, from −1 (puts only) through 0 (balanced) to +1
+ * (calls only). Always reads the volume columns regardless of mode —
+ * clarity is intrinsically a today's-flow concept, and using OI here
+ * would nuke intraday signal on days where call OI happens to dwarf put
+ * OI or vice versa.
  *
- * Returns `0` when the total volume is 0 (no flow → no clarity).
+ * Both sides count by size. UW sends put gamma volume as a negative
+ * number, so a plain difference over a plain sum would be gross volume
+ * over net volume: never below 1 in size, and unbounded as the two sides
+ * balance.
+ *
+ * Returns `0` when both sides are 0 (no flow → no clarity).
  */
 function computeCallRatio(row: GexStrikeRow): number {
-  const total = row.callGammaVol + row.putGammaVol;
+  const calls = Math.abs(row.callGammaVol);
+  const puts = Math.abs(row.putGammaVol);
+  const total = calls + puts;
   if (total === 0) {
     return 0;
   }
-  return (row.callGammaVol - row.putGammaVol) / total;
+  return (calls - puts) / total;
 }
 
 /**

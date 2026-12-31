@@ -180,6 +180,32 @@ describe('extractFeatures', () => {
     expect(extractFeatures(snapshots, 'oi', 5000).callRatio).toBe(1);
   });
 
+  // UW sends put gamma volume as a negative number. The ratio counts both
+  // sides by size, so it is the call share of the strike's gamma volume.
+  it.each([
+    { calls: 100, puts: 0, expected: 1 },
+    { calls: 0, puts: -50, expected: -1 },
+    { calls: 100, puts: -100, expected: 0 },
+    { calls: 0, puts: 0, expected: 0 },
+    { calls: 100, puts: -99, expected: 1 / 199 },
+    { calls: 100, puts: -60, expected: 0.25 },
+    { calls: 60, puts: -100, expected: -0.25 },
+    // Signs UW does not send today give the same answer.
+    { calls: 100, puts: 60, expected: 0.25 },
+    { calls: -100, puts: -60, expected: 0.25 },
+  ])(
+    'reads calls $calls and puts $puts as callRatio $expected',
+    ({ calls, puts, expected }) => {
+      const snapshots = makeHistory(3, 5000, () => [
+        makeRow({ strike: 5000, callGammaVol: calls, putGammaVol: puts }),
+      ]);
+      expect(extractFeatures(snapshots, 'oi', 5000).callRatio).toBeCloseTo(
+        expected,
+        10,
+      );
+    },
+  );
+
   it('computes a signed distFromSpot (strike above spot → positive)', () => {
     const snapshots = makeHistory(3, 5000, () => [
       makeRow({ strike: 5025, callGammaOi: 1e6 }),

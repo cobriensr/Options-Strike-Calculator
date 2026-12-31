@@ -286,12 +286,21 @@ export function dominance(
  * with zero total volume, but we also handle NaN here defensively —
  * `abs(NaN) === NaN`, and we return 0 in that case.
  *
+ * A value larger than 1 in size is not a `callRatio`: it is a row stored
+ * on the old scale (gross volume over net volume, which grows as the two
+ * sides balance). It gives no reading, so it returns the neutral 0.5: the
+ * composite's clarity term (0.15 × (clarity − 0.5)) is then zero, and the
+ * row can neither raise nor lower a score.
+ *
  * Output range: `[0, 1]`.
  */
 export function clarity(features: MagnetFeatures): number {
   const { callRatio } = features;
   if (!Number.isFinite(callRatio)) {
     return 0;
+  }
+  if (Math.abs(callRatio) > 1) {
+    return 0.5;
   }
   return Math.abs(callRatio);
 }

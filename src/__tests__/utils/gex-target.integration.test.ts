@@ -213,24 +213,19 @@ describe('integration: symmetric put wall forming below spot', () => {
       },
       mkRows: (i, spot) => {
         const rows: GexStrikeRow[] = [];
-        // Put wall at 6770: put gamma grows in magnitude over time, so
-        // putGammaOi scales exponentially. gexDollars = (callGamma +
-        // putGamma) and putGamma here is huge and negative-sense
-        // (we model it as a positive-magnitude put OI that the caller
-        // reports as positive). UW's convention is that both call and
-        // put gamma are reported positive; the net sign comes from
-        // whether the strike is a call-wall or put-wall based on the
-        // order-book skew. For this test we instead drive the sign by
-        // placing a large NEGATIVE callGammaOi, which is the cleanest
-        // way to get a negative gexDollars. That mirrors how the
-        // pipeline test uses negative gamma to rank by |gexDollars|.
+        // Put wall at 6770: gamma grows in magnitude over time.
+        // gexDollars = callGamma + putGamma, and UW sends put gamma as a
+        // negative number. This fixture drives the negative gexDollars
+        // with a large NEGATIVE callGammaOi, which is the cleanest way to
+        // get it. That mirrors how the pipeline test uses negative gamma
+        // to rank by |gexDollars|.
         rows.push(
           makeRow({
             strike: 6770,
             price: spot,
             callGammaOi: -1e6 * Math.pow(1.3, i),
-            // Put-heavy volume → callRatio = -1 → clarity = 1.
-            putGammaVol: 1e4,
+            // Put-only volume → callRatio = -1 → clarity = 1.
+            putGammaVol: -1e4,
             // Positive charmOi (so charmSign = sign(-gex) × sign(+charm)
             // = -1 → negative charmScore → negative charm contribution).
             callCharmOi: 5e8,
@@ -265,6 +260,8 @@ describe('integration: symmetric put wall forming below spot', () => {
     // MEDIUM or HIGH tier — magnitude is what matters for the tier.
     expect(['MEDIUM', 'HIGH']).toContain(result.oi.target?.tier);
     expect(result.oi.target?.rankByScore).toBe(1);
+    // One-sided volume is as clear as a strike gets.
+    expect(result.oi.target?.components.clarity).toBeCloseTo(1, 10);
   });
 });
 
@@ -280,7 +277,7 @@ describe('integration: churning board with no dominant trend', () => {
     //
     // Magnitudes are chosen so that:
     //   - flowConfluence is small (tiny weighted_pct)
-    //   - clarity is ~0.5 (balanced call/put volume)
+    //   - clarity is near 0 (near-balanced call/put volume)
     //   - dominance is low (all strikes similar size)
     // Composite should never clear the MEDIUM threshold (0.3), and the
     // target should be null because the top-score strike has tier NONE
@@ -303,9 +300,11 @@ describe('integration: churning board with no dominant trend', () => {
             strike,
             price: spot,
             callGammaOi: 1e6 * (1 + phase),
-            // Balanced volume → clarity near 0.
+            // Near-balanced volume, puts negative as UW sends them →
+            // clarity near 0. Not exactly balanced: that gives 0 even
+            // when the put is not counted by size.
             callGammaVol: 1e3,
-            putGammaVol: 1e3,
+            putGammaVol: -0.99e3,
           });
         });
       },
@@ -326,6 +325,7 @@ describe('integration: churning board with no dominant trend', () => {
     // Every OI strike should be LOW or NONE — nothing clears MEDIUM.
     for (const entry of result.oi.leaderboard) {
       expect(['LOW', 'NONE']).toContain(entry.tier);
+      expect(entry.components.clarity).toBeLessThan(0.01);
     }
   });
 });
