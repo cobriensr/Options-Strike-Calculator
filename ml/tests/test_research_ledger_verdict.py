@@ -939,6 +939,22 @@ def test_the_same_series_fails_at_a_smaller_alpha() -> None:
     assert judge_forward(STRONG, alpha=found.result.p_value).label == "pass"
 
 
+def test_the_loosest_alpha_is_the_forward_level(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ceiling = verdict.FORWARD_ALPHA
+    assert ceiling == 0.05
+    assert judge_forward(STRONG, alpha=ceiling).label == "pass"
+    with pytest.raises(LedgerError, match=f"at most {ceiling}$"):
+        judge_forward(STRONG, alpha=math.nextafter(ceiling, 1.0))
+
+    # The ceiling is this constant, not the historical level of the same value.
+    monkeypatch.setattr(verdict, "FORWARD_ALPHA", 0.01)
+    assert judge_forward(STRONG, alpha=0.01).label == "pass"
+    with pytest.raises(LedgerError, match="at most 0.01$"):
+        judge_forward(STRONG, alpha=ceiling)
+
+
 def test_a_result_below_min_n_fails_at_any_p() -> None:
     found = judge_forward(STRONG, thresholds={"min_rate": 0.5, "min_n": 41})
 

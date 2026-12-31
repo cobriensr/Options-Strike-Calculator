@@ -42,9 +42,10 @@ import numpy as np
 from . import constants, forward, ledger
 from .store import LedgerError
 
-# The level when one candidate is judged with no correction, and the loosest one a
-# forward verdict takes.
-HISTORICAL_ALPHA = 0.05
+HISTORICAL_ALPHA = 0.05  # the level when one candidate is judged with no correction
+# The forward level that a family's Bonferroni split divides (0.05 / m), and so the
+# loosest alpha a forward verdict takes. `family`'s threshold will use it.
+FORWARD_ALPHA = 0.05
 BH_DEFAULT_Q = 0.10  # the false discovery rate when a plan names `bh` without a q
 BOOTSTRAP_RESAMPLES = 10_000
 
@@ -754,8 +755,8 @@ def forward_verdict(
     `inconclusive`. Otherwise the label is `pass` when the result has its minimum n
     and p <= `alpha`, else `fail`.
     """
-    if not 0.0 < alpha <= HISTORICAL_ALPHA:
-        raise LedgerError(f"alpha must be above 0 and at most {HISTORICAL_ALPHA}")
+    if not 0.0 < alpha <= FORWARD_ALPHA:
+        raise LedgerError(f"alpha must be above 0 and at most {FORWARD_ALPHA}")
     rows = {name: _on_sessions(days, name, eligible) for name in (candidate, *rivals)}
     chosen = forward.select_set(
         [(day.date, day.n_trades) for day in rows[candidate]],
@@ -768,7 +769,8 @@ def forward_verdict(
         return ForwardVerdict(
             candidate, "inconclusive", "starved", chosen.sessions, None, alpha
         )
-    # The set is the first of the eligible sessions, so of each variant's rows too.
+    # The set is a prefix of the eligible sessions, so it is also a prefix of each
+    # variant's rows, which is what this slice relies on.
     in_set = {name: own[: len(chosen.sessions)] for name, own in rows.items()}
     result = evaluate(
         rule,
