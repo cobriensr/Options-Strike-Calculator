@@ -37,8 +37,9 @@ Every task's requirements include these.
   - `fmp-client.ts` refuses the catalog's banned endpoints: `/analyst-estimates`, price targets, `/grades*`, `/ratings-*`, the DCF endpoints, `/esg-ratings`, TipRanks, `/market-risk-premium` and their bulk files.
   - It deletes `epsEstimated`, `revenueEstimated`, `forwardPriceToEarningsGrowthRatio` and `priceToFairValue` from every record before returning it.
 - **Total debt is B4 everywhere** (owner decision, 2026-12-18; spec As found, Phase 0). FMP's `capitalLeaseObligations` (the total; WMT FY2026 22,333M = 2,487 + 19,846), `capitalLeaseObligationsCurrent`, `capitalLeaseObligationsNonCurrent`, `totalDebt` and `netDebt` (`totalDebt` − cash in all 70 probed records) hold operating leases as well as finance leases, so no code reads them.
-  - B4 is FMP's `shortTermDebt` + `longTermDebt` + the finance-lease liability EDGAR reports for the same period (Tasks 4b and 13b).
+  - B4 is built from the company's own EDGAR debt and lease tags, in a fixed order (spec decision 55, owner, 2026-12-31). FMP's `shortTermDebt` and `longTermDebt` are not read for it: Task 6b's free-key run found they hold some companies' finance leases, and DAL's in some quarters only, and leave AMZN's current debt out (spec As found, Phase 1a: FMP). A period whose tags don't add up is `missing`, with the reason. The tag order is set from Task 6c's results, and the tasks marked "Decision 55" (4b, 7, 12, 13b, 13e, 14, 15, 18, 19, 23, 24, 30 and 33) are amended to it before Task 7, after the owner's decisions at Task 6c Step 5 (B4 feeds the valuation). Until then their B4 text below is the superseded rule (FMP's two lines plus EDGAR's finance-lease liability), kept only for the parts that don't change: the lease tags, the carry and the `missing` reasons.
   - A catalog row whose source names FMP `totalDebt` reads B4 instead.
+  - A catalog row whose Inputs name FMP `shortTermDebt` or `longTermDebt` on their own reads B4's current and non-current parts (the spec's open question 16, default pick, decided with the tag order).
 - US-dollar reporters only until Phase 9. The universe rule refuses the rest, as symbols and as peers.
 - All UW and Schwab traffic goes through `uwFetch` and `schwabFetch`. Phase 1's product code makes no UW calls at all.
 
@@ -98,7 +99,7 @@ Every task's requirements include these.
 
 **Coverage floors** (`vite.config.ts`, do not lower): `api/_lib/**` 95/98, endpoints 96/96, `src/utils/**` 96/98, `src/hooks/**` 94/97, `src/components/**` 87/94.
 
-**No owner reads in scope.** This plan creates no file under `valuation/`, `options/` or `forecast/`, and touches no auth or migration code. Phase 1's rows are plain ratios (spec Constraints: "Plain ratios (P/E, margins) are not trade math").
+**No owner reads in scope.** This plan creates no file under `valuation/`, `options/` or `forecast/`, and touches no auth or migration code. Phase 1's rows are plain ratios (spec Constraints: "Plain ratios (P/E, margins) are not trade math"). B4's tag order (Task 6c Step 5) is not an owner read of code either: the owner decides the order and its rules on the amended docs before Task 7, as with the stop rule's other decisions, and the code built to them ships without a hold.
 
 **Workflow**
 
@@ -129,6 +130,8 @@ Every task's requirements include these.
     - Phase 0 fired three: leases (the owner chose EDGAR's finance leases, 2026-12-18), two cash-flow fields that change sign (the owner kept the fixed multipliers and added the Q4 rule, 2026-12-19), and `enterprise-values` `numberOfShares` being the basic weighted average, not a count at period end (the owner chose EDGAR's `CommonStockSharesOutstanding` for past periods, 2026-12-19: Task 13c).
     - Task 6a adds one: Task 13c's premise fails, a single-class filer with most quarters lacking an EDGAR share count (Task 6a Step 4). EDGAR refusing Vercel's IPs is checked there too.
     - Task 6b adds five: FMP refuses `BRK-B`; FMP's `shortTermDebt` or `longTermDebt` already holds any surveyed filer's finance leases (the plan is then amended before Task 13b, Task 6b Step 3); KO's first full calendar year of payments is after 1975, so no 50-year streak can show; KO's or PG's `/splits` stops short of a split the payment record shows (a fall the size of a split ratio with no split listed); or FMP's `dividend` is split-adjusted for some splits and not others (by `adjDividend ÷ dividend`). For the last three, the owner decides whether streaks need another source or read "at least N years", and Task 13's pass-through rule is amended to match.
+    - Task 6b's free-key run (2026-12-30) fired the lease stop: FMP's debt lines hold the finance leases of T and FDX, and DAL's in some quarters and not others, and at T's 2026-03-31 they count its current debt twice. The owner chose the filings' own debt tags for B4 (spec decision 55, 2026-12-31), so Task 6c probes them before Task 7.
+    - Task 6c adds one: a surveyed filer with most of its last 16 balance sheets unbuilt (Task 6c Step 3 defines the 16 and "built"; "most" as Task 6a's share-count stop counts it), which would leave B4 `missing` too often to use. The owner then decides between a fallback to FMP's lines, labeled, and `missing`.
   - The R2 lifecycle can't be set.
   - The measured lookup exceeds 3 MB.
 
@@ -146,7 +149,7 @@ The inputs most likely to bite the owner. Each item names the task whose tests o
 
 | File                                                                                                                                    | Responsibility                                                                                                              | Task            |
 | --------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------- |
-| `scripts/_probe-stocks-*.ts`                                                                                                            | Phase 0 and 1a probes (one-off, untested, like the repo's other `_probe-*` scripts)                                         | 0.1–0.4, 6a, 6b |
+| `scripts/_probe-stocks-*.ts`                                                                                                            | Phase 0 and 1a probes (one-off, untested, like the repo's other `_probe-*` scripts)                                         | 0.1–0.4, 6a–6c  |
 | `src/utils/stocks/symbols.ts`                                                                                                           | Canonical symbol and per-vendor forms (browser and server)                                                                  | 1               |
 | `api/_lib/stocks/fmp-client.ts`, `fmp-schemas.ts`                                                                                       | FMP stable API session, analyst strip, concurrency 10; per-endpoint record schemas                                          | 2               |
 | `api/_lib/stocks/edgar-rate.ts`                                                                                                         | Shared 8/s EDGAR limiter                                                                                                    | 3               |
@@ -182,7 +185,7 @@ The inputs most likely to bite the owner. Each item names the task whose tests o
 
 ## Phase 0: probes (no product code)
 
-**Done 2026-12-18** (pushed 0b47990b4..64d476c27). The results are in the design spec's `## As found`, and this plan was amended from them on 2026-12-19: Tasks 1, 4, 4b (new), 6, 7, 11, 12, 13b (new), 13c (new: the owner chose EDGAR's point-in-time share counts), 14, 16, 18, 19, 21, 22, 23, 24, 25, 29 and 33. On 2026-12-20 Task 6 was split at the owner's request: 6a (SEC only, before G1) and 6b (FMP, after G1). On 2026-12-25 it was amended for the spec's decision 41 (catalog B18, a figure the filings disagree on): Tasks 7, 12, 13b, 13c, 14, 15, 19, 23, 24, 27, 29, 30 and 33 and the Phase 1c intro's `RowDef` (each row of Tasks 16 to 20 declares its `span`), then revised the same day after its three spec reviews, with the owner's answers that the recheck runs one filing at a time and covers one-period rows only. The same pass moved Task 15's expected row count from 469 to 471, for 2.29 and 2.30 (added 2026-12-24).
+**Done 2026-12-18** (pushed 0b47990b4..64d476c27). The results are in the design spec's `## As found`, and this plan was amended from them on 2026-12-19: Tasks 1, 4, 4b (new), 6, 7, 11, 12, 13b (new), 13c (new: the owner chose EDGAR's point-in-time share counts), 14, 16, 18, 19, 21, 22, 23, 24, 25, 29 and 33. On 2026-12-20 Task 6 was split at the owner's request: 6a (SEC only, before G1) and 6b (FMP, after G1). On 2026-12-25 it was amended for the spec's decision 41 (catalog B18, a figure the filings disagree on): Tasks 7, 12, 13b, 13c, 14, 15, 19, 23, 24, 27, 29, 30 and 33 and the Phase 1c intro's `RowDef` (each row of Tasks 16 to 20 declares its `span`), then revised the same day after its three spec reviews, with the owner's answers that the recheck runs one filing at a time and covers one-period rows only. The same pass moved Task 15's expected row count from 469 to 471, for 2.29 and 2.30 (added 2026-12-24). On 2026-12-31 it was amended for the spec's decision 55 (total debt from the filings' own tags, after Task 6b's free-key run fired the lease stop): the Global Constraints' B4 lines, the stop rule, a new Task 6c (the SEC debt probe, before G1), and a pointer at the top of Tasks 4b, 7, 12, 13b, 13e, 14, 15, 18, 19, 23, 24, 30 and 33 and in the Plan calls, which Task 6c's own amendment rewrites. The same day its spec review reshaped Task 6c (tag routes that pair freely, total-only routes for the types with no current split, both tolerances, mixed filings, zero against missing, per-lookup cost) and moved the gate before Task 7; its second review added the tag-diverse and random samples, the coverage gap, the lag question and the stop's definition of a built balance sheet.
 
 Each probe:
 
@@ -604,6 +607,8 @@ export async function getSubmissionsProjection(
 
 ### Task 4b: EDGAR finance-lease facts (`companyconcept`)
 
+> **Decision 55 (2026-12-31).** Built 2026-12-20 for the lease tags. B4 now reads the filing's debt tags as well. Since this task has landed, the amended Task 13b adds the debt-tag fetch to this task's `edgar-client.ts` in its own commit (Task 6c's amendment, Global Constraints).
+
 **Why.** The owner's lease decision (spec As found, Phase 0): B4's finance leases come from the SEC filings, never from FMP. This task fetches them; Task 13b fits them to FMP's periods.
 
 **Files:**
@@ -747,6 +752,8 @@ export async function getSharesOutstandingFacts(
 
 ### Task 6b: The FMP 1a probes (after G1)
 
+> **Decision 55 (2026-12-31).** The lease verdict below has fired (Basic run, 2026-12-30) and the owner has decided: B4 no longer reads FMP's debt lines. On the Ultimate run the lease section runs as evidence only: its "with any, stop" no longer stops, and KO's and CMCSA's check is recorded in the As found, not acted on.
+
 **Files:**
 
 - Create `scripts/_probe-stocks-universe.ts`
@@ -809,11 +816,74 @@ export async function getSharesOutstandingFacts(
   - the long history's row cap on Ultimate (Task 22).
 - [ ] **Step 4: Commit:** `docs(spec): Record the stocks Phase 1a FMP probe results`.
 
+### Task 6c: The SEC debt probe (before G1; spec decision 55)
+
+**Why.** Decision 55 (owner, 2026-12-31) builds total debt (B4) from the company's own EDGAR debt and lease tags, because Task 6b's free-key run found FMP's `shortTermDebt` and `longTermDebt` hold the finance leases in some quarters only, run over the filed current debt for VZ and DAL, and leave AMZN's current debt out (spec As found, Phase 1a: FMP). Companies tag debt differently: one current line or several (current maturities, commercial paper, short-term borrowings), a non-current line or a total, the finance leases inside a combined line or apart. Some tags hold others (`DebtCurrent` can already hold `CommercialPaper`), so summing the wrong pair counts a line twice, the fault Task 6b found in FMP. This probe lists what each surveyed company files and how the tags nest, so that the tag order is set from data. It touches only the SEC, so it runs before G1. It doesn't wait for Task 6b to land: it reads only Task 6b's saved free-key bodies.
+
+**Files:**
+
+- Create `scripts/_probe-stocks-sec-debt.ts`
+- Modify `tsconfig.scripts.json` (the probe imports `api/`, so `scripts/_lib/unchecked-writers.test.mjs` needs it listed, as `_probe-stocks-sec-1a.ts` is)
+- Modify the design spec's As found section.
+
+- [ ] **Step 1: Write the probe.** Task 6a's rules hold: Task 4's and Task 4b's client where it has a function, raw `companyfacts` and `companyconcept` GETs through `acquireEdgarSlot` otherwise, `SEC_USER_AGENT` only in the request header, the Redis variables and `SENTRY_DSN` deleted before any `api/` import (ruling R9), and every printed line and saved file redacted. It makes no FMP call: the FMP side comes from Task 6b's saved bodies in `probe-out/universe-basic/fmp/`.
+  - **The filers.** Task 6a's lease-survey filers (WMT, AAPL, AMZN, COST, KR, TGT, HD, FDX, UPS, DAL, UAL, CVS, KO, DUK, XOM on both CIKs, VZ, T and CMCSA), plus NVDA, GOOGL, META and BRK-B, and one or two each of the types catalog §18 treats apart: banks (JPM), insurers (TRV, PGR), a REIT (O), a broker (SCHW), an asset manager (BLK) and a second utility (SO). Whether B4 applies to a type stays as §18 says; the probe only reports what the tags give. These are all large companies, so two more samples come from SEC's `frames` API (one request a tag, the newest quarter's instant frame), each filer then read like the rest:
+    - **Tag-diverse:** 3 filers each from the frames of `ConvertibleNotesPayable`, `LongTermNotesPayable`, `SeniorNotes`, `NotesPayableCurrent`, `LinesOfCreditCurrent` and `OtherLongTermDebtNoncurrent`, picked by a fixed rule (every nth filer by CIK, printed);
+    - **Random:** 20 filers from the `Assets` frame, by a fixed seed (printed), skipping funds and filers with no 10-K or 10-Q.
+  - **The inventory.** One `companyfacts` request per CIK. From its `us-gaap` facts, every tag whose name matches a fixed pattern (`Debt`, `Borrowing`, `CommercialPaper`, `NotesPayable`, `LoansPayable`, `LineOfCredit`, `FederalHomeLoanBank`, `SecuredDebt`, `UnsecuredDebt`, `LeaseObligation`, `LeaseLiabilit`, `SeniorNotes`, `ConvertibleNotes`, `Debentures`; the pattern is printed in the output, and a tag outside it that a filer's balance sheet plainly carries is a finding for Step 3).
+    - Each tag's value at each of the last 48 quarter-end balance sheets (the 48 quarters the response carries after Task 24's trim) and every fiscal year-end EDGAR has, projected as Task 4b projects the lease tags (USD, the periodic forms, one fact per end), with the accession, form and filed date of each value.
+    - For each tag: how many of those ends it has, the forms that carry it, its first and last end, and the ends it is missing between them (gaps, since a tag can stop and come back). Every end where the set of debt tags filed changes from the end before is printed as a switch (KO's move to the combined line in 2023–24, XOM's `LongTermDebtNoncurrent` stopping in 2017).
+    - **Coverage gap.** Per filer and end, every non-zero fact in the pattern that no route below reads (convertible notes, notes payable, lines of credit, other long-term debt and the like), with its value. `companyfacts` holds no company extension tags, so a debt line tagged under one is out of sight: the As found says so, and the FMP comparison below is where it would show, as routes falling short of FMP.
+    - **Mixed filings.** Task 4b's projection takes the last-filed fact of each tag on its own, so one end's tags can come from different filings: FDX's combined line at 2026-05-31 comes from the 10-Q filed 2026-10-28 and its other tags from the 10-K filed 2026-07-20, which reads 21,229 against the 25,714 the 10-K's own tags give. At each end the probe also reads every tag from the period's own filing (the 10-K or 10-Q whose report date is that end), prints both readings, and flags each end whose last-filed reading mixes accessions or differs from the own-filing reading.
+  - **The nesting.** At each end, whether each of these holds, differs (and by how much), or can't be checked (a tag is missing). Each is judged at two tolerances, within 1M and within `FILING_TOLERANCE` (Task 13b: a difference is more than 1% and more than $1M), and both results print, since AAPL's and XOM's sums are off by 25 and 3:
+    - `LongTermDebt` = `LongTermDebtCurrent` + `LongTermDebtNoncurrent`;
+    - `DebtCurrent` against `LongTermDebtCurrent` + `ShortTermBorrowings` + `CommercialPaper`, and which subset of the three it matches;
+    - `ShortTermBorrowings` against `CommercialPaper`, since one may hold the other (CVS at 2025-09-30 tags 1,247 for both; FDX 745 and 750);
+    - `DebtCurrent` and `LongTermDebtCurrent`, each against `LongTermDebtAndCapitalLeaseObligationsCurrent` with and without `ShortTermBorrowings` and `CommercialPaper` (T's `DebtCurrent` 9,011 is its combined current line; VZ's `DebtCurrent` and `LongTermDebtCurrent`, both 18,618 at 2025-12-31, are its combined current line 18,177 plus its `ShortTermBorrowings` 441);
+    - `LongTermDebtAndCapitalLeaseObligations` = `LongTermDebtNoncurrent` + `FinanceLeaseLiabilityNoncurrent`, and `LongTermDebtAndCapitalLeaseObligationsCurrent` = `LongTermDebtCurrent` + `FinanceLeaseLiabilityCurrent`;
+    - `LongTermDebtNoncurrent` against `LongTermDebtAndCapitalLeaseObligations` on its own (DUK's 80,108 is its combined line, with the 521 finance lease inside);
+    - `LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities`, `DebtAndCapitalLeaseObligations` and `DebtLongtermAndShorttermCombinedAmount` against the sums of their parts.
+    - A relation that can be checked only at fiscal year-ends (one of its tags is in 10-Ks alone) prints beside each quarter after it, up to the next year-end, marked "year-end relation", since those quarters can't be checked themselves.
+  - **The routes.** The probe decides nothing. It builds total debt at each end by every route below and prints each result with the tags it used and their accessions, or "can't build" and the reason. Every end where two routes that build disagree prints too, since that is where a tag doesn't hold what its name says.
+    - **Current routes:** (c1) `LongTermDebtAndCapitalLeaseObligationsCurrent`; (c2) `DebtCurrent`; (c3) `LongTermDebtCurrent` + `FinanceLeaseLiabilityCurrent`. Each adds `ShortTermBorrowings` and `CommercialPaper` where tagged, unless that end's nesting check (or a year-end relation, marked) shows the one inside the line used. Where no check can run, they are added and the end is marked "unchecked": AAPL tags neither `DebtCurrent` nor the combined current line, and its `CommercialPaper` 7,979 at 2025-09-27 sits beside its `LongTermDebtCurrent` 12,350 (FMP's `shortTermDebt` is the 20,329 sum).
+    - **Non-current routes:** (n1) `LongTermDebtAndCapitalLeaseObligations`; (n2) `LongTermDebtNoncurrent` + `FinanceLeaseLiabilityNoncurrent`; (n3) `LongTermDebt` − `LongTermDebtCurrent` + `FinanceLeaseLiabilityNoncurrent`.
+    - **Every pairing** of a current route with a non-current route is a route of its own (nine), so a filer that tags `DebtCurrent` beside the combined non-current line (T, both XOM CIKs, UPS, CMCSA) builds by c2 + n1. A route's finance-lease addends are Task 13b's lease figure, which falls back to the pre-2019 `CapitalLeaseObligations*` tags (WMT at 2018-01-31 has only `CapitalLeaseObligationsCurrent` 667 and `…Noncurrent` 6,780). A route skips a lease addend where that end's nesting check shows the lease is already inside the line it uses (DUK's `LongTermDebtNoncurrent`), and takes the lease total once where the current and non-current parts aren't tagged.
+    - **Total-only routes**, for every filer, and the only routes for a type in `NO_CLASSIFIED_BALANCE_SHEET` (bank, insurer, lender or broker, REIT; Task 12), whose balance sheets don't split current from non-current: (t1) `DebtAndCapitalLeaseObligations`; (t2) `LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities` (JPM's); (t3) `DebtLongtermAndShorttermCombinedAmount` (PGR's), plus the finance leases, since t1 and t2 already hold them and t3 doesn't; (t4) `LongTermDebt` plus the finance leases; (t5) for a REIT, the tagged ones of `NotesPayable`, `SecuredDebt`, `UnsecuredDebt`, `LineOfCredit`, `LoansPayable` and `CommercialPaper` (O files `NotesPayable`, `SecuredDebt` and `CommercialPaper`), each checked against the others for nesting. Each adds `ShortTermBorrowings` and `CommercialPaper` where tagged and not inside it (JPM's t2 plus its `ShortTermBorrowings`). For these types the probe reports totals only: no row reads their current part (catalog §18; a REIT's 4.8 takes 4.11's next-twelve-months principal instead, decision 49).
+    - **Missing addends.** A route's addend that is missing at an end prints two ways: read as 0, and as "can't build". Finance-lease addends take Task 13b's carry first (the newest earlier fact within 380 days). A `ShortTermBorrowings` or `CommercialPaper` tag filed at fiscal year-ends only is flagged at the quarters after it, with how often it is non-zero at year-ends, for Step 5.
+  - **Zero against missing.** A debt fact here is a tag some route reads, with a non-zero value; an operating-lease tag, a debt-securities asset or a tagged 0 (T's and CVS's `CommercialPaper`) is not one. At each end where every route reads 0 or can't build: whether the filer has a debt fact within 380 days either side, whether the period has a balance sheet (`Assets`), and interest expense over the period, both as FMP's `interestExpense` (what Task 14's "no debt" reads; from Task 6b's saved income statements where it saved one) and as EDGAR's current interest tags (`InterestExpenseNonoperating`, `InterestExpenseOperating`, `InterestExpenseDebt`, `InterestExpense`: catalog Appendix A's interest-expense row, since `InterestExpense` stops in 2023–24 for AAPL, JPM and O). Step 5's default reads the lease rule's way: B4 is "no debt" only with the period's balance sheet, no debt fact within 380 days either side and interest expense 0 or missing, and `missing` otherwise.
+  - **Against FMP.** For the five quarters Task 6b saved per filer, each route's total and its current part against FMP's `shortTermDebt` + `longTermDebt`, at both tolerances, so the As found can say where they part (T, DAL, FDX, VZ and AMZN at least).
+  - **VZ's and DAL's current debt.** `OperatingLeaseLiabilityCurrent` at 2026-06-30 and 2026-09-30, to see whether it is FMP's excess (VZ 4,772 and 4,835, DAL 912).
+  - **History.** For each route, the oldest end it builds, and the ends it can't build among the 48 quarter-ends and the fiscal year-ends, so the As found can say how far back B4 reaches for the 30 annual periods the response carries, and where a tag switch breaks a route.
+  - **The lag.** Per filer, the days from FMP's newest period (Task 6b's saved bodies) to EDGAR's newest balance sheet with debt tags, and how much the debt moved over the quarters before (XOM's `DebtCurrent` went 14,531, 10,139, 4,523 over 2026's first three quarters; AMZN's `LongTermDebtNoncurrent` 65,648, 119,074, 173,125), for Step 5's lag question.
+  - **XOM.** Which CIK carries the debt tags for which periods, so the amendment can say which CIK B4's facts are read under for which periods (FMP's profile gives the new CIK; the older history is under the old one).
+  - **Request cost.** For one lookup with the subject and 28 peers (Task 23's figure): the `companyconcept` request count and its time at the EDGAR rate (8 a second) for the union of tags an order would fetch (its fallbacks and the tags its nesting checks read, not only the route it ends on), and the same for one `companyfacts` request per company, with the decoded bytes and time of the subject's and two peers' bodies measured. For scale: a peer's 5 tags today take 140 requests for 28 peers, about 17.5 s (Task 23); 15 to 20 tags a peer would take 420 to 560, about 53 to 70 s.
+- [ ] **Step 2: Run it before it lands** (ruling R23), from the main checkout, pointing at the worktree's script: `npx tsx .worktrees/<worktree>/scripts/_probe-stocks-sec-debt.ts`. Save the output to `probe-out/sec-debt/`.
+- [ ] **Step 3: Record "As found, Phase 1a: SEC debt"** in the design spec with Edit:
+  - per filer, the debt tags it files, how many ends each covers and on which forms, its tag switches, and the nesting results at both tolerances, year-end relations marked;
+  - each route's coverage of the last 16 quarters, the 48 quarters and the fiscal year-ends, and every end where routes that build disagree, with the amounts;
+  - the ends whose tags come from different filings, and how the two readings differ;
+  - the ends where every route reads 0 or can't build, with their balance-sheet and interest-expense facts;
+  - the FMP comparison, and how much of VZ's and DAL's excess their operating leases explain;
+  - the request cost of each route, per lookup;
+  - XOM's CIKs;
+  - the stop (Owner gates): a filer with most of its last 16 balance sheets left unbuilt. The 16 are the filer's newest 16 quarter-end balance sheets in EDGAR (`Assets` ends; both CIKs for XOM). An end counts as built when at least one route its type may use builds it with every addend present (the lease carry allowed, nothing read as 0). Ends where routes that build differ by more than `FILING_TOLERANCE` are counted beside it (UAL at 2025-12-31: n1 20,562 against n2's 17,548, since its combined line holds other financing), for Step 5 to settle which route the order trusts.
+- [ ] **Step 4: Commit** the probe (`feat(stocks): Add the Phase 1a SEC debt probe`) and the As found (`docs(spec): Record the stocks Phase 1a SEC debt probe results`), then land both on `main`.
+- [ ] **Step 5: The amendment.** From the As found, the controller writes the route order for each company type and amends the tasks the Decision 55 notes name (4b, 7, 12, 13b, 13e, 14, 15, 18, 19, 23, 24, 30 and 33: the requests, the cache key's version, `RefiledField` and `values`, the `missing` reasons, and tests whose figures come from the As found), the design spec's places that name the old rule (decision 55 lists them), the catalog's B4 row and the rows that read the debt lines on their own. It gets a spec review (`spec-reviewer`, opus). Then the owner decides, one question each, before Task 7 starts (Task 7's `RefiledField` and `values` name only the finance-lease figure), because the order sets B4, which feeds the debt ratios, net debt, enterprise value and the DCF:
+  - the route order, with its arithmetic and one example per shape;
+  - whether a `ShortTermBorrowings` or `CommercialPaper` line filed at year-ends only carries into the quarters after it, as a lease fact does, or leaves them `missing`;
+  - zero against missing (the default above);
+  - the request cost, against today's 9 requests for the subject and 5 a peer (Global Constraints), when the order adds tags;
+  - the lag: whether the newest period's debt may come from an EDGAR balance sheet up to 200 days older, as Task 13b's lag row allows the lease figure, or reads `missing`, labeled (default: `missing`, labeled, since the whole debt figure would be old, not one lease line);
+  - how B18 (design spec decision 41) compares the debt tags across filings, where an end's tags come from different filings;
+  - open question 16 (the rows that read FMP's two lines on their own).
+
 ---
 
 ## Phase 1b: the universe rule and normalization
 
 ### Task 7: Types, state constructors and the JSON-import scope check
+
+> **Decision 55 (2026-12-31).** `RefiledField` and `StatementPeriod`'s `values` and `sources` below name only EDGAR's finance-lease figure. B4 now reads the filing's debt tags as well, so Task 6c's amendment widens them before this task starts (Global Constraints).
 
 **Files:**
 
@@ -1526,6 +1596,8 @@ export async function cikForTicker(edgarTicker: string): Promise<string | null>;
 
 ### Task 12: `statements.ts`, part 1: the zero rule, signs and semi-annual detection
 
+> **Decision 55 (2026-12-31).** The zero rule's "debt lines" and the "Fields no code may read" bullet below still name FMP's `shortTermDebt` and `longTermDebt`. B4 no longer reads them, and Task 6c's amendment settles what takes their place here (Global Constraints).
+
 **Files:**
 
 - Create `api/_lib/stocks/statement-fields.ts` and `api/_lib/stocks/statements.ts`
@@ -1743,6 +1815,8 @@ for each split (oldest first):
 
 ### Task 13b: EDGAR's finance-lease liability for each period
 
+> **Decision 55 (2026-12-31).** This task's B4 rule, EDGAR's finance-lease liability added to FMP's debt lines, is superseded: B4 is built from the filing's own debt and lease tags. The lease fetch, the carry and the `missing` reasons stay. The rest is rewritten from Task 6c's results before this task starts (Global Constraints).
+
 **Why.** B4 adds EDGAR's finance-lease liability to FMP's debt lines (Global Constraints). FMP's periods and EDGAR's facts don't line up one to one: EDGAR can trail a filing, has nothing before XBRL, and a CIK can be new (Task 4). This task decides each period's figure once, on the server, so the engine (Task 14) and the peers (Task 23) read one field.
 
 **Files:**
@@ -1829,7 +1903,7 @@ export function applyFinanceLeases(
 - **The combined line (amended 2026-12-21, owner Q2).** KO has never tagged a lease fact and CMCSA's only one is dated 2019-01-01; both tag `LongTermDebtAndCapitalLeaseObligations` (KO 42,119M at 2025-12-31). Their leases sit inside the debt line, so they add 0 from the lease tags, and the note says so instead of "no finance-lease liability". It changes the label only: both rows give 0.
   - In `edgar-client.ts`, scope `full` makes one more request (8: the six lease tags, `Assets` and `COMBINED_DEBT_LEASE_TAG`; 9 with `AssetsCurrent`, below), projected as the other tags are (USD, the periodic forms, one fact per end), into `combinedLineEnds`. A 404 gives `[]`. Scope `recent` doesn't fetch it (4 requests, 5 with `AssetsCurrent`; `combinedLineEnds: []`): a peer's figure is 0 either way.
 - **Current assets (amended 2026-12-22, catalog §18's fee-business rule).** Both scopes also request `us-gaap/AssetsCurrent` (9 requests for `full`, 5 for `recent`), projected as the other tags, into `currentAssetsEnds`; a 404 gives `[]`. FMP fills `totalCurrentAssets` with figures of its own for filers with no classified balance sheet (spec As found, JPM), so EDGAR decides whether a fee business has one (Task 14's `unclassifiedBalanceSheet`).
-- **Already inside FMP's debt.** If Task 6b's lease verdict finds filers whose FMP `shortTermDebt` or `longTermDebt` already holds their finance leases, that's a stop (Task 6b), not a case here. 12 of the 16 filers that tag finance leases separately also tag the combined line (As found, Phase 1a: SEC), so adding the lease figure could count it twice where FMP's debt is the combined line. Task 6b also checks that KO's and CMCSA's FMP debt holds the combined line.
+- **Already inside FMP's debt** (overtaken by decision 55: the stop fired and B4 no longer reads FMP's lines; kept for the record). If Task 6b's lease verdict finds filers whose FMP `shortTermDebt` or `longTermDebt` already holds their finance leases, that's a stop (Task 6b), not a case here. 12 of the 16 filers that tag finance leases separately also tag the combined line (As found, Phase 1a: SEC), so adding the lease figure could count it twice where FMP's debt is the combined line. Task 6b also checks that KO's and CMCSA's FMP debt holds the combined line.
 - The rule reads no FMP lease field. A WMT-shaped period whose `capitalLeaseObligations*` (finance plus operating) differ from EDGAR's finance figure takes EDGAR's.
 - **Filings that disagree (B18, amended 2026-12-25, spec decision 41).** Each lease fact the rule reads, at P or carried, whose `versions` hold a value that `filedValuesDiffer(…, 'usd')` from the fact kept becomes one `RefiledFigure`, keyed `{tag}:{end}`: `picked` the fact kept, `others` those versions. For each filing in `others`, every period that reads the fact (the period at its end, and each period carrying it) gets a substitute: that period's figure by the rule above with every lease fact this filing gives another value at that value, and the rest as kept. `addRefiled` puts them in `s.refiled`, so a filing that changes both the current and the non-current tag at one end gives one substitute per period, not two. Each such period's `sources` entry adds `"; the filings disagree (B18)"`. A 0 row reads no fact, so it has nothing to compare, and no lease facts at all adds no `notChecked` line (KO): unlike a share count, which the page reads from elsewhere when EDGAR has none (Task 13c), a lease line of 0 reads no figure. With `{ unavailable }`, `s.refiled.notChecked` gains `"finance leases: unavailable: EDGAR finance leases {reason}"`, so B18 never reads an unchecked part as agreeing (Task 14).
 
@@ -2101,6 +2175,8 @@ So one tag's year is never reduced by another tag's nine months (CPT's 2024 impa
 
 ### Task 13e: Filings whose data SEC files under another filer
 
+> **Decision 55 (2026-12-31).** `COFILED_TAGS` below lists the lease tags but no debt tag. A filing SEC files under another filer needs its debt tags read the same way, so Task 6c's amendment adds them here (Global Constraints).
+
 **Why.** Spec decision 43 (owner, 2026-12-27: "Read the partnership too"). A REIT and its operating partnership often file one combined 10-Q, and SEC files its structured data under one of the two, and can move it from one to the other: Prologis's first-quarter 10-Q of 2026 is under Prologis, Inc. (CIK 1045609), its next two under Prologis, L.P. (CIK 1045610). The company's own `companyconcept` facts then stop early, and Tasks 13b to 13d read its newest periods as not posted. This task finds those filings and folds the holding filer's facts for them into the four getters before each picks one fact per period, so every rule of Tasks 13b to 13d runs on them unchanged. The rules are the spec's "How decision 43 works"; the evidence is its As found, "Filed under another filer". The subject's, and through Task 23 each kept peer's in FMP's Real Estate or Utilities sector (spec open question 14, owner 2026-12-27, narrowed after the second review).
 
 **Files:**
@@ -2285,6 +2361,8 @@ export interface RowDef {
 
 ### Task 14: Building blocks B1–B18
 
+> **Decision 55 (2026-12-31).** B4's sum below (`shortTermDebt` + `longTermDebt` + `financeLeaseLiability`) and its tests are superseded. Task 6c's amendment rewrites them (Global Constraints).
+
 **Files:**
 
 - Create `src/utils/stocks/metrics/building-blocks.ts` and `src/utils/stocks/metrics/series.ts`
@@ -2421,6 +2499,8 @@ The B16 and B17 rows pass `inputs.rates` and the history basis through, labeled 
 - [ ] **Step 5: Gate and commit:** `feat(stocks): Add building blocks B1 to B18`.
 
 ### Task 15: The catalog registry and `computeAll`
+
+> **Decision 55 (2026-12-31).** The recheck's fake rows below read `financeLeaseLiability`. With B4 built from the debt tags, a filing that moves a debt tag moves B4 too, so Task 6c's amendment widens the recheck's figures and these tests (Global Constraints).
 
 **Files:**
 
@@ -2665,6 +2745,8 @@ A smaller move isn't a change: total debt into an EV multiple, or "about 3.1 yea
 
 ### Task 18: Financial-strength basics (4g) and 15.3
 
+> **Decision 55 (2026-12-31).** The B4 test below (`STD + LTD + 6,761`) is superseded: B4 is built from the filing's own debt and lease tags. Task 6c's amendment rewrites it with figures from its As found (Global Constraints).
+
 **Files:**
 
 - Create `src/utils/stocks/metrics/strength.ts` and `src/utils/stocks/metrics/macro-rows.ts`
@@ -2698,6 +2780,8 @@ A smaller move isn't a change: total debt into an EV multiple, or "about 3.1 yea
 - [ ] **Step 5: Gate and commit:** `feat(stocks): Add the financial-strength basics and 15.3`.
 
 ### Task 19: Own history (1.16, B17) and peer ranks (1.17, 1.20, 3.14, 3.26)
+
+> **Decision 55 (2026-12-31).** The test below on a past day's 1.8 ("EV includes the period's EDGAR finance lease") is superseded: a period's B4 comes from its debt and lease tags, and a period they can't build leaves those days without a 1.8 point. Task 6c's amendment rewrites it (Global Constraints).
 
 **Files:**
 
@@ -3016,6 +3100,8 @@ export async function getLongHistory(
 
 ### Task 23: `peers.ts`
 
+> **Decision 55 (2026-12-31).** A peer's B4 is built the way the subject's is. Task 6c's amendment replaces the "Peers' finance leases" bullet below with the debt tags' requests (Global Constraints).
+
 **Files:**
 
 - Create `api/_lib/stocks/peers.ts`
@@ -3114,6 +3200,8 @@ export async function selectPeers(
 - [ ] **Step 5: Gate and commit:** `feat(stocks): Select peers with the minimum and widening rules`.
 
 ### Task 24: The lookup orchestrator and the two endpoints
+
+> **Decision 55 (2026-12-31).** The EDGAR requests a lookup makes change with the debt tags. Task 6c's amendment updates them here (Global Constraints).
 
 **Files:**
 
@@ -4005,6 +4093,8 @@ export function HistoryPanel(props: {
 
 ### Task 30: The Summary tab, the Data tab and the group tabs
 
+> **Decision 55 (2026-12-31).** The Data tab's B18 list and its "leases unavailable" reason below name only the finance-lease figure. Task 6c's amendment widens them to the debt tags B4 reads (Global Constraints).
+
 **Files:**
 
 - Create `src/components/Stocks/tabs/SummaryTab.tsx`, `src/components/Stocks/tabs/DataTab.tsx`, `src/components/Stocks/tabs/GroupTab.tsx` and `src/components/Stocks/summary-items.ts`
@@ -4126,6 +4216,8 @@ export const SUMMARY_ITEMS: readonly SummaryItem[]; // catalog §19 items 1–10
 
 ### Task 33: Measure and record, then land Phase 1
 
+> **Decision 55 (2026-12-31).** The measured lookup includes the EDGAR requests the debt tags add, for the subject and its kept peers. Task 6c's amendment sets the count to measure against (Global Constraints).
+
 **Files:**
 
 - Create `scripts/_probe-stocks-lookup-size.ts`, and list it in `tsconfig.scripts.json`: `buildLookup` writes the raw cache, so `scripts/_lib/unchecked-writers.test.mjs` counts the probe as a production writer
@@ -4156,6 +4248,7 @@ These are this plan's calls, not the spec's. The owner may override any of them.
 - **The response carries the latest 48 quarters**, not the cache's 120. No Phase 1 row reads further back.
 - **A peer whose data fails is dropped and replaced**, with a count in the labels. One bad peer doesn't blank the peer block.
 - **Point-in-time shares come from FMP's `shares-float` for today, and from EDGAR's `CommonStockSharesOutstanding` for past periods** (the owner's decision, 2026-12-19; Task 13c), falling back to the diluted weighted average, labeled "lags buybacks", where EDGAR has none. `enterprise-values` is no longer fetched: its `numberOfShares` is the basic weighted average (As found, Phase 0).
+- **Decision 55 (2026-12-31).** The two lease calls below still hold for the lease tags. B4's other addends now come from the filing's debt tags too, and Task 6c's amendment sets their carry, their lag, their zero rule and what a failed EDGAR fetch leaves (design spec decision 55).
 - **Finance leases, period by period (Task 13b):**
   - An EDGAR date within 7 days of FMP's period date is the same period.
   - A period with no lease fact of its own takes the newest earlier one within 380 days, labeled with its date. Many filers (AAPL) tag finance leases only at the fiscal year-end, while tagging `Assets` every quarter.
