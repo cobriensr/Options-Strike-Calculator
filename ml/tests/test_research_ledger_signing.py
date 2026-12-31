@@ -89,6 +89,10 @@ def _fake_run(
     """Replace `subprocess.run`; `writes` becomes the `.sig` beside the last argument.
 
     `during(argv, kwargs)` runs inside the fake, while the caller's files still exist.
+
+    The kwargs of a sign call hold the shell's environment, and pytest prints what a
+    failing assert's expression holds. So take a count, a key set or one value into
+    a name first, and assert on that, never on `calls` or `kwargs`.
     """
     calls: list[tuple[list[str], dict]] = []
 
@@ -256,7 +260,8 @@ def test_a_signature_that_is_more_than_sign_wrote_is_refused(
     calls = _fake_run(monkeypatch, 0, GOOD)
 
     assert signing.verify(_message(), reshape(signature), signers) is False
-    assert calls == []
+    count = len(calls)
+    assert count == 0
 
 
 def test_a_signature_for_another_plan_id_fails(key, signature):
@@ -294,7 +299,8 @@ def test_a_nonzero_exit_fails_even_with_good_text(monkeypatch, returncode):
     calls = _fake_run(monkeypatch, returncode, GOOD)
 
     assert signing.verify(b"made up", MADE_UP_SIGNATURE, SIGNERS) is False
-    assert len(calls) == 1
+    count = len(calls)
+    assert count == 1
 
 
 def test_exit_0_without_the_good_line_fails(monkeypatch):
@@ -302,7 +308,8 @@ def test_exit_0_without_the_good_line_fails(monkeypatch):
     calls = _fake_run(monkeypatch, 0, unnamed)
 
     assert signing.verify(b"made up", MADE_UP_SIGNATURE, SIGNERS) is False
-    assert len(calls) == 1
+    count = len(calls)
+    assert count == 1
 
 
 def test_a_signature_that_is_not_ascii_fails(key, signature):
@@ -338,7 +345,8 @@ def test_a_hung_ssh_keygen_is_a_signing_error(monkeypatch, call):
     with pytest.raises(SigningError, match="ssh-keygen"):
         call()
     [kwargs] = calls
-    assert kwargs["timeout"] > 0
+    timeout = kwargs["timeout"]
+    assert timeout > 0
 
 
 def test_sign_leaves_the_terminal_to_ssh_keygen(monkeypatch, tmp_path):
@@ -350,7 +358,8 @@ def test_sign_leaves_the_terminal_to_ssh_keygen(monkeypatch, tmp_path):
     # and no timeout cuts the owner off while typing it.
     [(_, kwargs)] = calls
     redirects = {"stdin", "stdout", "stderr", "capture_output", "input"}
-    assert not (redirects | {"timeout"}) & set(kwargs)
+    passed = set(kwargs)
+    assert not (redirects | {"timeout"}) & passed
 
 
 def test_sign_gives_ssh_keygen_no_agent_to_reach(monkeypatch, tmp_path):
@@ -367,7 +376,8 @@ def test_sign_gives_ssh_keygen_no_agent_to_reach(monkeypatch, tmp_path):
         names = env.keys() | expected.keys()
         changed = sorted(name for name in names if env.get(name) != expected.get(name))
         assert not changed
-        assert env["MADE_UP_VARIABLE"] == "made-up value"
+        made_up = env.get("MADE_UP_VARIABLE")
+        assert made_up == "made-up value"
         assert socket and socket != callers_socket
         # In `sign`'s own new folder, so no listener can already be waiting there,
         # and the path is never made.
@@ -378,7 +388,8 @@ def test_sign_gives_ssh_keygen_no_agent_to_reach(monkeypatch, tmp_path):
 
     signing.sign(_message(), tmp_path / "k")
 
-    assert len(calls) == 1
+    count = len(calls)
+    assert count == 1
 
 
 def _agent_tools() -> list[str] | None:
@@ -496,7 +507,8 @@ def test_fingerprint_needs_exactly_one_key(monkeypatch, signers):
 
     with pytest.raises(SigningError):
         signing.fingerprint(signers)
-    assert calls == []
+    count = len(calls)
+    assert count == 0
 
 
 def test_fingerprint_refuses_a_key_ssh_keygen_cannot_read():
