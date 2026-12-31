@@ -2529,6 +2529,157 @@ describe('a branch plan (the app plan logs, hand-made with the lines a branch ga
   );
 });
 
+// A lane gate that moves prints `review-gate: moving to the main lock:
+// <reason>`, queues for the main lock and runs its chain from the start, so the
+// log holds two runs and the summary is of the second.
+describe('a gate that moved from the small lane to the main lock (made-up logs)', () => {
+  const MOVE = 'review-gate: moving to the main lock: ';
+  const ALL_PASS = expectedStatuses(10, false);
+  const NONE_REACHED = expectedStatuses(0, false);
+
+  const capped = fixture('pass-moved-to-main.txt');
+  const left = fixture('pass-left-lane.txt');
+
+  /** `log` as it was when the gate moved: its lane run, then the move line. */
+  const upToTheMove = (log) => cutAfter(log, MOVE);
+  /** What the run in main printed, from its plan line on. */
+  const inMain = (log) => log.slice(upToTheMove(log).length);
+
+  describe('pass-moved-to-main.txt: the lane run hit its hold cap in the scripts tests', () => {
+    it('is a lane run killed in the scripts tests, the move line and a run with no lane line', () => {
+      const lane = upToTheMove(capped);
+
+      expect(lane).toContain('\nreview-gate: plan app [');
+      expect(lane).toContain(
+        '\nreview-gate: running in the small lane: app gate',
+      );
+      expect(lane).toMatch(
+        /\nreview-gate: stage scripts-vitest\n[\s\S]*\nreview-gate: the chain hit the 8 min hold cap /,
+      );
+      expect(inMain(capped)).toMatch(/^review-gate: plan app \[/);
+      expect(inMain(capped)).not.toContain('running in the small lane');
+    });
+
+    it('passes all ten stages with no hold-cap detail, and is ok', () => {
+      expect(statusesOf(capped)).toEqual(ALL_PASS);
+      const summary = summarizeReviewLog(capped);
+      expect(summary.ok).toBe(true);
+      expect(summary.lines.join('\n')).not.toContain('hold cap');
+    });
+
+    it("takes each Vitest stage's note from the run in main, not from the lane's", () => {
+      expect(noteOfStage(capped, 'vitest')).toBe(
+        'gate-select: 8 of 903 test files selected (7 by import graph, 1 by rule); coverage on 3 changed files; Test Files 8 passed (8); Tests 231 passed (231)',
+      );
+      expect(noteOfStage(capped, 'scripts-vitest')).toBe(
+        'gate-select: 5 of 171 test files selected (3 by import graph, 0 by spawned script, 2 by rule); no coverage; Test Files 5 passed (5); Tests 96 passed (96)',
+      );
+    });
+  });
+
+  describe('pass-left-lane.txt: gate-select asked the lane run to leave', () => {
+    it('is a lane run that gate-select left after its scripts count line, then the move line', () => {
+      expect(upToTheMove(left)).toMatch(
+        /\ngate-select: 6 of 172 test files selected \(3 by import graph, 1 by spawned script, 2 by rule\); no coverage\ngate-select: leaving the small lane: the selection holds the spawn test scripts\/_lib\/[\w.-]+\.test\.mjs\nreview-gate: moving to the main lock: /,
+      );
+      expect(inMain(left)).toMatch(/^review-gate: plan app \[/);
+    });
+
+    it('passes all ten stages with no failure from the leave line, and is ok', () => {
+      expect(statusesOf(left)).toEqual(ALL_PASS);
+      const summary = summarizeReviewLog(left);
+      expect(summary.ok).toBe(true);
+      expect(summary.lines.join('\n')).not.toContain('leaving the small lane');
+    });
+  });
+
+  it('reads the move line behind the `npm : ` PowerShell may add', () => {
+    const log = capped.replace(`\n${MOVE}`, `\nnpm : ${MOVE}`);
+    expect(log).not.toBe(capped);
+
+    expect(summarizeReviewLog(log)).toEqual(summarizeReviewLog(capped));
+  });
+
+  it("shows the wait for the main lock, not the lane's wait", () => {
+    const lane = insertBefore(
+      upToTheMove(left),
+      'review-gate: plan app ',
+      'review-gate: waiting for the gate (small lane) in F:/work/repo-c (pid 4410, running 0 min)',
+    );
+    const main =
+      'review-gate: waiting for the gate in F:/work/repo-d (pid 5522, running 3 min)';
+
+    const { gate } = parseReviewLog(`${lane}${main}\n${inMain(left)}`);
+
+    expect(gate).toEqual({
+      status: 'pass',
+      details: [],
+      note: 'waited for the gate in F:/work/repo-d (pid 5522, running 3 min)',
+    });
+  });
+
+  it('fails the gate lock, and reaches no stage, when the move gave up waiting for the main lock', () => {
+    const gaveUp =
+      'review-gate run failed: gave up after waiting 120 min for the gate in F:/work/repo-d (pid 5522, running 61 min).';
+    const log = `${upToTheMove(left)}review-gate: waiting for the gate in F:/work/repo-d (pid 5522, running 0 min)\n${gaveUp}\n`;
+
+    expect(statusesOf(log)).toEqual(NONE_REACHED);
+    const summary = summarizeReviewLog(log);
+    expect(summary.ok).toBe(false);
+    expect(summary.lines.slice(0, 2)).toEqual([
+      'gate lock           fail',
+      `  ${gaveUp}`,
+    ]);
+  });
+
+  it('reports a failure of the run in main', () => {
+    const failing = fixture('fail-app-plan-scripts-test.txt');
+    const from = failing.indexOf('review-gate: plan app ');
+    expect(from).toBeGreaterThan(0);
+    const log = `${upToTheMove(left)}${failing.slice(from)}`;
+
+    expect(statusesOf(log)).toEqual(expectedStatuses(8, true));
+    expect(detailOf(log, 'scripts-vitest')[0]).toBe(
+      'FAIL scripts/_lib/gate-plan.test.mjs > chainFor > runs only the guarded tests for a guarded plan',
+    );
+    expect(summarizeReviewLog(log).ok).toBe(false);
+  });
+
+  it("reads the plan of the run in main, not the lane's", () => {
+    // What a move prints when the changes left nothing to check by the time it
+    // holds the main lock (`sealWithoutChain`).
+    const sealed = fixture('pass-nothing-to-check.txt');
+    const from = sealed.indexOf('review-gate: plan ');
+    expect(from).toBeGreaterThan(0);
+    const log = `${upToTheMove(left)}${sealed.slice(from)}`;
+
+    expect(statusesOf(log)).toEqual(planStatuses({ seal: 'pass' }));
+    expect(summarizeReviewLog(log).ok).toBe(true);
+  });
+
+  it('reads a log that stops at the move line as a run cut off, not as no review output', () => {
+    const log = upToTheMove(left);
+
+    expect(statusesOf(log)).toEqual(expectedStatuses(0, true));
+    const summary = summarizeReviewLog(log);
+    expect(summary.recognised).toBe(true);
+    expect(summary.ok).toBe(false);
+  });
+
+  // The line starts the summary again, so only the gate's own counts: one a
+  // test quotes would hide the failures printed before it.
+  it.each([
+    `  ${MOVE}quoted by a test`,
+    `+ ${MOVE}quoted by a test`,
+    `the gate printed ${MOVE}quoted by a test`,
+  ])('does not start again at a line that only quotes it: %s', (quoted) => {
+    const failed = fixture('fail-scripts-vitest.txt');
+    const log = `${failed.trimEnd()}\n${quoted}\n`;
+
+    expect(summarizeReviewLog(log)).toEqual(summarizeReviewLog(failed));
+  });
+});
+
 describe('input shapes', () => {
   it('reads CRLF line endings the same as LF', () => {
     const log = fixture('fail-tsc.txt');

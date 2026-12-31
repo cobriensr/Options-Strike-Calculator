@@ -30,6 +30,16 @@
  * the log ends in, without a result line, counts as failed: a killed or
  * truncated run must not read as a pass.
  *
+ * A gate in the small lane can move to the main lock: its plan no longer fits
+ * the lane, gate-select asked it to leave, or it hit an app gate's hold cap. It
+ * prints `review-gate: moving to the main lock: <reason>`, and then what a run
+ * prints from the queue on: waiting lines, a plan line and the whole chain. The
+ * summary starts again at that line and reports only the run in main, so
+ * nothing the lane run printed (its plan, its stages, a cap line, a request to
+ * leave) counts. A log that stops there is a run cut off before any stage.
+ * Spec: docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md,
+ * Designs 7 and 11.
+ *
  * Before either, npm's `prereview` script checks node_modules against
  * package-lock.json (scripts/check-deps-sync.mjs). When it fails, the gate
  * stops there and the log holds only its `deps-sync: ` lines (the check writes
@@ -228,6 +238,11 @@ const INSTALL_CHECK_ERROR = /^(?:\S+ : )?\w*Error\b.*:/;
 // cap. It is matched by the start of the line only: the wait-cap message says
 // "hold cap" too, and so can any test.
 const HOLD_CAP = /^(?:\S+ : )?review-gate: the chain hit the\b/;
+// The line of a gate that leaves the small lane for the main lock. Everything
+// ahead of it is the lane run's, which the summary drops. `^` stops a quoted or
+// indented copy. It does not stop a test that prints the line alone, at column
+// 0: that would drop what came before it.
+const MOVED = /^(?:\S+ : )?review-gate: moving to the main lock: /;
 // `node scripts/review-gate.mjs stage scripts-vitest` (review-gate.mjs) prints
 // this line right before the scripts run. Vitest prints the same banner and
 // totals for that run as for the app run, so the marker is the only line that
@@ -332,6 +347,18 @@ function relativeTo(file, root) {
   return path.toLowerCase().startsWith(prefix.toLowerCase())
     ? path.slice(prefix.length)
     : path;
+}
+
+/** Where the scan is in the log: before any line, or at the start of a run. */
+function freshState() {
+  return {
+    zone: -1,
+    eslintFile: '',
+    viteReasonLines: 0,
+    // The Vitest run the log last entered, which owns the result lines that
+    // follow it (`scanLine`); the app run until the scripts run opens.
+    vitestStage: 'vitest',
+  };
 }
 
 /**
@@ -864,19 +891,19 @@ function failureDetails(id, scan, first, holdCapId) {
  * @param {{ root?: string }} [options] root: repo root to strip from eslint paths.
  */
 export function parseReviewLog(text, { root } = {}) {
-  const scan = emptyScan();
-  // `vitestStage`: the Vitest run the log last entered, which owns the result
-  // lines that follow it (`scanLine`); the app run until the scripts run opens.
-  const state = {
-    zone: -1,
-    eslintFile: '',
-    viteReasonLines: 0,
-    vitestStage: 'vitest',
-  };
+  let scan = emptyScan();
+  let state = freshState();
 
   for (const raw of text.split(/\r?\n/)) {
     const line = stripVTControlCharacters(raw).trimEnd();
-    if (!PINO.test(line)) scanLine(scan, line, state, root);
+    if (MOVED.test(line)) {
+      // What follows is a new run, the one in main. The `review` banner stays:
+      // npm printed it once, for both.
+      scan = { ...emptyScan(), reviewBanner: scan.reviewBanner };
+      state = freshState();
+    } else if (!PINO.test(line)) {
+      scanLine(scan, line, state, root);
+    }
   }
   settleVitest(scan);
   settleEslint(scan);

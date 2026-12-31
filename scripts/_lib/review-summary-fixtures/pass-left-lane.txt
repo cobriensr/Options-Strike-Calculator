@@ -1,0 +1,80 @@
+
+> 0dte-strike-calculator@1.0.0 prereview
+> node scripts/check-deps-sync.mjs
+
+
+> 0dte-strike-calculator@1.0.0 review
+> node scripts/review-gate.mjs run
+
+review-gate: plan app [vitest+scripts-vitest], 2 changed files since origin/main (merge-base 5f6e7d8c9); --full runs everything
+review-gate: running in the small lane: app gate, Vitest on 1 worker, 8 min hold cap
+
+> 0dte-strike-calculator@1.0.0 type-check
+> tsc --noEmit --incremental --tsBuildInfoFile .cache/tsc/src.tsbuildinfo && tsc --noEmit -p tsconfig.api.json --incremental --tsBuildInfoFile .cache/tsc/api.tsbuildinfo && npm run type-check:scripts
+
+
+> 0dte-strike-calculator@1.0.0 type-check:scripts
+> tsc --noEmit -p tsconfig.scripts.json --incremental --tsBuildInfoFile .cache/tsc/scripts.tsbuildinfo
+
+src/utils/sample-curve.ts 4ms (unchanged) (cached)
+src/__tests__/sample-curve.test.ts 3ms (unchanged) (cached)
+
+vite v7.3.7 building client environment for production...
+transforming...
+✓ 1180 modules transformed.
+✓ built in 5.30s
+build output: OK, first paint loads 4 chunks (index-AbCdEf12.js, vendor-GhIjKl34.js, sentry-MnOpQr56.js, vix-data-StUvWx78.js); no inline scripts; kept out of first paint: react-markdown, lightweight-charts
+gate-select: 9 of 905 test files selected (7 by import graph, 2 by rule); coverage on 1 changed files
+
+ RUN  v4.1.12 /repo
+      Coverage enabled with v8
+
+ Test Files  9 passed (9)
+      Tests  274 passed (274)
+   Start at  14:03:11
+   Duration  8.20s (transform 2.40s, setup 410ms, import 12.00s, tests 14.30s, environment 1ms)
+
+coverage floor: OK (1 changed files)
+review-gate: stage scripts-vitest
+gate-select: 6 of 172 test files selected (3 by import graph, 1 by spawned script, 2 by rule); no coverage
+gate-select: leaving the small lane: the selection holds the spawn test scripts/_lib/made-up-tool.cli.test.mjs
+review-gate: moving to the main lock: the selection holds the spawn test scripts/_lib/made-up-tool.cli.test.mjs
+review-gate: plan app [vitest+scripts-vitest], 2 changed files since origin/main (merge-base 5f6e7d8c9); --full runs everything
+
+> 0dte-strike-calculator@1.0.0 type-check
+> tsc --noEmit --incremental --tsBuildInfoFile .cache/tsc/src.tsbuildinfo && tsc --noEmit -p tsconfig.api.json --incremental --tsBuildInfoFile .cache/tsc/api.tsbuildinfo && npm run type-check:scripts
+
+
+> 0dte-strike-calculator@1.0.0 type-check:scripts
+> tsc --noEmit -p tsconfig.scripts.json --incremental --tsBuildInfoFile .cache/tsc/scripts.tsbuildinfo
+
+src/utils/sample-curve.ts 4ms (unchanged) (cached)
+src/__tests__/sample-curve.test.ts 3ms (unchanged) (cached)
+
+vite v7.3.7 building client environment for production...
+transforming...
+✓ 1180 modules transformed.
+✓ built in 4.90s
+build output: OK, first paint loads 4 chunks (index-AbCdEf12.js, vendor-GhIjKl34.js, sentry-MnOpQr56.js, vix-data-StUvWx78.js); no inline scripts; kept out of first paint: react-markdown, lightweight-charts
+gate-select: 9 of 905 test files selected (7 by import graph, 2 by rule); coverage on 1 changed files
+
+ RUN  v4.1.12 /repo
+      Coverage enabled with v8
+
+ Test Files  9 passed (9)
+      Tests  274 passed (274)
+   Start at  14:11:47
+   Duration  5.60s (transform 1.50s, setup 260ms, import 7.20s, tests 9.10s, environment 1ms)
+
+coverage floor: OK (1 changed files)
+review-gate: stage scripts-vitest
+gate-select: 6 of 172 test files selected (3 by import graph, 1 by spawned script, 2 by rule); no coverage
+
+ RUN  v4.1.12 /repo
+
+ Test Files  6 passed (6)
+      Tests  143 passed (143)
+   Start at  14:11:59
+   Duration  9.70s (transform 240ms, setup 70ms, import 820ms, tests 8.20s, environment 0ms)
+
+review-gate: sealed tree c4d2e8f1a9b3c7d5e0f2a4b6c8d0e2f4a6b8c0d2 (HEAD 0f1e2d3c4b5a69788796a5b4c3d2e1f001122334)
