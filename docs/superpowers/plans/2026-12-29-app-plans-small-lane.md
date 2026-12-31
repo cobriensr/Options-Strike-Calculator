@@ -632,7 +632,7 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
 - [ ] **Step 2: Run** `npx vitest run --config vitest.scripts.config.ts scripts/_lib/review-summary.test.mjs`. Expected: FAIL.
 - [ ] **Step 3: Implement** it.
 - [ ] **Step 4: Run** it. Expected: PASS.
-- [ ] **Step 5: Gate** (full). Expected: exit 0.
+- [ ] **Step 5: Gate** (full). Expected: exit 0. The same push rule as Task 6, Step 5 applies (amended 2026-12-31): rebase first, then the full gate on the final tree, then push.
 - [ ] **Step 6: Commit** `feat(gate): Read a gate that moved to the main lock as its main run`, then push.
 
 ### Task 6: App plans take the lane
@@ -658,15 +658,14 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
   - **The `scripts` check is by area name.** Gate-reach Part 1 dropped the `scripts/_lib/` folder filter that used to keep an `app` plus `scripts` plan out of the lane.
     - No RULES test is a folder any more: checked with a node probe over the exported `RULES` at 739de0501.
     - So the spec's old condition, that every `extraTests` entry be a file, is gone, not kept as a branch nothing reaches.
-  - **A gate-reach Part 2 branch plan** (`branch: true`, not built yet) is not full, so `laneKind` must send it to main by that field (gate-reach spec, "Related work in flight").
-    - Whichever lands second adds that check. The gate-reach session holds Part 2's plan until this task is pushed.
-    - The controller checks at Task 6's rebase before its push, not at its start. If Part 2 is on main by then, Task 6 adds `plan.branch === true` → `'main'` and a table row before it pushes.
-    - Otherwise, once Task 6 is pushed, the controller tells the gate-reach session, so Part 2's plan adds them.
-    - Not taken: the review's suggested extra guard, sending any plan whose areas include `global` to main. A branch plan with only `app` paths has no `global` area, so the guard wouldn't remove the need for the branch check. And today `full` already covers `global`.
+  - **A gate-reach Part 2 branch plan** (`branch: true`) is not full, so `laneKind` sends it to main by that field, checked first: `plan.branch === true` → `'main'` (amended 2026-12-31).
+    - Part 2 is on main (959b6fd0f..b0b176d0c), so this task adds the check. `buildPlan` in `gate-plan.mjs` makes a branch plan when it is given `onBranch: true` and a path needs a full gate; it runs the `app` chain (`runsAppChain`) and never takes the lane.
+    - Not taken: the review's suggested extra guard, sending any plan whose areas include `global` to main. `full` and `branch` already cover `global` between them.
 - `appRoute(result): 'hold' | 'lane' | 'queue'`, pure, in `gate-plan.mjs`. It maps what `tryGateLock` gave an app gate with warm caches:
   - `{ lock }` → `'hold'`;
   - a holder with `full === true`, a holder whose line has no `full`, or `'unknown'` → `'lane'` (owner decision 5);
-  - a holder with `full === false`, `'gone'`, or `{ error }` (a rejection, which `runPlan` catches and passes in) → `'queue'` for main.
+  - a holder with `branch === true` → `'lane'` (owner decision 6, amended 2026-12-31). Its line also says `full: false`, so this row is checked before the next one. `tryGateLock` gives `branch: true` only when the line says exactly that (`toldBy` in `gate-lock.mjs`);
+  - any other holder with `full === false`, `'gone'`, or `{ error }` (a rejection, which `runPlan` catches and passes in) → `'queue'` for main.
 
   So the rejection case is a table row here and needs no way to cause a listen error in a CLI test.
   - **Accepted gap:** the `try`/`catch` in `runPlan` that turns a rejection into `{ error }` has no CLI test. A portable way to make a named-pipe listen fail with anything but EADDRINUSE doesn't exist, and a test-only hook would break R3. The reviewer checks the catch by eye. Without it, the gate would end with "review-gate run failed" instead of queueing for main.
@@ -681,7 +680,8 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
     `'small'` returns today's values, its `line` included. That line already names the small lane, and seven test and fixture files check its exact text, so it doesn't change (spec Designs 12 and 13).
   - **The main pipe:** `kind` is ignored.
   - **Callers:** every caller passes `kind`: `queueFor`, the two calls in `runPlan`, and the tests in `gate-lock.test.mjs`, `gate-plan.test.mjs`, `review-gate.plan.cli.test.mjs` and `review-summary.test.mjs`.
-- `queueFor(pipeName, worktree, { full, queuedAt, kind })`:
+- `queueFor(pipeName, worktree, { full, branch, queuedAt, kind })`:
+  - `branch` is Part 2's, already there: it passes it on to the holder line. This task adds `kind`.
   - It takes the label and `holdCapMin` from `laneOf(pipeName, kind)`. So an app gate queueing for the lane tells its waiters 8 min, and a small one tells them 5.
   - **Accepted, and the spec now says so (Design 3):** a gate that queued as small and became app under the lock runs under the 8 min cap, while its holder line said 5. `describeHoldCap` names both lane caps only for a holder whose line can't be read. So a waiter that gives up after 120 min names the 5 min cap. Only that message's wording is wrong.
 - `describeHoldCap`, for an unknown holder: `` `${main} min, or ${small} min in the small lane (${app} for an app gate)` ``.
@@ -701,6 +701,7 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
     - it queues for main with the first `queuedAt`;
     - it re-plans and prints the plan line;
     - it writes the record with no `lane`, removes `coverage/` and runs the chain from the start.
+    - **The record:** `writePlanRecord({ plan, lane, startTree })`. `startTree` is Part 2's, written for a full plan only (`runQueued`); an app lane chain writes `lane: 'app'` and no `startTree`.
 
     A gate holding main never moves.
   - **The ledger:**
@@ -709,14 +710,16 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
     - `Hold.kind` gains `'app'`;
     - each `Hold` keeps its own `cap` (Task 2b), so a confirmed lane cap followed by a main run shows both;
     - `moved: { reason, at } | null`;
-    - `mainHolder`: what `tryGateLock` gave an app gate, as `'free'`, `'full'`, `'not-full'`, `'no-full-field'`, `'unknown'`, `'gone'` or `'error'`; `null` for any other gate or a cold one. It lets Task 8 measure the app gates that waited in main's line.
+    - `mainHolder`: what `tryGateLock` gave an app gate, as `'free'`, `'full'`, `'branch'`, `'not-full'`, `'no-full-field'`, `'unknown'`, `'gone'` or `'error'`; `null` for any other gate or a cold one. `'branch'` is a holder with `branch: true` (amended 2026-12-31). It lets Task 8 measure the app gates that waited in main's line.
+    - These sit beside Part 2's `branch` and `head` on the same gate-runs line (`runPlan`'s `appendGateRun` call).
 
 - [ ] **Step 1: Write the failing tests:**
   - a `laneKind` table with the spec's rows (spec "Tests", `laneKind`, as amended 2026-12-30). Build each plan with `buildPlan` from real paths, so the rows follow `RULES`:
     - `api/_lib/bulk-upsert.ts`, whose row names `greek-nope-backfill.cli.test.mjs`, gives `'main'`;
     - a `src/` file, which brings `BUILD_FILE_SET_TEST`, gives `'app'`.
+    - a branch plan, `buildPlan` with `onBranch: true` over a `src/` file plus `.gitattributes`, gives `'main'`; the same paths with `onBranch: false` give a full plan, also `'main'` (amended 2026-12-31).
     - The removed row is "`app` with a folder filter", which no plan can have any more.
-  - an `appRoute` table with every input above, `{ error }` included;
+  - an `appRoute` table with every input above, `{ error }` included, and a holder with both `full: false` and `branch: true` → `'lane'`;
   - `laneOf(pipe, kind)` for small, app and main, plus a throw on a bad kind;
   - the `describeHoldCap` wording.
   - The `runPlan` CLI cases. Each uses fake holders announcing `full` (extend `startHolder` in `review-gate.fixtures.mjs`) and a warm stamp plus a `node_modules/.package-lock.json` in the scratch repo:
@@ -729,6 +732,7 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
     - full holder → lane;
     - holder with no `full` → lane;
     - non-full holder → main's line;
+    - branch holder (`full: false`, `branch: true`) → lane, with `mainHolder: 'branch'` (amended 2026-12-31);
     - a silent raw-socket holder (`'unknown'`) → lane;
     - cold caches → main;
     - a leave request → moves once, keeping its `queuedAt` (a later waiter on main ranks behind it);
@@ -747,7 +751,8 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
 - [ ] **Step 2: Run** the changed test files. Expected: FAIL.
 - [ ] **Step 3: Implement** it.
 - [ ] **Step 4: Run** them. Expected: PASS.
-- [ ] **Step 5: Gate** (full). Expected: exit 0. Check the log by eye: this worktree's own gate is a full plan and must not take the lane.
+- [ ] **Step 5: Gate** (full). Expected: exit 0. Check the log by eye: this worktree's own gate is a full plan and must not take the lane. A plain `npm run review` here gives a branch plan (the gate's own files are `global`), which must not take the lane either.
+  - **Before the push (amended 2026-12-31, Part 2's push guard):** the push is refused unless a recorded full gate ran on the tree as pushed. So the controller rebases onto `origin/main` first, then runs `npm run review -- --full` on the final tree, then pushes. A full gate from before the rebase doesn't count.
 - [ ] **Step 6: Commit** `feat(gate): Run a few-test app gate beside a full gate in the small lane`. Push it alone, so reverting this one commit switches the change off.
 
 ### Task 7: Docs
@@ -781,6 +786,7 @@ That is seven files where the spec counted six. The difference is `gate-plan.mjs
 - app gates that waited in main's line, by `mainHolder`, with their waits;
 - full gates' hold times with and without an overlapping app lane hold;
 - failed full gates whose hold overlapped an app lane hold, against the week's other failed full gates.
+- **Branch gates (amended 2026-12-31, owner decision 6):** for branch gates (`branch: true` on the gate-runs line), their hold times with and without an overlapping app lane hold, the failed ones whose hold overlapped an app lane hold, and their time-limit failures, each listed apart from the full gates'. Their main holds count toward the revert rule below with the full gates', and the report says which strikes came from which.
 
 **What the ledger can't show, and how the report handles it:**
 - **The metric:** the spec asks for full gates' Vitest times. The ledger records holds, not stage times, so hold time is the measure. Vitest stage times come from saved gate logs where they exist, and the report says which numbers are which.

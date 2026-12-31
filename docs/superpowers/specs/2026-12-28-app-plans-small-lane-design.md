@@ -27,6 +27,10 @@
    - **The rule:** an app gate goes to the lane only when the main lock's holder is a full gate, or a holder that doesn't say what it is, such as a gate from an older worktree.
    - **Otherwise:** behind an app or `scripts` gate, it waits in main's line as today.
    - **Why:** those waits run about 2 min. Waiting and then running at full width beats 2–5 min on one worker, and keeps the lane free for small gates.
+6. **Behind a branch gate, the lane** ("Run in the lane", 2026-12-30 ~23:20 CT, after gate-reach Part 2's plan).
+   - **The rule:** an app gate that finds a branch gate holding the main lock goes to the lane, as it does behind a full gate. A branch gate's holder line says `full: false` and `branch: true` (gate-reach Part 2, `tryGateLock` in `gate-lock.mjs`).
+   - **Why:** decision 5's reason doesn't carry over. A branch gate is aimed at about 10 min (median), so the wait usually costs more than 2–5 min in the lane.
+   - **What Phase 8 adds:** it counts branch gates beside app lane gates the same way as full gates, listed apart from them.
 
 ## Facts (code read 2026-12-28 at `cba7e39dc`; logs from 12-24 15:41 to 12-28 00:20 CT)
 
@@ -183,6 +187,7 @@ That rule says to show the time saved, from existing numbers, before building.
      - **What Part 1 changed:** it removed that filter. A `scripts` path now runs only the scripts tests it reaches, and no RULES test is a folder.
      - **The new wording:** an `app` plus `scripts` plan stays `'main'` by naming the area.
      - **Part 2's branch plans:** a branch plan (`branch: true`) is not full. Once Part 2 exists, it also goes to main, by that field.
+     - **Amended 2026-12-31:** Part 2 is on main (959b6fd0f..b0b176d0c). `laneKind` checks `plan.branch === true` first, and gives `'main'`.
    - `'main'` otherwise.
 
    `isSmallPlan` keeps its meaning, a few tests only. A plan with `app` plus `tooling` is `'app'` when it meets the same conditions.
@@ -205,6 +210,7 @@ That rule says to show the time saved, from existing numbers, before building.
      - **Other listen errors:** on any error other than "held", `runPlan` queues for main with `acquireGateLock`, as today.
      - **Main free:** hold it and run as today (owner decision 3).
      - **Main held by a full gate, or by a holder whose line has no `full`:** queue for the lane (owner decision 5).
+     - **Main held by a branch gate** (`branch: true` on its line, beside `full: false`): queue for the lane (owner decision 6).
      - **Main held by any other gate:** queue for main with `acquireGateLock`, as today.
      - **After that:** once queued for the lane, the gate stays there even if main frees up meanwhile.
 3. **Re-planning under the lock.** Once a gate holds the lane, it plans again (as today) and works out `laneKind` again, along with `cachesWarm` for an `'app'` result. A gate in the lane:
