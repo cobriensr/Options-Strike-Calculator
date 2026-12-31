@@ -101,7 +101,7 @@ type GexReadingCheck =
 
 **`MAX_LADDER_AGE_SEC = 300`** goes in `PERISCOPE_LOTTERY_THRESHOLDS` (`api/_lib/periscope-lottery-types.ts`), as a top-level key next to `CALL` and `PUT`, since both gates share it.
 
-- It sits between the ladder gap's 99% point (213 s) and its 99.9% point (366 s). About 1 in 1,000 normal gaps is longer, and a slot that falls in one is refused.
+- It sits between the ladder gap's 99% point (213 s) and its 99.9% point (366 s). 108 of the 45,191 gaps (about 1 in 420) are longer, and a slot that falls in one is refused.
 - A normal UW gap already serves readings up to 213 s old (99%), so a good reading under 5 minutes old is normal service.
 - It leaves room for the live race. The detectors run at minutes :00, :05, … (`*/5 13-21 * * 1-5`), the same minute as the GEX cron. So the newest good ladder can be a minute or two behind the one UW is serving.
 
@@ -111,9 +111,14 @@ type GexReadingCheck =
 
 - The case it closes: a ladder with 4 non-zero strikes is stored at 09:31 and writes a real-looking row for 7100. Healthy ladders after it never rank 7100. A call fire at 7100 at 10:40 has a current feed. Today `fetchGexTarget` returns the 09:31 row, which passes the gate, so it fires. Every later fire at 7100 would read the same row, on later days too, until 7100 is ranked again. Under the rule, none of them fires.
 - **The read:** the same lookup as today (strike, `mode = 'oi'`, `timestamp <= fireTime`, newest first, any day), plus a count of the non-zero `oi` rows at the row's own `date` and `timestamp`. Under 10: null.
-- **The zero rule folds into it.** A zero `oi` row only exists in a ladder with fewer than 10 non-zero strikes, because `pickUniverse` adds zero rows only to fill a top 10. So the explicit `gex_dollars === 0` check goes, a zero row still gives no fire, and the zero-row tests stay as tests of this rule.
-- **No fallback here.** As with the 2026-12-28 zero rule, a bad row gives no fire. The lookup doesn't step back to an older row for the strike.
-- **Its row's timestamp comes back too.** `fetchGexTarget` returns the row's `timestamp` next to `gex_dollars` and `call_ratio`. The Phase 2 report uses it, and the refusal log names it. The function is exported for Phase 2.
+- **The zero rule stays, as a guard.** Today a zero `oi` row only exists in a ladder with fewer than 10 non-zero strikes, because `pickUniverse` adds zero rows only to fill a top 10, so the count already refuses it. The explicit `gex_dollars === 0` check stays anyway: it costs nothing, and it still holds if a second `math_version` ever doubles the count (open question 4). Its mutant is equivalent today, and the mutant list names it as such.
+- **No fallback here** (pending owner question 8). As with the 2026-12-28 zero rule, a bad row gives no fire. The lookup doesn't step back to an older row for the strike.
+- **A discriminated return.** `fetchGexTarget` (already exported) returns one of:
+  - `{ kind: 'row', gexDollars, callRatio, rowTs }`;
+  - `{ kind: 'none' }`, when the strike has no row;
+  - `{ kind: 'bad_ladder', rowTs }`, when the row's ladder has under 10 non-zero `oi` rows or the row is zero.
+
+  The caller logs and counts the third kind, and the Phase 2 report reads `rowTs`.
 - The any-day lookup stays for every row from a good ladder.
 
 ### What each docblock gap becomes
@@ -123,7 +128,7 @@ type GexReadingCheck =
 | (a) all-zero ladder, not stored | Falls back to G while it is under 300 s old; past that, `good_ladder_too_old` |
 | (b) the day's first ladder (it writes no feature rows) | Not good. Until the second ladder's rows land, about a minute later, `no_good_ladder_today` |
 | (c) mostly-zero ladder | As the newest ladder: falls back to G, as (a). Its own rows: the strike rule, no fire, for as long as they are their strikes' latest rows |
-| (d) the 2026-12-28 deletes | Gone from both tables; G is the good ladder before them, current or too old by age |
+| (d) the 2026-12-28 deletes | **Not closed for the strike's own row** (owner question 7). The deleted zero rows are gone, so the strike's latest row is its older real row from a good ladder, and both rules pass. A backfill re-run over 2026-05-01 – 07-17 can re-create fires the owner deleted. The feed check is unaffected: G is the good ladder before the deleted ones, current or too old by age |
 | (e) no ladder stored (empty, stale, outside window, spot, request, payload, insert) | As (a) |
 | (f) ladder stored, no feature rows (history read throws, write fails, repeated timestamp after a failed write) | As (a) |
 
@@ -147,8 +152,8 @@ Item (f)'s quality-check case left the list on 2026-12-31 with the commit "fix(c
 
 A refusal is a correct no-fire, not a failure, so the detector's status stays `success`.
 
-- **Logs:** the finder logs each refused slot once per detector call, through `logger.info`, with `fireType`, `fireTime`, `reason`, `ladderTs` and `ageSec`. A strike-rule refusal logs with reason `strike_row_bad_ladder`, the strike and the row's timestamp.
-- **Metric, live detectors only:** they count every refusal as a Sentry metric, `periscope_lottery.gex_not_current`, through `Sentry.metrics.count(name, 1, { attributes: { reason, fire_type } })`. That is the form `api/cron/monitor-vega-spike.ts` uses; `metrics.increment` in `api/_lib/sentry.ts` takes no attributes.
+- **Logs:** the finder logs each refused slot once per detector call, through `logger.info`, with `fireType`, `fireTime`, `reason`, `ladderTs` and `ageSec`. A strike-rule refusal (`kind: 'bad_ladder'`) logs with reason `strike_row_bad_ladder`, the strike and `rowTs`.
+- **Metric, live detectors only:** they count both kinds of refusal (the two feed reasons and `strike_row_bad_ladder`) as a Sentry metric, `periscope_lottery.gex_not_current`, through `Sentry.metrics.count(name, 1, { attributes: { reason, fire_type } })`. That is the form `api/cron/monitor-vega-spike.ts` uses; `metrics.increment` in `api/_lib/sentry.ts` takes no attributes.
   - The `AllForDate` variants log only. A backfill scan isn't a live refusal, so it doesn't belong in the live count.
   - Sentry is off in a local run anyway: `Sentry.init` runs at import, before the backfill loads `.env.local`, and is enabled only when `VERCEL_ENV` is `production`.
 - **Imports:** the finder gets `logger` and `Sentry` only through `db.ts` today. This adds direct imports of `logger` (`api/_lib/logger.ts`) and `Sentry` (`api/_lib/sentry.ts`). `api/__tests__/periscope-lottery-finder.test.ts` then mocks `../_lib/sentry.js` to check the metric.
@@ -157,7 +162,7 @@ The writer's own failures stay reported by the writer: `fetch-gex-0dte`'s status
 
 ### Docs that change with it
 
-- **`fetchGexTarget`'s docblock.** The "Known gap" section becomes "Closed by checkGexReadingCurrent and the strike rule", with the table above in short form. The "This must be closed before …" paragraph goes. The un-pause stays an owner decision.
+- **`fetchGexTarget`'s docblock.** The "Known gap" section becomes "Closed by checkGexReadingCurrent and the strike rule", with the table above in short form. The "This must be closed before …" paragraph narrows to what stays open: row (d), a backfill re-run over the 2026-12-28 delete span (as owner question 7 settles it). The un-pause stays an owner decision.
 - **The note in `src/utils/uw-tuned-pause.ts`** that points to `fetchGexTarget`.
 - **`scripts/refine_spy_qqq_and_oos.py`'s `fetch_gex_target`** is a research copy with neither rule, and stays one. Its docstring gets one line saying so.
 
@@ -180,7 +185,9 @@ Files (six; the five-file rule is soft, and four of them are tests):
 - `api/__tests__/periscope-lottery-gex-zero-pglite.test.ts`: re-seeded.
   - Its `gexRow` sets `date` from the UTC date ("the lookup does not read it"). Both rules read `date`, keyed on the ET date.
   - Each case that expects a reading seeds the strike's row in a one-row ladder. It is re-seeded so the row's ladder has 10 non-zero `oi` rows, and so the slot has a good ladder under 300 s old.
-  - The "rejects" cases stay. They now test the strike rule: a zero row still gives no fire. The header's gap text follows the docblock.
+  - Each "rejects" case is re-seeded too, so that only the strike rule can refuse it. The slot is current (a good ladder under 300 s old), and the strike also has an older row from a good ladder under its bad-ladder or zero row. A build that steps back to the older row then fails the test, and one refused by the feed check never reaches it.
+  - The header's gap text follows the docblock.
+- `api/__tests__/periscope-lottery-finder.test.ts` also drops its two text pins on the lookup's SQL (`not.toMatch(/\bdate\b/)`, and no `gex_dollars` in the WHERE). The strike rule's count reads the row's own `date`. In their place, a behavior test: the lookup returns the strike's row from an earlier ET date when that row's ladder is good.
 - `api/__tests__/periscope-lottery-spot-session-pglite.test.ts`: its `gex_target_features` fixture gets a `date` column. Its events run late in the ET evening, past UTC midnight, so each one needs a good ladder on its ET date under 300 s old.
 
 Tests, written first, each asserting the reason by name:
@@ -191,24 +198,33 @@ Tests, written first, each asserting the reason by name:
   - A ladder with 9 non-zero `oi` rows 30 s before the fire, and a good one 120 s before: current, with `ladderTs` the good one.
   - A day whose only feature rows are mostly zero gives `no_good_ladder_today`.
   - 9 non-zero rows at a timestamp is not good; 10 is.
+  - Only `oi` rows count: a ladder with 4 non-zero `oi` rows beside 10 non-zero `vol` and `dir` rows is not good.
+  - A good ladder after the fire doesn't count: in an `AllForDate` call, a 10:40 slot whose last good ladder before it was 10:30 gets `good_ladder_too_old`, although the day has good ladders at 14:59.
   - An ET date boundary: a good ladder at 23:59 ET the day before doesn't count.
 - **Strike rule:**
-  - The strike's latest row sits in a ladder with 9 non-zero `oi` rows: no fire, although its own value passes the gate.
-  - The same row in a ladder with 10: it fires.
-  - A zero row gives no fire (the 2026-12-28 cases).
+  - The strike's latest row sits in a ladder with 9 non-zero `oi` rows, and an older row from a good ladder lies under it: no fire (`bad_ladder`), although both rows' values pass the gate.
+  - The same latest row in a ladder with 10: it fires.
+  - Only `oi` rows count in the row's ladder, as in the feed check.
+  - A zero row, with an older good row under it, gives no fire (the 2026-12-28 cases).
   - The strike's latest row is from a good ladder 3 days old: it still fires (the any-day lookup kept).
 - **Wiring:**
   - A current slot whose strike row is good fires exactly as before.
   - Two slots in one `AllForDate` call, one current and one not: only the current slot's candidates reach the gate.
   - The check runs once per slot, not per candidate, with `Date` values for `captured_at`.
   - A candidate dropped by a cheaper filter costs no check: no query is made for its slot.
-  - A failed read in either rule propagates: the detector throws and the cron reports `error`. It never counts as current.
-  - A refused slot in a live detector counts `periscope_lottery.gex_not_current` with its reason. The same slot in an `AllForDate` call logs but counts nothing.
-- **Mutants:** drop each condition in turn (the feed check's count, its age, its date bound, the strike rule's count). Each must fail a named test.
+  - A failed read in either rule propagates: the detector throws. It never counts as current. (The cron's own error path is not part of this change.)
+  - A refused slot in a live detector counts `periscope_lottery.gex_not_current` with its reason, and so does a `bad_ladder` strike. The same refusals in an `AllForDate` call log but count nothing.
+- **Mutants:** each of these must fail a named test:
+  - the feed check: drop the count, the age limit, the ET date bound, `timestamp <= fireTime` or `mode = 'oi'`;
+  - the strike rule: drop its count, or its `mode = 'oi'`;
+  - a lookup that steps back past a bad-ladder row to an older good one.
+  - The explicit zero check's mutant is equivalent today ("The strike rule") and is listed as such.
 
 Review: Strict on Sonnet, then Astra (`diff`), then the owner reads `periscope-lottery-finder.ts` and `periscope-lottery-types.ts` before the push.
 
 ### Phase 1b: comments elsewhere (one commit, no owner read)
+
+It ships with Phase 1a or after it, never before. The note says the gap is closed, and that isn't true until 1a is on `main`.
 
 - `src/utils/uw-tuned-pause.ts`: the note that points to `fetchGexTarget`.
 - `scripts/refine_spy_qqq_and_oos.py`: the docstring line.
@@ -219,11 +235,14 @@ A one-off script, `docs/tmp/lottery-gex-current-2026-12-31/report.ts` (untracked
 
 - **Refused fires:** by reason, day and fire type, with their outcomes. The figures in "What history shows" came from SQL; this run checks that the built code agrees.
 - **What the rules don't cover** (from the "Goal" section): for each fire, the row timestamp `fetchGexTarget` returns, against G. Report the share of fires whose row isn't at G, and how old those rows are, by fire type.
+- **The deleted fires:** run both rules at each of the 341 put fires deleted on 2026-12-28. The local backup is `docs/tmp/p22-dryrun-2026-12-27/2026-12-28-zero-batch-periscope_lottery_fires.parquet`, covering 28 days, 2026-05-01 to 07-17, and 72 of the fires fall in the backfill's default range. Count how many a backfill re-run would re-create (owner question 7).
 - **A cross-check:** compare each fire's stored `gex_dollars` and `call_ratio` with the row the lookup returns now.
-  - A mismatch means the tables changed after the fire.
+  - Use a relative tolerance of 1e-5: `periscope_lottery_fires.call_ratio` is REAL, the features' is NUMERIC, and both were converted on 2026-12-31.
+  - A mismatch beyond that means the tables changed after the fire.
   - Recomputing can't see a write that landed seconds after a live fire, so the report is a view of today's tables, not of what each detector saw.
 - **Every era:** it reads fires straight from the table, so it covers GEXBot-era days the backfill skips by default.
-- **When to run it:** about 28,000 small reads. Run it on a weekday from 15:15 to 18:00 CT, or on a weekend from 05:00 to 18:00 CT. Neon sleeps from 18:00 to 05:00 CT, and the session hours are for live crons.
+- **When to run it:** about 28,000 reads. Run it on a weekday from 15:15 to 18:00 CT, or on a weekend from 05:00 to 18:00 CT. Neon sleeps from 18:00 to 05:00 CT, and the session hours are for live crons.
+- **Cost first:** `gex_target_features` has no index on `strike` (only `(date, timestamp)`, `(mode, is_target)` and `math_version`). So EXPLAIN the strike lookup on production before the run. If one lookup is slow, group the fires by strike and read each strike's rows once.
 
 What happens to the refused fires is open question 2.
 
@@ -245,7 +264,23 @@ What happens to the refused fires is open question 2.
 3. **Record which ladder a fire used** (`gex_ladder_ts` on `periscope_lottery_fires`). Default: **no**. It needs a migration, which is an owner read; the Phase 2 report recomputes it from history.
 4. **`math_version`.** Default: **match `fetchGexTarget`** (no filter). If a second version is ever written, the lookup and both counts must filter on the live version together.
 5. **Cron metadata.** Default: **log and metric only**. Putting `gexCheck` in each detector's run metadata (Axiom `meta`) would change the four detectors' return type from a fire list.
-6. **The backfill's missing pause check** (`scripts/backfill-periscope-lottery-fires.ts` never calls `isUwTunedRulePausedForDay`). Default: **out of scope**. The rules make a re-run safe on GEX; the pause is about GEXBot-era Periscope data, which `--include-gexbot` already gates.
+6. **The backfill's missing pause check** (`scripts/backfill-periscope-lottery-fires.ts` never calls `isUwTunedRulePausedForDay`). Default: **out of scope**. The pause is about GEXBot-era Periscope data, which `--include-gexbot` already gates. The rules make a re-run safe on GEX except over the 2026-12-28 delete span (owner question 7).
+
+Two questions for the owner, from the second review:
+
+7. **A backfill re-run over the 2026-12-28 delete span.**
+   - The case: on 12-28 the owner deleted 341 put fires (2026-05-01 to 07-17, 28 days) together with the zero rows they read. On a re-run, each such strike's latest row is now an older real row from a good ladder. The slot is current, both rules pass, and the fire comes back. The backfill inserts with `ON CONFLICT DO NOTHING` and has no list of deleted keys. 72 of the 341 are in its default range; `--include-gexbot` reaches the rest.
+   - On 12-28 the step-back to the strike's last non-zero row "would have re-fired 261 of the 341", on readings 2 to 30+ days old (`fetchGexTarget`'s docblock). Phase 2 counts the number under both rules.
+   - Options:
+     - (a) **Keep a warning; don't re-run those days (default).** The docblock and this spec say a backfill re-run must not cover 2026-05-01 – 07-17. No code changes; live fires aren't affected, because live bad ladders now stay stored.
+     - (b) **Exclude the deleted keys.** The backfill skips the 341 keys, read at run time from the private 12-28 backup in R2 (`backups/periscope_lottery_fires_removed/`). A script change; nothing is copied into the repo.
+     - (c) **Let them re-fire** on the any-day reading.
+8. **A strike the bad newest ladder wrote.**
+   - The case: 10:00:00 is a good ladder, with 7000 at −8e8. At 10:01:00 a ladder with 4 non-zero strikes writes its own 7000 row. A put candidate at 7000 at 10:01:30 has G = 10:00, 90 s old, so the slot is current. But 7000's latest row sits in the bad ladder, so the strike rule gives no fire.
+   - Had the 10:01 ladder been all-zero (not stored), 7000's latest row would be G's and it would fire. So the two kinds of bad ladder still differ here.
+   - Options:
+     - (a) **Use G's row (default).** When the strike's latest row is from a bad ladder newer than G, read the strike's row at G. If G has none, no fire. It never steps back past G, so no reading is older than 300 s, unlike the step-back the owner refused on 12-28.
+     - (b) **No fire,** as written now.
 
 ## Constants
 
