@@ -244,6 +244,9 @@ class NetFlowHandler(Handler):
     # A held batch can run again: every row an earlier attempt stored comes back as a
     # repeat, and ``flushed_through`` moves only when ``_flush`` returns.
     hold_on_outage = True
+    # ``flush_concurrency`` must stay 1, the default: ``_flush`` reads a millisecond's slots
+    # and then inserts, so two flushes at once can store a resent tick twice. The spec accepts
+    # that only across two daemon generations ("Known limit: two daemon generations").
 
     def __init__(self) -> None:
         # Channel name is descriptive — the daemon registers this same

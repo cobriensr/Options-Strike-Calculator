@@ -667,6 +667,12 @@ ticks with the same ticker and millisecond, and the handler keeps both (spec:
   Sentry (`component=net_flow`, `kind=same_ms_lost`, at most once a minute).
   The same goes for a tick whose slot turns out to be taken in all 3 insert
   rounds.
+- **Known limits.** Two genuinely different trades with equal amounts in the
+  same millisecond are stored as one: the payload has no id to tell them from a
+  resend, so the second counts as a repeat. And during a deploy handoff both
+  daemon generations can write at once: if UW sent both of them the same tick,
+  which needs a replay on connect, one generation's second insert can store it
+  at a slot the other's read had not yet seen. Then the tick is stored twice.
 
 A flush with no clash costs one insert. When a row was skipped or shares its
 millisecond, the flush also reads those milliseconds and inserts again.
@@ -683,9 +689,11 @@ to `[kept, repeats, lost]`.
 A repeat counts our own re-runs as well as UW's resends. A hold retry, a
 split's sub-call or a chunk replayed after a lost reply counts every row that
 had already landed, up to a whole batch (5,000) at once. So when reading the
-counts, leave out the minutes with a held or split `net_flow` flush, and those
-with a `db transient error; retrying` line whose `label` is
-`bulk_insert_returning_keys:ws_net_flow_per_ticker` (a replayed chunk).
+counts, leave out the minutes with a held, split, retried (a
+`db transient error; retrying` line whose `label` is
+`bulk_insert_returning_keys:ws_net_flow_per_ticker`: a replayed chunk) or
+failed `net_flow` flush, and the minute after each (a retry counts its repeats
+when it runs, which can be past the minute boundary).
 
 The net-flow rollup has one edge with a shifted tick: see "A shifted tick"
 under Rollups.

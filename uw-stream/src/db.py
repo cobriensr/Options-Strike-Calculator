@@ -1320,8 +1320,9 @@ async def _insert_chunks_with_retry(
     silent retry. Every caller's ``suffix`` must make a replayed batch
     converge to the same state; each public helper says why its suffix does.
 
-    The attempt itself is ``_run_batch_with_retry``, which
-    ``bulk_insert_returning_keys`` shares, so these rules are its rules too.
+    The statements, the attempt, its retry and the shape reset are all in
+    ``_run_batch_with_retry``, which ``bulk_insert_returning_keys`` shares, so these
+    rules are its rules too.
 
     Returns the summed row counts from asyncpg's ``"INSERT 0 N"`` status.
     """
