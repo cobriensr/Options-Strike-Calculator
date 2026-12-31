@@ -749,9 +749,9 @@ against Task 1's DDL. The SQL was read from asyncpg's query logger.
   not measured with asyncpg on Linux. On this machine, turning jit off, the plan mode, the `ORDER BY`
   and a reworded text changed nothing beyond noise. Slices of 500 or 1,000 rows in one transaction took
   the batch to about 195 ms. Other programs held the CPU near 100% throughout, so differences under
-  about 200 ms are noise. The branch adds no cap on rows per statement: live flushes are about 500 rows,
-  and the largest drain is `BACKLOG_BATCH_MAX` (5,000) rows. At 500 rows, nearer the live flush sizes
-  above, unnest was faster.
+  about 200 ms are noise. At 500 rows, nearer the live flush sizes above, unnest was faster. The branch
+  adds no cap on rows per statement: live flushes are about 500 rows, and the largest drain is
+  `BACKLOG_BATCH_MAX` (5,000) rows.
   PGlite, two runs, was noisy: the bars took 0.61 to 1.53 s as unnest against 1.11 to 3.34 s, and the
   wide batch 0.85 to 1.00 s against 0.62 to 1.19 s.
 
