@@ -1,8 +1,13 @@
 # Lottery cron: seed the cooldown across the whole slice
 
-**Status:** Draft, 2026-12-30. Revised after two adversarial reviews the same day.
+**Status:** Approved for building, 2026-12-30. Revised after two adversarial reviews the same day.
 
 **Owner decision, 2026-12-30 ~16:10 CT:** "Yes, build it". It goes on its own branch. It is an owner read, so it comes back before it ships, with the diff and a proposal for the repeat fires already stored.
+
+**Owner decisions, 2026-12-30 22:29 CT:**
+
+- The stored repeats: "Mark them". Option 2, in its own spec right after Phase 1 ships.
+- Silent Boom: "Fold it in". Phase 1c is part of this branch and its owner read.
 
 **Goal:** the fire cron's cooldown seed reads every stored fire that can block a tick in its slice, so the 10–12-minute gap stops writing repeat fires.
 
