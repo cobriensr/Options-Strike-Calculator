@@ -198,10 +198,12 @@ async function fetchCandidates(
  *       SELECT throws before the feature write, or the run repeats an
  *       already-stored UW timestamp (result.stored === 0) after the earlier
  *       run's feature write failed.
- * This must be closed with a ladder-level health check before the Periscope
- * lottery detectors are un-paused (isUwTunedRulePausedForDay in
- * src/utils/uw-tuned-pause.ts) or their backfill
- * (scripts/backfill-periscope-lottery-fires.ts) is re-run.
+ * This must be closed before the Periscope lottery detectors are un-paused
+ * (isUwTunedRulePausedForDay in src/utils/uw-tuned-pause.ts) or their backfill
+ * (scripts/backfill-periscope-lottery-fires.ts) is re-run, with a check that
+ * the fire's GEX reading is current: the newest ladder due at or before the
+ * fire was stored, had at least 10 strikes of non-zero gamma (see (c)), and had
+ * its feature rows written.
  *
  * gex_dollars is NUMERIC, which the driver returns as a string, so the zero
  * test is numeric ('0', '0.00' and '-0' are all zero).
