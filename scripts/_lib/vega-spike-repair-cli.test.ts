@@ -76,6 +76,7 @@ const DRY_RESULT: DryRunResult = {
     leftAlone: [],
     days: [],
   },
+  lackingReturns: 4,
 };
 
 const APPLY_RESULT: ApplyResult = {
@@ -84,7 +85,7 @@ const APPLY_RESULT: ApplyResult = {
   changed: ['2026-05-01'],
   passedOver: [],
   counts: { deleted: 1, inserted: 2, corrected: 3 },
-  returns: { filled: 2, empty: [], failed: [] },
+  returns: { filled: 2, changed: [], empty: [], failed: [] },
 };
 
 const CHECK_CLEAN: CheckResult = {
@@ -188,8 +189,11 @@ describe('repair-vega-spikes CLI', () => {
     });
     const out = printed(log);
     expect(out).toContain(`Database: ${DATABASE}`);
-    expect(out.indexOf('Database:')).toBeLessThan(out.indexOf('Rebuilt'));
-    expect(out).toContain('kept 19, corrected 0, dropped 7, added 139');
+    expect(out.indexOf('Database:')).toBeLessThan(out.indexOf('Would rebuild'));
+    expect(out).toContain(
+      'keep 19 rows (0 of them change only their pair mark, the amber ring on the panel), correct 0, drop 7, add 139',
+    );
+    expect(out).toContain('lacks at least one: 4 stored rows that stay');
     expect(out).toContain(`Plan file: /abs/${PLAN_FILE}`);
     expect(out).not.toContain('s3cret');
     expect(out).not.toContain('owner');
@@ -214,6 +218,7 @@ describe('repair-vega-spikes CLI', () => {
       ...APPLY_RESULT,
       returns: {
         filled: 1,
+        changed: [],
         empty: [],
         failed: [{ row: 'SPY 2026-05-01 09:30 CT', why: 'boom' }],
       },
@@ -320,8 +325,8 @@ describe('repair-vega-spikes CLI', () => {
     expect(sql.query).not.toHaveBeenCalled();
   });
 
-  it('prints no part of DATABASE_URL when a run fails', async () => {
-    realRunsAt('2026-12-31T22:00:00Z');
+  /** Every mode that opens the database, over a plan and a backup on disk. */
+  function everyMode(): string[][] {
     const backup = join(dir, 'backup.json');
     const plan = join(dir, 'plan.json');
     writeFileSync(
@@ -339,13 +344,35 @@ describe('repair-vega-spikes CLI', () => {
         rows: [],
       }),
     );
-
-    for (const args of [
+    return [
       ['--plan-out', join(dir, 'new-plan.json')],
       ['--check'],
       ['--apply', '--plan', plan, '--backup-out', join(dir, 'new-backup.json')],
       ['--undo-file', backup, '--apply'],
-    ]) {
+    ];
+  }
+
+  it('prints no part of a DATABASE_URL that does not parse as written, and asks the database nothing', async () => {
+    realRunsAt('2026-12-31T22:00:00Z');
+    // The slash ends the userinfo early: the parser reads the user as the host.
+    process.env.DATABASE_URL =
+      'postgres://owner:s3cret/34@ep-leak-9.neon.tech/db';
+
+    for (const args of everyMode()) {
+      error.mockClear();
+      log.mockClear();
+      expect(await runCli(...args)).toBe(1);
+      const out = `${printed(log)}\n${printed(error)}`;
+      expect(out).toContain('DATABASE_URL');
+      expect(out).not.toMatch(/s3cret|owner|ep-leak/);
+    }
+    expect(sql.query).not.toHaveBeenCalled();
+  });
+
+  it('prints no part of DATABASE_URL when a run fails', async () => {
+    realRunsAt('2026-12-31T22:00:00Z');
+
+    for (const args of everyMode()) {
       error.mockClear();
       log.mockClear();
       expect(await runCli(...args)).toBe(1);

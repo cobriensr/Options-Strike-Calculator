@@ -95,6 +95,8 @@ let failWhen: ((text: string, params: unknown[]) => Error | null) | null = null;
 let hooks: Array<{ match: RegExp; run: (query: Query) => Promise<void> }> = [];
 /** The statements of each `transaction` call. */
 const transactions: string[][] = [];
+/** The statements that ran inside a transaction, rolled back or not. */
+const ran: string[] = [];
 
 beforeAll(async () => {
   db = await PGlite.create();
@@ -131,14 +133,15 @@ beforeAll(async () => {
     transaction: async (queries: (t: typeof txn) => LazyQuery[]) => {
       const list = queries(txn);
       transactions.push(list.map((q) => q.text));
-      for (const q of list) {
-        check(q.text, q.params);
-        await trigger(q.text);
-      }
+      // A hook writes on its own connection, so it runs before this one opens.
+      for (const q of list) await trigger(q.text);
       return db.transaction(async (tx) => {
         const out: unknown[][] = [];
         for (const q of list) {
+          // Inside, so that a failure here has earlier statements to undo.
+          check(q.text, q.params);
           out.push((await tx.query(q.text, q.params)).rows);
+          ran.push(q.text);
         }
         return out;
       });
@@ -160,6 +163,7 @@ beforeEach(async () => {
   failWhen = null;
   hooks = [];
   transactions.length = 0;
+  ran.length = 0;
   getDbSpy.mockClear();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date(FOUR_PM_CT));
@@ -585,6 +589,43 @@ describe('dry run', () => {
     ]);
   });
 
+  it('does not pair SPY and QQQ two minutes apart', async () => {
+    await addSession(A, {
+      spy: { '09:30': -700_000 },
+      qqq: { '09:32': -700_000 },
+    });
+
+    const result = await dryRun();
+
+    expect(result.plan.totals).toMatchObject({ added: 2, pairs: 0 });
+    await apply(result.planFile);
+    expect(await rowsOf(A)).toEqual(['SPY 09:30 false', 'QQQ 09:32 false']);
+  });
+
+  it('never calls an infinite figure equal to a finite one', async () => {
+    // Every bar before the spike at zero: no earlier peak to divide by.
+    const zeros = Object.fromEntries(
+      Array.from({ length: 60 }, (_, i) => {
+        const minute = 8 * 60 + 30 + i;
+        const hh = String(Math.floor(minute / 60)).padStart(2, '0');
+        return [`${hh}:${String(minute % 60).padStart(2, '0')}`, 0];
+      }),
+    );
+    await addSession(A, { spy: { ...zeros, '09:30': -700_000 } });
+    await addSession(B, { spy: { ...zeros, '09:30': -700_000 } });
+    const stored = { z: '700000', priorMax: '0', mad: '1' };
+    await addRow('SPY', A, '09:30', { ...stored, vs: '5' });
+    await addRow('SPY', B, '09:30', { ...stored, vs: 'Infinity' });
+
+    const result = await dryRun();
+
+    expect(datesOf(result)).toEqual([A]);
+    expect(result.plan.days[0]?.correct[0]?.figures.vs_prior_max).toBe(
+      'Infinity',
+    );
+    expect(result.plan.totals).toMatchObject({ kept: 1, corrected: 1 });
+  });
+
   it('reads the all-expiries bars only: a per-expiry bar counts for nothing', async () => {
     await addSession(A);
     // The same minute as a quiet all-expiries bar, under the 0DTE expiry.
@@ -790,21 +831,54 @@ describe('apply', () => {
     expect(row).toMatchObject({ z_score: '12', confluence: true });
   });
 
-  it('leaves a date as it was when one of its statements fails', async () => {
-    // A date that both drops a row and adds one.
-    await addSession(A, { spy: { '09:30': -700_000 } });
-    await addRow('SPY', A, '10:00');
+  it('leaves a date as it was when a later statement of its transaction fails', async () => {
+    await seedStandard();
     const { planFile } = await dryRun();
-    const before = await snapshot();
-    failWhen = (text) =>
-      text.startsWith('INSERT INTO vega_spike_events')
+    // B's insert, after B's delete has run inside the same transaction.
+    failWhen = (text, params) =>
+      text.startsWith('INSERT INTO vega_spike_events') && params[0] === B
         ? new Error('permission denied for table vega_spike_events')
         : null;
 
     await expect(apply(planFile)).rejects.toThrow(
-      /permission denied for table vega_spike_events\. Stopped at 2026-05-01/,
+      /permission denied for table vega_spike_events\. Stopped at 2026-05-04\. .*done before it \(1\)/,
     );
 
+    // A's delete and B's both ran; B's was rolled back with its transaction.
+    expect(ran.filter((t) => t.startsWith('DELETE'))).toHaveLength(2);
+    expect(await rowsOf(B)).toEqual(['SPY 10:00 true']);
+    expect(await rowsOf(A)).toHaveLength(2);
+  });
+
+  it('stops at a date that gained a row since the dry run, and leaves it as it was', async () => {
+    await seedStandard();
+    const { planFile } = await dryRun();
+    await addRow('QQQ', C, '10:00');
+    const onC = async () => (await snapshot()).filter((r) => r.date === C);
+    const before = await onC();
+
+    await expect(apply(planFile)).rejects.toThrow(
+      /vega spikes of 2026-05-05: the stored rows are not the ones the dry run read/,
+    );
+
+    expect(before).toHaveLength(2);
+    expect(await onC()).toEqual(before);
+  });
+
+  it('stops before any write when a row of the range would not read back from the backup', async () => {
+    await seedStandard();
+    const { planFile } = await dryRun();
+    // On a date the plan doesn't write, and the database takes it.
+    await addRow('QQQ', E, '10:00', { bars: -1 });
+    const before = await snapshot();
+    const backupOut = path('backup.json');
+
+    await expect(apply(planFile, backupOut)).rejects.toThrow(
+      /Nothing was written to the database: the backup could not be read back by an undo \(row id \d+, bars_elapsed/,
+    );
+
+    expect(existsSync(backupOut)).toBe(false);
+    expect(transactions).toEqual([]);
     expect(await snapshot()).toEqual(before);
   });
 
@@ -897,7 +971,12 @@ describe('forward returns', () => {
 
     const result = await apply(planFile);
 
-    expect(result.returns).toEqual({ filled: 3, empty: [], failed: [] });
+    expect(result.returns).toEqual({
+      filled: 3,
+      changed: [],
+      empty: [],
+      failed: [],
+    });
     expect(exitCodeOfApply(result)).toBe(0);
     const rows = await snapshot();
     const spyA = rows.find((r) => r.date === A && r.ticker === 'SPY');
@@ -954,9 +1033,142 @@ describe('forward returns', () => {
     failWhen = null;
     const second = await apply(planFile);
 
-    expect(second.returns).toEqual({ filled: 1, empty: [], failed: [] });
+    expect(second.returns).toEqual({
+      filled: 1,
+      changed: [],
+      empty: [],
+      failed: [],
+    });
     expect(second.changed).toEqual([]);
     expect((await snapshot())[0]?.fwd_return_5m).not.toBeNull();
+  });
+
+  it('fills the returns of a stored row on a date left alone, and changes nothing else of it', async () => {
+    // QQQ has no bars, so A is left alone.
+    await addBars(A, 'SPY', { spikes: { '09:30': -700_000 } });
+    // Figures and a flag the rule would not give.
+    await addRow('SPY', A, '09:30', { z: '50', confluence: true });
+    await addCandles('SPY', A, CANDLES_0930);
+    const before = (await snapshot())[0];
+    const { planFile, plan } = await dryRun();
+    expect(plan.leftAlone.find((l) => l.date === A)?.rows).toBe(1);
+
+    await apply(planFile);
+
+    expect(await snapshot()).toEqual([
+      {
+        ...before,
+        fwd_return_5m: expect.any(String),
+        fwd_return_15m: expect.any(String),
+        fwd_return_30m: expect.any(String),
+        fwd_return_eod: expect.any(String),
+      },
+    ]);
+  });
+
+  it('counts only the rows that gained a return: a second run over the same gap says 0', async () => {
+    // 30 minutes after 14:40 CT is past the close: that return never comes.
+    await addSession(A, { spy: { '14:40': -700_000 } });
+    await addCandles('SPY', A, {
+      '14:40': 100,
+      '14:45': 101,
+      '14:55': 102,
+      '14:59': 103,
+    });
+    const { planFile } = await dryRun();
+
+    const first = await apply(planFile);
+    const second = await apply(planFile);
+
+    expect(first.returns.filled).toBe(1);
+    expect(second.returns).toEqual({
+      filled: 0,
+      changed: [],
+      empty: ['SPY 2026-05-01 14:40 CT: no candle 30 minutes later'],
+      failed: [],
+    });
+    expect(formatApply(second)).toContain('Forward returns: filled 0 rows.');
+    expect(formatApply(second)).toContain(
+      'Returns a row already held that changed in this run: none.',
+    );
+  });
+
+  it('works out all four again for a row that lacks one, and names each held value that changed', async () => {
+    // QQQ has no bars, so A is left alone.
+    await addBars(A, 'SPY', { spikes: { '09:30': -700_000 } });
+    // No 15 minute return; a wrong end of day value; a 30 minute value with
+    // no candle behind it.
+    await addRow('SPY', A, '09:30', { returns: ['0.01', null, '0.9', '0.5'] });
+    // A rise of 1 a candle from 100, and nothing at 10:00.
+    await addCandles('SPY', A, {
+      '09:30': 100,
+      '09:35': 101,
+      '09:45': 102,
+      '14:59': 104,
+    });
+    const { planFile } = await dryRun();
+
+    const result = await apply(planFile);
+
+    expect((await snapshot())[0]).toMatchObject({
+      fwd_return_5m: '0.01',
+      fwd_return_15m: '0.02',
+      fwd_return_30m: null,
+      fwd_return_eod: '0.04',
+    });
+    const line =
+      'SPY 2026-05-01 09:30 CT: 30 minute +90.0000% -> empty, end of day +50.0000% -> +4.0000%';
+    expect(result.returns.changed).toEqual([line]);
+    // It gained its 15 minute return and lost its 30 minute one.
+    expect(result.returns.filled).toBe(1);
+    expect(formatApply(result)).toContain(
+      `Returns a row already held that changed in this run (old -> new):\n  ${line}`,
+    );
+  });
+
+  it('prints a changed return as a percentage, and says when both sides print alike', async () => {
+    await addBars(A, 'SPY', { spikes: { '09:30': -700_000 } });
+    // The 5 minute value differs from the candles' past the fourth decimal of
+    // the percentage, the 30 minute one matches, the end of day one is wrong.
+    await addRow('SPY', A, '09:30', {
+      returns: ['0.0008333', null, '0.005', '0.0125'],
+    });
+    await addCandles('SPY', A, {
+      '09:30': 600,
+      '09:35': 600.5,
+      '09:45': 602,
+      '10:00': 603,
+      '14:59': 597,
+    });
+    const { planFile } = await dryRun();
+
+    const result = await apply(planFile);
+
+    expect(result.returns.changed).toEqual([
+      'SPY 2026-05-01 09:30 CT: 5 minute +0.0833% -> +0.0833% (differ past the digits shown), end of day +1.2500% -> -0.5000%',
+    ]);
+  });
+
+  it('says returns may already have changed when the step stops after writing them', async () => {
+    await addBars(A, 'SPY', { spikes: { '09:30': -700_000 } });
+    await addRow('SPY', A, '09:30', { returns: ['0.01', null, '0.9', '0.5'] });
+    await addCandles('SPY', A, CANDLES_0930);
+    const { planFile } = await dryRun();
+    // The reads of the range: the backup's, then the step's before and after.
+    let reads = 0;
+    failWhen = (text) => {
+      if (!text.includes('ORDER BY vega_spike_events.timestamp')) return null;
+      reads += 1;
+      return reads === 3 ? new Error('permission denied on the read') : null;
+    };
+
+    await expect(apply(planFile)).rejects.toThrow(
+      /did not finish:.*backup\.json.*That step may already have changed returns that rows held; the next run will not list those, and their old values are in this backup\./,
+    );
+
+    failWhen = null;
+    // Rewritten by then, from the 0.5 the row held.
+    expect((await snapshot())[0]?.fwd_return_eod).toBe('0.04');
   });
 
   it('says the dates are written when the returns step itself cannot read', async () => {
@@ -1074,6 +1286,10 @@ describe('check', () => {
     expect(result.failures).toEqual([]);
     expect(result.leftAlone.find((l) => l.date === A)?.rows).toBe(1);
     expect(formatCheck(result)).toContain('2026-05-01: SPY 0 of 390');
+    // No return is compared by value, so the heading does not say "checked".
+    expect(formatCheck(result)).toContain(
+      'Left alone, rows not compared with the rule (a missing forward return there is still reported):',
+    );
   });
 });
 
@@ -1172,10 +1388,14 @@ describe('undo', () => {
         ? new Error('permission denied')
         : null;
 
+    ran.length = 0;
+
     await expect(runUndo({ file: backupOut, apply: true })).rejects.toThrow(
       /permission denied\. The undo did not report success.*--check.*backup\.json/,
     );
 
+    // The delete of the range had run, and was rolled back.
+    expect(ran.map((t) => t.split(' ')[0])).toEqual(['DELETE']);
     expect(await snapshot()).toEqual(after);
   });
 });
@@ -1190,9 +1410,9 @@ describe('the dry run’s text', () => {
 
     const lines = text.split('\n');
     expect(lines[1]).toBe(
-      'Rebuilt 2026-04-29 to 2026-12-30: kept 2, corrected 1, dropped 1, added 2 rows. SPY and QQQ within 60 seconds of each other: 1 pairs.',
+      'Would rebuild 2026-04-29 to 2026-12-30: keep 2 rows (1 of them changes only its pair mark, the amber ring on the panel), correct 1, drop 1, add 2. Pairs on the rebuilt dates after that (SPY and QQQ within 60 seconds of each other): 1.',
     );
-    expect(lines[2]).toBe('Sessions that change: 4.');
+    expect(lines[2]).toBe('Sessions where rows or pair marks change: 4.');
     const leftAt = lines.findIndex((l) => l.startsWith('Left alone'));
     const droppedAt = lines.findIndex((l) => l.startsWith('Dropped'));
     const addedAt = lines.findIndex((l) => l.startsWith('Added'));
@@ -1209,6 +1429,45 @@ describe('the dry run’s text', () => {
       "  SPY 2026-05-01 09:30 CT  flow -700,000  score 93.3  23.3x the day's earlier peak",
       // One bar later than SPY's, so its baseline median deviation is 8,000.
       "  QQQ 2026-05-01 09:31 CT  flow -700,000  score 87.5  23.3x the day's earlier peak",
+    ]);
+  });
+
+  it('says what stays untouched on a date left alone, and which missing returns --apply fills', async () => {
+    await seedStandard();
+    // A date with no bars: its row stays and lacks its returns.
+    await addRow('SPY', '2026-05-08', '10:00');
+
+    const lines = formatDryRun(await dryRun()).split('\n');
+
+    // D's row and the one on 05-08. B's is dropped; C's and E's are full.
+    expect(lines).toContain(
+      '--apply also works out the forward returns (the price move after a spike) again from the price candles, for every row that lacks at least one: 2 stored rows that stay, 2 added rows. A return such a row already holds can change.',
+    );
+    expect(lines).toContain(
+      'Left alone: no row is added, dropped or corrected on these dates. Each line says why (not a trading day, or too few minutes of flow data). A row there that lacks a forward return has its returns worked out again.',
+    );
+  });
+
+  it('lists each corrected row old to new, and each row that only changes its pair mark', async () => {
+    await seedStandard();
+    // Corrected in a figure the line does not print.
+    await addSession('2026-05-11', { spy: { '09:30': -700_000 } });
+    await addRow('SPY', '2026-05-11', '09:30', { bars: 59 });
+    // And one whose score differs only past the digit the line prints.
+    await addSession('2026-05-12', { spy: { '09:30': -700_000 } });
+    await addRow('SPY', '2026-05-12', '09:30', { z: '93.31' });
+
+    const lines = formatDryRun(await dryRun()).split('\n');
+
+    const correctedAt = lines.findIndex((l) => l.startsWith('Corrected'));
+    const marksAt = lines.findIndex((l) => l.startsWith('Only the pair mark'));
+    expect(lines.slice(correctedAt + 1, marksAt)).toEqual([
+      "  SPY 2026-05-05 09:30 CT  flow -700,000 -> -700,000  score 50.0 -> 93.3  23.3x -> 23.3x the day's earlier peak  pair mark: yes -> no",
+      "  SPY 2026-05-11 09:30 CT  flow -700,000 -> -700,000  score 93.3 -> 93.3  23.3x -> 23.3x the day's earlier peak  (what differs is not shown here: the count of earlier minutes)",
+      "  SPY 2026-05-12 09:30 CT  flow -700,000 -> -700,000  score 93.3 -> 93.3  23.3x -> 23.3x the day's earlier peak  (differs past the digits shown: the score)",
+    ]);
+    expect(lines.slice(marksAt + 1, -1)).toEqual([
+      '  SPY 2026-05-06 09:30 CT  pair mark: yes -> no',
     ]);
   });
 });

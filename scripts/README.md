@@ -37,7 +37,7 @@ Recurring:
   npx tsx scripts/repair-iv-single-reading.ts --undo-file docs/tmp/iv-single-reading/backup-all-<time>.json --apply
   ```
 
-- **Rebuild of the vega spike history**: `repair-vega-spikes.ts` makes `vega_spike_events` from 2026-04-29 to 2026-12-30 hold what `monitor-vega-spike`'s rule finds in each session's finished regular-session bars, and fills the missing forward returns with the enrich cron's own code. A dry run first, then `--apply` (it backs the range up), then `--check`; `--undo-file` puts the range back. It refuses 08:15–15:30 CT on a weekday and 18:00–05:00 CT. See its header.
+- **Rebuild of the vega spike history**: `repair-vega-spikes.ts` makes `vega_spike_events` from 2026-04-29 to 2026-12-30 hold what `monitor-vega-spike`'s rule finds in each session's finished regular-session bars. It also works out the forward returns again, with the enrich cron's own code, for every row that lacks at least one, so a return such a row already holds can change; `--apply` lists each one that did. A dry run first, then `--apply` (it backs the range up), then `--check`; `--undo-file` puts the range back. It refuses 08:15–15:30 CT on a weekday and 18:00–05:00 CT. See its header.
 
   ```bash
   npx tsx scripts/repair-vega-spikes.ts --plan-out docs/tmp/vega-spike-repair/plan.json

@@ -13,7 +13,9 @@
  * `confluence` is set both ways.
  *
  * A session where either ticker lacks more than 5 of its minutes is left alone
- * whole and named, and so is a stored row dated on a day with no session.
+ * and named: no row of it is added, dropped or corrected, and the same goes for
+ * a stored row dated on a day with no session. A row there that lacks a forward
+ * return has its returns worked out again, as on every other date of the range.
  * Nothing outside the range is read for change, deleted or updated.
  *
  * The four modes (each refuses 08:15-15:30 CT on a weekday, when the crons
@@ -28,9 +30,11 @@
  *    dry run read (the Neon driver's transaction is not interactive, so the
  *    check runs inside the database), then the delete, the corrections, the
  *    inserts and the flags. A date that already holds the result is passed
- *    over, so a second run finishes a half-done one. Then a second step fills
- *    the forward returns with the cron's own enrichRow, for every row of the
- *    range that still lacks one.
+ *    over, so a second run finishes a half-done one. Then a second step works
+ *    out the forward returns with the cron's own enrichRow, for every row of
+ *    the range that lacks at least one. enrichRow writes all four from the
+ *    stored candles, so a return such a row already holds can change; each one
+ *    that does is listed.
  * 3. Check. Recomputes from the bars and compares with the table.
  * 4. Undo. Puts the backed-up rows of the range back, in one transaction.
  *
@@ -209,7 +213,7 @@ type PlanDay = z.infer<typeof DaySchema>;
 
 const LeftAloneSchema = z.strictObject({
   date: DateText,
-  /** The stored rows that stay as they are. */
+  /** The stored rows there. --apply writes only returns, on those lacking one. */
   rows: z.number().int().nonnegative(),
   /** The tickers short of minutes; none on a day with no session. */
   short: z.array(
@@ -331,17 +335,21 @@ const FIGURES = [
 
 type Compared = Pick<Hit, (typeof FIGURES)[number] | 'bars_elapsed'>;
 
+/**
+ * Two figures are the same within the relative tolerance. One that is not
+ * finite matches only itself: against an infinite figure the tolerance is
+ * infinite too, and would take any number.
+ */
+function sameFigure(a: number, b: number): boolean {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return Object.is(a, b);
+  return Math.abs(a - b) <= REL_TOLERANCE * Math.max(Math.abs(a), Math.abs(b));
+}
+
 /** The columns whose stored value is not the rule's. */
 function differing(row: Compared, hit: Compared): Array<keyof Compared> {
-  const out: Array<keyof Compared> = FIGURES.filter((column) => {
-    const a = Number(row[column]);
-    const b = Number(hit[column]);
-    // `===` first: an infinite ratio is equal to itself.
-    return !(
-      a === b ||
-      Math.abs(a - b) <= REL_TOLERANCE * Math.max(Math.abs(a), Math.abs(b))
-    );
-  });
+  const out: Array<keyof Compared> = FIGURES.filter(
+    (column) => !sameFigure(Number(row[column]), Number(hit[column])),
+  );
   if (Number(row.bars_elapsed) !== Number(hit.bars_elapsed)) {
     out.push('bars_elapsed');
   }
@@ -409,6 +417,43 @@ async function readRange(sql: Sql): Promise<StoredRow[]> {
       [FIRST_SESSION, LAST_SESSION],
     ),
   )) as StoredRow[];
+}
+
+/** A row's four forward returns, with the owner's words for each. */
+const RETURN_COLUMNS = [
+  ['fwd_return_5m', '5 minute'],
+  ['fwd_return_15m', '15 minute'],
+  ['fwd_return_30m', '30 minute'],
+  ['fwd_return_eod', 'end of day'],
+] as const;
+
+const lacksReturn = (row: StoredRow): boolean =>
+  RETURN_COLUMNS.some(([column]) => row[column] === null);
+
+/** True when a return that was empty is not any more. */
+const gainedReturn = (before: StoredRow, after: StoredRow): boolean =>
+  RETURN_COLUMNS.some(
+    ([column]) => before[column] === null && after[column] !== null,
+  );
+
+/** A stored return, which is a fraction, as a percentage: `+0.0833%`. */
+function percent(value: string): string {
+  const pct = Number(value) * 100;
+  return `${pct >= 0 ? '+' : ''}${pct.toFixed(4)}%`;
+}
+
+/** Each return a row held that came out different: `name old -> new`. */
+function changedReturns(before: StoredRow, after: StoredRow): string[] {
+  return RETURN_COLUMNS.flatMap(([column, name]) => {
+    const held = before[column];
+    const now = after[column];
+    if (held === null) return [];
+    if (now !== null && sameFigure(Number(held), Number(now))) return [];
+    const was = percent(held);
+    const came = now === null ? 'empty' : percent(now);
+    const alike = was === came ? ' (differ past the digits shown)' : '';
+    return [`${name} ${was} -> ${came}${alike}`];
+  });
 }
 
 /** The stored rows the rule judges, by date. */
@@ -533,6 +578,8 @@ export interface DryRunResult {
   database: string;
   planFile: string;
   plan: PlanFile;
+  /** Stored rows of the range that stay and lack a forward return now. */
+  lackingReturns: number;
 }
 
 /** Read the database and write the plan file; nothing is written to it. */
@@ -558,7 +605,11 @@ export async function runDryRun(opts: {
     days,
   };
   const planFile = writeNewFileAt(opts.planOut, plan);
-  return { database, planFile, plan };
+  const dropped = new Set(days.flatMap((day) => day.delete.map((r) => r.id)));
+  const lackingReturns = stored.filter(
+    (row) => lacksReturn(row) && !dropped.has(row.id),
+  ).length;
+  return { database, planFile, plan, lackingReturns };
 }
 
 // ── Apply ───────────────────────────────────────────────────────────────────
@@ -689,8 +740,10 @@ export interface Failed {
 }
 
 export interface Returns {
-  /** Rows enrichRow wrote. */
+  /** Rows that gained at least one return. */
   filled: number;
+  /** A line for each row whose already held returns came out different. */
+  changed: string[];
   /** Rows still lacking a return their candles can't give. */
   empty: string[];
   failed: Failed[];
@@ -720,14 +773,6 @@ function rowName(row: {
   const clock = [hour, minute].map((n) => String(n).padStart(2, '0')).join(':');
   return `${row.ticker} ${row.date} ${clock} CT`;
 }
-
-const lacksReturn = (row: StoredRow): boolean =>
-  [
-    row.fwd_return_5m,
-    row.fwd_return_15m,
-    row.fwd_return_30m,
-    row.fwd_return_eod,
-  ].includes(null);
 
 /**
  * Why the rows that lack a return lack it: `empty` where the candles can't give
@@ -796,28 +841,55 @@ async function explainEmpty(
 
 /**
  * The second step of an apply: the cron's enrichRow for every row of the range
- * that lacks a return. About 140 rows the first time, each a few small queries
- * on one row's candles, so one at a time. One row's failure is kept and the
- * others go on.
+ * that lacks a return, dates left alone included. It writes all four returns,
+ * so the ones a row already held are compared and each change is kept. About
+ * 140 rows the first time, each a few small queries on one row's candles, so
+ * one at a time. One row's failure is kept and the others go on.
  */
 async function fillReturns(sql: Sql): Promise<Returns> {
   const pending = (await readRange(sql)).filter(lacksReturn);
-  let filled = 0;
   const failed: Failed[] = [];
   for (const row of pending) {
     try {
-      const written = await enrichRow({
+      await enrichRow({
         id: Number(row.id),
         ticker: row.ticker,
         timestamp: row.timestamp,
       });
-      if (written) filled += 1;
     } catch (err) {
       failed.push({ row: rowName(row), why: why(err) });
     }
   }
-  const { empty } = await explainEmpty(sql, await readRange(sql));
-  return { filled, empty, failed };
+  const after = await readRange(sql);
+  // enrichRow reports a write even when it adds nothing, so compare the rows.
+  const now = new Map(after.map((row) => [row.id, row]));
+  let filled = 0;
+  const changed: string[] = [];
+  for (const before of pending) {
+    const row = now.get(before.id);
+    if (row === undefined) continue;
+    if (gainedReturn(before, row)) filled += 1;
+    const columns = changedReturns(before, row);
+    if (columns.length > 0) {
+      changed.push(`${rowName(before)}: ${columns.join(', ')}`);
+    }
+  }
+  const { empty } = await explainEmpty(sql, after);
+  return { filled, changed, empty, failed };
+}
+
+/**
+ * Refuse a backup that undo could not read back, before it is written and
+ * before anything changes.
+ */
+function requireReadableBackup(backup: BackupFile): void {
+  const issue = BackupSchema.safeParse(backup).error?.issues[0];
+  if (issue === undefined) return;
+  const [, index, column] = issue.path;
+  const id = typeof index === 'number' ? backup.rows[index]?.id : undefined;
+  throw new Error(
+    `Nothing was written to the database: the backup could not be read back by an undo (row id ${id ?? 'unknown'}, ${String(column)}: ${issue.message}).`,
+  );
 }
 
 /**
@@ -836,14 +908,16 @@ export async function runApply(opts: {
   const sql = getDb();
   const stored = await readRange(sql);
   const database = databaseOf(process.env.DATABASE_URL);
-  const backupFile = writeNewFileAt(opts.backupOut, {
+  const backup: BackupFile = {
     note: BACKUP_NOTE,
     database,
     first: FIRST_SESSION,
     last: LAST_SESSION,
     total: stored.length,
     rows: stored,
-  } satisfies BackupFile);
+  };
+  requireReadableBackup(backup);
+  const backupFile = writeNewFileAt(opts.backupOut, backup);
 
   const current = byDate(stored);
   const changed: string[] = [];
@@ -875,7 +949,7 @@ export async function runApply(opts: {
     returns = await fillReturns(sql);
   } catch (err) {
     throw new Error(
-      `${why(err)}. Every date was written, and the forward returns step did not finish: run --apply again with this plan and a new --backup-out. Keep ${backupFile}, the rows as they were before this run.`,
+      `${why(err)}. Every date was written, and the forward returns step did not finish: run --apply again with this plan and a new --backup-out. Keep ${backupFile}, the rows as they were before this run. That step may already have changed returns that rows held; the next run will not list those, and their old values are in this backup.`,
       { cause: err },
     );
   }
@@ -1052,7 +1126,8 @@ export const USAGE = `Usage: npx tsx scripts/repair-vega-spikes.ts --plan-out <n
 Rebuilds vega_spike_events from ${FIRST_SESSION} to ${LAST_SESSION} under the rule
 monitor-vega-spike runs now: each session's regular-session all-expiries bars,
 every bar judged. A session where a ticker lacks more than ${MAX_MISSING_MINUTES} of its
-minutes is left alone and named.
+minutes is left alone and named: no row of it is added, dropped or corrected,
+and a row there that lacks a forward return has its returns worked out again.
 
 Modes:
   dry run   reads the database DATABASE_URL points at (production, in
@@ -1060,7 +1135,9 @@ Modes:
   --apply   backs up every row of the range, then writes each date in one
             transaction that rolls back unless the date holds the rows the dry
             run read; a date that already holds the result is passed over. Then
-            fills the forward returns still missing. Exits 1 if a row failed.
+            works out all four forward returns again for every row lacking at
+            least one, and lists each held value that changed. Exits 1 if a row
+            failed.
   --check   recomputes from the bars and compares with the table. Exits 1 on a
             missing or extra row, a different figure or flag, or a return that
             its candles can give.
@@ -1164,20 +1241,81 @@ export function parseArgs(argv: readonly string[]): CliArgs {
 
 const NUMBER = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 
+const counted = (n: number, what: string): string =>
+  `${n} ${what}${n === 1 ? '' : 's'}`;
+
+/** The figures a row's line prints. */
+type Printed = Pick<Hit, 'dir_vega_flow' | 'z_score' | 'vs_prior_max'>;
+const flowText = (r: Printed): string => NUMBER.format(Number(r.dir_vega_flow));
+const scoreText = (r: Printed): string => Number(r.z_score).toFixed(1);
+const peakText = (r: Printed): string =>
+  `${Number(r.vs_prior_max).toFixed(1)}x`;
+
 /** A dropped or added row, as the owner reads it. */
-function spikeLine(row: {
-  ticker: string;
-  date: string;
-  timestamp: string;
-  dir_vega_flow: string;
-  z_score: string;
-  vs_prior_max: string;
-}): string {
-  return `  ${rowName(row)}  flow ${NUMBER.format(Number(row.dir_vega_flow))}  score ${Number(row.z_score).toFixed(1)}  ${Number(row.vs_prior_max).toFixed(1)}x the day's earlier peak`;
+function spikeLine(
+  row: Printed & { ticker: string; date: string; timestamp: string },
+): string {
+  return `  ${rowName(row)}  flow ${flowText(row)}  score ${scoreText(row)}  ${peakText(row)} the day's earlier peak`;
+}
+
+/** The compared columns in the owner's words. */
+const PLAIN: Record<keyof Compared, string> = {
+  dir_vega_flow: 'the flow',
+  z_score: 'the score',
+  vs_prior_max: 'the multiple',
+  prior_max: "the day's earlier peak",
+  baseline_mad: 'the size of a usual minute',
+  bars_elapsed: 'the count of earlier minutes',
+};
+
+/** `pair mark: yes -> no`, the stored mark and the rule's. */
+const markChange = (row: StoredRow, rule: boolean): string =>
+  `pair mark: ${row.confluence === 'true' ? 'yes' : 'no'} -> ${rule ? 'yes' : 'no'}`;
+
+/** The compared columns a corrected row's line prints, rounded. */
+const PRINTED: ReadonlySet<keyof Compared> = new Set([
+  'dir_vega_flow',
+  'z_score',
+  'vs_prior_max',
+]);
+
+/** Why a line can show the same figures on both sides. */
+function hiddenReason(columns: ReadonlyArray<keyof Compared>): string {
+  const rounded = columns.filter((column) => PRINTED.has(column));
+  const unseen = columns.filter((column) => !PRINTED.has(column));
+  const reasons: string[] = [];
+  const words = (list: typeof rounded) => list.map((c) => PLAIN[c]).join(', ');
+  if (rounded.length > 0) {
+    reasons.push(`differs past the digits shown: ${words(rounded)}`);
+  }
+  if (unseen.length > 0) {
+    reasons.push(`what differs is not shown here: ${words(unseen)}`);
+  }
+  return `(${reasons.join('; ')})`;
+}
+
+/** A corrected row: each printed figure as stored, then as the rule gives it. */
+function correctedLine(
+  row: StoredRow,
+  hit: Hit,
+  mark: boolean | undefined,
+): string {
+  const parts = [
+    `  ${rowName(row)}`,
+    `flow ${flowText(row)} -> ${flowText(hit)}`,
+    `score ${scoreText(row)} -> ${scoreText(hit)}`,
+    `${peakText(row)} -> ${peakText(hit)} the day's earlier peak`,
+  ];
+  if (mark !== undefined) parts.push(markChange(row, mark));
+  // Otherwise a line could show the same figures on both sides and no reason.
+  if ([flowText, scoreText, peakText].every((t) => t(row) === t(hit))) {
+    parts.push(hiddenReason(differing(row, hit)));
+  }
+  return parts.join('  ');
 }
 
 function leftAloneLine(left: LeftAlone): string {
-  const rows = `${left.rows} stored rows`;
+  const rows = counted(left.rows, 'stored row');
   if (left.short.length === 0) {
     return `  ${left.date}: not a trading day; ${rows}`;
   }
@@ -1191,22 +1329,42 @@ const orNone = (lines: string[]): string[] =>
   lines.length > 0 ? lines : ['  none'];
 
 export function formatDryRun(result: DryRunResult): string {
-  const { plan } = result;
+  const { plan, lackingReturns } = result;
   const t = plan.totals;
   const dropped = plan.days.flatMap((day) => day.delete.map(spikeLine));
   const added = plan.days.flatMap((day) =>
     day.insert.map((h) => spikeLine({ ...h, date: day.date })),
   );
+  const corrected = plan.days.flatMap((day) => {
+    const marks = new Map(wrongFlags(day).map((f) => [f.row.id, f.rule]));
+    return day.correct.map(({ row, figures }) =>
+      correctedLine(row, figures, marks.get(row.id)),
+    );
+  });
+  // The kept rows whose mark flips: nothing else of them changes.
+  const markOnly = plan.days
+    .flatMap((day) => wrongFlags({ ...day, correct: [] }))
+    .map(({ row, rule }) => `  ${rowName(row)}  ${markChange(row, rule)}`);
+  const changesMark =
+    markOnly.length === 1 ? 'changes only its' : 'change only their';
+  const stays = lackingReturns === 1 ? 'stays' : 'stay';
+  const staying = `${counted(lackingReturns, 'stored row')} that ${stays}`;
+  const window = `SPY and QQQ within ${VEGA_SPIKE_CONFLUENCE_WINDOW_SEC} seconds of each other`;
   return [
     'Dry run: nothing was written to the database.',
-    `Rebuilt ${plan.first} to ${plan.last}: kept ${t.kept}, corrected ${t.corrected}, dropped ${t.dropped}, added ${t.added} rows. SPY and QQQ within ${VEGA_SPIKE_CONFLUENCE_WINDOW_SEC} seconds of each other: ${t.pairs} pairs.`,
-    `Sessions that change: ${plan.days.length}.`,
-    `Left alone, nothing changes on these (a ticker lacks more than ${MAX_MISSING_MINUTES} of the session's minutes):`,
+    `Would rebuild ${plan.first} to ${plan.last}: keep ${counted(t.kept, 'row')} (${markOnly.length} of them ${changesMark} pair mark, the amber ring on the panel), correct ${t.corrected}, drop ${t.dropped}, add ${t.added}. Pairs on the rebuilt dates after that (${window}): ${t.pairs}.`,
+    `Sessions where rows or pair marks change: ${plan.days.length}.`,
+    `--apply also works out the forward returns (the price move after a spike) again from the price candles, for every row that lacks at least one: ${staying}, ${counted(t.added, 'added row')}. A return such a row already holds can change.`,
+    'Left alone: no row is added, dropped or corrected on these dates. Each line says why (not a trading day, or too few minutes of flow data). A row there that lacks a forward return has its returns worked out again.',
     ...orNone(plan.leftAlone.map(leftAloneLine)),
     'Dropped (stored now, the rule does not find them):',
     ...orNone(dropped),
     'Added (the rule finds them, not stored):',
     ...orNone(added),
+    'Corrected (stored now with other figures, shown as old -> new):',
+    ...orNone(corrected),
+    `Only the pair mark changes (the amber ring: ${window}):`,
+    ...orNone(markOnly),
     `Plan file: ${result.planFile}`,
   ].join('\n');
 }
@@ -1218,6 +1376,14 @@ export function formatApply(result: ApplyResult): string {
     `Backup: ${result.backupFile} (the rows as they were when this run started; if an earlier run stopped, keep its backup too)`,
     `Forward returns: filled ${returns.filled} rows.`,
   ];
+  if (returns.changed.length === 0) {
+    lines.push('Returns a row already held that changed in this run: none.');
+  } else {
+    lines.push(
+      'Returns a row already held that changed in this run (old -> new):',
+      ...returns.changed.map((c) => `  ${c}`),
+    );
+  }
   if (returns.empty.length > 0) {
     lines.push(
       'Still empty, no candle to give them:',
@@ -1251,7 +1417,7 @@ export function formatCheck(result: CheckResult): string {
   }
   if (result.leftAlone.length > 0) {
     lines.push(
-      'Left alone, not compared:',
+      'Left alone, rows not compared with the rule (a missing forward return there is still reported):',
       ...result.leftAlone.map(leftAloneLine),
     );
   }
