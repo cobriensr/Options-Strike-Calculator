@@ -269,18 +269,18 @@ What happens to the refused fires is open question 2.
 Two questions for the owner, from the second review:
 
 7. **A backfill re-run over the 2026-12-28 delete span.**
-   - The case: on 12-28 the owner deleted 341 put fires (2026-05-01 to 07-17, 28 days) together with the zero rows they read. On a re-run, each such strike's latest row is now an older real row from a good ladder. The slot is current, both rules pass, and the fire comes back. The backfill inserts with `ON CONFLICT DO NOTHING` and has no list of deleted keys. 72 of the 341 are in its default range; `--include-gexbot` reaches the rest.
+   - The case: on 12-28 the owner deleted 341 put fires (2026-05-01 to 07-17, 28 days) together with the zero rows they read. On a re-run, each such strike's latest row is now an older real row from a good ladder. Where the slot is current, both rules pass and the fire comes back. The backfill inserts with `ON CONFLICT DO NOTHING` and has no list of deleted keys. 72 of the 341 are in its default range; `--include-gexbot` reaches the rest.
    - On 12-28 the step-back to the strike's last non-zero row "would have re-fired 261 of the 341", on readings 2 to 30+ days old (`fetchGexTarget`'s docblock). Phase 2 counts the number under both rules.
    - Options:
      - (a) **Keep a warning; don't re-run those days (default).** The docblock and this spec say a backfill re-run must not cover 2026-05-01 – 07-17. No code changes; live fires aren't affected, because live bad ladders now stay stored.
-     - (b) **Exclude the deleted keys.** The backfill skips the 341 keys, read at run time from the private 12-28 backup in R2 (`backups/periscope_lottery_fires_removed/`). A script change; nothing is copied into the repo.
+     - (b) **Exclude the deleted keys.** The backfill skips the 341 keys, read at run time from the 12-28 backup (the local `docs/tmp/p22-dryrun-2026-12-27/2026-12-28-zero-batch-periscope_lottery_fires.parquet`; whether an R2 copy exists is unverified). A script change; nothing is copied into the repo.
      - (c) **Let them re-fire** on the any-day reading.
 8. **A strike the bad newest ladder wrote.**
    - The case: 10:00:00 is a good ladder, with 7000 at −8e8. At 10:01:00 a ladder with 4 non-zero strikes writes its own 7000 row. A put candidate at 7000 at 10:01:30 has G = 10:00, 90 s old, so the slot is current. But 7000's latest row sits in the bad ladder, so the strike rule gives no fire.
    - Had the 10:01 ladder been all-zero (not stored), 7000's latest row would be G's and it would fire. So the two kinds of bad ladder still differ here.
    - Options:
-     - (a) **Use G's row (default).** When the strike's latest row is from a bad ladder newer than G, read the strike's row at G. If G has none, no fire. It never steps back past G, so no reading is older than 300 s, unlike the step-back the owner refused on 12-28.
-     - (b) **No fire,** as written now.
+     - (a) **No fire, as written now (default).** It follows decision 1's words: the row came from a mostly-zero ladder. Since 2026-12-29 no such ladder has been stored, so the case is rare.
+     - (b) **Use G's row.** When the strike's latest row is from a bad ladder newer than G, read the strike's row at G. If G has none, no fire. It never steps back past G, so no reading is older than 300 s, unlike the step-back the owner refused on 12-28.
 
 ## Constants
 
