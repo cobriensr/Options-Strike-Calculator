@@ -13,6 +13,7 @@ import { Redis } from '@upstash/redis';
 import pino from 'pino';
 import type { Logger } from 'pino';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TransientDbError } from '../_lib/transient-db-error.js';
 
 // The suite-wide mock blocks the client's request method. This file drives the
 // real one against a stubbed fetch (see `blockRedisRequests` in db-guard.ts).
@@ -169,6 +170,22 @@ describe('logger, on a token-bearing UpstashError', () => {
 
     expectNoToken();
     expect(onlyLine().error).toEqual({ detail: 'ERR fake' });
+  });
+
+  // `TransientDbError` assigns `cause` as a field, so pino prints it as one.
+  it('keeps a `cause` field that had to be redacted', () => {
+    const err = new TransientDbError(
+      `upstream said no, command was: ["${REFRESH}"]`,
+    );
+
+    logger.error({ err }, 'failed');
+
+    expectNoToken();
+    expect(onlyLine().err).toMatchObject({
+      type: 'TransientDbError',
+      message: 'upstream said no',
+      cause: 'upstream said no',
+    });
   });
 
   it('filters the tokens of a string nested inside a logged object', async () => {

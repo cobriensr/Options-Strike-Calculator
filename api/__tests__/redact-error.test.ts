@@ -237,6 +237,23 @@ describe('redactError on an UpstashJSONParseError', () => {
     for (const frame of frames) expect(frame).toMatch(/^\s+at /);
   });
 
+  it('keeps only the frames when the message was reassigned', async () => {
+    const raw = await unparsedReply(200, cutRecord);
+    // V8 builds the stack on first read, so it has to be read before the
+    // message changes for the old body to stay in it.
+    expect(raw.stack).toContain(ACCESS);
+    raw.message = 'reassigned after the stack was built';
+    expect(raw.stack).toContain(ACCESS);
+
+    const safe = redactError(raw) as Error;
+
+    expectNoToken(printed(safe));
+    const [head, ...frames] = (safe.stack ?? '').split('\n');
+    expect(head).toBe(`UpstashJSONParseError: ${PARSE_WITHHELD}`);
+    expect(frames.length).toBeGreaterThan(0);
+    for (const frame of frames) expect(frame).toMatch(/^\s+at /);
+  });
+
   it('drops a cause that was assigned as a field', () => {
     const err = Object.assign(new Error('Unable to parse response body'), {
       name: 'UpstashJSONParseError',

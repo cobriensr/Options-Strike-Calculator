@@ -128,15 +128,23 @@ function copyError(err: Error, walk: Walk): Error {
   // Set explicitly: the copy has no stack, and V8 would not rebuild one.
   define(copy, 'stack', redactMember(err.stack, walk));
   if (err.cause !== undefined) {
-    define(copy, 'cause', redactMember(err.cause, walk));
+    // Enumerable when it was assigned as a field, which pino then logs as one.
+    define(
+      copy,
+      'cause',
+      redactMember(err.cause, walk),
+      Object.prototype.propertyIsEnumerable.call(err, 'cause'),
+    );
   }
   return copy;
 }
 
 /**
- * `value`, an `Error` or a string, with no request body and no token in it. An
- * input that needs no redaction comes back as is, so it is logged exactly as
- * before. So does anything that is neither.
+ * `value`, an `Error` or a string, redacted. In an `Error` that covers the
+ * message, the stack, string and `Error` fields, `errors` entries and the cause
+ * chain, and nothing else: an object-valued field is not walked. An input that
+ * needs no redaction comes back as is, so it is logged exactly as before. So
+ * does anything that is neither.
  *
  * A redacted error never holds the original as `cause`: `util.inspect`, and so
  * Node's uncaught-error print, shows a cause in full.

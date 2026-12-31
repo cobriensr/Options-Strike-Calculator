@@ -4,9 +4,10 @@
  * Uses pino for structured output that Vercel function logs can
  * parse and filter. In local dev, set LOG_LEVEL=debug for verbose output.
  *
- * Both hooks keep Upstash request bodies and Schwab tokens out of the lines.
+ * Request bodies are cut from each top-level value; token values are filtered
+ * anywhere in the finished line. A body inside a plain object is not cut.
  * Vercel drains every line to Axiom and Sentry Logs, past `scrubEvent` in
- * `sentry.ts`, so nothing else guards them (`redact-error.ts`).
+ * `sentry.ts`, so these hooks are the lines' only guard (`redact-error.ts`).
  */
 
 import pino from 'pino';
