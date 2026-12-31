@@ -33,14 +33,24 @@ Make every endpoint follow the owner's data-licensing rule. Schwab data may be p
 - **`api/bwb-anchor.ts`** (added during implementation): once Phase 1 guards it, its two `setCacheHeaders` calls (no-data 200: `s-maxage=30`, anchor 200: `s-maxage=60`, both with `Vary: Cookie`) would rely on the same unverified `Vary: Cookie` for guarded UW data, so both became `private, max-age=30` and `private, max-age=60`.
 - **500s** on all three endpoints go through `sendError`, which sets `no-store`, so a failure after the success header was set can't leave a cacheable `Cache-Control` on the error.
 - **Shared guards' bot 403** (added during review; a separate commit that lands before the endpoint changes): `guardOwnerOrGuestEndpoint` (`api/_lib/guest-auth.ts`) and `guardOwnerEndpoint` (`api/_lib/auth-helpers.ts`) now send `Cache-Control: no-store` on the bot 403, as their 401 already did. A 403 with no freshness wasn't cacheable before either, so this is consistency rather than a leak fix: every rejection now explicitly opts out of caching, and bwb-anchor keeps the `no-store` its own bot check used to send. Every guarded endpoint inherits it.
-- `private` is safe whether or not Vercel's CDN honors `Vary: Cookie`, which is unverified (see Phase 3).
+- `private` is safe whether or not Vercel's CDN honors `Vary: Cookie`. (Phase 3 later found that Vercel never caches a `Vary: Cookie` response.)
 - **Tests:** assert the exact `Cache-Control` value on the success paths of all three endpoints, and that no header contains `s-maxage`.
 
-### Phase 3: verify the shared helper live (needs the owner's go-ahead; not started)
+### Phase 3: verify the shared helper live (done 2026-12-31: no fix needed)
+
+**Result (2026-12-31, owner's go).** Vercel's CDN never stores a response whose `Vary` names `Cookie`, so `setCacheHeaders` responses can't be served to another visitor, and the helper stays as it is.
+
+- **The docs** (`vercel.com/docs/caching/cdn-cache`, "Cacheable response criteria") list "Response doesn't contain a `Vary` header naming a high-cardinality header, such as `Cookie`". Such a response "is still generated and served normally", with `x-vercel-cache: MISS`, "and no cache entry is written for it"; Vercel "doesn't drop the header and cache the response anyway". The docs give its runtime-log reason as `vary_key_denied:cookie` (not looked up in the logs for this check).
+- **The live check** used a public `setCacheHeaders` endpoint (`/api/vix1d-daily`: CBOE data, Redis only, so no licensed data and no Neon wake) and a fresh `?cdncheck=` query per scenario, with dummy cookies and no guest key. 12 requests from one edge (`cle1`) were all `MISS`: two and four repeats with no cookie, a cookie then none, the same cookie twice, two different cookies. Nothing was stored, so nothing could be served across visitors.
+- **The other shared-cache headers in `api/`**: `api/futures/snapshot.ts` sends `private, s-maxage=60` (`private` is never stored); `setLiveReadCache` and `setClosedReadCache` (`api/_lib/live-read-cache.ts`) call `setCacheHeaders`; the guards' refusals send `no-store`. The only response that sends `s-maxage` without `Vary` is the public `api/ml/plots.ts`.
+- **Side effect, not a licensing issue:** the `s-maxage` from `setCacheHeaders` gives no CDN caching anywhere, public endpoints included (`vix1d-daily`, `events`, `vix-ohlc`), so every request runs the function.
+
+The original plan, kept for the record:
 
 `setCacheHeaders` (`api/_lib/auth-helpers.ts:318-330`) protects many guarded endpoints with `s-maxage` + `Vary: Cookie`. That's only safe if Vercel's CDN keys its cache on the Cookie header. Vercel's docs show `Vary` working for other headers, but say nothing about cookies.
 
 To verify:
+
 1. Request one `setCacheHeaders` endpoint with a guest key.
 2. Within its `s-maxage` window, request it again with no cookie.
 3. Look for `x-vercel-cache: HIT` with a 200.
@@ -60,7 +70,7 @@ No tables, migrations, env vars or new upstream calls. One Redis key change: `/a
 
 ## Open questions
 
-- **Phase 3 go-ahead:** it needs the owner. The live check needs a guest key, and the fix touches many endpoints. Default: don't start it without approval.
+- **Phase 3 go-ahead:** settled 2026-12-31. The owner said go; the check needed no guest key and found no fix to make (Phase 3, "Result").
 - **Schwab-only endpoints that currently require login** (quotes, chain, intraday, history, ticker-candles, yesterday, movers, vix-snapshots-recent) could be public under the rule. Default: leave them as they are. Not in scope.
 - **Other providers' terms:** `/api/events` (FRED, Finnhub) and `/api/vix1d-daily` (CBOE) are public, and the rule doesn't cover their providers. Default: out of scope. Flagged to the owner.
 
