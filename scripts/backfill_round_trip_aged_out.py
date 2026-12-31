@@ -25,7 +25,12 @@ Modes:
                 a check misses, a target is not covered, or a backup file exists
 
 --reference-dates (fulltape) names the two days around --date. A target hour with
-fewer than JUDGE_MIN valued fires of its own is judged pooled with theirs.
+fewer than JUDGE_MIN covered valued fires of its own is judged pooled with theirs.
+Each lies from REFERENCE_FIRST to REFERENCE_LAST and is not one of TARGET_DAYS.
+
+A source covers a window that ends by its last print. A tape with a print at or
+after 15:59 CT ran to the close, and covers a later end too: the cron summed
+whatever had traded.
 
 Exit codes: 0 done (a missed bar under --validate is reported, not an error),
 2 bad arguments, and for a refusal, with the reason on stderr:
@@ -41,6 +46,9 @@ Exit codes: 0 done (a missed bar under --validate is reported, not an error),
   10  a Silent Boom target is not covered
   11  the Silent Boom check (V5) misses
   12  too few Silent Boom alerts for V5
+  13  a reference day is outside the window
+  14  a reference day is one of the target days
+  15  the reference days are not one before --date and one after
 
 Usage, from the repo root (a worktree has no ml/.venv: use the main checkout's):
 
@@ -110,6 +118,8 @@ EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 WINDOW_MS = 60 * 60_000
 # A Silent Boom alert's spike bucket: [bucket_ct, bucket_ct + 5 min).
 BUCKET_MS = 5 * 60_000
+# A Full Tape with a print this late ran to the session's normal end.
+TAPE_CLOSE_CT = time(15, 59)
 
 # V1, the export route: deducts equal, and nets within 0.01, each on >= 99%.
 V1_MIN_PCT = 99
@@ -123,6 +133,12 @@ JUDGE_MIN = 100  # covered valued fires that judge one hour
 DOCKED_MIN = 50  # docked judged fires that (b) needs
 REF_MIN = 30  # covered valued fires of each reference day in an hour it judges
 SB_JUDGE_MIN = 30  # covered valued Silent Boom alerts for V5
+# A reference day lies in this window, both ends in. uw-stream's handler base
+# changed the night of 10-26, and the target days are older than that.
+REFERENCE_FIRST = date(2026, 9, 1)
+REFERENCE_LAST = date(2026, 10, 26)
+# The days this repair fills: their own NULL rows rule them out as references.
+TARGET_DAYS = frozenset(date(2026, 10, day) for day in (2, 9, 16, 20, 21, 22))
 
 # Exit codes (see above). 1 is every other refusal; argparse uses 2.
 EXIT_REFUSED = 1
@@ -136,6 +152,9 @@ EXIT_REFERENCE_FEW = 9
 EXIT_SB_SKIPPED = 10
 EXIT_V5_MISS = 11
 EXIT_V5_FEW = 12
+EXIT_REFERENCE_WINDOW = 13
+EXIT_REFERENCE_TARGET = 14
+EXIT_REFERENCE_BRACKET = 15
 
 BATCH_ROWS = 500
 TAPE_THREADS = 2
@@ -333,6 +352,13 @@ class Source:
     first_ms: int
     last_ms: int
     chains: dict[str, ChainPrints]
+    # A tape that ran to the close: the day has no later trade to sum.
+    ran_to_close: bool = False
+
+    def holds_window_end(self, end_ms: int) -> bool:
+        """Whether a window ending at `end_ms` can be summed. The cron summed
+        whatever had traded, so after the close a tape holds every window."""
+        return end_ms <= self.last_ms or self.ran_to_close
 
 
 class _Collector:
@@ -437,7 +463,8 @@ def load_tape(day: date, fires: list[Fire | Alert]) -> Source:
             con.close()
     if first is None:
         raise Refusal(f'the tape for {day} holds no prints')
-    return Source(first, last, collector.chains())
+    close = epoch_ms(datetime.combine(day, TAPE_CLOSE_CT, tzinfo=CT))
+    return Source(first, last, collector.chains(), ran_to_close=last >= close)
 
 
 def session_window(day: date) -> tuple[datetime, datetime]:
@@ -512,8 +539,8 @@ def evaluate(fire: Fire, source: Source) -> Outcome:
     # The trigger is a real print's time, so the source must hold that print.
     if prints is None or not prints.has_print_at(trigger):
         return Outcome(skip=SKIP_NO_TRIGGER)
-    # The window must end inside the source. It starts inside: the trigger is there.
-    if trigger + WINDOW_MS > source.last_ms:
+    # The source must hold the window's end. It starts inside: the trigger is there.
+    if not source.holds_window_end(trigger + WINDOW_MS):
         return Outcome(skip=SKIP_OUTSIDE)
     ask, bid, total = prints.sizes(trigger, trigger + WINDOW_MS)
     # A later entry is a print inside the window, so an empty one means a gap.
@@ -524,10 +551,10 @@ def evaluate(fire: Fire, source: Source) -> Outcome:
 
 def evaluate_alert(alert: Alert, source: Source) -> Outcome:
     """The cron's computation for one Silent Boom alert: the same window, from
-    bucket_ct. That is no print's time, so the source covers the alert when the
-    window lies inside its range and it holds the whole spike bucket."""
+    bucket_ct. That is no print's time, so the source covers the alert when it
+    has begun by then, holds the window's end and has the whole spike bucket."""
     start = epoch_ms(alert.trigger)
-    if start < source.first_ms or start + WINDOW_MS > source.last_ms:
+    if start < source.first_ms or not source.holds_window_end(start + WINDOW_MS):
         return Outcome(skip=SKIP_OUTSIDE)
     prints = source.chains.get(alert.chain)
     if prints is None:
@@ -776,13 +803,14 @@ def _pool_reference(
     label = f'{hour:02d}:00 CT hour'
     in_hour = [f for f in reference.fires if judged_hour(f) == hour]
     rows = _covered_valued(in_hour, reference.outcomes)
+    valued = sum(not f.is_target for f in in_hour)
     nulls = sum(
         r.is_target and judged_hour(r) == hour
         for r in [*reference.fires, *reference.alerts]
     )
     print(
-        f'    pooled with {reference.day}: covered valued fires {len(rows)}, '
-        f'NULL rows {nulls}'
+        f'    pooled with {reference.day}: valued fires {valued}, '
+        f'covered {len(rows)}, skipped {valued - len(rows)}, NULL rows {nulls}'
     )
     if nulls:
         message = f'reference day {reference.day} has {nulls} NULL rows in the {label}'
@@ -837,15 +865,19 @@ def _check_v5(day: DayData, references: list[DayData], refusals: list[Refusal]) 
     """V5: the tape route against the cron on the valued Silent Boom alerts of the
     date and its reference days, pooled, in any hour. It gates only a date with a
     Silent Boom target: another date has no Silent Boom row to write."""
-    pooled, counts = [], []
-    for one in (day, *references):
-        rows = _covered_valued(one.alerts, one.alert_outcomes)
-        pooled += rows
-        counts.append(f'{one.day}: {len(rows)}')
     print(
         "V5: the fulltape route against the cron's stored values on Silent Boom alerts"
     )
-    print(f'  covered valued alerts {len(pooled)} ({", ".join(counts)})')
+    pooled = []
+    for one in (day, *references):
+        rows = _covered_valued(one.alerts, one.alert_outcomes)
+        pooled += rows
+        valued = sum(not a.is_target for a in one.alerts)
+        print(
+            f'  {one.day}: valued alerts {valued}, covered {len(rows)}, '
+            f'skipped {valued - len(rows)}'
+        )
+    print(f'  covered valued alerts {len(pooled)}')
     print_comparison(pooled, 'cron')
     result = agreement(pooled)
     deducts = _share(result.deducts, result.fires)
@@ -1134,6 +1166,24 @@ def _dates(text: str) -> list[date]:
     return [date.fromisoformat(part) for part in text.split(',')]
 
 
+def _check_reference_dates(day: date, references: list[date]) -> None:
+    """The spec's reference days: one before `day` and one after, each inside the
+    window and neither a day this repair fills."""
+    for ref in references:
+        if not REFERENCE_FIRST <= ref <= REFERENCE_LAST:
+            raise Refusal(
+                f'--reference-dates: {ref} is outside {REFERENCE_FIRST} to '
+                f'{REFERENCE_LAST}',
+                EXIT_REFERENCE_WINDOW,
+            )
+        if ref in TARGET_DAYS:
+            message = f'--reference-dates: {ref} is a target day of this repair'
+            raise Refusal(message, EXIT_REFERENCE_TARGET)
+    if not min(references) < day < max(references):
+        message = f'--reference-dates takes one day before {day} and one after'
+        raise Refusal(message, EXIT_REFERENCE_BRACKET)
+
+
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     summary = (__doc__ or '').split('\n')[0]  # None under python -OO
     parser = argparse.ArgumentParser(description=summary)
@@ -1166,9 +1216,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         type=_dates,
         default=[],
         metavar='DATE,DATE',
-        help='the two reference days of --date: a target hour it cannot judge alone '
-        'is pooled with theirs, and V5 pools their Silent Boom alerts. Only with '
-        '--source fulltape and --validate or --apply',
+        help='the two reference days of --date, one before it and one after: a target '
+        'hour it cannot judge alone is pooled with theirs, and V5 pools their Silent '
+        'Boom alerts. Only with --source fulltape and --validate or --apply',
     )
     parser.add_argument(
         '--out',
@@ -1200,6 +1250,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             parser.error(
                 '--reference-dates takes two different days, neither of them --date'
             )
+        _check_reference_dates(args.date, dates)
     return args
 
 
@@ -1311,9 +1362,8 @@ def run(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
     try:
-        run(args)
+        run(parse_args(argv))
     except Refusal as exc:
         print(f'REFUSED: {exc}', file=sys.stderr)
         return exc.code

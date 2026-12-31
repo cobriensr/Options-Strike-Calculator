@@ -187,6 +187,12 @@ def write_tape(
     return path
 
 
+def closing_print(day: date = DAY) -> dict:
+    """A print at 15:59:59 CT: with it that day's tape ran its whole session."""
+    at = datetime(day.year, day.month, day.day, 15, 59, 59, tzinfo=CT)
+    return tape_print(at, 1, chain=BOOKEND_CHAIN)
+
+
 class FakeCursor:
     def __init__(self, conn: FakeConn) -> None:
         self._conn = conn
@@ -319,6 +325,10 @@ class Harness:
         for name in R2_ENV:
             monkeypatch.setenv(name, 'placeholder')
             monkeypatch.delenv(name)
+        # The made-up dates stand outside the spec's reference window: move it.
+        monkeypatch.setattr(script, 'REFERENCE_FIRST', DAY - timedelta(days=10))
+        monkeypatch.setattr(script, 'REFERENCE_LAST', DAY + timedelta(days=10))
+        monkeypatch.setattr(script, 'TARGET_DAYS', frozenset())
 
     def db(self, fires: list[dict], alerts: list[dict] = ()) -> FakeDb:
         db = FakeDb(fires, alerts)
@@ -370,9 +380,32 @@ class Harness:
         return self.run('--source', 'export', '--export-path', str(path), *args)
 
 
+@pytest.fixture(autouse=True)
+def no_real_env_file_or_tape(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Without --env-file the script falls back to a checkout's .env.local, which
+    holds the production DATABASE_URL and R2 keys, and its tape reader reads R2.
+    With a guard broken a test can get that far, so here it finds neither."""
+    resolve = script.anchor.resolve_env_file
+    monkeypatch.setattr(
+        script.anchor, 'resolve_env_file', lambda path: resolve(path) if path else None
+    )
+    missing = str(tmp_path / 'no-tape-set.parquet')
+    monkeypatch.setattr(script.anchor, 'tape_url', lambda day: missing)
+    monkeypatch.setattr(
+        script.anchor,
+        'fulltape_connection',
+        lambda threads=None, memory_limit=None: duckdb.connect(),
+    )
+
+
 @pytest.fixture
 def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Harness:
     return Harness(tmp_path, monkeypatch)
+
+
+def test_nothing_here_reaches_a_real_env_file_or_r2(tmp_path):
+    assert script.anchor.resolve_env_file(None) is None
+    assert script.anchor.tape_url('2031-03-12').startswith(str(tmp_path))
 
 
 def read_csv(path: Path) -> list[dict]:
@@ -472,6 +505,56 @@ def test_a_window_past_the_sources_last_print_is_skipped(tmp_path, short_by, ski
     prints = [TRIGGER_PRINT, (CHAIN, T0 + MS, 5, 'bid'), last]
     outcome = outcome_of(tmp_path, fire(), prints, bookends=False)
     assert outcome.skip == (script.SKIP_OUTSIDE if skip else None)
+
+
+# A tape's last print is about 15:59 CT, so no window from after 15:00 ends inside
+# it. On the tape route a tape that ran to the close covers one anyway.
+LAST_PRINTS = [
+    (ct(15, 59), None),
+    (ct(15, 59) - MS, script.SKIP_OUTSIDE),
+    (ct(15, 30), script.SKIP_OUTSIDE),
+]
+LAST_PRINT_IDS = ['at 15:59', 'a ms before', 'cut short at 15:30']
+
+
+@pytest.mark.parametrize(('last', 'skip'), LAST_PRINTS, ids=LAST_PRINT_IDS)
+def test_a_tape_that_ran_to_the_close_covers_a_fire_window_past_it(harness, last, skip):
+    """The cron summed whatever had traded. A 15:02 window ends at 16:02."""
+    trigger = ct(15, 2)
+    prints = [
+        tape_print(trigger),
+        tape_print(ct(15, 10), 5, '{bid_side}'),
+        tape_print(last, 1, chain=BOOKEND_CHAIN),
+    ]
+    outcome, _ = tape_outcome(harness, fire(trigger=trigger), prints)
+    assert outcome.skip == skip
+    if skip is None:
+        assert (outcome.ask, outcome.bid, outcome.total) == (0, 5, 5)
+
+
+@pytest.mark.parametrize(('last', 'skip'), LAST_PRINTS, ids=LAST_PRINT_IDS)
+def test_a_tape_that_ran_to_the_close_covers_an_alert_window_past_it(
+    harness, last, skip
+):
+    """A 15:00 bucket's window ends at 16:00."""
+    prints = [
+        tape_print(ct(15, 0), 7),
+        tape_print(ct(15, 10), 3, '{bid_side}'),
+        tape_print(last, 1, chain=BOOKEND_CHAIN),
+    ]
+    row = alert(chain=CHAIN, bucket=ct(15, 0), spike=7)
+    outcome = alert_outcome(harness, row, prints)
+    assert outcome.skip == skip
+    if skip is None:
+        assert (outcome.ask, outcome.bid, outcome.total) == (0, 3, 3)
+
+
+def test_the_export_route_still_skips_a_window_past_its_last_print(tmp_path):
+    trigger = ct(15, 2)
+    last = (BOOKEND_CHAIN, ct(15, 59, 59), 1, 'mid')
+    prints = [(CHAIN, trigger, 10, 'ask'), last]
+    outcome = outcome_of(tmp_path, fire(trigger=trigger), prints)
+    assert outcome.skip == script.SKIP_OUTSIDE
 
 
 @pytest.mark.parametrize(
@@ -1253,7 +1336,8 @@ def test_validate_reports_the_judged_hours_the_day_check_and_v5(harness, capsys)
     out = capsys.readouterr().out
     assert '08:00 CT hour: valued fires 0, covered 0, skipped 0' in out
     for ref in (REF_BEFORE, REF_AFTER):
-        assert f'pooled with {ref}: covered valued fires 60, NULL rows 0' in out
+        counts = 'valued fires 60, covered 60, skipped 0, NULL rows 0'
+        assert f'pooled with {ref}: {counts}' in out
     assert (
         'judged 120: deducts 120/120 (100.00%), docked reproduced 60/60 (100.00%)'
         ' -> part (a) PASS'
@@ -1262,7 +1346,9 @@ def test_validate_reports_the_judged_hours_the_day_check_and_v5(harness, capsys)
     assert 'day check' in out
     assert 'reported, not gated' in out
     assert 'V5' in out
-    assert f'covered valued alerts 32 ({DAY}: 0, {REF_BEFORE}: 16, ' in out
+    assert f'{DAY}: valued alerts 0, covered 0, skipped 0' in out
+    assert f'{REF_BEFORE}: valued alerts 16, covered 16, skipped 0' in out
+    assert 'covered valued alerts 32' in out
     assert 'would refuse' not in out
     assert db.updates() == []
     assert not harness.out.exists()
@@ -1310,13 +1396,79 @@ def test_fires_at_1500_ct_or_later_are_judged_with_the_1400_hour(harness, capsys
     last, last_prints = tape_day([DOCKED_SAME], at=ct(15, 0), first_id=500)
     db = harness.db([*fires, *last, fire(id=1, trigger=ct(15, 2))])
     prints += last_prints + target_prints(CHAIN, ct(15, 2))
-    prints.append(tape_print(ct(16, 10), 1, chain=BOOKEND_CHAIN))
-    harness.tape(prints)
+    harness.tape([*prints, closing_print()])
     assert harness.run('--source', 'fulltape', '--apply') == 0
     assert db.rows[1]['round_trip_score_deduct'] == -3
     out = capsys.readouterr().out
     assert '14:00 CT hour: valued fires 100, covered 100, skipped 0' in out
     assert '15:00 CT hour:' not in out
+
+
+def test_a_silent_boom_alert_after_1500_ct_is_judged_and_written(harness, capsys):
+    """Its window runs to 16:05, past the last print of a tape that ran to the
+    close."""
+    fires, prints = tape_day([DOCKED_SAME] * 100, at=ct(14, 10))
+    valued, sb_prints = sb_day([CLEAN_SAME] * 30, at=ct(14, 10), first_id=5000)
+    db = harness.db(fires, [*valued, alert(bucket=ct(15, 5))])
+    late = target_prints(OTHER_CHAIN, ct(15, 5))
+    harness.tape([*prints, *sb_prints, *late, closing_print()])
+    assert harness.run('--source', 'fulltape', '--apply') == 0
+    assert db.alert_rows[1]['round_trip_score_deduct'] == -3
+    out = capsys.readouterr().out
+    assert '14:00 CT hour: valued fires 100, covered 100, skipped 0' in out
+
+
+def reference_hour_14(mix: list) -> tuple[list[dict], list[dict]]:
+    """Each reference day's `mix` of valued fires at 14:10, and the closing print
+    of the three tapes: a 14:10 target's window ends at 15:10."""
+    fires, prints = [], [*target_prints(CHAIN, ct(14, 10)), closing_print()]
+    for ref, first_id in ((REF_BEFORE, 6000), (REF_AFTER, 7000)):
+        ref_fires, ref_prints = tape_day(
+            mix, at=on(ref, 14, 10), first_id=first_id, day=ref
+        )
+        fires += ref_fires
+        prints += [*ref_prints, closing_print(ref)]
+    return [*fires, fire(id=3, trigger=ct(14, 10))], prints
+
+
+def test_a_reference_days_fires_after_1500_ct_count_in_the_1400_hour(harness, capsys):
+    """49 at 14:10 and one at 15:01 from each reference day make the 100."""
+    fires, prints = reference_hour_14([CLEAN_SAME] * 49)
+    for ref, first_id in ((REF_BEFORE, 6500), (REF_AFTER, 7500)):
+        late, late_prints = tape_day(
+            [CLEAN_SAME], at=on(ref, 15, 1), first_id=first_id, day=ref
+        )
+        fires += late
+        prints += late_prints
+    older_days(harness, fires=fires, prints=prints)
+    assert older_run(harness, '--apply') == 0
+    assert 'judged 100: deducts 100/100' in capsys.readouterr().out
+
+
+def test_a_reference_null_after_1500_ct_counts_in_the_1400_hour(harness, capsys):
+    fires, prints = reference_hour_14([CLEAN_SAME] * 60)
+    unevaluated = fire(id=8000, trigger=on(REF_BEFORE, 15, 1), day=REF_BEFORE)
+    db = older_days(harness, fires=[*fires, unevaluated], prints=prints)
+    assert older_run(harness, '--apply') == 8
+    err = capsys.readouterr().err
+    assert f'reference day {REF_BEFORE} has 1 NULL rows in the 14:00 CT hour' in err
+    assert_wrote_nothing(harness, db)
+
+
+def test_a_reference_days_skipped_rows_are_counted(harness, capsys):
+    """A valued fire and alert the reference tape does not cover."""
+    absent = 'ZZQ310312C00000001'
+    at = on(REF_BEFORE, 8, 40)
+    older_days(
+        harness,
+        fires=[fire(id=8000, chain=absent, trigger=at, net='0', day=REF_BEFORE)],
+        alerts=[alert(id=8000, chain=absent, bucket=at, net='0', day=REF_BEFORE)],
+    )
+    assert older_run(harness, '--validate') == 0
+    out = capsys.readouterr().out
+    line = f'pooled with {REF_BEFORE}: valued fires 61, covered 60, skipped 1'
+    assert line in out
+    assert f'{REF_BEFORE}: valued alerts 17, covered 16, skipped 1' in out
 
 
 def two_hour_days(harness: Harness, nine: list) -> FakeDb:
@@ -1544,7 +1696,9 @@ def test_v5_pools_the_days_own_valued_alerts(harness, capsys):
     ten = [CLEAN_SAME] * 10
     older_days(harness, sb_before=ten, sb_after=ten, alerts=own, prints=own_prints)
     assert older_run(harness, '--apply') == 0
-    assert f'covered valued alerts 30 ({DAY}: 10, ' in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f'{DAY}: valued alerts 10, covered 10, skipped 0' in out
+    assert 'covered valued alerts 30' in out
 
 
 def test_v5_does_not_gate_a_date_with_no_silent_boom_target(harness, capsys):
@@ -2108,6 +2262,56 @@ def test_bad_reference_dates_exit_2(args, capsys):
         script.main(args)
     assert exit_.value.code == 2
     assert '--reference-dates' in capsys.readouterr().err
+
+
+def test_the_reference_window_and_target_days_are_the_specs():
+    assert script.REFERENCE_FIRST == date(2026, 9, 1)
+    assert script.REFERENCE_LAST == date(2026, 10, 26)
+    days = (2, 9, 16, 20, 21, 22)
+    assert {date(2026, 10, day) for day in days} == script.TARGET_DAYS
+
+
+# The made-up reference days are DAY - 1 and DAY + 1.
+@pytest.mark.parametrize(
+    ('setting', 'value', 'code', 'why'),
+    [
+        ('REFERENCE_FIRST', REF_BEFORE, 0, ''),
+        ('REFERENCE_FIRST', DAY, 13, f'{REF_BEFORE} is outside'),
+        ('REFERENCE_LAST', REF_AFTER, 0, ''),
+        ('REFERENCE_LAST', DAY, 13, f'{REF_AFTER} is outside'),
+        ('TARGET_DAYS', frozenset({REF_BEFORE}), 14, f'{REF_BEFORE} is a target'),
+        ('TARGET_DAYS', frozenset({REF_AFTER}), 14, f'{REF_AFTER} is a target'),
+    ],
+    ids=[
+        'on the first day of the window',
+        'before the window',
+        'on the last day of the window',
+        'after the window',
+        'the earlier one is a target day',
+        'the later one is a target day',
+    ],
+)
+def test_a_reference_day_must_be_in_the_window_and_no_target_day(
+    harness, capsys, monkeypatch, setting, value, code, why
+):
+    db = older_days(harness)
+    monkeypatch.setattr(script, setting, value)
+    assert older_run(harness, '--apply') == code
+    if code:
+        assert why in capsys.readouterr().err
+        assert db.statements == []  # refused before anything is read
+        assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize('days', [(-3, -1), (1, 3)], ids=['both before', 'both after'])
+def test_the_reference_days_must_bracket_the_date(harness, capsys, days):
+    db = harness.db([fire()])
+    refs = ','.join(str(DAY + timedelta(days=offset)) for offset in days)
+    args = ['--source', 'fulltape', '--apply', '--reference-dates', refs]
+    assert harness.run(*args) == 15
+    assert f'one day before {DAY} and one after' in capsys.readouterr().err
+    assert db.statements == []
+    assert_wrote_nothing(harness, db)
 
 
 def test_the_default_out_folder_is_in_the_main_checkout(monkeypatch, tmp_path):
