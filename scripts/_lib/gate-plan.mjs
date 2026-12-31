@@ -306,20 +306,33 @@ const NO_SESSION_SET_TEST = 'api/__tests__/no-session-set.test.ts';
 const BOTID_SYNC_TEST = 'api/__tests__/botid-protect-sync.test.ts';
 const API_SRC_SCOPE_TEST = 'scripts/_lib/eslint-api-src-scope.test.mjs';
 const STORED_VALUES_TEST = 'api/__tests__/stored-values-tables.test.ts';
+const CI_SPLIT_TEST = 'scripts/_lib/ci-split.test.mjs';
+const DEPS_SYNC_ENTRY_TEST = 'scripts/_lib/deps-sync-entry.test.mjs';
+const ESLINT_API_GUARD_TEST = 'scripts/_lib/eslint-api-guard.test.mjs';
+const ESLINT_XLSX_GUARD_TEST = 'scripts/_lib/eslint-xlsx-guard.test.mjs';
+const FORMAT_STAGED_TEST = 'scripts/_lib/format-staged.test.mjs';
+const REVIEW_GATE_TEST = 'scripts/_lib/review-gate.test.mjs';
+const TIME_LIMITS_TEST = 'scripts/_lib/gate-time-limits-reporter.test.mjs';
+const GEXBOT_DEPS_TEST = 'api/__tests__/gexbot-parquet-deps.test.ts';
+const NO_DB_GUARD_TEST = 'api/__tests__/no-database-guard.test.ts';
 
 /**
  * The tests that read a file the JS tree doesn't import, so no graph finds
  * them (spec Facts, "Tests whose inputs are not imports"): the `guarded` files
  * outside the JS tree, the `scripts` files that a test reads as text or walks,
- * and the `app` files that a test reads as text or lints. The `guarded` area
- * runs the first kind for the files it covers.
+ * the `app` files that a test reads as text or lints, and the `global` files a
+ * test reads. The `guarded` area runs the first kind for the files it covers.
+ * A `global` path gives a full plan, which runs every test, so its rows say
+ * what reads the file and change no gate's run.
  *
  * Every test file that reads repo files at run time is named here (in `tests`),
- * or in READS_ONLY_TEMP or READS_ONLY_COVERED below. The guard in
+ * or in READS_ONLY_TEMP or READS_ONLY_SPAWNED below. The guard in
  * gate-plan.test.mjs walks both Vitest configs' test files and fails on a
  * reader that is in none of them, so a new one can't be left out of a selected
  * run. The `app` rows are the spec's table plus what the guard found beyond
- * it.
+ * it. The guard asks only whether a test is named, so a test that has a row for
+ * one path can read another with no row, and no guard sees it: the `global`
+ * rows were found by logging what each scripts test reads, and by search.
  *
  * A second guard, spawn-closure-guard.test.mjs, follows the scripts each spawn
  * test runs, and looks for an `app` file such a script imports that the test
@@ -327,7 +340,7 @@ const STORED_VALUES_TEST = 'api/__tests__/stored-values-tables.test.ts';
  * scripts spawn test for that file, so only a test of the app config's spawn
  * list, which has no walk, needs a row for it; the guard fails on one with
  * neither. It reads app files, so it has rows of its own below (any source
- * file under `src/` or `api/`), not a READS_ONLY_COVERED entry.
+ * file under `src/` or `api/`), not a READS_ONLY_SPAWNED entry.
  *
  * This file has no node_modules, so it can't import `TEST_INCLUDE` or
  * `coverage.include` from vite.config.ts, or `API_COMPILED_SRC` from
@@ -511,11 +524,121 @@ export const RULES = Object.freeze(
     ...[
       'scripts/_lib/spawn-timeout.fixtures.mjs',
       'scripts/_lib/scratch-git.fixtures.mjs',
+      'scripts/_lib/gate-lock.test.mjs',
+      'scripts/_lib/gate-runner.test.mjs',
+      'scripts/_lib/git-run.mjs',
+      'scripts/_lib/review-gate.fixtures.mjs',
+      'scripts/_lib/sync-deps.test.mjs',
     ].map((pattern) => ({
       pattern,
-      tests: ['scripts/_lib/gate-time-limits-reporter.test.mjs'],
+      tests: [TIME_LIMITS_TEST],
       why: "gate-time-limits-reporter.test.mjs reads this file's time-limit message, to hold the reporter's pattern to the wording",
     })),
+    // The `global` rows: the tests that read a file of that area without
+    // importing it and without running a script that does.
+    {
+      pattern: 'package.json',
+      tests: [
+        CI_SPLIT_TEST,
+        DEPS_SYNC_ENTRY_TEST,
+        ESLINT_API_GUARD_TEST,
+        ESLINT_XLSX_GUARD_TEST,
+        FORMAT_STAGED_TEST,
+        GUARD_TEST,
+        REVIEW_GATE_TEST,
+        UNCHECKED_WRITERS_TEST,
+        BUILD_FILE_SET_TEST,
+        GEXBOT_DEPS_TEST,
+      ],
+      why: 'ci-split, deps-sync-entry, format-staged, gate-plan and review-gate read its scripts; vercel-build-file-set reads its build script; ESLint and TypeScript read it for eslint-api-guard, eslint-xlsx-guard and unchecked-writers; gexbot-parquet-deps reads the installed uuid version, which its overrides set',
+    },
+    {
+      pattern: 'package-lock.json',
+      tests: [GEXBOT_DEPS_TEST],
+      why: 'gexbot-parquet-deps.test.ts reads the installed thrift and uuid packages, whose versions it locks',
+    },
+    {
+      pattern: 'eslint.config.ts',
+      tests: [
+        CI_SPLIT_TEST,
+        ESLINT_API_GUARD_TEST,
+        API_SRC_SCOPE_TEST,
+        ESLINT_XLSX_GUARD_TEST,
+        GUARD_TEST,
+      ],
+      why: 'ci-split and the three eslint tests run ESLint under it; gate-plan and eslint-api-src-scope hold rows and files to its API_COMPILED_SRC list',
+    },
+    ...['.prettierrc*', '.prettierignore'].map((pattern) => ({
+      pattern,
+      tests: [CI_SPLIT_TEST],
+      why: 'ci-split.test.mjs asks Prettier, which reads its config and its ignore list, what CI would check',
+    })),
+    ...['tsconfig.json', 'tsconfig.api.json'].map((pattern) => ({
+      pattern,
+      tests: [BUILD_FILE_SET_TEST],
+      why: 'vercel-build-file-set.test.mjs reads it, to see that the build project needs no file .vercelignore strips',
+    })),
+    {
+      pattern: 'tsconfig.scripts.json',
+      tests: [UNCHECKED_WRITERS_TEST],
+      why: 'unchecked-writers.test.mjs builds its TypeScript program, to see which production writers it type-checks',
+    },
+    {
+      pattern: 'scripts/tsconfig.json',
+      tests: [TREE_KILL_TEST],
+      why: 'tree-kill-name.test.mjs reads every file under scripts/',
+    },
+    {
+      pattern: 'vitest.shard.config.ts',
+      tests: [SPAWN_GROUP_TEST],
+      why: 'spawn-test-group.test.mjs follows the imports of the test files, and ci-split.test.mjs imports this one',
+    },
+    {
+      pattern: 'vite.config.ts',
+      tests: [BUILD_FILE_SET_TEST, 'api/__tests__/vitest-wasm-code-gc.test.ts'],
+      why: 'vercel-build-file-set.test.mjs reads it, and vitest-wasm-code-gc.test.ts checks the worker flag its test.execArgv sets',
+    },
+    // Vitest's related walk follows a test's own imports, not its setup files,
+    // so a test of what setup.ts does is selected only by this row. The two
+    // guards it installs are imported by their own tests.
+    {
+      pattern: 'src/__tests__/setup.ts',
+      tests: [
+        NO_DB_GUARD_TEST,
+        'api/__tests__/no-network-guard.test.ts',
+        'api/__tests__/no-store-guard.test.ts',
+        'src/__tests__/no-network-guard.jsdom.test.ts',
+        'src/__tests__/setup-environment.jsdom.test.ts',
+        'src/__tests__/setup-environment.node.test.ts',
+      ],
+      why: "no-database-guard.test.ts's nested Vitest run loads it, and the other five check what it installs or skips in the run it sets up",
+    },
+    ...['src/__tests__/db-guard.ts', 'src/__tests__/net-guard.ts'].map(
+      (pattern) => ({
+        pattern,
+        tests: [NO_DB_GUARD_TEST],
+        why: "no-database-guard.test.ts's nested Vitest run loads it through setup.ts",
+      }),
+    ),
+    {
+      pattern: 'scripts/_lib/review-summary-fixtures/**',
+      tests: ['scripts/_lib/review-summary.test.mjs', TREE_KILL_TEST],
+      why: 'review-summary.test.mjs reads its logs from this folder, and tree-kill-name.test.mjs reads every file under scripts/',
+    },
+    {
+      pattern: 'scripts/_lib/gate-select-fixtures/**',
+      tests: ['scripts/_lib/gate-select.cli.test.mjs'],
+      why: 'gate-select.cli.test.mjs copies this folder with cpSync and runs the copy, which no quoted name shows',
+    },
+    // The guard reads each gate script, and each module it imports, as text:
+    // one row for each pattern of theirs in the `global` area.
+    ...AREA_PATTERNS.global
+      .filter((pattern) => pattern.startsWith('scripts/'))
+      .map((pattern) => ({
+        pattern,
+        tests: [GUARD_TEST],
+        why: 'gate-plan.test.mjs, the guard, follows the imports of the gate scripts and fails on a module that is not global',
+      })),
     // The `app` rows.
     {
       pattern: 'vercel.json',
@@ -735,64 +858,41 @@ export const READS_ONLY_TEMP = Object.freeze([
 ]);
 
 /**
- * Test files that read repo-root paths, but whose tests a change to those paths
- * runs without a RULES row, in one of two ways: a `global` path gives a full
- * plan, and a script a spawn test runs is followed, with its imports, by
- * spawn-reach.mjs. A test that reads any other file as data (a `scripts`,
- * `guarded` or `app` one: scripts/README.md is `guarded`) needs a RULES row
- * instead. The guard skips these. Each entry says what it reads and which of the
- * two covers it.
+ * Spawn tests that read repo paths only to run a script: spawn-reach.mjs
+ * follows each script, or hook, with its imports, and selects the test for a
+ * change to any of them, so no RULES row has to. A test that reads a repo file
+ * as data needs a RULES row instead. The guard skips these, and holds each
+ * entry to SCRIPTS_SPAWN_TEST_FILES. Each entry says what it runs.
  *
  * @type {readonly string[]}
  */
-export const READS_ONLY_COVERED = Object.freeze([
-  // package.json and the thrift and uuid packages in node_modules: global.
-  'api/__tests__/gexbot-parquet-deps.test.ts',
-  // A nested Vitest run over src/__tests__/setup.ts: global.
-  'api/__tests__/no-database-guard.test.ts',
-  // Runs scripts/check-build-output.mjs in a temp dir: global.
+export const READS_ONLY_SPAWNED = Object.freeze([
+  // Runs scripts/check-build-output.mjs in a temp dir.
   'scripts/_lib/build-output.test.mjs',
-  // Runs scripts/check-coverage-floor.mjs in a temp dir: global.
+  // Runs scripts/check-coverage-floor.mjs in a temp dir.
   'scripts/_lib/coverage-floor.test.mjs',
-  // Copies scripts/check-deps-sync.mjs and the deps-sync and git-run modules
-  // into temp dirs, and runs the global setup file: global.
-  'scripts/_lib/deps-sync-entry.test.mjs',
-  // Runs scripts/format-staged.mjs and the pre-commit hook over scratch repos:
-  // spawn-reach.mjs follows both. Reads package.json: global.
-  'scripts/_lib/format-staged.test.mjs',
   // Copies full-gate-record.mjs and the modules it imports into a temp dir, and
-  // runs them there over scratch repos: global.
+  // runs them there over scratch repos, whose commits run pre-commit.
   'scripts/_lib/full-gate-record.test.mjs',
-  // Child processes import scripts/_lib/gate-lock.mjs: global.
+  // Child processes import scripts/_lib/gate-lock.mjs.
   'scripts/_lib/gate-lock.test.mjs',
-  // Copies its scripts/_lib/gate-select-fixtures folder into temp dirs, and runs
-  // scripts/gate-select.mjs and review-gate.mjs there: global.
-  'scripts/_lib/gate-select.cli.test.mjs',
   // A nested Vitest run in a temp dir that loads
-  // scripts/_lib/gate-time-limits-reporter.mjs: global.
+  // scripts/_lib/gate-time-limits-reporter.mjs.
   'scripts/_lib/gate-time-limits-reporter.spawn.test.mjs',
-  // Runs scripts/prune-merged-worktrees.mjs over scratch repos: spawn-reach.mjs
-  // follows it.
+  // Runs scripts/prune-merged-worktrees.mjs over scratch repos.
   'scripts/_lib/prune-worktrees.test.mjs',
   // Runs scripts/review-gate.mjs, scripts/check-tooling-syntax.mjs and the
-  // pre-commit hook over scratch repos: global.
+  // pre-commit hook over scratch repos.
   'scripts/_lib/review-gate.cli.test.mjs',
-  // Runs scripts/review-gate.mjs and the pre-commit hook over scratch repos, and
-  // reads package.json: global.
-  'scripts/_lib/review-gate.test.mjs',
-  // Its own scripts/_lib/review-summary-fixtures folder: global.
-  'scripts/_lib/review-summary.test.mjs',
-  // Runs scripts/session-status.mjs and scripts/prune-merged-worktrees.mjs:
-  // spawn-reach.mjs follows them.
+  // Runs scripts/session-status.mjs and scripts/prune-merged-worktrees.mjs.
   'scripts/_lib/session-status.cli.test.mjs',
-  // Runs scripts/spec-review-check.mjs over scratch repos: spawn-reach.mjs
-  // follows it.
+  // Runs scripts/spec-review-check.mjs over scratch repos.
   'scripts/_lib/spec-review-check.cli.test.mjs',
-  // Runs scripts/sync-deps.mjs and copies the modules it imports: global.
+  // Runs scripts/sync-deps.mjs and copies the modules it imports.
   'scripts/_lib/sync-deps.test.mjs',
-  // Runs scripts/check-tooling-syntax.mjs in a temp dir: global.
+  // Runs scripts/check-tooling-syntax.mjs in a temp dir.
   'scripts/_lib/tooling-syntax.test.mjs',
-  // Runs scripts/watch-deploy.mjs: spawn-reach.mjs follows it.
+  // Runs scripts/watch-deploy.mjs.
   'scripts/_lib/watch-deploy.cli.test.mjs',
 ]);
 
@@ -809,12 +909,18 @@ export const READS_ONLY_COVERED = Object.freeze([
  * @type {readonly string[]}
  */
 export const SPAWN_RULE_TESTS = Object.freeze([
+  'api/__tests__/no-database-guard.test.ts',
   'api/__tests__/vercel-ignore-command.test.ts',
+  'scripts/_lib/deps-sync-entry.test.mjs',
   'scripts/_lib/flow-data-backfill.test.mjs',
+  'scripts/_lib/format-staged.test.mjs',
+  'scripts/_lib/gate-select.cli.test.mjs',
   'scripts/_lib/greek-nope-backfill.cli.test.mjs',
   'scripts/_lib/nightly-push-window.test.mjs',
   'scripts/_lib/pre-push.test.mjs',
   'scripts/_lib/private-content.hook.test.mjs',
+  'scripts/_lib/review-gate.test.mjs',
+  'scripts/_lib/review-summary.test.mjs',
   BUILD_FILE_SET_TEST,
 ]);
 

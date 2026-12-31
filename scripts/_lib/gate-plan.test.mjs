@@ -25,7 +25,7 @@ import {
   AREA_PATTERNS,
   FULL_ONLY_AREAS,
   NOTHING_TO_CHECK,
-  READS_ONLY_COVERED,
+  READS_ONLY_SPAWNED,
   READS_ONLY_TEMP,
   RULES,
   SEALED_AREAS,
@@ -91,6 +91,22 @@ const GREEK_NOPE_TEST = 'scripts/_lib/greek-nope-backfill.cli.test.mjs';
 const SPAWN_CLOSURE_TEST = 'scripts/_lib/spawn-closure-guard.test.mjs';
 const XLSX_GUARD_TEST = 'scripts/_lib/eslint-xlsx-guard.test.mjs';
 const PRIVATE_HOOK_TEST = 'scripts/_lib/private-content.hook.test.mjs';
+// The tests the `global` rows name, beside the ones above.
+const DEPS_SYNC_ENTRY_TEST = 'scripts/_lib/deps-sync-entry.test.mjs';
+const FORMAT_STAGED_TEST = 'scripts/_lib/format-staged.test.mjs';
+const REVIEW_GATE_TEST = 'scripts/_lib/review-gate.test.mjs';
+const REVIEW_SUMMARY_TEST = 'scripts/_lib/review-summary.test.mjs';
+const GATE_SELECT_CLI_TEST = 'scripts/_lib/gate-select.cli.test.mjs';
+const GEXBOT_DEPS_TEST = 'api/__tests__/gexbot-parquet-deps.test.ts';
+const WASM_GC_TEST = 'api/__tests__/vitest-wasm-code-gc.test.ts';
+const NO_DB_GUARD_TEST = 'api/__tests__/no-database-guard.test.ts';
+const SETUP_SELF_TESTS = [
+  'api/__tests__/no-network-guard.test.ts',
+  'api/__tests__/no-store-guard.test.ts',
+  'src/__tests__/no-network-guard.jsdom.test.ts',
+  'src/__tests__/setup-environment.jsdom.test.ts',
+  'src/__tests__/setup-environment.node.test.ts',
+];
 /** The guard: the describe block at the end of this file. */
 const GUARD_TEST = 'scripts/_lib/gate-plan.test.mjs';
 const TREE_KILL_TEST = 'scripts/_lib/tree-kill-name.test.mjs';
@@ -976,9 +992,12 @@ describe('rulesFor: the app rules', () => {
   });
 
   it("copies both configs' test globs into the guard rows, so a new test glob fails here", () => {
-    const rows = RULES.filter(({ tests }) => tests.includes(GUARD_TEST)).map(
-      ({ pattern }) => pattern,
-    );
+    // The guard is named for other paths too (the `global` files it reads), so
+    // only the rows whose pattern is a test-file glob are the copies.
+    const rows = RULES.filter(
+      ({ pattern, tests }) =>
+        pattern.includes('.{test,spec}.') && tests.includes(GUARD_TEST),
+    ).map(({ pattern }) => pattern);
     expect(rows.sort()).toEqual(
       [...TEST_INCLUDE, ...SCRIPTS_TEST_INCLUDE].sort(),
     );
@@ -995,6 +1014,96 @@ describe('rulesFor: the app rules', () => {
       ).toBe(true);
     }
   });
+});
+
+// A test that reads a `global` file and imports neither it nor a script that
+// does: no graph links the two, so a row has to. Today a `global` path makes a
+// full plan, so no row here changes which gate runs.
+describe('rulesFor: the global files', () => {
+  it.each([
+    [
+      'package.json',
+      [
+        CI_SPLIT_TEST,
+        DEPS_SYNC_ENTRY_TEST,
+        API_GUARD_TEST,
+        XLSX_GUARD_TEST,
+        FORMAT_STAGED_TEST,
+        GUARD_TEST,
+        REVIEW_GATE_TEST,
+        UNCHECKED_WRITERS_TEST,
+        BUILD_FILE_SET_TEST,
+        GEXBOT_DEPS_TEST,
+      ],
+    ],
+    ['package-lock.json', [GEXBOT_DEPS_TEST]],
+    [
+      'eslint.config.ts',
+      [
+        CI_SPLIT_TEST,
+        API_GUARD_TEST,
+        API_SRC_SCOPE_TEST,
+        XLSX_GUARD_TEST,
+        GUARD_TEST,
+      ],
+    ],
+    ['.prettierrc', [CI_SPLIT_TEST]],
+    // the `global` area takes every spelling of the Prettier config
+    ['.prettierrc.json', [CI_SPLIT_TEST]],
+    ['.prettierignore', [CI_SPLIT_TEST]],
+    ['tsconfig.json', [BUILD_FILE_SET_TEST]],
+    ['tsconfig.api.json', [BUILD_FILE_SET_TEST]],
+    ['tsconfig.scripts.json', [UNCHECKED_WRITERS_TEST]],
+    ['scripts/tsconfig.json', [TREE_KILL_TEST]],
+    ['vitest.shard.config.ts', [SPAWN_GROUP_TEST]],
+    ['vite.config.ts', [BUILD_FILE_SET_TEST, WASM_GC_TEST]],
+    // Vitest's walk doesn't count a setup file among a test's imports, so each
+    // self-test of what setup.ts does needs the row
+    ['src/__tests__/setup.ts', [NO_DB_GUARD_TEST, ...SETUP_SELF_TESTS]],
+    ['src/__tests__/db-guard.ts', [NO_DB_GUARD_TEST]],
+    ['src/__tests__/net-guard.ts', [NO_DB_GUARD_TEST]],
+    [
+      'scripts/_lib/review-summary-fixtures/pass.txt',
+      [REVIEW_SUMMARY_TEST, TREE_KILL_TEST],
+    ],
+    ['scripts/_lib/gate-select-fixtures/drive.mjs', [GATE_SELECT_CLI_TEST]],
+    [
+      'scripts/_lib/gate-select-fixtures/project/src/a.mjs',
+      [GATE_SELECT_CLI_TEST],
+    ],
+    ['scripts/_lib/gate-lock.test.mjs', [TIME_LIMITS_TEST]],
+    ['scripts/_lib/gate-runner.test.mjs', [TIME_LIMITS_TEST]],
+    ['scripts/_lib/git-run.mjs', [TIME_LIMITS_TEST]],
+    ['scripts/_lib/review-gate.fixtures.mjs', [TIME_LIMITS_TEST]],
+    ['scripts/_lib/sync-deps.test.mjs', [TIME_LIMITS_TEST]],
+  ])('%s names the tests that read it', (filePath, tests) => {
+    expect(classifyPath(filePath)).toBe('global');
+    expect(rulesFor([filePath])).toEqual(expect.arrayContaining(tests));
+  });
+
+  // The guard reads the gate scripts and follows their imports as text, so it
+  // is named for each pattern of theirs in the `global` area, from the list.
+  const gateScripts = AREA_PATTERNS.global.filter((pattern) =>
+    pattern.startsWith('scripts/'),
+  );
+
+  it('takes the gate script patterns from the global area', () => {
+    expect(gateScripts).toEqual(
+      expect.arrayContaining([
+        'scripts/review-gate.mjs',
+        'scripts/_lib/gate-plan*',
+      ]),
+    );
+  });
+
+  // a prefix pattern becomes the module it is named for
+  it.each(gateScripts.map((pattern) => pattern.replace(/\*$/, '.mjs')))(
+    '%s names the guard, which reads the gate modules',
+    (filePath) => {
+      expect(classifyPath(filePath)).toBe('global');
+      expect(rulesFor([filePath])).toContain(GUARD_TEST);
+    },
+  );
 });
 
 describe('buildPlan', () => {
@@ -1297,8 +1406,9 @@ describe('buildPlan', () => {
 
   it('keeps the stages a full plan would run apart from its vitest field', () => {
     // A full plan runs every stage whatever `vitest` says; the field still
-    // records which Vitest runs the extra tests belong to.
-    expect(planFor(['package.json', CALENDAR_PY])).toMatchObject({
+    // records which Vitest runs the extra tests belong to. .gitattributes is
+    // `global`, and no rule names a test for it.
+    expect(planFor(['.gitattributes', CALENDAR_PY])).toMatchObject({
       full: true,
       vitest: ['vitest'],
     });
@@ -3306,44 +3416,55 @@ describe('the tests whose inputs are not imports', () => {
     );
   });
 
-  it('names every reader in RULES, READS_ONLY_TEMP or READS_ONLY_COVERED', () => {
+  it('names every reader in RULES, READS_ONLY_TEMP or READS_ONLY_SPAWNED', () => {
     const named = ruleTests();
     const unnamed = readers.filter(
       (file) =>
         !named.has(file) &&
         !READS_ONLY_TEMP.includes(file) &&
-        !READS_ONLY_COVERED.includes(file),
+        !READS_ONLY_SPAWNED.includes(file),
     );
     expect(
       unnamed,
       'these test files read repo files and no list names them. A change to a ' +
         'file they read would not select them, and only CI would catch it. Add a ' +
         'RULES row for the path they read, or list them in READS_ONLY_TEMP (they ' +
-        'read only temp dirs) or READS_ONLY_COVERED (they read only global ' +
-        'paths, which give a full plan, or run a script that spawn-reach.mjs ' +
-        'follows), with a comment saying what they read',
+        'read only temp dirs) or READS_ONLY_SPAWNED (spawn tests that read repo ' +
+        'paths only to run a script, which spawn-reach.mjs follows), with a ' +
+        'comment saying what they read',
+    ).toEqual([]);
+  });
+
+  // READS_ONLY_SPAWNED rests on spawn-reach.mjs, which looks at the spawn
+  // tests only. spawn-closure-guard.test.mjs fails one of those that neither
+  // names its script, declares it nor gives a reason.
+  it('lists only scripts spawn tests in READS_ONLY_SPAWNED', () => {
+    expect(
+      READS_ONLY_SPAWNED.filter(
+        (file) => !SCRIPTS_SPAWN_TEST_FILES.includes(file),
+      ),
     ).toEqual([]);
   });
 
   it('keeps the READS_ONLY lists to test files that are still readers, each in one place only', () => {
     const named = ruleTests();
-    const stale = [...READS_ONLY_TEMP, ...READS_ONLY_COVERED].filter(
+    const stale = [...READS_ONLY_TEMP, ...READS_ONLY_SPAWNED].filter(
       (file) => !readers.includes(file),
     );
     expect(
       stale,
       'these are no test file, or no longer read repo files: remove them',
     ).toEqual([]);
-    const both = [...READS_ONLY_TEMP, ...READS_ONLY_COVERED].filter((file) =>
+    const both = [...READS_ONLY_TEMP, ...READS_ONLY_SPAWNED].filter((file) =>
       named.has(file),
     );
     expect(both, 'a RULES test needs no READS_ONLY entry').toEqual([]);
-    const all = [...READS_ONLY_TEMP, ...READS_ONLY_COVERED];
+    const all = [...READS_ONLY_TEMP, ...READS_ONLY_SPAWNED];
     expect(new Set(all).size).toBe(all.length);
   });
 
   it('keeps the READS_ONLY lists read-only', () => {
-    for (const list of [READS_ONLY_TEMP, READS_ONLY_COVERED]) {
+    for (const list of [READS_ONLY_TEMP, READS_ONLY_SPAWNED]) {
       expect(Object.isFrozen(list)).toBe(true);
       expect(() => list.push('scripts/_lib/x.test.mjs')).toThrow(TypeError);
     }
