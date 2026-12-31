@@ -563,6 +563,9 @@ class _Run:
             for finding in outcome.findings:
                 self._raise(finding)
             self._close_passed(outcome.passed, item.session)
+        else:
+            for finding in outcome.findings:  # nothing opens, so each finding bars by itself
+                bar_healthy(history, finding)
         self._bar(table.name)  # after the closing, so the night that closes one can be healthy
 
     def _bar(self, table: str) -> None:
@@ -672,7 +675,8 @@ class _Run:
         """Judge the latest `SEED_SESSIONS` sessions since the restart into its own history,
         silently, from where it stopped. Once there, its series replace the live ones. Nothing
         a re-read finds is reported: a problem that lasts is raised by a later night, by a
-        comparing rule only once the rebuilt series holds `MIN_HEALTHY` healthy sessions."""
+        comparing rule only once the rebuilt series holds `MIN_HEALTHY` healthy sessions. What
+        it finds does bar the nights that wait, or the fault would be normal by then."""
         history, rebuilt = self.state.tables[table.name], self.state.restarting[key]
         window = [
             day
@@ -697,10 +701,13 @@ class _Run:
                 only = frozenset((restart.column,))
             figures = _for_judge(self.source.session(table, session, only=only), [])
             with _set_aside(rebuilt, self._restarted_after(table.name, session)):
-                if session in plain:
-                    judge_session(table, figures, rebuilt, self.exemptions)
-                if session in tape:
-                    judge_session(table, figures, rebuilt, self.exemptions, tape=True)
+                for is_tape, days in ((False, plain), (True, tape)):
+                    if session in days:
+                        outcome = judge_session(
+                            table, figures, rebuilt, self.exemptions, tape=is_tape
+                        )
+                        for finding in outcome.findings:
+                            bar_healthy(rebuilt, finding)
         _take_over(restart, rebuilt, history)
         self._bar(table.name)  # a finding may be open since before the restart
         del self.state.restarting[key], self.unfinished[key]

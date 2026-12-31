@@ -6,10 +6,10 @@ finding counted is flagged. A session is healthy, and joins the list that normal
 from, once it is `RECENT_SESSIONS` old, unflagged and not an early close. The wait lets a
 rule that needs several sessions flag the first bad ones before they count as normal. Two
 more things are flagged: a night that only a floor kept `zero` from being raised on
-(`_Check.held`), and every session still waiting in a series that an open finding covers
-(`bar_healthy`), so that a fault's own nights do not become normal. A rule that compares with
-normal runs once the list holds `MIN_HEALTHY` sessions it can use, and "usual" is their
-median.
+(`_Check.held`), and every session still waiting in a series that a finding covers, while it
+is open or when a silent run finds it (`bar_healthy`), so that a fault's own nights do not
+become normal. A rule that compares with normal runs once the list holds `MIN_HEALTHY`
+sessions it can use, and "usual" is their median.
 
 A judgment also says which rules it passed: each rule that ran on a series, had what it needs
 to give an answer and found nothing. A rule that was skipped, short of history or values, or
@@ -108,8 +108,18 @@ SLOW_RULES: frozenset[Rule] = frozenset(  # the rules that need several sessions
     )
 )
 
-_NO_SERIES_RULES: frozenset[Rule] = frozenset(  # their group and column name no session series
-    ("not checked", "unknown table", "index is a multiple of its ETF", "input without output")
+_NO_BAR_RULES: frozenset[Rule] = frozenset(  # `bar_healthy` leaves their findings alone
+    (
+        # Their group and column name no session series.
+        "not checked",
+        "unknown table",
+        "index is a multiple of its ETF",
+        "input without output",
+        # Tonight's rows alone raise and pass them, so no night of the fault goes unflagged.
+        "no rows",
+        "wrong day",
+        "outside its window",
+    )
 )
 
 
@@ -712,15 +722,17 @@ def _comparable(rule: Rule, found: GroupRows | ColumnFigures) -> bool:
 
 
 def bar_healthy(history: TableHistory, finding: Finding) -> None:
-    """Flag every session that waits in `recent` in every series the open `finding` covers, so
-    that its healthy list stays as it is and what is wrong never becomes usual and closes it.
-    All of them, because a fault can start on a night that could not show it. That costs the
-    good nights that were waiting when the fault began.
+    """Flag every session that waits in `recent` in every series the `finding` covers, so that
+    its healthy list stays as it is and what is wrong never becomes usual and hides it. The run
+    layer calls it on every night a finding is open, and in a silent run for each one found.
+    All of the sessions, because a fault can start on a night that could not show it. That
+    costs the good nights that were waiting when the fault began, so the rules that show on
+    every night of their fault are left out: see `_NO_BAR_RULES`.
 
     A series with fewer than `MIN_HEALTHY` healthy entries the rule can compare with goes on
     taking them: a restart can leave a series like that, and then its finding could never
     close. While refilled sessions are judged, one that was healthy before them stays so."""
-    if finding.rule in _NO_SERIES_RULES:
+    if finding.rule in _NO_BAR_RULES:
         return
     for series in _covered(history, finding.group, finding.column):
         healthy = (series.before or series).healthy
@@ -753,9 +765,9 @@ def judge_session(
     `history` changes in place. An accepted finding is dropped before anything is flagged, and
     its rule is not passed either. `tape` judges the table's `tape_columns` and nothing else;
     without it they are left out. A tape column's session starts flagged when it is flagged for
-    the column's group or for the table, by a finding or by `bar_healthy` while one was open,
-    only while that session is still in `recent`: the tape run has to come before
-    `RECENT_SESSIONS` later sessions are judged.
+    the column's group or for the table, by a finding or by `bar_healthy`, only while that
+    session is still in `recent`: the tape run has to come before `RECENT_SESSIONS` later
+    sessions are judged.
     """
     session = figures.session
     early_close = session.isoformat() in EARLY_CLOSE_DATES

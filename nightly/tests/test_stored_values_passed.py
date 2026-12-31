@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Container
 from dataclasses import replace
 from datetime import date
+from typing import get_args
 
 import pytest
 
@@ -20,6 +21,7 @@ from stored_values_judge import (
     WHOLE,
     Finding,
     Judged,
+    Rule,
     TableHistory,
     bar_healthy,
     judge_pairs,
@@ -585,7 +587,7 @@ def barred(
         pytest.param(
             WHOLE,
             "",
-            "no rows",
+            "silent",
             {(group, name) for group in ("AAA", "BBB") for name in ("", "price", "volume")}
             | {(WHOLE, "")},
             id="the whole table",
@@ -606,6 +608,14 @@ def test_an_open_finding_bars_every_waiting_session_it_covers(group, column, rul
 )
 def test_a_finding_with_no_session_series_bars_nothing(column: str, rule: str):
     assert barred(judged_nights(), "AAA", column, rule) == set()
+
+
+@pytest.mark.parametrize("rule", get_args(Rule))
+def test_only_three_rules_on_a_series_can_do_without_the_bar(rule: str):
+    without = {"not checked", "unknown table", ETF, PAIRS}
+    without |= {"no rows", "wrong day", "outside its window"}
+
+    assert bool(barred(judged_nights(), "AAA", "", rule)) is (rule not in without)
 
 
 @pytest.mark.parametrize(

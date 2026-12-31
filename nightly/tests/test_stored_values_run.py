@@ -1669,8 +1669,10 @@ def test_a_refilled_session_is_kept_once_and_every_series_stays_in_date_order(ch
     assert source.reads() == [25, 26, 27]
     assert [q[3] for q in source.session_queries()] == [None] * 3
     history = state.tables["made_up_fires"]
-    for series in (*history.groups.values(), *history.columns.values()):
+    for series in history.groups.values():
         assert sessions_of(series) == list(range(11, 41))
+    for series in history.columns.values():  # the seed's finding on 25 cost the nights that waited
+        assert sessions_of(series) == [*range(11, 16), *range(25, 41)]
     assert not any(e.flagged for s in history.columns.values() for e in (*s.healthy, *s.recent))
     assert (history.judged, history.tape_judged) == (day(40), day(40))
     assert result.findings == ()
@@ -2355,6 +2357,79 @@ def test_a_whole_table_findings_nights_stay_out_of_every_series(check):
     assert healthy_of(state, "price")[-8:] == [30, *range(44, 51)]  # no entry on 41 to 43
 
 
+def outside(i: int, f: SessionFigures) -> SessionFigures:
+    return replace(f, groups={**f.groups, "AAA": rows(i, outside=1)})
+
+
+def nothing(i: int, f: SessionFigures) -> SessionFigures:
+    return replace(f, groups={}, columns={})
+
+
+@pytest.mark.parametrize(
+    ("edit", "group", "rule", "learns"),
+    [
+        pytest.param(outside, "AAA", "outside its window", True, id="outside its window"),
+        pytest.param(wrong_day(), "AAA", "wrong day", True, id="wrong day"),
+        pytest.param(without_group("AAA"), "AAA", "no rows", True, id="a must group missing"),
+        pytest.param(nothing, "*", "no rows", True, id="the whole table missing"),
+        pytest.param(thinned(), "AAA", "few rows", False, id="a rule that compares"),
+    ],
+)
+def test_a_finding_every_nine_sessions_stops_the_learning_only_where_a_rule_compares(
+    check, edit: Edit, group: str, rule: str, learns: bool
+):
+    faults = {41, 50, 59, 68, 77}
+    source, state = Fake(A, groups=("AAA", "BBB")), run.State()
+    source.break_("made_up_a", faults, edit)
+    check(source, state, 40)
+    before = healthy_of(state), healthy_of(state, "price")
+
+    found = [f for i in from_(41) for f in check(source, state, i).findings]
+
+    key = ("made_up_a", group, "", rule)
+    assert [(f.key, f.session) for f in found] == [(key, day(i)) for i in sorted(faults)]
+    good = [i for i in range(len(SESSIONS)) if i not in faults]
+    if learns:
+        assert healthy_of(state) == [i for i in good if i < 74][-20:]
+        # A column has no entry for a night its group had no rows, so its last ten reach back.
+        waiting = good[-10:] if rule == "no rows" else good[good.index(74) :]
+        assert healthy_of(state, "price") == [i for i in good if i < waiting[0]][-20:]
+    else:  # one more joins with the first fault, before it is raised
+        assert healthy_of(state) == healthy_of(state, "price") == [*before[0][-19:], 31]
+
+
+def test_a_young_groups_second_absence_is_found_too(check):
+    """`gone` can't run before five healthy nights, so an absence can start unseen. Were those
+    nights healthy, the group would no longer be one that is usually there."""
+    source, state = Fake(A, groups=("AAA", "BBB")), run.State()
+    source.break_("made_up_a", {*range(41), *range(46, 61), 75}, without_group("BBB"))
+    key = ("made_up_a", "BBB", "", "gone")
+    check(source, state, 54)
+    assert keys(check(source, state, 55).new) == [key]
+    stays_open(check, source, state, key, range(56, 61))
+    assert keys(check(source, state, 61).closed) == [key]
+    check(source, state, 74)
+
+    assert keys(check(source, state, 75).new) == [key]
+
+
+def test_the_thin_nights_of_a_sign_that_is_lost_stay_out_of_normal(check):
+    """`never negative` says nothing with few values, and those nights are the fault's too."""
+    signed = {"made_up_a": replace(A, signed=(("*", "price"),))}
+    plus = {"negative": 0, "zero": 0, "zero_moments": 0, "low": 0.5}
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(41), priced(lambda i: col(i, **plus)))
+    few = plus | {"rows": 8, "moments": 8}
+    source.break_("made_up_a", range(46, 61), priced(lambda i: col(i, **few)))
+    check(source, state, 44, listed=signed)
+    key = ("made_up_a", "AAA", "price", "never negative")
+    assert keys(check(source, state, 45, listed=signed).new) == [key]
+
+    stays_open(check, source, state, key, from_(46), listed=signed)
+
+    assert max(healthy_of(state, "price")) == 35
+
+
 def test_a_late_tape_from_an_open_group_findings_nights_never_becomes_healthy(check):
     source, state = Fake(TAPED), run.State()
     source.break_("made_up_taped", only_session(41), thinned())
@@ -2471,24 +2546,84 @@ def test_a_finding_raised_late_in_a_refill_bars_the_nights_it_had_moved_out(chec
     assert healthy_of(state, "price") == held
 
 
-def test_a_restart_while_a_finding_is_open_keeps_the_faults_nights_out(check):
+@pytest.mark.parametrize("added", [50, 51, 55, 60])
+def test_a_restart_while_a_finding_is_open_keeps_the_faults_nights_out(check, added: int):
     source, state = Fake(A), run.State()
     source.break_("made_up_a", from_(41), half_empty())
     check(source, state, 40)
     assert keys(check(source, state, 41).new) == [EMPTY]
-    stays_open(check, source, state, EMPTY, range(42, 50))
+    stays_open(check, source, state, EMPTY, range(42, added))
 
-    # The re-read has five healthy nights only at its end, so it flags few of the bad ones.
-    stays_open(
-        check,
-        source,
-        state,
-        EMPTY,
-        from_(50),
-        restarts=[restart("made_up_a", "price", since=36)],
-    )
+    # The re-read can compare from 50 on, with nine of the bad nights behind it by then.
+    named = [restart("made_up_a", "price", since=36)]
+    stays_open(check, source, state, EMPTY, from_(added), restarts=named)
 
     assert healthy_of(state, "price") == list(range(36, 41))
+
+
+def test_the_tape_half_of_a_reread_keeps_the_faults_nights_out_too(check):
+    source, state = Fake(TAPED), run.State()
+    source.break_("made_up_taped", from_(41), half_empty("outcome"))
+    taped = {"tape": range(len(SESSIONS))}
+    check(source, state, 40, **taped)
+    key = ("made_up_taped", "AAA", "outcome", "empty")
+    assert keys(check(source, state, 41, **taped).new) == [key]
+    stays_open(check, source, state, key, range(42, 55), **taped)
+
+    named = [restart("made_up_taped", "outcome", since=36)]
+    stays_open(check, source, state, key, from_(55), restarts=named, **taped)
+
+
+def test_a_reread_bars_nothing_for_an_accepted_finding(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(41), half_empty())
+    accepted = [accept("made_up_a", "empty", "price")]
+    check(source, state, 59, accepted=accepted)
+
+    named = [restart("made_up_a", "price", since=36)]
+    check(source, state, 60, accepted=accepted, restarts=named)
+
+    assert healthy_of(state, "price") == list(range(36, 51))
+
+
+def test_a_reread_keeps_a_wrong_day_out_of_the_tape_columns_too(check):
+    """`wrong day` bars nothing, so the tape half goes by what the plain half flagged."""
+    source, state = Fake(TAPED), run.State()
+    source.break_("made_up_taped", only_session(41), wrong_day())
+    taped = {"tape": range(len(SESSIONS))}
+    check(source, state, 59, **taped)
+
+    check(source, state, 60, restarts=[restart("made_up_taped", since=36)], **taped)
+
+    outcome = state.tables["made_up_taped"].columns["AAA", "outcome"]
+    healthy = [SESSIONS.index(entry.session) for entry in outcome.healthy]
+    assert healthy == [i for i in range(36, 51) if i != 41]
+
+
+@pytest.mark.parametrize(
+    ("added", "after", "at_the_end"),
+    [
+        pytest.param(45, [], range(54, 74), id="too soon to compare"),
+        pytest.param(57, range(41, 48), [*range(44, 48), *range(58, 74)], id="seven healthy"),
+        pytest.param(70, range(41, 61), [*range(44, 61), 71, 72, 73], id="twenty healthy"),
+    ],
+)
+def test_a_restart_at_a_real_unit_change_takes_every_night_since(
+    check, added: int, after: list, at_the_end: list
+):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(41), resized())
+    check(source, state, 40)
+    check(source, state, added - 1)
+    assert SIZE in state.open
+    named = [restart("made_up_a", "price", since=41)]
+
+    check(source, state, added, restarts=named)
+    assert healthy_of(state, "price") == list(after)
+
+    check(source, state, 83, restarts=named)
+    assert healthy_of(state, "price") == list(at_the_end)
+    assert SIZE not in state.open
 
 
 def now_and_then(i: int) -> ColumnFigures:
@@ -2545,7 +2680,77 @@ def test_a_seeds_night_zero_was_held_back_on_hides_no_fault(check, fault: int, t
 
     stays_open(check, source, state, ZERO, from_(first + 1))
 
-    assert (30 in healthy_of(state, "price")) == (30 not in thin)
+    # A finding on 31 is silent and costs the nights that waited, a good 30 too.
+    assert (30 in healthy_of(state, "price")) == (30 not in thin and fault > 40)
+
+
+@pytest.mark.parametrize("fault", [16, 20, 24, 25, 30])
+def test_a_fault_that_starts_inside_a_silent_seed_is_found_at_its_end(check, fault: int):
+    """The seed is 11 to 40 and can compare from 25 on, so the first bad nights go unseen."""
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(fault), half_empty())
+
+    assert keys(check(source, state, 40).new) == [EMPTY]
+
+    stays_open(check, source, state, EMPTY, from_(41))
+    assert max(healthy_of(state, "price")) < fault
+
+
+def test_two_faults_inside_a_silent_seed_are_both_found_at_its_end(check):
+    source, state = Fake(A, columns=("price", "volume")), run.State()
+    source.break_("made_up_a", from_(16), half_empty())
+    source.break_("made_up_a", from_(16), half_empty("volume"))
+
+    found = keys(check(source, state, 40).new)
+
+    assert sorted(found) == [EMPTY, ("made_up_a", "AAA", "volume", "empty")]
+
+
+def test_a_seeds_night_between_two_silent_findings_stays_out_too(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(26), priced(flat))
+    source.break_("made_up_a", {26, 28}, priced(lambda i: flat(i, rows=8, moments=8)))
+
+    assert keys(check(source, state, 40).new) == [FROZEN]
+
+    assert healthy_of(state, "price") == list(range(11, 18))
+
+
+def test_a_silent_group_finding_keeps_its_nights_out_of_the_columns(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(16), thinned())
+
+    assert keys(check(source, state, 40).new) == [FEW]
+
+    assert healthy_of(state) == healthy_of(state, "price") == list(range(11, 16))
+
+
+def test_an_accepted_finding_in_a_seed_bars_nothing(check):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", from_(25), half_empty())
+
+    check(source, state, 40, accepted=[accept("made_up_a", "empty", "price")])
+
+    assert healthy_of(state, "price") == list(range(11, 31))
+
+
+@pytest.mark.parametrize(
+    ("edit", "healthy"),
+    [
+        # The accepted cost: the nights that waited behind a blip are lost to the baseline.
+        pytest.param(half_empty(), [*range(11, 16), *range(26, 31)], id="a rule that compares"),
+        pytest.param(wrong_day(), [*range(11, 25), *range(26, 31)], id="wrong day"),
+    ],
+)
+def test_a_blip_in_a_seed_costs_the_nights_before_it_only_where_a_rule_compares(
+    check, edit: Edit, healthy: list
+):
+    source, state = Fake(A), run.State()
+    source.break_("made_up_a", only_session(25), edit)
+
+    assert check(source, state, 40).new == ()
+
+    assert healthy_of(state, "price") == healthy
 
 
 def test_a_thin_night_with_no_all_zero_moment_still_becomes_healthy(check):
