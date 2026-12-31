@@ -99,6 +99,16 @@ Three commits: the shared returns helper (step 2), the script with its tests and
 
 Tests: each action on PGlite (delete, insert, correct, confluence on and off, no bars, half a session of bars, returns that failed halfway, second run, changed plan, undo), plus one that a failed statement leaves that date as it was.
 
+As built (2026-12-31):
+
+- The code shipped in `db8ce0d5c`, `0ac150767`, `c9c920fa7` and `e14757482`.
+- Step 1 stored 26,589 new bars and revised 2. All 33 sessions now hold 390 regular-session minutes for both tickers, and the 0DTE rows didn't change.
+- Step 4 deleted 7 alerts, corrected 19 and added 175. The range now holds 194 alerts on 131 dates, with two SPY/QQQ pairs among them, and no date was left alone. `--check` was clean over 170 sessions, and separate SQL over the stored bars gives the same 194.
+- Every return equals the price candles. Four late QQQ alerts lack the 30-minute return, and one of them the 15-minute one, because no candle covers it.
+- The dry run fills returns on dates left alone too: it works out all of a row's returns again when one is missing, and `--apply` lists any held return that changed. None did.
+- Phase 1's check: the first live alerts, SPY at 10:08 CT and QQQ at 11:20 CT on 2026-12-31, equal the rule over that day's stored bars.
+- `ml/src/vega_spike_eda.py` ran on the old alerts, so its findings need a re-run before anyone uses them.
+
 ## Data and access
 
 Tables: `vega_flow_etf`, `vega_flow_etf_revisions`, `vega_spike_events`, `etf_candles_1m` (385 or more session minutes for both tickers on every one of the 169 sessions, 215 on the two half days). No migration, env var or new cron. UW: 66 requests, once.
