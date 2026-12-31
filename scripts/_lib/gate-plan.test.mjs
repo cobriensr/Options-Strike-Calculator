@@ -16,7 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import config, { SPAWN_TEST_FILES, TEST_INCLUDE } from '../../vite.config.ts';
-import {
+import scriptsConfig, {
   SCRIPTS_SPAWN_TEST_FILES,
   SCRIPTS_TEST_INCLUDE,
 } from '../../vitest.scripts.config.ts';
@@ -31,6 +31,8 @@ import {
   SEALED_AREAS,
   SMALL_MAX_TEST_FILES,
   SPAWN_RULE_TESTS,
+  branchHint,
+  branchReminder,
   buildPlan,
   chainFor,
   classifyPath,
@@ -100,13 +102,7 @@ const GATE_SELECT_CLI_TEST = 'scripts/_lib/gate-select.cli.test.mjs';
 const GEXBOT_DEPS_TEST = 'api/__tests__/gexbot-parquet-deps.test.ts';
 const WASM_GC_TEST = 'api/__tests__/vitest-wasm-code-gc.test.ts';
 const NO_DB_GUARD_TEST = 'api/__tests__/no-database-guard.test.ts';
-const SETUP_SELF_TESTS = [
-  'api/__tests__/no-network-guard.test.ts',
-  'api/__tests__/no-store-guard.test.ts',
-  'src/__tests__/no-network-guard.jsdom.test.ts',
-  'src/__tests__/setup-environment.jsdom.test.ts',
-  'src/__tests__/setup-environment.node.test.ts',
-];
+const NET_GUARD_JSDOM_TEST = 'src/__tests__/no-network-guard.jsdom.test.ts';
 /** The guard: the describe block at the end of this file. */
 const GUARD_TEST = 'scripts/_lib/gate-plan.test.mjs';
 const TREE_KILL_TEST = 'scripts/_lib/tree-kill-name.test.mjs';
@@ -185,8 +181,8 @@ const SCRIPTS_RUN = 'vitest run --config vitest.scripts.config.ts';
 const SCRIPTS_SELECT = 'node scripts/gate-select.mjs scripts-vitest';
 
 /** A plan from changed paths, as `npm run review` would build it. */
-function planFor(paths, { full = false, ci = false } = {}) {
-  return buildPlan({ paths, full, ci });
+function planFor(paths, { full = false, ci = false, onBranch } = {}) {
+  return buildPlan({ paths, full, ci, onBranch });
 }
 
 describe('AREAS and SEALED_AREAS', () => {
@@ -1057,11 +1053,11 @@ describe('rulesFor: the global files', () => {
     ['scripts/tsconfig.json', [TREE_KILL_TEST]],
     ['vitest.shard.config.ts', [SPAWN_GROUP_TEST]],
     ['vite.config.ts', [BUILD_FILE_SET_TEST, WASM_GC_TEST]],
-    // Vitest's walk doesn't count a setup file among a test's imports, so each
-    // self-test of what setup.ts does needs the row
-    ['src/__tests__/setup.ts', [NO_DB_GUARD_TEST, ...SETUP_SELF_TESTS]],
+    // Vitest already selects every test for a setup file, but not for a module
+    // the setup file imports: the jsdom test gets the network block that way
+    ['src/__tests__/setup.ts', [NO_DB_GUARD_TEST]],
     ['src/__tests__/db-guard.ts', [NO_DB_GUARD_TEST]],
-    ['src/__tests__/net-guard.ts', [NO_DB_GUARD_TEST]],
+    ['src/__tests__/net-guard.ts', [NO_DB_GUARD_TEST, NET_GUARD_JSDOM_TEST]],
     [
       'scripts/_lib/review-summary-fixtures/pass.txt',
       [REVIEW_SUMMARY_TEST, TREE_KILL_TEST],
@@ -1102,6 +1098,33 @@ describe('rulesFor: the global files', () => {
     (filePath) => {
       expect(classifyPath(filePath)).toBe('global');
       expect(rulesFor([filePath])).toContain(GUARD_TEST);
+    },
+  );
+});
+
+// What the `setup.ts` row relies on: Vitest itself selects every test for a
+// setup file. A release that stopped doing so would leave a branch gate with
+// the row's one test for a change to it.
+describe('the setup file of both Vitest configs', () => {
+  it.each([
+    ['vite.config.ts', config],
+    ['vitest.scripts.config.ts', scriptsConfig],
+  ])(
+    'is a forceRerunTriggers entry once %s is resolved, so a change to it selects every test',
+    async (_name, loaded) => {
+      const { resolveConfig } = await import('vitest/node');
+      // The imported `test` block, with `config: false`: resolving the file
+      // itself would bundle it and build its plugins, which start processes.
+      const { vitestConfig } = await resolveConfig({
+        ...loaded.test,
+        projects: undefined,
+        config: false,
+        root: REPO_ROOT,
+      });
+
+      expect(vitestConfig.forceRerunTriggers).toContainEqual(
+        expect.stringMatching(/\/src\/__tests__\/setup\.ts$/),
+      );
     },
   );
 });
@@ -3145,6 +3168,271 @@ describe('formatPlanLine and parsePlanLine', () => {
       expect(plan.vitest.length, paths.join()).toBeGreaterThan(0);
       expect(stagesFor(parsed), paths.join()).toEqual(stagesFor(plan));
     }
+  });
+});
+
+// ── The branch plan: a change that needs a full gate, on a branch ───────────
+//
+// Off a branch such a change gives the full plan. On one, `buildPlan` gives a
+// plan with `branch: true`, which runs the `app` chain: the full gate runs once,
+// before the branch's push. Spec:
+// docs/superpowers/specs/2026-12-30-gate-reach-and-branch-gates-design.md, 2.1.
+
+/** A plan from changed paths, for a HEAD on a branch. */
+const onTopic = (paths, options) =>
+  planFor(paths, { ...options, onBranch: true });
+
+const BOTH_VITEST_STAGES = ['vitest', 'scripts-vitest'];
+
+describe('buildPlan on a branch', () => {
+  it.each([
+    ['a global path', ['.gitattributes'], ['global']],
+    ['a path in no area', ['notes.txt'], []],
+  ])(
+    'plans a branch gate for %s, with both Vitest stages',
+    (_what, paths, areas) => {
+      expect(onTopic(paths)).toEqual({
+        full: false,
+        branch: true,
+        areas,
+        extraTests: rulesFor(paths),
+        vitest: BOTH_VITEST_STAGES,
+        paths,
+        reason: '',
+      });
+    },
+  );
+
+  it.each([
+    ['off a branch', { onBranch: false }],
+    ['with no onBranch', {}],
+  ])(
+    'plans full, with no branch key, for either of them %s',
+    (_what, options) => {
+      for (const paths of [['.gitattributes'], ['notes.txt']]) {
+        const plan = planFor(paths, options);
+
+        expect(plan.full, paths.join()).toBe(true);
+        expect(plan, paths.join()).not.toHaveProperty('branch');
+      }
+    },
+  );
+
+  it.each([
+    ['--full', ['package.json'], { full: true }],
+    ['CI', ['package.json'], { ci: true }],
+    ['git that could not list the changes', null, {}],
+  ])(
+    'plans full on a branch too for %s, with no branch key',
+    (_what, paths, options) => {
+      const plan = onTopic(paths, options);
+
+      expect(plan.full).toBe(true);
+      expect(plan).not.toHaveProperty('branch');
+    },
+  );
+
+  it.each([
+    [['api/x.ts']],
+    [['scripts/a.mjs']],
+    [['nightly/src/constants.py']],
+    [['README.md']],
+    [[]],
+  ])('plans %j the same on a branch as off it', (paths) => {
+    expect(onTopic(paths)).toEqual(planFor(paths));
+  });
+});
+
+describe.each([
+  ['a global path', '.gitattributes', ['global'], 'branch+global'],
+  ['a path in no area', 'notes.txt', [], 'branch'],
+])('the branch plan for %s', (_what, file, areas, label) => {
+  const plan = onTopic([file]);
+  const line = () => formatPlanLine(plan, { mergeBase: '66d0aaf68' });
+
+  it('gives the chain of an app plan', () => {
+    expect(chainFor(plan, PACKAGE_JSON.scripts)).toBe(
+      chainFor(planFor(['api/x.ts']), PACKAGE_JSON.scripts),
+    );
+  });
+
+  it('runs all ten stages', () => {
+    expect(stagesFor(plan)).toEqual(ALL_STAGES);
+  });
+
+  // With no area on record, only the field keeps the second one from reducing
+  // to the seal alone, with no check at all.
+  it('is never nothing to check, nor small', () => {
+    expect(isNothingToCheck(plan)).toBe(false);
+    expect(isSmallPlan(plan)).toBe(false);
+  });
+
+  it('prints a plan line that says branch, with both Vitest stages', () => {
+    expect(line()).toBe(
+      `review-gate: plan ${label} [vitest+scripts-vitest], 1 changed files since origin/main (merge-base 66d0aaf68); --full runs everything`,
+    );
+  });
+
+  it.each([[''], ['npm : ']])(
+    'reads that line back behind %j as a branch plan with those stages',
+    (prefix) => {
+      expect(parsePlanLine(`${prefix}${line()}`)).toEqual({
+        full: false,
+        branch: true,
+        areas,
+        vitest: BOTH_VITEST_STAGES,
+      });
+      expect(stagesFor(parsePlanLine(`${prefix}${line()}`))).toEqual(
+        stagesFor(plan),
+      );
+    },
+  );
+});
+
+describe('parsePlanLine on a branch label', () => {
+  it('reads the areas after branch, several of them included', () => {
+    expect(
+      parsePlanLine(
+        'review-gate: plan branch+global+app+docs [vitest+scripts-vitest], 3 changed files since origin/main',
+      ),
+    ).toEqual({
+      full: false,
+      branch: true,
+      areas: ['global', 'app', 'docs'],
+      vitest: BOTH_VITEST_STAGES,
+    });
+  });
+
+  it.each([
+    ['branch with no brackets', 'branch'],
+    ['branch+global with no brackets', 'branch+global'],
+    ['branch with the app stage alone', 'branch [vitest]'],
+    [
+      'branch+global with the scripts stage alone',
+      'branch+global [scripts-vitest]',
+    ],
+    [
+      'a stage that is not a Vitest one',
+      'branch [vitest+scripts-vitest+eslint]',
+    ],
+    ['branch after an area', 'global+branch [vitest+scripts-vitest]'],
+    ['branch twice', 'branch+branch [vitest+scripts-vitest]'],
+    ['an unknown area after branch', 'branch+bogus [vitest+scripts-vitest]'],
+  ])('reads %s as no plan line', (_what, head) => {
+    expect(
+      parsePlanLine(
+        `review-gate: plan ${head}, 1 changed files since origin/main`,
+      ),
+    ).toBeNull();
+  });
+
+  it('round-trips the branch plans of mixed changes', () => {
+    for (const paths of [
+      ['api/x.ts', 'package.json'],
+      ['README.md', 'notes.txt'],
+      ['.gitattributes', 'scripts/a.mjs', CALENDAR_PY],
+    ]) {
+      const plan = onTopic(paths);
+
+      expect(
+        parsePlanLine(formatPlanLine(plan, { mergeBase: null })),
+        paths.join(),
+      ).toEqual({
+        full: false,
+        branch: true,
+        areas: plan.areas,
+        vitest: BOTH_VITEST_STAGES,
+      });
+    }
+  });
+});
+
+describe('a plan with a global area that is neither full nor a branch plan', () => {
+  it('runs review:steps as it stands', () => {
+    const plan = { full: false, areas: ['global'], vitest: [] };
+
+    expect(chainFor(plan, PACKAGE_JSON.scripts)).toBe(REVIEW_STEPS);
+  });
+});
+
+describe('shouldClearCaches for a branch plan', () => {
+  it.each([
+    ['package.json'],
+    ['package-lock.json'],
+    ['eslint.config.ts'],
+    ['.prettierrc'],
+    ['.prettierignore'],
+    ['vite.config.ts'],
+    ['tsconfig.api.json'],
+    ['scripts/tsconfig.json'],
+  ])('starts cold with %s, which the cache keys can miss', (file) => {
+    const plan = onTopic([file]);
+
+    expect(plan.branch).toBe(true);
+    expect(shouldClearCaches(plan)).toBe(true);
+  });
+
+  it.each([['.gitattributes'], ['scripts/_lib/gate-plan.mjs'], ['notes.txt']])(
+    'keeps the caches for a change to only %s',
+    (file) => {
+      const plan = onTopic([file]);
+
+      expect(plan.branch).toBe(true);
+      expect(shouldClearCaches(plan)).toBe(false);
+    },
+  );
+
+  it('starts cold when one of those files sits among others', () => {
+    expect(shouldClearCaches(onTopic(['.gitattributes', 'package.json']))).toBe(
+      true,
+    );
+  });
+});
+
+describe('branchHint and branchReminder', () => {
+  const HINT =
+    "review-gate: this is a branch gate, not the full one. If this is the branch's last commit, stop it and run `npm run review -- --full` instead.";
+  const reminder = (named, verb) =>
+    `review-gate: before the push, run \`npm run review -- --full\`, which ${named} ${verb}. After a dependency or config change, run it now: this gate runs few of the tests such a change can break.`;
+
+  it('says nothing for a plan that is not a branch plan', () => {
+    for (const plan of [
+      planFor(['api/x.ts']),
+      planFor(['package.json']),
+      planFor([]),
+      onTopic(['api/x.ts']),
+      onTopic(['package.json'], { full: true }),
+    ]) {
+      expect(branchHint(plan), plan.paths.join()).toBe('');
+      expect(branchReminder(plan), plan.paths.join()).toBe('');
+    }
+  });
+
+  it('hints that the last commit of a branch should run the full gate', () => {
+    expect(branchHint(onTopic(['package.json']))).toBe(HINT);
+  });
+
+  it('names the paths that need the full gate, and no other', () => {
+    const plan = onTopic(['vite.config.ts', 'api/x.ts', 'package.json']);
+
+    expect(branchReminder(plan)).toBe(
+      reminder('package.json, vite.config.ts', 'need'),
+    );
+  });
+
+  it('says "needs" for a single path', () => {
+    expect(branchReminder(onTopic(['README.md', 'notes.txt']))).toBe(
+      reminder('notes.txt', 'needs'),
+    );
+  });
+
+  it.each([
+    ['all five', 5, 'a.txt, b.txt, c.txt, d.txt, e.txt'],
+    ['five of seven', 7, 'a.txt, b.txt, c.txt, d.txt, e.txt and 2 more'],
+  ])('names up to five paths: %s', (_what, count, named) => {
+    const paths = [...'abcdefg'].slice(0, count).map((name) => `${name}.txt`);
+
+    expect(branchReminder(onTopic(paths))).toBe(reminder(named, 'need'));
   });
 });
 

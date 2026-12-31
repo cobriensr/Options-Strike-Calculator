@@ -2,17 +2,25 @@
 
 /**
  * Tests for scripts/_lib/gate-changes.mjs: `changedPaths`, the git listing
- * that tells the gate which files changed since origin/main. Real git against
+ * that tells the gate which files changed since origin/main, and `onBranch`,
+ * which says whether HEAD is on a branch other than main. Real git against
  * throwaway repos, with git config isolated from the developer's. The module
  * runs git in the current directory, so each test moves into its own repo.
- * Spec: docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design 1.
+ * Spec: docs/superpowers/specs/2026-12-04-gate-tiers-design.md, Design 1, and
+ * 2026-12-30-gate-reach-and-branch-gates-design.md, 2.1.
  */
 
-import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { changedPaths } from './gate-changes.mjs';
-import { LOCAL_ENV_VARS, git as moduleGit } from './git-run.mjs';
+import { changedPaths, onBranch } from './gate-changes.mjs';
+import { GitError, LOCAL_ENV_VARS, git as moduleGit } from './git-run.mjs';
 import { git, makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
 
 // The real git runner, wrapped so that one test can make it throw.
@@ -62,6 +70,45 @@ function commitFile(repo, name, text, message) {
   put(repo, name, text);
   git(repo, 'add', '--', name);
   git(repo, 'commit', '-q', '-m', message);
+}
+
+/**
+ * Run `check` in a temp folder that is in no repository: git must not find one
+ * above it.
+ */
+function outsideRepository(check) {
+  const dir = makeTempDir('gate-changes-no-repo-');
+  process.chdir(dir);
+  // Put back only this var: unstubAllEnvs would also drop the file's
+  // GIT_CONFIG stubs.
+  const before = process.env.GIT_CEILING_DIRECTORIES;
+  vi.stubEnv('GIT_CEILING_DIRECTORIES', path.dirname(dir));
+  try {
+    check();
+  } finally {
+    vi.stubEnv('GIT_CEILING_DIRECTORIES', before);
+  }
+}
+
+/**
+ * Stop a rebase of the checked-out `branch` on a conflict in base.txt, which
+ * leaves HEAD detached. `args` go to `git rebase`.
+ */
+function stopRebase(repo, branch, ...args) {
+  commitFile(repo, 'base.txt', 'mine\n', 'a change of my own');
+  git(repo, 'branch', 'other', 'HEAD~1');
+  git(repo, 'switch', '-q', 'other');
+  commitFile(repo, 'base.txt', 'theirs\n', 'a conflicting change');
+  git(repo, 'switch', '-q', branch);
+  expect(() => git(repo, 'rebase', '-q', ...args, 'other')).toThrow();
+  expect(git(repo, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('HEAD');
+}
+
+/** A linked worktree of `repo`, on a new branch `branch`. */
+function addWorktree(repo, branch) {
+  const linked = path.join(makeTempDir('gate-changes-worktree-'), 'wt');
+  git(repo, 'worktree', 'add', '-q', '-b', branch, linked);
+  return linked;
 }
 
 describe('changedPaths', () => {
@@ -272,13 +319,114 @@ describe('changedPaths', () => {
     const repo = makeRepo({ 'base.txt': 'base\n' });
     commitFile(repo, 'unpushed.txt', 'unpushed\n', 'an unpushed commit');
     put(repo, 'untracked.txt', 'untracked\n');
-    const onBranch = changedPaths();
+    const attached = changedPaths();
 
     git(repo, 'switch', '-q', '--detach', git(repo, 'rev-parse', 'HEAD'));
 
     expect(git(repo, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('HEAD');
-    expect(changedPaths()).toEqual(onBranch);
-    expect(onBranch.paths).toEqual(['unpushed.txt', 'untracked.txt']);
+    expect(changedPaths()).toEqual(attached);
+    expect(attached.paths).toEqual(['unpushed.txt', 'untracked.txt']);
+  });
+});
+
+describe('onBranch', () => {
+  it('is false on main', () => {
+    makeRepo({ 'base.txt': 'base\n' });
+
+    expect(onBranch()).toBe(false);
+  });
+
+  // `feature/main` ends as main does, and `mainline` starts as it does.
+  it.each(['topic', 'feature/main', 'mainline'])('is true on %s', (branch) => {
+    const repo = makeRepo({ 'base.txt': 'base\n' });
+    git(repo, 'switch', '-q', '-c', branch);
+
+    expect(onBranch()).toBe(true);
+  });
+
+  it('is false on a detached HEAD', () => {
+    const repo = makeRepo({ 'base.txt': 'base\n' });
+    git(repo, 'switch', '-q', '-c', 'topic');
+    git(repo, 'switch', '-q', '--detach');
+
+    expect(onBranch()).toBe(false);
+  });
+
+  it.each([
+    ['with the default backend', [], 'rebase-merge'],
+    ['with git rebase --apply', ['--apply'], 'rebase-apply'],
+  ])(
+    'is true while a rebase of topic is stopped on a conflict, %s',
+    (_backend, args, folder) => {
+      const repo = makeRepo({ 'base.txt': 'base\n' });
+      git(repo, 'switch', '-q', '-c', 'topic');
+      stopRebase(repo, 'topic', ...args);
+      // the state folder this backend keeps the branch's name in
+      expect(existsSync(path.join(repo, '.git', folder, 'head-name'))).toBe(
+        true,
+      );
+
+      expect(onBranch()).toBe(true);
+    },
+  );
+
+  it('is false while a rebase of main is stopped on a conflict', () => {
+    const repo = makeRepo({ 'base.txt': 'base\n' });
+    stopRebase(repo, 'main');
+
+    expect(onBranch()).toBe(false);
+  });
+
+  it('is false while a rebase that began on a detached HEAD is stopped', () => {
+    const repo = makeRepo({ 'base.txt': 'base\n' });
+    commitFile(repo, 'base.txt', 'mine\n', 'a change of my own');
+    git(repo, 'switch', '-q', '-c', 'other', 'HEAD~1');
+    commitFile(repo, 'base.txt', 'theirs\n', 'a conflicting change');
+    git(repo, 'switch', '-q', '--detach', 'main');
+    expect(() => git(repo, 'rebase', '-q', 'other')).toThrow();
+    // git names no branch here, in the same file a branch's name goes in
+    expect(
+      readFileSync(path.join(repo, '.git/rebase-merge/head-name'), 'utf8'),
+    ).not.toMatch(/^refs\//);
+
+    expect(onBranch()).toBe(false);
+  });
+
+  it('reads a stopped rebase from a subdirectory of the work tree', () => {
+    const repo = makeRepo({ 'base.txt': 'base\n' });
+    git(repo, 'switch', '-q', '-c', 'topic');
+    stopRebase(repo, 'topic');
+    mkdirSync(path.join(repo, 'sub'));
+    process.chdir(path.join(repo, 'sub'));
+
+    expect(onBranch()).toBe(true);
+  });
+
+  it('is true in a linked worktree on topic while the main checkout is on main', () => {
+    const repo = makeRepo({ 'base.txt': 'base\n' });
+    const linked = addWorktree(repo, 'topic');
+
+    expect(onBranch()).toBe(false);
+    process.chdir(linked);
+    expect(onBranch()).toBe(true);
+  });
+
+  // The rebase state is in the worktree's own git dir, not in the shared one.
+  it('reads a stopped rebase in a linked worktree', () => {
+    const repo = makeRepo({ 'base.txt': 'base\n' });
+    const linked = addWorktree(repo, 'topic');
+    process.chdir(linked);
+    commitFile(linked, 'base.txt', 'mine\n', 'a change of my own');
+    commitFile(repo, 'base.txt', 'theirs\n', 'a conflicting change on main');
+    expect(() => git(linked, 'rebase', '-q', 'main')).toThrow();
+
+    expect(onBranch()).toBe(true);
+  });
+
+  it('throws a GitError outside a repository', () => {
+    outsideRepository(() => {
+      expect(() => onBranch()).toThrow(GitError);
+    });
   });
 });
 
@@ -297,17 +445,9 @@ describe('changedPaths when git cannot say', () => {
   });
 
   it('gives null outside a repository', () => {
-    const dir = makeTempDir('gate-changes-no-repo-');
-    process.chdir(dir);
-    // git must not find a repository above the temp folder. Put back only this
-    // var: unstubAllEnvs would also drop the file's GIT_CONFIG stubs.
-    const before = process.env.GIT_CEILING_DIRECTORIES;
-    vi.stubEnv('GIT_CEILING_DIRECTORIES', path.dirname(dir));
-    try {
+    outsideRepository(() => {
       expect(changedPaths()).toBeNull();
-    } finally {
-      vi.stubEnv('GIT_CEILING_DIRECTORIES', before);
-    }
+    });
   });
 
   it('gives null, not the paths found so far, when a listing after the merge-base fails', () => {

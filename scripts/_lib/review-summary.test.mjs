@@ -71,7 +71,13 @@ import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { LANE_PIPE_PREFIX } from './gate-lock.mjs';
-import { laneOf } from './gate-plan.mjs';
+import {
+  branchHint,
+  branchReminder,
+  buildPlan,
+  formatPlanLine,
+  laneOf,
+} from './gate-plan.mjs';
 import { STAGES, VITEST_STAGES } from './gate-stages.mjs';
 import {
   decodeLog,
@@ -2452,6 +2458,61 @@ describe('an app plan (two logs carry the counts of real gates, the rest are han
       expect(noteOfStage(log, 'vitest')).not.toContain('gate-select');
     });
   });
+});
+
+describe('a branch plan (the app plan logs, hand-made with the lines a branch gate prints)', () => {
+  /** The two branch plans with no stage of their own on record. */
+  const PLANS = [
+    ['a global path', '.gitattributes', 'branch+global'],
+    ['a path in no area', 'notes.txt', 'branch'],
+  ];
+  const planOf = (file) =>
+    buildPlan({ paths: [file], full: false, ci: false, onBranch: true });
+
+  /**
+   * `name`'s log as the branch gate for `file` would have left it: its hint
+   * ahead of its plan line, and its reminder last.
+   */
+  function branchLog(name, file) {
+    const lines = fixture(name).split('\n');
+    const at = lines.findIndex((l) => l.startsWith('review-gate: plan app '));
+    expect(at, `no app plan line in ${name}`).toBeGreaterThanOrEqual(0);
+    const plan = planOf(file);
+    lines[at] = formatPlanLine(plan, { mergeBase: '2fee9bc82' });
+    lines.splice(at, 0, branchHint(plan));
+    return `${lines.join('\n')}${branchReminder(plan)}\n`;
+  }
+
+  it.each(PLANS)(
+    'passes all ten stages for %s, the hint and the reminder among its lines',
+    (_what, file, label) => {
+      const log = branchLog('pass-app-plan.txt', file);
+      expect(log).toContain(`\nreview-gate: plan ${label} [`);
+      expect(log).toContain('\nreview-gate: this is a branch gate');
+      expect(log).toContain('\nreview-gate: before the push');
+
+      expect(statusesOf(log)).toEqual(expectedStatuses(10, false));
+      expect(summarizeReviewLog(log).ok).toBe(true);
+    },
+  );
+
+  it.each(PLANS)(
+    'shows a failing scripts test of the gate for %s, with no stage skipped',
+    (_what, file) => {
+      const log = branchLog('fail-app-plan-scripts-test.txt', file);
+
+      expect(statusesOf(log)).toEqual(expectedStatuses(8, true));
+      expect(detailOf(log, 'scripts-vitest')[0]).toBe(
+        'FAIL scripts/_lib/gate-plan.test.mjs > chainFor > runs only the guarded tests for a guarded plan',
+      );
+      const summary = summarizeReviewLog(log);
+      expect(summary.lines.some((l) => /^scripts tests\s+fail$/.test(l))).toBe(
+        true,
+      );
+      expect(summary.lines.join('\n')).not.toContain(SKIPPED);
+      expect(summary.ok).toBe(false);
+    },
+  );
 });
 
 describe('input shapes', () => {
