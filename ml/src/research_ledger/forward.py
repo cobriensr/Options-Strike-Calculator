@@ -11,8 +11,9 @@ lock. A set walks the eligible sessions in order. It is complete at the first on
 where it holds both floors, and starves once it has walked `STARVED_FACTOR *
 n_sessions` of them without that.
 
-Nothing here reads a calendar, a file or R2: the caller passes the calendar's days
-and the stored record. Errors name a field or an argument, never its value.
+Nothing here loads a calendar or a plan file, or reaches R2: the caller passes the
+calendar's days and the stored record. Errors name a field or an argument, never
+its value.
 """
 
 from __future__ import annotations
