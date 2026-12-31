@@ -18,6 +18,8 @@ Spec: docs/superpowers/specs/2026-12-29-stored-values-check-design.md
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from collections import defaultdict
@@ -440,6 +442,30 @@ def _group_rows(table: Table, session: date, rows: Sequence[tuple]) -> GroupRows
     )
 
 
+def wanted_columns(
+    table: Table, columns: Sequence[Column], only: Container[str] | None = None
+) -> list[Column]:
+    """The columns a read takes: not `id`, not ignored, and in `only` when that is given."""
+    return [
+        column
+        for column in columns
+        if column.name != "id"
+        and column.name not in table.ignore
+        and (only is None or column.name in only)
+    ]
+
+
+def _queries(wanted: Sequence[Column]) -> list[list[Column]]:
+    """The column list of each statement of a session: the plain ones in chunks, each array
+    alone."""
+    plain = [column for column in wanted if column.kind != "array"]
+    arrays = [column for column in wanted if column.kind == "array"]
+    chunks = [
+        plain[at : at + COLUMNS_PER_QUERY] for at in range(0, len(plain), COLUMNS_PER_QUERY)
+    ] or [[]]
+    return [*chunks, *([column] for column in arrays)]
+
+
 def read_session(
     conn: connection,
     table: Table,
@@ -461,19 +487,8 @@ def read_session(
         _check(stop_at, deadline)
         return _fetch(conn, *statement)
 
-    wanted = [
-        column
-        for column in columns
-        if column.name != "id"
-        and column.name not in table.ignore
-        and (only is None or column.name in only)
-    ]
-    plain = [column for column in wanted if column.kind != "array"]
-    arrays = [column for column in wanted if column.kind == "array"]
-    chunks = [
-        plain[at : at + COLUMNS_PER_QUERY] for at in range(0, len(plain), COLUMNS_PER_QUERY)
-    ] or [[]]
-    queries = [*chunks, *([column] for column in arrays)]
+    wanted = wanted_columns(table, columns, only)
+    queries = _queries(wanted)
     windows = sample_windows(session) if table.sampled else [None]
     tickers = [None] if table.by_ticker is None else [row[0] for row in fetch(_walk_sql(table))]
 
@@ -504,9 +519,7 @@ def read_session(
     return SessionFigures(session, group_rows, figures, empty_windows, booleans)
 
 
-def read_etf_ratio(conn: connection, session: date) -> dict[str, tuple[int, int]]:
-    """Per index: the minutes it shares with its ETF, and how many of them have the commonest
-    ratio of the two closes, rounded to 4 decimals."""
+def _etf_ratio_sql(session: date) -> tuple[str, dict[str, object]]:
     index, etf = TABLES["index_candles_1m"], TABLES["etf_candles_1m"]
     symbol, close = _ident(index.by_ticker), _ident("close")
     sql = (
@@ -524,12 +537,17 @@ def read_etf_ratio(conn: connection, session: date) -> dict[str, tuple[int, int]
         "WHERE ratio IS NOT NULL\n"
         "GROUP BY symbol"
     )
-    rows = _fetch(conn, sql, {"session": session})
+    return sql, {"session": session}
+
+
+def read_etf_ratio(conn: connection, session: date) -> dict[str, tuple[int, int]]:
+    """Per index: the minutes it shares with its ETF, and how many of them have the commonest
+    ratio of the two closes, rounded to 4 decimals."""
+    rows = _fetch(conn, *_etf_ratio_sql(session))
     return {name: (minutes, commonest) for name, minutes, commonest in rows}
 
 
-def read_pairs(conn: connection, session: date) -> PairDay:
-    """The tickers traded in the session's sample windows, and those with a fire that day."""
+def _pairs_sql(session: date) -> tuple[str, dict[str, object]]:
     trades = TABLES["ws_option_trades"]
     ts = _ident(trades.ts)
     params: dict[str, object] = {"session": session}
@@ -551,11 +569,43 @@ def read_pairs(conn: connection, session: date) -> PairDay:
             f"SELECT DISTINCT '{source}', {_ident('underlying_symbol')} FROM {_ident(fires.name)}"
             f"{_where(fires, f'{_ident(fires.day)} = %(session)s')}"
         )
+    return "\nUNION ALL\n".join(selects), params
+
+
+def read_pairs(conn: connection, session: date) -> PairDay:
+    """The tickers traded in the session's sample windows, and those with a fire that day."""
     found: dict[str, set[str]] = {"traded": set(), "lottery": set(), "silent_boom": set()}
-    for source, ticker in _fetch(conn, "\nUNION ALL\n".join(selects), params):
+    for source, ticker in _fetch(conn, *_pairs_sql(session)):
         if ticker is not None:
             found[source].add(ticker)
     return PairDay(session, **{source: frozenset(tickers) for source, tickers in found.items()})
+
+
+# An ordinary session, so that the hash doesn't depend on the session that is read.
+_HASHED_SESSION = date(2026, 6, 1)
+
+
+def sql_hash(read: Table | Literal["etf_ratio", "pairs"], columns: Sequence[Column] = ()) -> str:
+    """The hash of the SQL of one read, so that a saved read is made again once it changes: of
+    a table's session with all of `columns`, or of a named rule. It covers every parameter that
+    the session's date doesn't set."""
+    if read == "etf_ratio":
+        statements = [_etf_ratio_sql(_HASHED_SESSION)]
+    elif read == "pairs":
+        statements = [_pairs_sql(_HASHED_SESSION)]
+    else:
+        queries = _queries(wanted_columns(read, columns))
+        windows = sample_windows(_HASHED_SESSION) if read.sampled else [None]
+        ticker = None if read.by_ticker is None else ""
+        statements = [
+            _figures_sql(read, chunk, _HASHED_SESSION, window=window, ticker=ticker)
+            for window in windows
+            for chunk in queries
+        ]
+        if read.by_ticker is not None:
+            statements.append(_walk_sql(read))
+    text = json.dumps(statements, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 # ---------------------------------------------------------------------------

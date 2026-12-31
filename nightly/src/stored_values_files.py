@@ -1,9 +1,12 @@
-"""The two files of the nightly stored-values check: the history and the open findings.
+"""The files of the stored-values check: the history, the open findings and the saved reads.
 
 The history is gzipped strict JSON, so NaN and infinity can't reach it, and holds the whole
-`State` but its open findings, which have their own file. Both are of `VERSION`. Loading
-refuses anything else with `ValueError`: a damaged file must never read as an empty one, or
-every table would be seeded again in silence.
+`State` but its open findings, which have their own file. The hand-run command also saves what
+it reads from Neon, one file a read, so it can judge again without reading. A saved read holds
+the hash of the SQL that made it, and is refused under another.
+
+Every file is of `VERSION`. Loading refuses anything else with `ValueError`: a damaged file must
+never read as an empty one, or every table would be seeded again in silence.
 
 Spec: docs/superpowers/specs/2026-12-29-stored-values-check-design.md
 """
@@ -16,12 +19,12 @@ import math
 import os
 import zlib
 from collections.abc import Callable, Mapping
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any, get_args
 
-from stored_values_figures import ColumnFigures, GroupRows, PairDay
+from stored_values_figures import Column, ColumnFigures, GroupRows, PairDay, SessionFigures
 from stored_values_judge import Entry, Finding, Rule, Series, TableHistory
 from stored_values_run import Key, OpenFinding, State
 
@@ -92,6 +95,45 @@ def _versioned(value: object, parsers: Mapping[str, Parse]) -> dict[str, Any]:
     if _of(int, found.get("version")) != VERSION:
         raise ValueError(f"not a version {VERSION} file")
     return _record({"version": _number, **parsers}, found)
+
+
+def _by_column(parse: Parse) -> Parse:
+    """`[group, column, value]` rows as a dict by (group, column)."""
+
+    def row(value: object) -> tuple[tuple[str, str], Any]:
+        group, column, found = _of(list, value)
+        return (_str(group), _str(column)), parse(found)
+
+    return lambda rows: _unique(_list(row)(rows))
+
+
+# ---------------------------------------------------------------------------
+# A gzipped file of strict JSON
+# ---------------------------------------------------------------------------
+
+
+def _write_gzipped(payload: object, path: Path) -> None:
+    """A run killed while writing, or a figure that is NaN or infinite (`ValueError`), leaves
+    the file that was there."""
+    data = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f"{path.name}.part")
+    partial.write_bytes(gzip.compress(data))
+    os.replace(partial, path)
+
+
+def _refuse(token: str) -> None:
+    raise ValueError(f"{token} is not strict JSON")
+
+
+def _read_gzipped(path: Path) -> object:
+    """A missing file raises `FileNotFoundError`, a damaged one `ValueError`."""
+    raw = path.read_bytes()
+    try:
+        data = gzip.decompress(raw)
+    except (OSError, EOFError, zlib.error) as error:
+        raise ValueError(f"not a whole gzip file: {type(error).__name__}") from None
+    return json.loads(data, parse_constant=_refuse)
 
 
 # ---------------------------------------------------------------------------
@@ -167,11 +209,6 @@ def _history_to_json(history: TableHistory) -> dict[str, object]:
 def _history(value: object) -> TableHistory:
     group_series = _series(GroupRows, _GROUP_ROWS)
     column_series = _series(ColumnFigures, _COLUMN_FIGURES)
-
-    def column(row: object) -> tuple[tuple[str, str], Series]:
-        group, name, series = _of(list, row)
-        return (_str(group), _str(name)), column_series(series)
-
     found = _record(
         {
             "judged": _or_none(_date),
@@ -180,7 +217,7 @@ def _history(value: object) -> TableHistory:
             "groups": lambda groups: {
                 label: group_series(series) for label, series in _of(dict, groups).items()
             },
-            "columns": lambda rows: _unique(_list(column)(rows)),
+            "columns": _by_column(column_series),
         },
         value,
     )
@@ -195,17 +232,29 @@ def _day_to_json(day: date | None) -> str | None:
     return None if day is None else day.isoformat()
 
 
-def _tickers(value: object) -> frozenset[str]:
+def _names(value: object) -> frozenset[str]:
     return frozenset(_list(_str)(value))
 
 
+_PAIR_DAY: Mapping[str, Parse] = {
+    "session": _date,
+    "traded": _names,
+    "lottery": _names,
+    "silent_boom": _names,
+}
+
+
 def _pair_day(value: object) -> PairDay:
-    return PairDay(
-        **_record(
-            {"session": _date, "traded": _tickers, "lottery": _tickers, "silent_boom": _tickers},
-            value,
-        )
-    )
+    return PairDay(**_record(_PAIR_DAY, value))
+
+
+def _pair_day_to_json(day: PairDay) -> dict[str, object]:
+    return {
+        "session": day.session.isoformat(),
+        "traded": sorted(day.traded),
+        "lottery": sorted(day.lottery),
+        "silent_boom": sorted(day.silent_boom),
+    }
 
 
 def save_history(state: State, path: Path) -> None:
@@ -216,40 +265,19 @@ def save_history(state: State, path: Path) -> None:
         "tables": {name: _history_to_json(found) for name, found in state.tables.items()},
         "restarting": {key: _history_to_json(found) for key, found in state.restarting.items()},
         "restarts_done": sorted(state.restarts_done),
-        "pairs": [
-            {
-                "session": day.session.isoformat(),
-                "traded": sorted(day.traded),
-                "lottery": sorted(day.lottery),
-                "silent_boom": sorted(day.silent_boom),
-            }
-            for day in state.pairs
-        ],
+        "pairs": [_pair_day_to_json(day) for day in state.pairs],
         "ratio_judged": _day_to_json(state.ratio_judged),
         "ratio_seed_through": _day_to_json(state.ratio_seed_through),
         "pairs_judged": _day_to_json(state.pairs_judged),
     }
-    data = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(f"{path.name}.part")
-    partial.write_bytes(gzip.compress(data))
-    os.replace(partial, path)
-
-
-def _refuse(token: str) -> None:
-    raise ValueError(f"{token} is not strict JSON")
+    _write_gzipped(payload, path)
 
 
 def load_history(path: Path) -> State:
     """The state of a history file, with no open findings. A missing file raises
     `FileNotFoundError`, a damaged or malformed one `ValueError`."""
-    raw = path.read_bytes()
-    try:
-        data = gzip.decompress(raw)
-    except (OSError, EOFError, zlib.error) as error:
-        raise ValueError(f"not a whole gzip file: {type(error).__name__}") from None
     found = _versioned(
-        json.loads(data, parse_constant=_refuse),
+        _read_gzipped(path),
         {
             "tables": _histories,
             "restarting": _histories,
@@ -263,6 +291,126 @@ def load_history(path: Path) -> State:
     del found["version"]
     found["restarts_done"] = set(found["restarts_done"])
     return State(**found)
+
+
+# ---------------------------------------------------------------------------
+# The saved reads
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SavedFigures:
+    figures: SessionFigures
+    read: frozenset[str]  # the columns that were read
+    seconds: float  # how long Neon took
+
+
+def _write_read(payload: Mapping[str, object], seconds: float, sql: str, path: Path) -> None:
+    _write_gzipped({"version": VERSION, "sql": sql, "seconds": seconds, **payload}, path)
+
+
+def _load_read(path: Path, sql: str, parsers: Mapping[str, Parse]) -> dict[str, Any]:
+    """A saved read made by the SQL of this hash, else `ValueError`."""
+    found = _versioned(_read_gzipped(path), {"sql": _str, "seconds": _number, **parsers})
+    if found["sql"] != sql:
+        raise ValueError("made by other SQL")
+    return found
+
+
+def save_figures(saved: SavedFigures, sql: str, path: Path) -> None:
+    """One table's session, without the groups and columns of no rows."""
+    figures = saved.figures
+    payload = {
+        "read": sorted(saved.read),
+        "empty_windows": figures.empty_windows,
+        "booleans": sorted(figures.booleans),
+        "groups": {label: asdict(found) for label, found in figures.groups.items() if found.rows},
+        "columns": [
+            [group, column, asdict(found)]
+            for (group, column), found in figures.columns.items()
+            if found.rows
+        ],
+    }
+    _write_read(payload, saved.seconds, sql, path)
+
+
+def _groups(value: object) -> dict[str, GroupRows]:
+    return {
+        label: GroupRows(**_record(_GROUP_ROWS, rows)) for label, rows in _of(dict, value).items()
+    }
+
+
+def _column_figures(value: object) -> ColumnFigures:
+    return ColumnFigures(**_record(_COLUMN_FIGURES, value))
+
+
+def load_figures(path: Path, session: date, sql: str) -> SavedFigures:
+    found = _load_read(
+        path,
+        sql,
+        {
+            "read": _names,
+            "empty_windows": _int,
+            "booleans": _names,
+            "groups": _groups,
+            "columns": _by_column(_column_figures),
+        },
+    )
+    figures = SessionFigures(
+        session, found["groups"], found["columns"], found["empty_windows"], found["booleans"]
+    )
+    return SavedFigures(figures, found["read"], found["seconds"])
+
+
+def save_ratios(
+    ratios: Mapping[str, tuple[int, int]], seconds: float, sql: str, path: Path
+) -> None:
+    found = {name: list(ratio) for name, ratio in ratios.items()}
+    _write_read({"ratios": found}, seconds, sql, path)
+
+
+def _ratios(value: object) -> dict[str, tuple[int, int]]:
+    def ratio(one: object) -> tuple[int, int]:
+        minutes, commonest = _list(_int)(one)
+        return minutes, commonest
+
+    return {name: ratio(found) for name, found in _of(dict, value).items()}
+
+
+def load_ratios(path: Path, sql: str) -> tuple[dict[str, tuple[int, int]], float]:
+    found = _load_read(path, sql, {"ratios": _ratios})
+    return found["ratios"], found["seconds"]
+
+
+def save_pairs(day: PairDay, seconds: float, sql: str, path: Path) -> None:
+    _write_read(_pair_day_to_json(day), seconds, sql, path)
+
+
+def load_pairs(path: Path, sql: str) -> tuple[PairDay, float]:
+    found = _load_read(path, sql, _PAIR_DAY)
+    return PairDay(**{key: found[key] for key in _PAIR_DAY}), found["seconds"]
+
+
+def _column(value: object) -> Column:
+    name, kind = _list(_str)(value)
+    if kind not in ("number", "boolean", "array", "other"):
+        raise ValueError("an unknown kind of column")
+    return Column(name, kind)
+
+
+def save_column_list(columns: Mapping[str, tuple[Column, ...]], read: date, path: Path) -> None:
+    """The columns of every table, with the day they were read."""
+    tables = {
+        table: [[column.name, column.kind] for column in found] for table, found in columns.items()
+    }
+    _write_gzipped({"version": VERSION, "read": read.isoformat(), "tables": tables}, path)
+
+
+def load_column_list(path: Path) -> dict[str, tuple[Column, ...]]:
+    def tables(value: object) -> dict[str, tuple[Column, ...]]:
+        return {name: tuple(_list(_column)(found)) for name, found in _of(dict, value).items()}
+
+    return _versioned(_read_gzipped(path), {"read": _date, "tables": tables})["tables"]
 
 
 # ---------------------------------------------------------------------------

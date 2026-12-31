@@ -1592,6 +1592,62 @@ PYTHONPATH=src:../scripts:../ml/src python -m seed_research --repo-root <the mai
   writes the same keys and the manifest and takes no lock, so an overlap could
   overwrite a night's object or drop its manifest entries.
 
+## Check stored values by hand
+
+`stored_values_cli` (`nightly/src/stored_values_cli.py`; its docstring is the reference)
+judges every stored column of the database against its own past sessions, over a range of
+sessions you give it, as `docs/superpowers/specs/2026-12-29-stored-values-check-design.md`
+describes. It only reads Neon, sends no email and changes nothing but its own folder (and, with
+`--publish`, one object in R2). The job never runs it. From `nightly/`, on Windows the command
+below is written for Git Bash (the same form fails in PowerShell):
+
+```bash
+PYTHONPATH="src;../scripts;../ml/src" .venv/Scripts/python.exe -m stored_values_cli --out ../docs/tmp/stored-values/<name> [--env-file <the main checkout>/.env.local]
+```
+
+In PowerShell set the variable first. It stays set for that session, and
+`Remove-Item Env:PYTHONPATH` clears it:
+
+```powershell
+$env:PYTHONPATH = "src;../scripts;../ml/src"; .venv/Scripts/python.exe -m stored_values_cli --out ../docs/tmp/stored-values/<name> [--env-file <the main checkout>/.env.local]
+```
+
+On POSIX the path separator is `:`:
+
+```bash
+PYTHONPATH=src:../scripts:../ml/src python -m stored_values_cli --out ../docs/tmp/stored-values/<name>
+```
+
+- **When to run it.** From 05:00 to 08:00 CT or from 15:30 to 18:00 CT. The command also
+  allows market hours (it refuses only 18:00 to 05:00 CT, when Neon sleeps), but a long read
+  beside the live writers is not the plan. It starts no query in the last 2 minutes before
+  `--until` (CT), which is 18:00 unless you give an earlier one.
+- **Exit code `3` is normal on a first run**: the time ran out before the reading did. Run
+  the same command again, and it reads only what is missing. `0` is done, findings or not;
+  `1` a read or a write failed; `2` bad arguments or settings, or a file `--judge-only` lacks.
+- **The folder.** Keep `--out` under `docs/tmp/` and never commit it: the files under
+  `figures/` and `history.json.gz` hold stored values (lowest, highest, sums). `report.md`,
+  `findings.json`, `timings.json` and what it prints hold names, counts, shares, ratios and
+  dates only.
+- **Dates.** `--from` is 30 sessions back unless given, and `--to` is the last completed
+  session, so an afternoon run ends the day before. The folder remembers its range and options:
+  run again without dates and it takes them from there, on a later day too. Another range or
+  option needs a new `--out`.
+- **The env file** is the repo root's `.env.local`. A worktree has none, so give
+  `--env-file`. It takes `DATABASE_URL_UNPOOLED`, or else `DATABASE_URL`.
+- `--table NAME …` checks only those tables, and leaves out the two named rules (an index
+  against its ETF, trades against fires) and the check for unlisted tables. `--sessions NAME=N`
+  goes back only N sessions for that table and keeps all three.
+- `--judge-only` judges the saved figures again and opens no connection, at any hour: use it
+  after changing a threshold. A missing or out-of-date file stops it, naming the table.
+- `--publish` uploads the history to `research/stored-values/history/{date}.json.gz` after a
+  run that judged every due session. It needs the whole nightly environment (`load_settings`).
+  It refuses when a history is already in R2 or with `--table` or `--refilled`, and uploads
+  nothing after a run that stopped or had a table fail, or with a restart unfinished.
+- **Around a backfill**, run it twice: once before, then once after with `--refilled FROM TO`
+  (the first and last session the backfill rewrote) and a new `--out`. The refilled sessions
+  are judged after all the others, so they are compared with the healthy days outside them.
+
 ## Alert meanings
 
 All Sentry events carry the tag `service=nightly` (`server_name=nightly`). A day
