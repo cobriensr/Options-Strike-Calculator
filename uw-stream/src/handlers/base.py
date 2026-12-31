@@ -81,9 +81,9 @@ DRAIN_DEADLINE_S = 30.0
 
 # Most rows one steady-state flush takes when the queue is backed up (see
 # ``Handler._take_backlog``). Ten default batches: a tenth of the round trips
-# when catching up after a slow flush. db.MAX_INSERT_PARAMS chunking keeps it
-# legal: one transaction of 2-7 INSERTs at 5,000 rows (7 for flow-alerts'
-# 41 columns, 3 for option_trades' 16).
+# when catching up after a slow flush. It stays within Postgres's parameter
+# limit: a table db writes with unnest binds one parameter per column, and one
+# that stays on ``VALUES`` is chunked at db.MAX_INSERT_PARAMS.
 BACKLOG_BATCH_MAX = 5_000
 
 # Maximum time we'll wait when ``ws_backpressure_policy="block"`` and the
@@ -566,7 +566,8 @@ class Handler(ABC):
         up during a slow flush. Writing it ``batch_size`` rows per round trip
         can fall further behind until the drop-oldest queue starts evicting,
         so take what is already queued (non-blocking) into this one flush.
-        The bulk_insert_* helpers chunk it under the Postgres parameter limit.
+        db's bulk helpers chunk it under the Postgres parameter limit on a table
+        that stays on ``VALUES``; an unnest statement needs no chunks.
         Pulls at most the remaining room, so skipped payloads can't extend it.
         """
         for _ in range(BACKLOG_BATCH_MAX - len(self._batch)):
@@ -757,10 +758,12 @@ class Handler(ABC):
         #    command_timeout, which only runs past the deadline. The queue
         #    can hold ``queue_size`` rows (ws_queue_size, 50,000 by default;
         #    200,000 for the shared option-trade handler), so go out in
-        #    BACKLOG_BATCH_MAX slices rather than one transaction of dozens
-        #    of INSERTs. Rows leave ``self._batch`` only once their slice
-        #    returns, so a deadline hit counts the slice in flight and the
-        #    slices not yet started as lost, and nothing already written.
+        #    BACKLOG_BATCH_MAX slices rather than as one write of them all (one
+        #    statement that large, or on a table that stays on ``VALUES`` one
+        #    transaction of dozens of INSERTs). Rows leave ``self._batch`` only
+        #    once their slice returns, so a deadline hit counts the slice in
+        #    flight and the slices not yet started as lost, and nothing already
+        #    written.
         #    Each hand-back is a slice of its own (cut to BACKLOG_BATCH_MAX only if a
         #    batch ever exceeded it: ``_take_backlog`` stops at the cap, but
         #    ``ws_batch_size`` has no bound), in the order they were handed back, and

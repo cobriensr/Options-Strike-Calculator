@@ -128,8 +128,9 @@ async def test_queue_depth_tracks_actual_queue_size(handler):
 # costs one Neon round trip per 500 and can fall further behind; the 50k
 # drop-oldest queue then evicts rows with no error at all. When the batch hits
 # its size threshold, run() now tops it up from the queue (get_nowait), up to
-# BACKLOG_BATCH_MAX rows in one flush. bulk_insert_* chunk it under the
-# Postgres parameter limit (test_db_bulk.py covers the chunking).
+# BACKLOG_BATCH_MAX rows in one flush. db's bulk helpers write it as one unnest
+# statement, or chunk it under the Postgres parameter limit on a table that stays
+# on VALUES (test_db_bulk.py covers both).
 
 
 class _BatchRecordingHandler(Handler):
@@ -296,8 +297,9 @@ async def test_drain_reports_a_bad_payload_with_its_stage_and_flushes_the_rest(m
 #
 # drain() collects the consumer's batch plus the whole queue (up to
 # ws_queue_size, 50,000 rows by default). Writing that as one flush is one
-# transaction of dozens of INSERTs that can eat the drain deadline, and a
-# deadline hit then loses every row of it. The final flush goes out in slices of
+# statement that large, or on a table that stays on VALUES one transaction of
+# dozens of INSERTs. Either can eat the drain deadline, and a deadline hit then
+# loses every row of it. The final flush goes out in slices of
 # BACKLOG_BATCH_MAX, and rows already written are not counted as lost.
 
 

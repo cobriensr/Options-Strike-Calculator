@@ -383,8 +383,8 @@ class OptionTradesHandler(Handler):
 
     async def _flush(self, rows: list[tuple]) -> int:
         # Insert in ws_trade_id order. Two flushes run at once (flush_concurrency),
-        # each one transaction whose INSERTs hold their unique-index entries until
-        # it commits, and a trade and its cancel share an id. In arrival order two
+        # each one transaction that holds its unique-index entries until it
+        # commits, and a trade and its cancel share an id. In arrival order two
         # transactions that both hold two such ids could take them in opposite
         # order: an AB-BA deadlock, which Postgres reports as 40P01 and db.py does
         # not retry, so it would lose the whole batch. One order for every

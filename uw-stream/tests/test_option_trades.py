@@ -1066,8 +1066,8 @@ class TestQueueAndWriters:
 class TestFlushOrder:
     """``_flush`` inserts in ``ws_trade_id`` order.
 
-    Two flushes now run at once, each one transaction of multi-row INSERTs that
-    hold their unique-index entries until commit. Rows in arrival order let two
+    Two flushes now run at once, each one transaction that holds its
+    unique-index entries until commit. Rows in arrival order let two
     transactions that share two ids (a trade and its cancel, which has the same
     id) take them in opposite order: an AB-BA deadlock. Postgres reports it as
     40P01, which db.py does not retry, so it would lose the whole batch.
