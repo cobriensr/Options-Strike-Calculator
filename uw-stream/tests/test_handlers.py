@@ -1372,6 +1372,7 @@ async def test_drain_flush_does_not_retry():
             return await db.bulk_insert_ignore_conflict("t", ["seq"], rows, ["seq"])
 
     conn = MagicMock()
+    conn.fetch = AsyncMock(return_value=[])
     conn.execute = AsyncMock(side_effect=TimeoutError("command_timeout"))
     acquire_cm = MagicMock()
     acquire_cm.__aenter__ = AsyncMock(return_value=conn)

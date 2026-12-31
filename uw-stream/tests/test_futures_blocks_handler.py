@@ -151,8 +151,14 @@ async def _flush_through_db(
 
 
 def _recording_conn() -> MagicMock:
-    """A connection whose ``execute`` answers like Postgres and records its calls."""
+    """A connection whose ``execute`` answers like Postgres and records its calls.
+
+    Its catalog read finds no table, so the helper writes ``VALUES``: these tests read
+    which rows the handler binds. ``test_db_bulk.py`` covers the unnest form of the
+    upsert.
+    """
     conn = MagicMock()
+    conn.fetch = AsyncMock(return_value=[])
     conn.execute = AsyncMock(side_effect=lambda sql, *a: f"INSERT 0 {len(a) // len(_COLUMNS)}")
     return conn
 

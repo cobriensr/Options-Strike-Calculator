@@ -1,9 +1,13 @@
-"""asyncpg connection pool and bulk-insert helper.
+"""asyncpg connection pool and bulk-insert helpers.
 
 A single pool serves every channel handler. Pool size is small (0 to 10
 connections) because handlers batch writes — high concurrency is not the
 bottleneck; batch size is. The floor is 0 so Neon can suspend when nothing
 writes; see ``init_pool``.
+
+The bulk helpers write a batch as one fixed-text ``INSERT … SELECT … FROM
+unnest(…)`` per table, or as multi-row ``VALUES`` statements where a table
+cannot take that; see ``_insert_chunks_with_retry``.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Final
 
 import aiohttp
@@ -452,7 +457,8 @@ async def _with_db_retry[T](
 # Postgres' wire-protocol parameter limit per statement is 32767 (signed
 # int16). We cap a single multi-row INSERT at 30000 params to leave
 # headroom against off-by-ones and any future reserved slots. Anything
-# bigger gets sliced into multiple round-trips by `_chunked_rows`.
+# bigger gets sliced into multiple round-trips by `_chunked_rows`. An
+# unnest statement has one param per column, so no batch is too big for it.
 MAX_INSERT_PARAMS = 30000
 
 # The longest statement text, in characters, that asyncpg prepares as a NAMED, cached
@@ -539,6 +545,193 @@ def _chunked_rows(
         )
     for start in range(0, len(rows), max_per_chunk):
         yield rows[start : start + max_per_chunk]
+
+
+# A table's live columns, one row each. ``cast_type`` is ``format_type(…, -1)``:
+# with NULL for the typmod, or through ``::regtype``, Postgres prints
+# ``character`` for ``bpchar``, and a cast to ``character`` is ``character(1)``,
+# which cuts a longer value short without an error. The two flags are booleans so
+# that no ``"char"`` column has to be decoded.
+_TABLE_SHAPE_SQL: Final = """
+SELECT a.attname,
+       format_type(a.atttypid, -1) AS cast_type,
+       t.typcategory = 'A' AS is_array,
+       (t.typtype = 'b' AND n.nspname = 'pg_catalog') AS builtin_base
+FROM pg_attribute a
+JOIN pg_type t ON t.oid = a.atttypid
+JOIN pg_namespace n ON n.oid = t.typnamespace
+WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped
+"""
+
+# The column ``WITH ORDINALITY`` adds to the unnest. The statement orders by it, so
+# the rows go in, and take their row locks, in the order the caller gave them.
+_UNNEST_ORDINAL: Final = "uw_unnest_ord"
+
+# A column of one of these types travels as ``text[]``, each value dumped as the
+# connection's codec would dump it, and is cast back in the SELECT, so asyncpg's
+# ``jsonb[]`` encoding never matters.
+_JSON_CAST_TYPES: Final = ("json", "jsonb")
+
+# What no other column may hold. asyncpg reads a list or a set inside an array
+# parameter as a sub-array and ``unnest`` flattens it, so ``[x]`` would be written
+# as ``x``. The scalar codec of a ``VALUES`` parameter refuses such a value.
+_CONTAINER_TYPES: Final = (list, tuple, dict, set, frozenset)
+
+
+@dataclass(frozen=True, slots=True)
+class _TableShape:
+    """What the catalog says about a table, as ``_unnest_cast_types`` reads it."""
+
+    found: bool
+    columns: frozenset[str]
+    # Column to its cast type, for the built-in scalar columns only.
+    cast_types: Mapping[str, str]
+    has_array_column: bool
+
+
+# One entry a table, so both are bounded by the fixed set of tables the handlers
+# write. ``_TABLE_SHAPES`` holds what the catalog said until a write to the table
+# fails (``_insert_chunks_with_retry``); ``_LOGGED_PATHS`` the path last logged.
+_TABLE_SHAPES: dict[str, _TableShape] = {}
+_LOGGED_PATHS: dict[str, str] = {}
+
+
+async def _read_table_shape(conn: asyncpg.Connection, table: str) -> _TableShape:
+    """Read ``table``'s shape from ``pg_catalog``. No such table gives no rows."""
+    records = await conn.fetch(_TABLE_SHAPE_SQL, table)
+    return _TableShape(
+        found=bool(records),
+        columns=frozenset(record["attname"] for record in records),
+        cast_types={
+            record["attname"]: record["cast_type"]
+            for record in records
+            if record["builtin_base"] and not record["is_array"]
+        },
+        has_array_column=any(record["is_array"] for record in records),
+    )
+
+
+def _unnest_cast_types(shape: _TableShape, columns: Sequence[str]) -> tuple[list[str] | None, str]:
+    """Each column's cast type for the unnest statement, with ``"ok"``; or None, for
+    ``VALUES``, with the first reason that applies.
+
+    An array column keeps its table on ``VALUES`` whether or not it is written:
+    ``unnest`` of a 2-D array flattens every element, so even one row of lists
+    would break.
+    """
+    if not shape.found:
+        return None, "table_not_found"
+    if shape.has_array_column:
+        return None, "array_column"
+    if any(column not in shape.columns for column in columns):
+        return None, "column_not_in_catalog"
+    if any(column not in shape.cast_types for column in columns):
+        return None, "type_not_builtin"
+    return [shape.cast_types[column] for column in columns], "ok"
+
+
+def _build_unnest_insert(
+    table: str,
+    columns: Sequence[str],
+    cast_types: Sequence[str],
+    rows: Sequence[tuple],
+    *,
+    suffix: str = "",
+) -> tuple[str, list[list[Any]]]:
+    """Build (sql, one list per column) for an INSERT that unnests an array per column.
+
+    Produces ``INSERT INTO t (a, b) SELECT u.a, u.b FROM unnest($1::ta[], $2::tb[])
+    WITH ORDINALITY AS u(a, b, uw_unnest_ord) ORDER BY u.uw_unnest_ord``. The text
+    does not depend on the number of rows, and there is one parameter per column, so
+    a batch of any size is one statement. ``cast_types`` comes from
+    ``_unnest_cast_types``; ``suffix`` is appended as in ``_build_multi_row_insert``.
+
+    Raises ``ValueError`` for a row of the wrong width. A value the arrays cannot
+    carry (a json value orjson cannot dump, or a container in any other column)
+    raises ``asyncpg.exceptions.DataError``, as asyncpg's encoder does for a bad
+    ``VALUES`` parameter, so it counts as row data (``is_row_data_error``).
+    """
+    _validate_identifier(table, kind="table")
+    for column in columns:
+        _validate_identifier(column, kind="column")
+        if column == _UNNEST_ORDINAL:
+            raise ValueError(f"_build_unnest_insert: a column may not be named {_UNNEST_ORDINAL}")
+    # Before the rows are turned into columns, which would drop a long row's extra
+    # values without a word.
+    for i, row in enumerate(rows):
+        if len(row) != len(columns):
+            raise ValueError(
+                f"_build_unnest_insert: row {i} has {len(row)} values, expected {len(columns)}"
+            )
+
+    arrays: list[list[Any]] = []
+    selected: list[str] = []
+    params: list[str] = []
+    for position, (column, cast_type) in enumerate(zip(columns, cast_types, strict=True), 1):
+        values = [row[position - 1] for row in rows]
+        if cast_type in _JSON_CAST_TYPES:
+            arrays.append(_json_texts(column, values))
+            selected.append(f"u.{column}::{cast_type}")
+            params.append(f"${position}::text[]")
+            continue
+        for i, value in enumerate(values):
+            if isinstance(value, _CONTAINER_TYPES):
+                raise asyncpg.exceptions.DataError(
+                    f"row {i}, column {column}: a {type(value).__name__} in a scalar column"
+                )
+        arrays.append(values)
+        selected.append(f"u.{column}")
+        params.append(f"${position}::{cast_type}[]")
+
+    col_list = ", ".join(columns)
+    sql = (
+        f"INSERT INTO {table} ({col_list}) SELECT {', '.join(selected)} "
+        f"FROM unnest({', '.join(params)}) "
+        f"WITH ORDINALITY AS u({col_list}, {_UNNEST_ORDINAL}) "
+        f"ORDER BY u.{_UNNEST_ORDINAL}"
+    )
+    if suffix:
+        sql += f" {suffix}"
+    return sql, arrays
+
+
+def _json_texts(column: str, values: Sequence[Any]) -> list[str | None]:
+    """One json column's values as the text the unnest statement casts; None stays NULL."""
+    texts: list[str | None] = []
+    for i, value in enumerate(values):
+        try:
+            texts.append(None if value is None else _orjson_dumps_str(value))
+        except TypeError as exc:  # orjson.JSONEncodeError is a TypeError
+            raise asyncpg.exceptions.DataError(f"row {i}, column {column}: {exc}") from exc
+    return texts
+
+
+async def _insert_statements(
+    conn: asyncpg.Connection,
+    table: str,
+    columns: Sequence[str],
+    rows: Sequence[tuple],
+    suffix: str,
+) -> list[tuple[str, list]]:
+    """The ``(sql, params)`` statements that write ``rows``: one unnest statement, or
+    the chunked ``VALUES`` ones where the table cannot take it.
+
+    ``conn`` reads the table's shape when no earlier write has.
+    """
+    shape = _TABLE_SHAPES.get(table)
+    if shape is None:
+        shape = _TABLE_SHAPES[table] = await _read_table_shape(conn, table)
+    cast_types, reason = _unnest_cast_types(shape, columns)
+    path = "values" if cast_types is None else "unnest"
+    if _LOGGED_PATHS.get(table) != path:
+        _LOGGED_PATHS[table] = path
+        log.info("db insert path", extra={"table": table, "path": path, "reason": reason})
+    if cast_types is None:
+        return [
+            _build_multi_row_insert(table, columns, chunk, suffix=suffix)
+            for chunk in _chunked_rows(rows, len(columns))
+        ]
+    return [_build_unnest_insert(table, columns, cast_types, rows, suffix=suffix)]
 
 
 def parse_insert_status(status: str | None) -> int:
@@ -990,13 +1183,14 @@ async def bulk_insert_ignore_conflict(
 ) -> int:
     """Insert many rows with `ON CONFLICT (...) DO NOTHING`.
 
-    Issues one multi-row INSERT per chunk (chunked at
-    ``MAX_INSERT_PARAMS`` so a 30k+ row batch still completes), giving
-    one network round-trip per chunk instead of N. asyncpg's
-    ``executemany`` is NOT pipelined — it issues N separate prepared-
-    statement runs in one transaction, so a 500-row batch x ~10ms RTT to
-    Neon was ~5s per flush, exceeding the default 2s
-    ``WS_BATCH_INTERVAL_MS`` ceiling.
+    Writes the batch as one unnest statement, or as one multi-row INSERT per
+    chunk (chunked at ``MAX_INSERT_PARAMS`` so a 30k+ row batch still
+    completes) where the table keeps ``VALUES``; see
+    ``_insert_chunks_with_retry``. Either way it is far fewer network
+    round-trips than one per row. asyncpg's ``executemany`` is NOT
+    pipelined — it issues N separate prepared-statement runs in one
+    transaction, so a 500-row batch x ~10ms RTT to Neon was ~5s per flush,
+    exceeding the default 2s ``WS_BATCH_INTERVAL_MS`` ceiling.
 
     Returns the actual rows inserted, parsed from asyncpg's
     ``"INSERT 0 N"`` status string. With ON CONFLICT DO NOTHING the
@@ -1025,18 +1219,30 @@ async def _insert_chunks_with_retry(
     rows: Sequence[tuple[Any, ...]],
     suffix: str,
 ) -> int:
-    """Write ``rows`` as chunked multi-row INSERTs, all of them or none.
+    """Write ``rows`` with one statement or several, all of them or none.
 
-    A batch that is one chunk whose INSERT asyncpg will name and cache, its text
-    at most ``MAX_CACHEABLE_STATEMENT_SIZE`` characters, runs on the acquired
-    connection with no explicit transaction. A single statement is atomic by
-    itself, and skipping ``BEGIN`` and ``COMMIT`` saves two round trips to Neon
-    (about 20 ms each). Every other batch runs in one explicit transaction: a
-    batch of several chunks, so a chunk-mid failure rolls the whole batch back
-    (keeping semantics tight if a malformed payload sneaks past a handler's
-    ``_transform`` validator), and a one-chunk statement over the limit, for the
-    reason below. No rows make no chunks and take the transaction path, as they
-    always did; the public helpers return before that.
+    A table with no array column, whose inserted columns are all built-in scalar
+    types, takes one ``INSERT … SELECT … FROM unnest(…)``
+    (``_build_unnest_insert``): its text is the same for every batch size, so
+    asyncpg names and caches it, and it holds any batch. Every other table keeps
+    multi-row ``VALUES`` statements (``_build_multi_row_insert``), chunked at
+    ``MAX_INSERT_PARAMS``, whose text changes with the row count. Which one
+    applies is read from the catalog on the table's first write and kept for the
+    process. A write that fails with a Postgres error that is not transient
+    forgets it, so the next write reads the catalog again and picks up a column
+    widened or a table created since boot. During a split that is at most one
+    extra catalog round trip per failed sub-call.
+
+    A batch that is one statement asyncpg will name and cache, its text at most
+    ``MAX_CACHEABLE_STATEMENT_SIZE`` characters, runs on the acquired connection
+    with no explicit transaction. A single statement is atomic by itself, and
+    skipping ``BEGIN`` and ``COMMIT`` saves two round trips to Neon (about 20 ms
+    each). Every other batch runs in one explicit transaction: a batch of several
+    chunks, so a chunk-mid failure rolls the whole batch back (keeping semantics
+    tight if a malformed payload sneaks past a handler's ``_transform``
+    validator), and a single statement over the limit, for the reason below. No
+    rows make no ``VALUES`` chunks and take the transaction path, as they always
+    did; the public helpers return before that.
 
     Why only a named statement runs bare: ``DATABASE_URL`` is Neon's pooler
     (PgBouncer, ``pool_mode=transaction``), which hands the client a server
@@ -1061,34 +1267,38 @@ async def _insert_chunks_with_retry(
 
     Returns the summed row counts from asyncpg's ``"INSERT 0 N"`` status.
     """
-    # Every statement is built here, once, before the gate below reads the one
-    # statement's length.
-    statements = [
-        _build_multi_row_insert(table, columns, chunk, suffix=suffix)
-        for chunk in _chunked_rows(rows, len(columns))
-    ]
-    # The test asyncpg 0.32.0 applies in Connection._get_statement (connection.py,
-    # `use_cache`): a statement is named and cached when the statement cache is on
-    # (statement_cache_size, left at its default of 100) and
-    # `len(query) <= max_cacheable_statement_size`, the length of the str in
-    # characters. init_pool passes that size from the same constant.
-    run_bare = len(statements) == 1 and len(statements[0][0]) <= MAX_CACHEABLE_STATEMENT_SIZE
 
-    async def _execute(conn: asyncpg.Connection, sql: str, flat_params: list) -> int:
-        return parse_insert_status(await conn.execute(sql, *flat_params))
+    async def _execute(conn: asyncpg.Connection, sql: str, params: list) -> int:
+        return parse_insert_status(await conn.execute(sql, *params))
 
     async def _attempt() -> int:
         pool = get_pool()
         async with pool.acquire() as conn:
-            if run_bare:
+            # Built on the attempt's connection, which reads the table's shape if no
+            # earlier write has. A retry builds them again.
+            statements = await _insert_statements(conn, table, columns, rows, suffix)
+            # The test asyncpg 0.32.0 applies in Connection._get_statement
+            # (connection.py, `use_cache`): a statement is named and cached when the
+            # statement cache is on (statement_cache_size, left at its default of
+            # 100) and `len(query) <= max_cacheable_statement_size`, the length of
+            # the str in characters. init_pool passes that size from the same
+            # constant.
+            if len(statements) == 1 and len(statements[0][0]) <= MAX_CACHEABLE_STATEMENT_SIZE:
                 return await _execute(conn, *statements[0])
             total_inserted = 0
             async with conn.transaction():
-                for sql, flat_params in statements:
-                    total_inserted += await _execute(conn, sql, flat_params)
+                for sql, params in statements:
+                    total_inserted += await _execute(conn, sql, params)
             return total_inserted
 
-    return await _with_db_retry(label, _attempt)
+    try:
+        return await _with_db_retry(label, _attempt)
+    except asyncpg.exceptions.PostgresError as exc:
+        # The statement may have been built from a shape the table no longer has.
+        # A transient error says nothing about the table.
+        if not is_transient_db_error(exc):
+            _TABLE_SHAPES.pop(table, None)
+        raise
 
 
 async def bulk_upsert_replace(
@@ -1105,11 +1315,12 @@ async def bulk_upsert_replace(
     intraday — same root cause as the vega_flow_etf restatement we hit
     on 2026-05-01). Last write wins per (conflict_cols) tuple.
 
-    Issues one multi-row INSERT per chunk (chunked at
-    ``MAX_INSERT_PARAMS``). Per-chunk Postgres acquires row locks in
-    tuple-list order deterministically, which is the contract the
-    GexStrikeExpiry handler's pre-flush sort relies on to avoid AB-BA
-    deadlocks against the REST cron writer.
+    Writes through ``_insert_chunks_with_retry``. Postgres takes the row
+    locks in the order the rows go in, which is the caller's order:
+    ``ORDER BY u.uw_unnest_ord`` keeps it in an unnest statement, the tuple
+    list in a ``VALUES`` one. That is the contract the GexStrikeExpiry
+    handler's pre-flush sort relies on to avoid AB-BA deadlocks against the
+    REST cron writer.
 
     Returns the count parsed from asyncpg's ``"INSERT 0 N"`` status
     string. For ON CONFLICT DO UPDATE, Postgres reports N as the rows

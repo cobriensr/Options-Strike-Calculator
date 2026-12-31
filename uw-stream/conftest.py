@@ -44,9 +44,10 @@ fake clock and records the Sentry events it sends for a value no column can hold
 `captured_exceptions`, which records the exceptions `sentry_setup.capture_exception` is
 asked to send, on a fake clock for the per-handler throttle in front of it,
 `service_log_records`, the fixture that captures what the service
-logger emits, shared by the connector and Sentry-setup tests, and six autouse
+logger emits, shared by the connector and Sentry-setup tests, and seven autouse
 fixtures: one gives every test an empty `memory_stats` gauge registry (every
-handler constructor registers gauges there), one empties the per-handler capture
+handler constructor registers gauges there), one empties `db`'s table shapes and
+logged insert paths, one empties the per-handler capture
 throttle (`sentry_setup.throttled_capture`), one resets the Interval B/A
 live-settings flags so every test starts as a freshly booted process, one pins
 `handlers.interval_ba._now` to 2000-01-01 so a tick stamped at any later instant
@@ -316,6 +317,23 @@ def _empty_gauge_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     module = sys.modules.get("memory_stats")
     if module is not None:
         monkeypatch.setattr(module, "_gauges", {})
+
+
+@pytest.fixture(autouse=True)
+def _empty_table_shapes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with no table shape read and no insert path logged.
+
+    ``db`` reads each table's shape once and keeps it for the process, and logs a
+    table's insert path once. Without a reset, the first test to write a table
+    would decide the statement every later test gets for that table name.
+
+    Looked up in ``sys.modules`` for the same reason as ``_empty_gauge_registry``
+    above.
+    """
+    module = sys.modules.get("db")
+    if module is not None:
+        monkeypatch.setattr(module, "_TABLE_SHAPES", {})
+        monkeypatch.setattr(module, "_LOGGED_PATHS", {})
 
 
 @pytest.fixture(autouse=True)

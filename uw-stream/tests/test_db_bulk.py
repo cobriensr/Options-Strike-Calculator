@@ -16,6 +16,7 @@ import re
 import socket
 from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -34,6 +35,8 @@ from db import (
     is_transient_db_error,
     parse_insert_status,
 )
+from handlers.futures_blocks import _COLUMNS as _BLOCK_COLUMNS
+from handlers.futures_blocks import _CONFLICT_COLS as _BLOCK_KEYS
 
 # ----------------------------------------------------------------------
 # _build_multi_row_insert
@@ -183,7 +186,13 @@ def _mock_pool_with_conn(conn: MagicMock) -> MagicMock:
     yielding the given connection, and whose conn.transaction() is also
     an async context manager. asyncpg's ``async with pool.acquire() as
     conn, conn.transaction():`` requires both halves to be async CMs.
+
+    Unless the test set its own ``fetch``, the catalog read finds no table, so
+    a bulk helper writes its ``VALUES`` statements.
     """
+    if not isinstance(conn.fetch, AsyncMock):
+        conn.fetch = AsyncMock(return_value=[])
+
     pool = MagicMock()
 
     acquire_cm = MagicMock()
@@ -2365,3 +2374,445 @@ class TestUpsertPeriscopeSnapshot:
         assert table_columns("ws_periscope_expiries") == db.PERISCOPE_EXPIRY_COLUMNS
         assert len(db.PERISCOPE_HEADER_COLUMNS) == 14
         assert len(db.PERISCOPE_EXPIRY_COLUMNS) == 7
+
+
+# ----------------------------------------------------------------------
+# One fixed unnest statement per table
+# (spec: docs/superpowers/specs/2026-12-21-uw-stream-tier2-design.md, P4 step 3)
+# ----------------------------------------------------------------------
+
+
+def _column(
+    name: str, cast_type: str, *, is_array: bool = False, builtin_base: bool = True
+) -> dict:
+    """One row of the catalog read."""
+    return {
+        "attname": name,
+        "cast_type": cast_type,
+        "is_array": is_array,
+        "builtin_base": builtin_base,
+    }
+
+
+_SCALAR_AB = (_column("a", "bigint"), _column("b", "text"))
+
+
+def _catalog_conn(*columns: dict) -> MagicMock:
+    """A connection whose catalog read answers ``columns`` and whose writes succeed."""
+    conn = MagicMock()
+    conn.fetch = AsyncMock(return_value=list(columns))
+    conn.execute = AsyncMock(return_value="INSERT 0 1")
+    return conn
+
+
+async def _write(
+    conn: MagicMock,
+    rows: list[tuple] | None = None,
+    *,
+    table: str = "t",
+    columns: tuple[str, ...] | list[str] = ("a", "b"),
+) -> int:
+    """One ``bulk_insert_ignore_conflict`` through a pool that hands out ``conn``."""
+    pool = _mock_pool_with_conn(conn)
+    with patch("db.get_pool", return_value=pool):
+        return await bulk_insert_ignore_conflict(
+            table=table,
+            columns=list(columns),
+            rows=[(1, "x")] if rows is None else rows,
+            conflict_cols=[columns[0]],
+        )
+
+
+def _logged_paths(records: list) -> list[tuple[str, str, str]]:
+    return [(r.table, r.path, r.reason) for r in records if r.getMessage() == "db insert path"]
+
+
+class TestUnnestInsert:
+    """A table whose inserted columns are all built-in scalars, and that has no array
+    column, is written with one statement over one array per column. Its text is the
+    same whatever the row count, so asyncpg can name and cache it. Every other table
+    keeps the chunked ``VALUES`` statements.
+    """
+
+    def test_builds_one_fixed_statement(self):
+        sql, arrays = db._build_unnest_insert(
+            "t",
+            ["a", "b"],
+            ["bigint", "text"],
+            [(1, "x"), (3, None)],
+            suffix="ON CONFLICT (a) DO NOTHING",
+        )
+
+        assert arrays == [[1, 3], ["x", None]]
+        assert sql == (
+            "INSERT INTO t (a, b) SELECT u.a, u.b FROM unnest($1::bigint[], $2::text[]) "
+            "WITH ORDINALITY AS u(a, b, uw_unnest_ord) ORDER BY u.uw_unnest_ord "
+            "ON CONFLICT (a) DO NOTHING"
+        )
+
+    def test_statement_text_does_not_depend_on_row_count(self):
+        columns, casts = ["a", "b"], ["bigint", "text"]
+
+        one, _ = db._build_unnest_insert("t", columns, casts, [(1, "x")])
+        many, _ = db._build_unnest_insert("t", columns, casts, [(i, "x") for i in range(30_000)])
+
+        assert one == many
+        assert one.endswith("ORDER BY u.uw_unnest_ord")
+
+    def test_json_columns_travel_as_orjson_text(self):
+        """The json codecs do not apply to a ``text[]`` parameter, so each value is
+        dumped before the call and the SELECT casts it back."""
+        values = [{"k": 1}, [1, 2], "s", None]
+        rows = [(i, value, value) for i, value in enumerate(values)]
+
+        sql, arrays = db._build_unnest_insert(
+            "t", ["a", "j", "k"], ["bigint", "jsonb", "json"], rows
+        )
+
+        dumped = ['{"k":1}', "[1,2]", '"s"', None]
+        assert arrays == [[0, 1, 2, 3], dumped, dumped]
+        assert "SELECT u.a, u.j::jsonb, u.k::json FROM" in sql
+        assert "unnest($1::bigint[], $2::text[], $3::text[])" in sql
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "value",
+        [pytest.param({"price": Decimal("1.5")}, id="decimal"), pytest.param({1}, id="set")],
+    )
+    async def test_undumpable_json_value_is_row_data(self, value):
+        """As when the codec fails inside asyncpg, so the caller's split isolates the row."""
+        conn = _catalog_conn(_column("a", "bigint"), _column("payload", "jsonb"))
+
+        with pytest.raises(asyncpg.exceptions.DataError) as raised:
+            await _write(conn, [(1, {"ok": 1}), (2, value)], columns=("a", "payload"))
+
+        assert "row 1, column payload" in str(raised.value)
+        assert db.is_row_data_error(raised.value)
+        conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("row", "message"),
+        [
+            pytest.param((2,), "row 1 has 1 values, expected 2", id="short"),
+            pytest.param((2, "y", "z"), "row 1 has 3 values, expected 2", id="long"),
+        ],
+    )
+    async def test_wrong_width_row_names_the_row(self, row, message):
+        conn = _catalog_conn(*_SCALAR_AB)
+
+        with pytest.raises(ValueError, match=message):
+            await _write(conn, [(1, "x"), row])
+
+        conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "value",
+        [[1], (1,), {"k": 1}, {1}, frozenset({1})],
+        ids=["list", "tuple", "dict", "set", "frozenset"],
+    )
+    async def test_a_list_in_a_scalar_column_is_row_data(self, value):
+        """asyncpg reads a list inside an array parameter as a sub-array and ``unnest``
+        flattens it, so ``[x]`` would be written as ``x``."""
+        conn = _catalog_conn(*_SCALAR_AB)
+
+        with pytest.raises(asyncpg.exceptions.DataError) as raised:
+            await _write(conn, [(1, "x"), (2, value)])
+
+        assert "row 1, column b" in str(raised.value)
+        assert db.is_row_data_error(raised.value)
+        conn.execute.assert_not_awaited()
+
+    def test_a_column_named_like_the_ordinal_is_refused(self):
+        with pytest.raises(ValueError, match="uw_unnest_ord"):
+            db._build_unnest_insert("t", ["a", "uw_unnest_ord"], ["bigint", "bigint"], [(1, 2)])
+
+    @pytest.mark.parametrize(
+        ("table", "column"),
+        [("t; DROP TABLE x", "a"), ("t", "a; DROP TABLE x")],
+        ids=["table", "column"],
+    )
+    def test_unsafe_identifiers_are_refused(self, table, column):
+        with pytest.raises(ValueError, match="Invalid SQL identifier"):
+            db._build_unnest_insert(table, [column], ["bigint"], [(1,)])
+
+    def test_rows_keep_their_order(self):
+        _, arrays = db._build_unnest_insert(
+            "t", ["a", "b"], ["bigint", "text"], [(3, "c"), (1, "a"), (2, "b")]
+        )
+
+        assert arrays == [[3, 1, 2], ["c", "a", "b"]]
+
+    def test_the_first_reason_that_applies_wins(self):
+        not_found = db._TableShape(False, frozenset(), {}, False)
+        with_array = db._TableShape(True, frozenset({"a"}), {}, True)
+        without = db._TableShape(True, frozenset({"a"}), {}, False)
+        scalars = db._TableShape(True, frozenset({"a", "b"}), {"a": "bigint", "b": "text"}, False)
+
+        assert db._unnest_cast_types(not_found, ["a"]) == (None, "table_not_found")
+        assert db._unnest_cast_types(with_array, ["a", "z"]) == (None, "array_column")
+        assert db._unnest_cast_types(without, ["a", "z"]) == (None, "column_not_in_catalog")
+        assert db._unnest_cast_types(without, ["a"]) == (None, "type_not_builtin")
+        # The cast types follow the insert's columns, not the table's.
+        assert db._unnest_cast_types(scalars, ["b", "a"]) == (["text", "bigint"], "ok")
+
+    @pytest.mark.asyncio
+    async def test_the_shape_holds_cast_types_for_builtin_scalar_columns_only(self):
+        conn = _catalog_conn(
+            _column("a", "bigint"),
+            _column("tags", "text[]", is_array=True),
+            _column("mood", "public.mood", builtin_base=False),
+        )
+
+        assert await db._read_table_shape(conn, "t") == db._TableShape(
+            True, frozenset({"a", "tags", "mood"}), {"a": "bigint"}, True
+        )
+        assert await db._read_table_shape(_catalog_conn(), "t") == db._TableShape(
+            False, frozenset(), {}, False
+        )
+
+    @pytest.mark.asyncio
+    async def test_unnest_when_every_column_is_a_builtin_scalar(self):
+        conn = _catalog_conn(*_SCALAR_AB)
+
+        written = await _write(conn, [(1, "x"), (2, "y")])
+
+        sql, *params = conn.execute.await_args.args
+        assert sql.startswith("INSERT INTO t (a, b) SELECT")
+        assert sql.endswith("ON CONFLICT (a) DO NOTHING")
+        assert params == [[1, 2], ["x", "y"]]
+        assert written == 1
+
+    @pytest.mark.asyncio
+    async def test_values_kept_for_a_table_with_an_array_column(self):
+        """Even an array column the write does not touch: the rule is the table's."""
+        conn = _catalog_conn(*_SCALAR_AB, _column("tags", "text[]", is_array=True))
+
+        await _write(conn)
+
+        assert "VALUES (" in conn.execute.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_values_kept_for_a_type_outside_pg_catalog(self):
+        conn = _catalog_conn(
+            _column("a", "bigint"), _column("b", "public.mood", builtin_base=False)
+        )
+
+        await _write(conn)
+
+        assert "VALUES (" in conn.execute.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_values_kept_when_a_column_is_not_in_the_catalog(self):
+        conn = _catalog_conn(_column("a", "bigint"))
+
+        await _write(conn)
+
+        assert "VALUES (" in conn.execute.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_values_kept_when_the_table_is_not_found(self):
+        conn = _catalog_conn()
+
+        await _write(conn)
+
+        assert "VALUES (" in conn.execute.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_catalog_query_keeps_the_column_typmod_out_of_the_cast(self):
+        """``format_type(…, NULL)`` and ``::regtype`` print ``character`` for
+        ``bpchar``, and a cast to ``character`` is ``character(1)``: it cuts a
+        longer value short without an error."""
+        conn = _catalog_conn(*_SCALAR_AB)
+
+        await _write(conn)
+
+        sql, table = conn.fetch.await_args.args
+        assert "format_type(a.atttypid, -1)" in sql
+        assert table == "t"
+
+    @pytest.mark.asyncio
+    async def test_catalog_read_once_per_table(self):
+        conn = _catalog_conn(*_SCALAR_AB)
+
+        await _write(conn)
+        await _write(conn)
+        assert conn.fetch.await_count == 1
+
+        await _write(conn, table="t2")
+        assert conn.fetch.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_shape_forgotten_after_a_non_transient_postgres_error(self):
+        conn = _catalog_conn(*_SCALAR_AB)
+        conn.execute = AsyncMock(
+            side_effect=[asyncpg.exceptions.UniqueViolationError("duplicate"), "INSERT 0 1"]
+        )
+
+        with pytest.raises(asyncpg.exceptions.UniqueViolationError):
+            await _write(conn)
+        await _write(conn)
+
+        assert conn.fetch.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_table_created_after_boot_is_picked_up(self, service_log_records):
+        conn = _catalog_conn()
+        conn.fetch = AsyncMock(side_effect=[[], list(_SCALAR_AB)])
+        conn.execute = AsyncMock(
+            side_effect=[asyncpg.exceptions.UndefinedTableError("no such table"), "INSERT 0 1"]
+        )
+
+        with pytest.raises(asyncpg.exceptions.UndefinedTableError):
+            await _write(conn)
+        await _write(conn)
+
+        assert conn.execute.await_args.args[0].startswith("INSERT INTO t (a, b) SELECT")
+        assert _logged_paths(service_log_records) == [
+            ("t", "values", "table_not_found"),
+            ("t", "unnest", "ok"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_shape_kept_through_a_transient_retry(self):
+        conn = _catalog_conn(*_SCALAR_AB)
+        conn.execute = AsyncMock(
+            side_effect=[asyncpg.exceptions.ConnectionDoesNotExistError("gone"), "INSERT 0 1"]
+        )
+
+        with patch("db.asyncio.sleep", new=AsyncMock()):
+            await _write(conn)
+
+        assert conn.fetch.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_shape_kept_when_a_transient_error_outlasts_the_retries(self):
+        """``ConnectionDoesNotExistError`` is a ``PostgresError`` too, but it says
+        nothing about the table."""
+        conn = _catalog_conn(*_SCALAR_AB)
+        conn.execute = AsyncMock(side_effect=asyncpg.exceptions.ConnectionDoesNotExistError("gone"))
+
+        with (
+            patch("db.asyncio.sleep", new=AsyncMock()),
+            pytest.raises(asyncpg.exceptions.ConnectionDoesNotExistError),
+        ):
+            await _write(conn)
+        conn.execute = AsyncMock(return_value="INSERT 0 1")
+        await _write(conn)
+
+        assert conn.fetch.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_catalog_read_failure_propagates(self):
+        conn = _catalog_conn()
+        conn.fetch = AsyncMock(side_effect=asyncpg.exceptions.InsufficientPrivilegeError("denied"))
+
+        with pytest.raises(asyncpg.exceptions.InsufficientPrivilegeError):
+            await _write(conn)
+
+        conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_huge_batch_is_one_bare_statement(self):
+        columns = [f"c{i}" for i in range(16)]
+        conn = _catalog_conn(*(_column(c, "bigint") for c in columns))
+        rows = [tuple(range(i, i + 16)) for i in range(30_000)]
+
+        await _write(conn, rows, columns=columns)
+
+        assert conn.execute.await_count == 1
+        conn.transaction.assert_not_called()
+        _sql, *params = conn.execute.await_args.args
+        assert [len(values) for values in params] == [30_000] * 16
+
+    @pytest.mark.asyncio
+    async def test_statement_over_the_cacheable_size_keeps_its_transaction(self):
+        """A made-up table wide enough that even the unnest text is over the limit, so
+        asyncpg would prepare it unnamed."""
+        columns = [f"column_with_a_long_name_{i:03d}" for i in range(200)]
+        conn, pool, steps = _periscope_conn(execute=["INSERT 0 1"])
+        conn.fetch = AsyncMock(return_value=[_column(c, "bigint") for c in columns])
+
+        with patch("db.get_pool", return_value=pool):
+            await bulk_insert_ignore_conflict(
+                table="t", columns=columns, rows=[tuple(range(200))], conflict_cols=[columns[0]]
+            )
+
+        sql = _executed_sql(steps)[0]
+        assert " FROM unnest(" in sql
+        assert len(sql) > db.MAX_CACHEABLE_STATEMENT_SIZE
+        assert _statements(steps) == ["begin", "execute", "end"]
+
+    @pytest.mark.asyncio
+    async def test_upsert_if_newer_on_unnest(self):
+        json_columns = ("legs", "raw_payload")
+        conn = _catalog_conn(
+            *(_column(c, "jsonb" if c in json_columns else "text") for c in _BLOCK_COLUMNS)
+        )
+        pool = _mock_pool_with_conn(conn)
+        row = tuple({"trade_id": 1, "exchange": "XCME"}.get(c) for c in _BLOCK_COLUMNS)
+
+        with patch("db.get_pool", return_value=pool):
+            await bulk_upsert_if_newer(
+                "futures_blocks",
+                _BLOCK_COLUMNS,
+                [row],
+                _BLOCK_KEYS,
+                "reported_at",
+                touch_col="updated_at",
+            )
+
+        sql = conn.execute.await_args.args[0]
+        assert sql.startswith("INSERT INTO futures_blocks (trade_id, exchange, trade_date, ")
+        assert " SELECT u.trade_id, u.exchange, u.trade_date, " in sql
+        assert (
+            "ORDER BY u.uw_unnest_ord ON CONFLICT (trade_id, exchange, trade_date) DO UPDATE SET "
+            in sql
+        )
+        assert sql.endswith(
+            "updated_at = now() "
+            "WHERE (EXCLUDED.reported_at >= futures_blocks.reported_at "
+            "OR futures_blocks.reported_at IS NULL)"
+        )
+
+    @pytest.mark.asyncio
+    async def test_upsert_replace_on_unnest(self):
+        conn = _catalog_conn(*_SCALAR_AB)
+        pool = _mock_pool_with_conn(conn)
+
+        with patch("db.get_pool", return_value=pool):
+            await bulk_upsert_replace("t", ["a", "b"], [(1, "x")], ["a"])
+
+        assert conn.execute.await_args.args[0] == (
+            "INSERT INTO t (a, b) SELECT u.a, u.b FROM unnest($1::bigint[], $2::text[]) "
+            "WITH ORDINALITY AS u(a, b, uw_unnest_ord) ORDER BY u.uw_unnest_ord "
+            "ON CONFLICT (a) DO UPDATE SET b = EXCLUDED.b"
+        )
+
+    @pytest.mark.asyncio
+    async def test_path_logged_once_per_table(self, service_log_records):
+        catalogs = {
+            "t": _SCALAR_AB,
+            "with_array": (*_SCALAR_AB, _column("tags", "text[]", is_array=True)),
+            "with_enum": (
+                _column("a", "bigint"),
+                _column("b", "public.mood", builtin_base=False),
+            ),
+            "short_one": (_column("a", "bigint"),),
+            "absent": (),
+        }
+        conn = MagicMock()
+        conn.execute = AsyncMock(return_value="INSERT 0 1")
+        conn.fetch = AsyncMock(side_effect=lambda _sql, table: list(catalogs[table]))
+
+        for table in ["t", "t", "with_array", "with_enum", "short_one", "absent", "absent"]:
+            await _write(conn, table=table)
+
+        assert _logged_paths(service_log_records) == [
+            ("t", "unnest", "ok"),
+            ("with_array", "values", "array_column"),
+            ("with_enum", "values", "type_not_builtin"),
+            ("short_one", "values", "column_not_in_catalog"),
+            ("absent", "values", "table_not_found"),
+        ]
