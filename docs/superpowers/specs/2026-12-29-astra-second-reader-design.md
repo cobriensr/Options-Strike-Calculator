@@ -146,7 +146,7 @@ It reads only committed content, through `git show` and `git diff`, so an untrac
 - **An import, or a file that a doc names,** goes on the "Not included" list as `ignored by git`. The rules of the last commit decide.
 - **If the rules can't be read,** the run stops as `private-content` too.
 - Matching is case-sensitive, as in the check at the push. So `.ENV.local` isn't caught by a rule for `.env.local`.
-- The rare case: an ignored file that takes the place of a folder which had its own `.gitignore`, or the reverse. It also needs a rule that lets only folders back in, such as `!*/`, and no `.gitignore` here has one.
+- The rare case: an ignored file takes the place of a folder that had its own `.gitignore`, or the reverse, and only the rules of the commit with the folder ignore it. It also needs a rule that lets only folders back in, such as `!*/`, and no `.gitignore` here has one.
 
 Seven tracked files match a rule today, all of them data or experiment output.
 
@@ -232,7 +232,7 @@ It runs from a new empty folder with no tools, so both models see exactly the sa
 
 The script merges both answers into one numbered list, in mixed order, and doesn't say who wrote which. The source of each claim goes only into the log.
 
-Left to themselves, the two models lay out a finding differently, which would give the writer away. So the prompts ask both for the same four labels, exactly as written: `**Where:**`, `**Problem:**`, `**Example:**` and `**Confidence:**`. The script leaves out the paragraph that starts with `**Confidence:**`, because Claude tends to explain its own and Astra doesn't. It prints everything else as the model wrote it. A finding with neither a `**Where:**` nor a `**Problem:**` line is printed whole, its confidence included: that may hint at its writer, which is better than losing a sentence. One case does lose text: a finding that quotes a line starting with `**Confidence:**`, as a review of these prompts might, loses that line and the lines right after it. Both raw answers are kept in `docs/tmp/astra/<id>.raw.md`, which nobody gives to the `verifier`.
+Left to themselves, the two models lay out a finding differently, which would give the writer away. So the prompts ask both for the same four labels, exactly as written: `**Where:**`, `**Problem:**`, `**Example:**` and `**Confidence:**`. The script leaves out the paragraph that starts with `**Confidence:**`, because Claude tends to explain its own and Astra doesn't. It prints everything else as the model wrote it. A finding with neither a `**Where:**` nor a `**Problem:**` line is printed whole, its confidence included: that may hint at its writer, which is better than losing a sentence. Two cases do lose text. A finding that quotes a line starting with `**Confidence:**`, as a review of these prompts might, loses that line and the lines right after it. A finding that has a `**Where:**` line but puts its claim on the `**Confidence:**` line loses the claim. Both raw answers are kept in `docs/tmp/astra/<id>.raw.md`, which nobody gives to the `verifier`.
 
 ### 6. What happens to the claims
 
