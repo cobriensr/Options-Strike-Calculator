@@ -874,16 +874,16 @@ class TestFlushSortsByConflictKey:
 
     @pytest.mark.asyncio
     async def test_flush_sorts_rows_for_deterministic_lock_order(self):
-        """Phase 2 of uw-stream-hardening replaced asyncpg.executemany
-        (N separate prepared-statement runs) with a single multi-row
-        INSERT per chunk. Under multi-row INSERT, Postgres acquires
-        row locks in tuple-list order *deterministically* — so the
-        pre-flush sort here is the lock-order contract for the table.
-        The REST cron that once raced this handler is retired, but a
-        writer that batches overlapping keys in another order would
-        bring back the AB-BA deadlock that Sentry issues 4G / 4M
-        tracked. Failing this test is a hard signal that the contract
-        is broken.
+        """``bulk_upsert_replace`` writes the batch as one
+        ``INSERT … SELECT … FROM unnest(…) WITH ORDINALITY`` statement
+        ordered by ``uw_unnest_ord``, so the rows go in, and Postgres
+        takes their row locks, in the order this handler hands them
+        over. That makes the pre-flush sort the lock-order contract for
+        the table. The REST cron that once raced this handler is
+        retired, but a writer that batches overlapping keys in another
+        order would bring back the AB-BA deadlock that Sentry issues
+        4G / 4M tracked. Failing this test is a hard signal that the
+        contract is broken.
         """
         handler = GexStrikeExpiryHandler()
         ts = datetime(2026, 5, 7, 19, 30, 0, tzinfo=UTC)
