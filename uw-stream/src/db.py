@@ -472,7 +472,7 @@ MAX_INSERT_PARAMS = 30000
 # The longest statement text, in characters, that asyncpg prepares as a NAMED, cached
 # statement; a longer one is prepared unnamed. This is asyncpg 0.32.0's own default,
 # passed to the pool explicitly in `init_pool` so the pool and
-# `_insert_chunks_with_retry`'s gate read one number. Never 0: asyncpg reads 0 as "no
+# `_run_batch_with_retry`'s gate read one number. Never 0: asyncpg reads 0 as "no
 # limit", which the gate's plain `<=` does not mirror.
 MAX_CACHEABLE_STATEMENT_SIZE = 15 * 1024
 
@@ -959,7 +959,7 @@ async def init_pool(*, stop: asyncio.Event) -> asyncpg.Pool | None:
         # reset is a no-op, so a release costs no round trip: see _no_reset.
         #
         # max_cacheable_statement_size is asyncpg's own default, passed so that
-        # _insert_chunks_with_retry reads the same number when it decides whether a
+        # _run_batch_with_retry reads the same number when it decides whether a
         # statement is one asyncpg will name (a statement over it is prepared unnamed).
         pool = await asyncpg.create_pool(
             dsn=settings.database_url,
@@ -1233,6 +1233,40 @@ async def bulk_insert_ignore_conflict(
     )
 
 
+async def bulk_insert_returning_keys(
+    table: str,
+    columns: list[str],
+    rows: list[tuple[Any, ...]],
+    conflict_cols: list[str],
+) -> set[tuple[Any, ...]]:
+    """``bulk_insert_ignore_conflict`` that says which rows it inserted.
+
+    Returns the ``conflict_cols`` values, as tuples in that order, of the rows this
+    call wrote. A row that conflicted is not in the set.
+
+    ``ON CONFLICT DO NOTHING`` makes a replayed batch converge: the replay writes
+    nothing twice. But the replay returns only what it inserted itself, so a row that
+    a first attempt stored before its reply was lost is missing from the set. The
+    caller must treat a missing key as "maybe stored", not as "not stored"
+    (``NetFlowHandler`` reads it back).
+    """
+    if not rows:
+        return set()
+
+    for cc in conflict_cols:
+        _validate_identifier(cc, kind="conflict_col")
+    keys = ", ".join(conflict_cols)
+    suffix = f"ON CONFLICT ({keys}) DO NOTHING RETURNING {keys}"
+
+    async def _fetch(conn: asyncpg.Connection, sql: str, params: list) -> list[asyncpg.Record]:
+        return await conn.fetch(sql, *params)
+
+    returned = await _run_batch_with_retry(
+        f"bulk_insert_returning_keys:{table}", table, columns, rows, suffix, _fetch
+    )
+    return {tuple(record[c] for c in conflict_cols) for records in returned for record in records}
+
+
 async def _insert_chunks_with_retry(
     label: str,
     table: str,
@@ -1286,13 +1320,35 @@ async def _insert_chunks_with_retry(
     silent retry. Every caller's ``suffix`` must make a replayed batch
     converge to the same state; each public helper says why its suffix does.
 
+    The attempt itself is ``_run_batch_with_retry``, which
+    ``bulk_insert_returning_keys`` shares, so these rules are its rules too.
+
     Returns the summed row counts from asyncpg's ``"INSERT 0 N"`` status.
     """
 
     async def _execute(conn: asyncpg.Connection, sql: str, params: list) -> int:
         return parse_insert_status(await conn.execute(sql, *params))
 
-    async def _attempt() -> int:
+    return sum(await _run_batch_with_retry(label, table, columns, rows, suffix, _execute))
+
+
+async def _run_batch_with_retry[T](
+    label: str,
+    table: str,
+    columns: Sequence[str],
+    rows: Sequence[tuple[Any, ...]],
+    suffix: str,
+    run: Callable[[asyncpg.Connection, str, list], Awaitable[T]],
+) -> list[T]:
+    """Write ``rows`` under the rules of ``_insert_chunks_with_retry``, running each
+    statement with ``run``.
+
+    Returns what ``run`` returned for each statement, from the attempt that succeeded
+    only: what a failed attempt returned is dropped with it, as its writes were rolled
+    back.
+    """
+
+    async def _attempt() -> list[T]:
         pool = get_pool()
         async with pool.acquire() as conn:
             # Built on the attempt's connection, which reads the table's shape if no
@@ -1305,12 +1361,12 @@ async def _insert_chunks_with_retry(
             # the str in characters. init_pool passes that size from the same
             # constant.
             if len(statements) == 1 and len(statements[0][0]) <= MAX_CACHEABLE_STATEMENT_SIZE:
-                return await _execute(conn, *statements[0])
-            total_inserted = 0
+                return [await run(conn, *statements[0])]
+            results: list[T] = []
             async with conn.transaction():
                 for sql, params in statements:
-                    total_inserted += await _execute(conn, sql, params)
-            return total_inserted
+                    results.append(await run(conn, sql, params))
+            return results
 
     try:
         return await _with_db_retry(label, _attempt)

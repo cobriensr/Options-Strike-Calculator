@@ -40,6 +40,8 @@ from db import (
 )
 from handlers.futures_blocks import _COLUMNS as _BLOCK_COLUMNS
 from handlers.futures_blocks import _CONFLICT_COLS as _BLOCK_KEYS
+from handlers.net_flow import _COLUMNS as _NET_FLOW_COLUMNS
+from handlers.net_flow import _CONFLICT_COLS as _NET_FLOW_KEYS
 
 # ----------------------------------------------------------------------
 # _build_multi_row_insert
@@ -2853,3 +2855,186 @@ class TestUnnestInsert:
             ("short_one", "values", "column_not_in_catalog"),
             ("absent", "values", "table_not_found"),
         ]
+
+
+# ----------------------------------------------------------------------
+# bulk_insert_returning_keys: the insert that says which rows it wrote
+# (spec: docs/superpowers/specs/2026-12-30-net-flow-same-ms-ticks-design.md)
+# ----------------------------------------------------------------------
+
+_T1 = datetime(2026, 1, 5, 15, 0, 0, 3000, tzinfo=UTC)
+_T2 = _T1 + timedelta(milliseconds=1)
+_T3 = _T1 + timedelta(milliseconds=2)
+
+# ws_net_flow_per_ticker as the catalog reports it: built-in scalars, one of them jsonb.
+_NET_FLOW_CATALOG = [
+    _column("id", "bigint"),
+    _column("ticker", "text"),
+    _column("ts", "timestamp with time zone"),
+    _column("net_call_prem", "numeric"),
+    _column("net_call_vol", "integer"),
+    _column("net_put_prem", "numeric"),
+    _column("net_put_vol", "integer"),
+    _column("received_at", "timestamp with time zone"),
+    _column("raw_payload", "jsonb"),
+]
+
+# Rows of a table with only the key columns, three of them: two VALUES chunks when
+# MAX_INSERT_PARAMS is cut to 4.
+_KEY_ROWS = [("SPX", _T1), ("SPX", _T2), ("SPX", _T3)]
+
+
+def _tick(ts: datetime) -> tuple:
+    """One made-up row in ``net_flow``'s column order."""
+    return ("SPX", ts, Decimal("100.00"), 1, Decimal("-50.00"), -1, {"n": 1})
+
+
+def _key(ts: datetime) -> dict:
+    """One ``RETURNING ticker, ts`` record."""
+    return {"ticker": "SPX", "ts": ts}
+
+
+def _returning_conn(*outcomes: list | BaseException) -> MagicMock:
+    """A connection whose ``fetch`` follows ``outcomes`` in turn: records, or an
+    exception to raise. A table's first write reads the catalog through ``fetch``
+    too, so that answer comes first."""
+    conn = MagicMock()
+    conn.fetch = AsyncMock(side_effect=list(outcomes))
+    conn.execute = AsyncMock()
+    return conn
+
+
+async def _insert_returning(
+    pool: MagicMock,
+    rows: list[tuple],
+    *,
+    table: str = "ws_net_flow_per_ticker",
+    columns: list[str] = _NET_FLOW_COLUMNS,
+    conflict_cols: list[str] = _NET_FLOW_KEYS,
+) -> set[tuple]:
+    """One ``bulk_insert_returning_keys`` through ``pool``, with no retry wait."""
+    with patch("db.get_pool", return_value=pool), patch("asyncio.sleep", new=AsyncMock()):
+        return await db.bulk_insert_returning_keys(
+            table=table, columns=columns, rows=rows, conflict_cols=conflict_cols
+        )
+
+
+class TestBulkInsertReturningKeys:
+    """``bulk_insert_ignore_conflict``'s statements with ``RETURNING`` on the conflict
+    columns, through the same bare-or-transaction gate and retry, run with
+    ``conn.fetch``.
+    """
+
+    @pytest.mark.asyncio
+    async def test_unnest_path_appends_returning_after_the_ordinal_order_and_runs_bare(self):
+        conn = _returning_conn(_NET_FLOW_CATALOG, [_key(_T1)])
+        pool = _mock_pool_with_conn(conn)
+
+        keys = await _insert_returning(pool, [_tick(_T1)])
+
+        _catalog_read, insert = conn.fetch.await_args_list
+        sql, *params = insert.args
+        assert sql.startswith("INSERT INTO ws_net_flow_per_ticker (ticker, ts, ")
+        assert sql.endswith(
+            "ORDER BY u.uw_unnest_ord ON CONFLICT (ticker, ts) DO NOTHING RETURNING ticker, ts"
+        )
+        assert params[:2] == [["SPX"], [_T1]]
+        assert keys == {("SPX", _T1)}
+        conn.transaction.assert_not_called()
+        conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_returns_only_the_keys_the_statement_returned(self):
+        """The second row conflicted: ``RETURNING`` left it out, and so does the set."""
+        conn = _returning_conn(_NET_FLOW_CATALOG, [_key(_T1)])
+
+        keys = await _insert_returning(_mock_pool_with_conn(conn), [_tick(_T1), _tick(_T2)])
+
+        assert keys == {("SPX", _T1)}
+
+    @pytest.mark.asyncio
+    async def test_a_key_is_in_the_order_of_conflict_cols(self):
+        conn = _returning_conn(_NET_FLOW_CATALOG, [_key(_T1)])
+
+        keys = await _insert_returning(
+            _mock_pool_with_conn(conn), [_tick(_T1)], conflict_cols=["ts", "ticker"]
+        )
+
+        assert keys == {(_T1, "SPX")}
+        assert conn.fetch.await_args.args[0].endswith(
+            "ON CONFLICT (ts, ticker) DO NOTHING RETURNING ts, ticker"
+        )
+
+    @pytest.mark.asyncio
+    async def test_no_rows_make_no_call(self):
+        pool = _mock_pool_with_conn(MagicMock())
+
+        assert await _insert_returning(pool, []) == set()
+
+        pool.acquire.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_transient_error_at_acquire_retries_and_returns_the_replays_keys(self):
+        conn = _returning_conn(_NET_FLOW_CATALOG, [_key(_T2)])
+        pool = _pool_acquiring(conn, TimeoutError("command_timeout"), "ok")
+
+        keys = await _insert_returning(pool, [_tick(_T1), _tick(_T2)])
+
+        assert keys == {("SPX", _T2)}
+        assert pool.acquire.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_transient_error_mid_transaction_returns_only_the_retrys_keys(self):
+        """The first attempt's first chunk returned a key, then its second chunk failed
+        and the transaction rolled back. That row is not stored, so its key must not
+        come back: the caller would treat an unwritten row as stored."""
+        conn = _returning_conn([], [_key(_T1)], TimeoutError("command_timeout"), [], [])
+        pool = _mock_pool_with_conn(conn)
+
+        with patch("db.MAX_INSERT_PARAMS", 4):
+            keys = await _insert_returning(pool, _KEY_ROWS, table="t", columns=_NET_FLOW_KEYS)
+
+        assert keys == set()
+        assert conn.transaction.call_count == 2
+        assert conn.fetch.await_count == 5  # the catalog, then two chunks in each attempt
+
+    @pytest.mark.asyncio
+    async def test_values_path_chunks_union_their_keys_in_one_transaction(self):
+        conn = _returning_conn([], [_key(_T1), _key(_T2)], [_key(_T3)])
+        pool = _mock_pool_with_conn(conn)
+
+        with patch("db.MAX_INSERT_PARAMS", 4):
+            keys = await _insert_returning(pool, _KEY_ROWS, table="t", columns=_NET_FLOW_KEYS)
+
+        assert keys == {("SPX", _T1), ("SPX", _T2), ("SPX", _T3)}
+        conn.transaction.assert_called_once_with()
+        statements = [call.args[0] for call in conn.fetch.await_args_list[1:]]
+        assert len(statements) == 2
+        for sql in statements:
+            assert sql.startswith("INSERT INTO t (ticker, ts) VALUES (")
+            assert sql.endswith(" ON CONFLICT (ticker, ts) DO NOTHING RETURNING ticker, ts")
+        conn.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_insert_raises_by_name_and_forgets_the_table_shape(self):
+        """Not transient: one attempt, the error reaches the caller, and the next write
+        reads the catalog again."""
+        error = asyncpg.exceptions.NumericValueOutOfRangeError("value out of range")
+        conn = _returning_conn(_NET_FLOW_CATALOG, error)
+        pool = _mock_pool_with_conn(conn)
+
+        with pytest.raises(asyncpg.exceptions.NumericValueOutOfRangeError) as raised:
+            await _insert_returning(pool, [_tick(_T1)])
+
+        assert raised.value is error
+        assert pool.acquire.call_count == 1
+        assert "ws_net_flow_per_ticker" not in db._TABLE_SHAPES
+
+    @pytest.mark.asyncio
+    async def test_a_bad_conflict_identifier_raises_before_any_call(self):
+        pool = _mock_pool_with_conn(MagicMock())
+
+        with pytest.raises(ValueError, match="Invalid SQL identifier"):
+            await _insert_returning(pool, [_tick(_T1)], conflict_cols=["ts; drop"])
+
+        pool.acquire.assert_not_called()
