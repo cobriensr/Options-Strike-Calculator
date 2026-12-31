@@ -1106,8 +1106,8 @@ class TestRetryDoesNotOutliveACancel:
     @pytest.mark.asyncio
     async def test_a_cancelled_bulk_insert_writes_its_rows_once_at_most(self):
         """Through the real helper chain: bulk_insert_ignore_conflict ->
-        _insert_chunks_with_retry -> _with_db_retry, with the cancel turned into
-        InterfaceError at ``conn.execute``.
+        _insert_chunks_with_retry -> _run_batch_with_retry -> _with_db_retry, with the
+        cancel turned into InterfaceError at ``conn.execute``.
         """
         started = asyncio.Event()
         executes = 0
@@ -2982,6 +2982,21 @@ class TestBulkInsertReturningKeys:
 
         assert keys == {("SPX", _T2)}
         assert pool.acquire.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_lost_reply_on_the_bare_path_returns_only_what_the_replay_inserted(self):
+        """The statement went out and its reply was lost. No transaction held it, so its
+        row may be stored, and the replay then conflicts on it: a key missing from the
+        set means "maybe stored", not "not stored"."""
+        conn = _returning_conn(_NET_FLOW_CATALOG, TimeoutError("command_timeout"), [])
+        pool = _mock_pool_with_conn(conn)
+
+        keys = await _insert_returning(pool, [_tick(_T1)])
+
+        assert keys == set()
+        assert pool.acquire.call_count == 2
+        assert conn.fetch.await_count == 3  # the catalog, then the insert in each attempt
+        conn.transaction.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_a_transient_error_mid_transaction_returns_only_the_retrys_keys(self):

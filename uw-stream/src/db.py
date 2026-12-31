@@ -606,7 +606,7 @@ class _TableShape:
 
 # One entry a table, so both are bounded by the fixed set of tables the handlers
 # write. ``_TABLE_SHAPES`` holds what the catalog said until a write to the table
-# fails with a Postgres error that is not transient (``_insert_chunks_with_retry``);
+# fails with a Postgres error that is not transient (``_run_batch_with_retry``);
 # ``_LOGGED_PATHS`` the path last logged.
 _TABLE_SHAPES: dict[str, _TableShape] = {}
 _LOGGED_PATHS: dict[str, str] = {}
@@ -1344,8 +1344,8 @@ async def _run_batch_with_retry[T](
     statement with ``run``.
 
     Returns what ``run`` returned for each statement, from the attempt that succeeded
-    only: what a failed attempt returned is dropped with it, as its writes were rolled
-    back.
+    only: what a failed attempt returned is dropped with it. Its writes are not always
+    undone (a reply lost after the commit), which is why each suffix must converge.
     """
 
     async def _attempt() -> list[T]:
