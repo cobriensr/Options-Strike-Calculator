@@ -6478,4 +6478,35 @@ export const MIGRATIONS: Migration[] = [
       `,
     ],
   },
+  {
+    id: 220,
+    description:
+      "Add the streaming Lottery detector's three columns to lottery_finder_fires and create the empty lottery_finder_fires_shadow (spec docs/superpowers/specs/2026-12-29-lottery-streaming-detector-design.md, Phase 3). trigger_vol_to_oi_day is the day's volume over open interest at the trigger, the figure the service's gate uses; NULL on older rows and on the cron's. entry_provisional marks a fire written with its trigger print as a stand-in entry, cleared when the next print replaces it. fills_pending lists the deferred fills still to run on a fire. The shadow table is LIKE the live one with its own id sequence, for the service's shadow phase: a later migration that alters lottery_finder_fires must alter it the same way.",
+    statements: (sql) => [
+      sql`SET LOCAL lock_timeout = '5s'`,
+      // Nullable columns and a constant default only touch the catalog.
+      sql`
+        ALTER TABLE lottery_finder_fires
+          ADD COLUMN IF NOT EXISTS trigger_vol_to_oi_day NUMERIC,
+          ADD COLUMN IF NOT EXISTS entry_provisional BOOLEAN NOT NULL DEFAULT false,
+          ADD COLUMN IF NOT EXISTS fills_pending TEXT[]
+      `,
+      sql`CREATE SEQUENCE IF NOT EXISTS lottery_finder_fires_shadow_id_seq`,
+      // After the ALTER above, so the copy has the three columns.
+      sql`
+        CREATE TABLE IF NOT EXISTS lottery_finder_fires_shadow
+          (LIKE lottery_finder_fires INCLUDING ALL)
+      `,
+      // LIKE copies the live id default, which draws from the live sequence.
+      sql`
+        ALTER TABLE lottery_finder_fires_shadow
+          ALTER COLUMN id
+          SET DEFAULT nextval('lottery_finder_fires_shadow_id_seq')
+      `,
+      sql`
+        ALTER SEQUENCE lottery_finder_fires_shadow_id_seq
+          OWNED BY lottery_finder_fires_shadow.id
+      `,
+    ],
+  },
 ];

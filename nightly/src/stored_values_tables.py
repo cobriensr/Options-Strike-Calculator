@@ -679,6 +679,7 @@ SKIPPED: dict[str, str] = {
     "iv_monitor": "replaced by the live IV feed; only manual scripts write",
     "lesson_reports": "weekly curation run report (bookkeeping)",
     "lessons": "weekly curation of owner reviews; not per session",
+    "lottery_finder_fires_shadow": "no writer yet; the streaming detector's shadow phase",
     "lottery_fire_value_snapshots": "undo log written only on a rescore or promotion",
     "lottery_kept_tickers": "written only when someone loads the Lottery Finder feed",
     "lottery_score_pointers": "config: moves only on a weights promotion",
