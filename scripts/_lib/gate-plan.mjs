@@ -773,6 +773,11 @@ export const RULES = Object.freeze(
       ],
       why: 'each of these reads a fixture from this folder with readFileSync (the spec names four; net-flow-labels reads net-flow-label-grid.json, and lottery-streaming-parity reads lottery-streaming-parity.json)',
     },
+    {
+      pattern: 'api/__tests__/fixtures/*.json',
+      tests: ['scripts/_lib/streaming-parity-cut.test.ts'],
+      why: 'streaming-parity-cut.test.ts reads lottery-streaming-parity.json from this folder with readFileSync, to hold inCutStudy to its inCut table',
+    },
     // vercel-build-file-set reads the files the Vercel build compiles and the
     // ones .vercelignore strips: src/, api/ and e2e/, index.html, .vercelignore.
     ...['src/**', 'api/**', 'e2e/**', 'index.html', '.vercelignore'].map(
