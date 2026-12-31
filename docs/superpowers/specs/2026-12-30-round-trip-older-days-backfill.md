@@ -2,6 +2,19 @@
 
 **Status:** Approved by the owner, 2026-12-31 ~00:25 CT, with its defaults, and Open question 4 = gate the day check. Drafted 2026-12-30 23:45 CT. The owner asked for it at 23:19 CT ("let's do this"). It extends `2026-12-30-round-trip-aged-out-backfill.md` (the parent), whose Open question 1 it answers. Nothing is written to production until the owner says yes to the results and the diff. It had two adversarial reviews (Opus), both "revise", with every finding settled in the doc. The second review's fixes add checks and refusals and don't change the method, so there is no third review. Phase 1 is built and review-clean (12-31 02:00 CT). Phase 0 ran 12-31 05:07–05:12 CT; its counts and the reference picks are under "Phase 0 results" below.
 
+**As built (2026-12-31).** The owner said yes to the Phase 2 results and the diff at 15:11 CT. `--apply` ran one date at a time, 15:12–15:16 CT, with the Phase 0 picks. Each re-ran its checks and passed. Neon afterward showed 0 NULL on all six dates in both tables. Each date's non-zero deducts equal the cron's own plus the backfill's.
+
+| Date | Lottery written (`combined_score` changed) | Silent Boom written (changed) | Non-zero deducts after, lottery / Silent Boom |
+| --- | --- | --- | --- |
+| 10-02 | 573 (140) | 35 (0) | 1,962 / 5 |
+| 10-09 | 551 (148) | 39 (1) | 1,587 / 8 |
+| 10-16 | 4,973 (937) | 43 (2) | 1,557 / 2 |
+| 10-20 | 3,690 (635) | 64 (3) | 1,240 / 3 |
+| 10-21 | 3,336 (556) | 44 (0) | 969 / 0 |
+| 10-22 | 4,240 (769) | 16 (0) | 1,613 / 1 |
+
+In total, 17,363 lottery fires (3,185 scores changed) and 241 Silent Boom alerts (6 changed). The undo record is in the main checkout's `docs/tmp/round-trip-backfill-2026-12-30/`: four `<date>[-silent-boom]-before/after.csv` files per date. The run logs are in `phase3/`.
+
 **Goal:** fill `round_trip_net_pct` and `round_trip_score_deduct` for the lottery and Silent Boom alerts the cron never valued on six October days: 10-02, 10-09, 10-16, 10-20, 10-21 and 10-22. The values come from the R2 Full Tape, and the tape is judged against the cron in the same CT hours of nearby days, because on these days the cron valued almost nothing in those hours.
 
 ## What happened
