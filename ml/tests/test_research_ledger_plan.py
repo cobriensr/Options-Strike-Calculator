@@ -140,7 +140,7 @@ def test_the_template_is_a_valid_plan(tmp_path, monkeypatch):
         "block_days": 5,
     }
     assert parsed.correction == Correction("bh", 0.1)
-    assert parsed.unpinned_params == ("data_dir", "out_dir")
+    assert parsed.unpinned_params == ("data_dir", "out_dir", "forward")
     assert parsed.code == ("ml/src/example_study/",)
     assert parsed.raw == template_data()
 
@@ -329,7 +329,7 @@ def test_a_duplicate_key_is_refused():
         (QUESTION, "question: true", "question"),
         ("rival: current-rule", "rival: on", "verdict.thresholds.rival"),
         (
-            "fill_check: lottery-fire-outcome-filled",
+            "fill_check: lottery-eod-settled",
             "fill_check: yes",
             "windows.forward.fill_check",
         ),
@@ -496,7 +496,45 @@ def test_params_take_text_numbers_booleans_null_and_nests_of_these(block):
 )
 def test_unpinned_params_are_names_outside_params(names, field):
     refused(changed({"unpinned_params": names}), field)
-    assert load(template_text()).unpinned_params == ("data_dir", "out_dir")
+    assert load(template_text()).unpinned_params == ("data_dir", "out_dir", "forward")
+
+
+# ── the forward window: fill checks and the min_n ceiling ───────────────────
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "lottery-trail30-10-settled",
+        "lottery-hard30m-settled",
+        "lottery-tier50-holdeod-settled",
+        "lottery-eod-settled",
+        "lottery-flow-inversion-settled",
+        "final-at-close",
+    ],
+)
+def test_check_policy_accepts_each_fill_check(name):
+    assert load(changed({"windows.forward.fill_check": name})).fill_check == name
+
+
+def test_check_policy_refuses_the_old_fill_check_name():
+    text = changed({"windows.forward.fill_check": "lottery-fire-outcome-filled"})
+
+    message = refused(text, "windows.forward.fill_check")
+
+    assert "lottery-eod-settled" in message  # it says what a plan may name
+
+
+def test_check_policy_refuses_min_n_above_the_forward_sessions():
+    message = refused(edited("min_n: 40", "min_n: 41"), "verdict.thresholds.min_n")
+
+    assert "windows.forward.n_sessions" in message
+    load(template_text())  # 40 of 40 sessions is allowed
+    # The ceiling is the plan's own n_sessions, not the floor of 40.
+    load(changed({"windows.forward.n_sessions": 41, "verdict.thresholds.min_n": 41}))
+    # A rule that does not bootstrap has the same ceiling.
+    rated = changed({"verdict": RATE_RULE, "verdict.thresholds.min_n": 41})
+    refused(rated, "verdict.thresholds.min_n")
 
 
 # ── verdicts and outcomes ───────────────────────────────────────────────────

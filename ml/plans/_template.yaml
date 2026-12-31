@@ -25,7 +25,7 @@ windows:
   forward:
     n_sessions: 40
     min_trades: 30
-    fill_check: lottery-fire-outcome-filled
+    fill_check: lottery-eod-settled # one of the names in README.md, "Fill checks"
 
 outcome:
   definition: realized-nonnegative
@@ -59,7 +59,10 @@ params:
   min_premium: 100000
   include_puts: true
   exit_fill: bid
-unpinned_params: [data_dir, out_dir]
+# Every argument that differs between the confirmatory and the forward run goes
+# here, never in params: a study passes all its arguments, and one that differs
+# from a pinned value refuses the run, weeks after the lock.
+unpinned_params: [data_dir, out_dir, forward]
 
 # List every repo helper the study loads, apart from the shared plumbing. In these
 # files, and in the study's entry files, import everything at the top: `lock` refuses

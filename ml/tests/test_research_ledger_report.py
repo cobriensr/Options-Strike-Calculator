@@ -1353,7 +1353,7 @@ def windows(start: date | None, end: date | None) -> dict[str, Any]:
         "forward": {
             "n_sessions": 40,
             "min_trades": 30,
-            "fill_check": "lottery-fire-outcome-filled",
+            "fill_check": "lottery-eod-settled",
         },
     }
 

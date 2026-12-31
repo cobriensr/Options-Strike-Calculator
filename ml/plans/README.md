@@ -51,8 +51,8 @@ Every field is required unless it says otherwise, and no other field is accepted
 | `seeds`                | Whole numbers from 0. A rule that bootstraps needs one; the verdict uses the first.                                                                                                                                                                                                                                                    |
 | `verdict`              | `rule` and exactly that rule's `thresholds` (see below).                                                                                                                                                                                                                                                                               |
 | `multiple_comparisons` | `{method: bh}` with an optional `q` between 0 and 1, or `{method: bonferroni}`. Required with more than one candidate; left out means none.                                                                                                                                                                                            |
-| `params`               | The run parameters the plan pins, `{}` if none. A confirmatory run must pass each with an equal value.                                                                                                                                                                                                                                 |
-| `unpinned_params`      | Optional. Names of params a confirmatory run may pass with any value, such as a data folder. None may also be in `params`. They show in the lock summary.                                                                                                                                                                              |
+| `params`               | The run parameters the plan pins, `{}` if none. A confirmatory or forward run must pass each with an equal value.                                                                                                                                                                                                                      |
+| `unpinned_params`      | Optional. Names of params a confirmatory or forward run may pass with any value, such as a data folder. Every argument that differs between the confirmatory and the forward run (a mode flag, a window date) goes here, never in `params`. None may also be in `params`. They show in the lock summary.                               |
 | `code`                 | The repo paths that define the study; a folder ends in `/`. A path may not hold `\ : * ? [`: for a path that holds one, list the nearest folder above it that holds none (`api/tracker/alerts/` for `api/tracker/alerts/[id]/ack.ts`). Not the shared plumbing in `INFRA_MODULES` (`constants.py`), nor a folder that holds any of it. |
 
 `tune` and `holdout` must both end before the day of the lock (New York date).
@@ -82,6 +82,10 @@ counts the days either side traded, and a side that did not trade scores 0% that
 So a variant that traded on only 5 days meets `min_n: 40` against a rival that traded
 on 40.
 
+`min_n` may not be above `windows.forward.n_sessions`. A forward set usually ends at
+that many sessions with trades, so a candidate that needs more days would almost
+always fail on too few.
+
 `block_days` is the length of the blocks the bootstrap resamples, and `min_n` must be
 at least twice it. Set it at least as long as the runs of days you expect to move
 together: the resampling breaks up a longer run, and a rule with no edge can then
@@ -89,11 +93,42 @@ pass more often than the test says.
 
 ## Fill checks
 
-| `fill_check`                  | A forward session is complete when                                                              |
-| ----------------------------- | ----------------------------------------------------------------------------------------------- |
-| `lottery-fire-outcome-filled` | every `lottery_finder_fires` row that session has a non-null value in the plan's outcome column |
+A forward run waits until the outcomes its study reads are settled. Name the check
+for the outcome your study reads:
 
-A new fill check is a change to `research_ledger/plan.py`.
+| `fill_check`                     | The study reads                  | A forward session is complete when every fire that session has |
+| -------------------------------- | -------------------------------- | -------------------------------------------------------------- |
+| `lottery-trail30-10-settled`     | `realized_trail30_10_pct`        | `outcome_tape_version` 1 or more                               |
+| `lottery-hard30m-settled`        | `realized_hard30m_pct`           | `outcome_tape_version` 1 or more                               |
+| `lottery-tier50-holdeod-settled` | `realized_tier50_holdeod_pct`    | `outcome_tape_version` 1 or more                               |
+| `lottery-eod-settled`            | `realized_eod_pct`               | `outcome_tape_version` 1 or more                               |
+| `lottery-flow-inversion-settled` | `realized_flow_inversion_pct`    | `inversion_version` 2 or more                                  |
+| `final-at-close`                 | nothing that arrives after 16:00 | (nothing is looked up: a closed session is complete)           |
+
+The fires are the rows of `lottery_finder_fires` for the session, and a session with
+no fire is complete. The four `outcome_tape_version` checks run the same query. The
+column in the name says what the study reads.
+
+Use `final-at-close` only when nothing the study reads arrives after the close, such
+as for a study of where the index closed.
+
+"Settled" is not the same as "has a value":
+
+- The Full Tape pass stamps every fire it examines, one it cannot price included. That
+  fire keeps a NULL for good, or the feed's value if it already held one. What a fire
+  with no outcome means as a trade is for the study's code to decide.
+- A value written the same evening is provisional and carries no stamp, so its session
+  waits for the tape pass.
+- A fire the flow pass skips for want of net flow stays unstamped, so its session stays
+  incomplete.
+- A hand-run Bot-EOD pass also writes `inversion_version = 2`, and the tape's flow pass
+  then skips that fire. So for the flow column, "settled" means a final value was
+  written, not always by the tape.
+- A tape day that is landed again has its `outcome_tape_version` cleared, so a settled
+  session can become incomplete again. The rows of the first `ok` run stand regardless.
+
+A new fill check is a change to `research_ledger/plan.py` and
+`research_ledger/fills.py`.
 
 ## The study's files
 

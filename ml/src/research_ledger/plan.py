@@ -79,11 +79,32 @@ OUTCOMES: Mapping[str, Outcome] = MappingProxyType(
 )
 
 # The names a plan's windows.forward.fill_check may take. A new one is an owner read.
+# `fills.py` holds what each one asks the database; a test keeps the two in step.
+# A fire is settled once the pass has examined it, so a settled value may be NULL.
 FILL_CHECKS: Mapping[str, str] = MappingProxyType(
     {
-        "lottery-fire-outcome-filled": (
-            "every lottery_finder_fires row that session has a non-null value "
-            "in the plan's outcome column"
+        "lottery-trail30-10-settled": (
+            "every lottery_finder_fires row that session is settled for "
+            "realized_trail30_10_pct (outcome_tape_version)"
+        ),
+        "lottery-hard30m-settled": (
+            "every lottery_finder_fires row that session is settled for "
+            "realized_hard30m_pct (outcome_tape_version)"
+        ),
+        "lottery-tier50-holdeod-settled": (
+            "every lottery_finder_fires row that session is settled for "
+            "realized_tier50_holdeod_pct (outcome_tape_version)"
+        ),
+        "lottery-eod-settled": (
+            "every lottery_finder_fires row that session is settled for "
+            "realized_eod_pct (outcome_tape_version)"
+        ),
+        "lottery-flow-inversion-settled": (
+            "every lottery_finder_fires row that session is settled for "
+            "realized_flow_inversion_pct (inversion_version)"
+        ),
+        "final-at-close": (
+            "the session has closed: for an outcome known at the 16:00 New York close"
         ),
     }
 )
@@ -634,6 +655,13 @@ def _check_verdict(plan: Plan) -> None:
     for key in ("min_n", "block_days"):
         if key in rule.keys and thresholds[key] < 1:
             raise PlanInvalid(f"verdict.thresholds.{key}: at least 1")
+    # A forward set usually ends at n_sessions sessions with trades, so a
+    # candidate that needs more days than that would almost always fail on too few.
+    if thresholds["min_n"] > plan.n_sessions:
+        raise PlanInvalid(
+            "verdict.thresholds.min_n: at most windows.forward.n_sessions "
+            f"({plan.n_sessions}), where a forward set usually ends"
+        )
     if rule.bootstrap and thresholds["min_n"] < 2 * thresholds["block_days"]:
         raise PlanInvalid(
             "verdict.thresholds.min_n: at least twice block_days, "
