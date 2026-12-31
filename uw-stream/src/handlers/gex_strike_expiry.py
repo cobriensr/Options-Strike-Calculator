@@ -305,13 +305,14 @@ class GexStrikeExpiryHandler(Handler):
         # so existing rows for the same (ticker, expiry, strike, minute)
         # must be overwritten with the latest values, not skipped.
         #
-        # Sort rows by the conflict key BEFORE insert. A multi-row
-        # INSERT ... ON CONFLICT DO UPDATE takes its row locks in
-        # tuple-list order, so two such statements that touch overlapping
-        # keys in different orders deadlock (AB-BA). That happened between
-        # this handler and the REST cron that used to write the same table
-        # on overlapping minutes: `NeonDbError: deadlock detected` (Sentry
-        # issue 4G) on the cron and `asyncpg.protocol.bind_execute_many`
+        # Sort rows by the conflict key BEFORE insert. The rows go in, and
+        # take their row locks, in the order ``ORDER BY u.uw_unnest_ord``
+        # keeps, which is the order the handler hands them over. So two
+        # multi-row upserts that touch overlapping keys in different orders
+        # can deadlock (AB-BA). That happened between this handler and the
+        # REST cron that used to write the same table on overlapping
+        # minutes: `NeonDbError: deadlock detected` (Sentry issue 4G) on the
+        # cron and `asyncpg.protocol.bind_execute_many`
         # DeadlockDetectedError (issue 4M) on this side. The cron was
         # retired on 2026-12-16 and this handler is now the only
         # multi-row writer of the table. The manual backfill script

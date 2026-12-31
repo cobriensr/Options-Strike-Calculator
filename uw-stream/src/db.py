@@ -583,9 +583,13 @@ _JSON_CAST_TYPES: Final = ("json", "jsonb")
 # No other column may hold a sized iterable, apart from these four. asyncpg reads one
 # inside an array parameter as a sub-array and ``unnest`` flattens it, so ``[x]``
 # would be written as ``x`` (``_is_sub_array_iterable`` in its ``array.pyx``). It
-# takes a tuple and a mapping as single values, but they are refused too: neither
-# belongs in a scalar column. A ``VALUES`` parameter of a text column refuses all of
-# these.
+# takes a tuple and a mapping as single values, but they are refused too. A ``VALUES``
+# parameter of a text column refuses all of these.
+# The guard also refuses a geometric value, though it belongs in its column: asyncpg's
+# ``Point``, ``Box``, ``Line``, ``LineSegment`` and ``Circle`` are tuple subclasses
+# (``Path`` and ``Polygon`` are sized iterables). None of the tables the bulk helpers
+# write has a geometric column. A table that gains one would have every row with a
+# value in it refused, so it must be kept on ``VALUES``.
 _SINGLE_VALUE_ITERABLES: Final = (str, bytes, bytearray, memoryview)
 
 
@@ -602,7 +606,8 @@ class _TableShape:
 
 # One entry a table, so both are bounded by the fixed set of tables the handlers
 # write. ``_TABLE_SHAPES`` holds what the catalog said until a write to the table
-# fails (``_insert_chunks_with_retry``); ``_LOGGED_PATHS`` the path last logged.
+# fails with a Postgres error that is not transient (``_insert_chunks_with_retry``);
+# ``_LOGGED_PATHS`` the path last logged.
 _TABLE_SHAPES: dict[str, _TableShape] = {}
 _LOGGED_PATHS: dict[str, str] = {}
 
@@ -1334,9 +1339,9 @@ async def bulk_upsert_replace(
     Writes through ``_insert_chunks_with_retry``. Postgres takes the row
     locks in the order the rows go in, which is the caller's order:
     ``ORDER BY u.uw_unnest_ord`` keeps it in an unnest statement, the tuple
-    list in a ``VALUES`` one. That is the contract the GexStrikeExpiry
-    handler's pre-flush sort relies on to avoid AB-BA deadlocks against the
-    REST cron writer.
+    list in a ``VALUES`` one. So the caller's sort is the lock-order contract
+    for any other multi-row writer of the table. The REST cron that once raced
+    the GexStrikeExpiry handler (AB-BA deadlocks) is retired.
 
     Returns the count parsed from asyncpg's ``"INSERT 0 N"`` status
     string. For ON CONFLICT DO UPDATE, Postgres reports N as the rows
