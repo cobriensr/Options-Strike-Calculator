@@ -1248,7 +1248,8 @@ async def bulk_insert_returning_keys(
     nothing twice. But the replay returns only what it inserted itself, so a row that
     a first attempt stored before its reply was lost is missing from the set. The
     caller must treat a missing key as "maybe stored", not as "not stored"
-    (``NetFlowHandler`` reads it back).
+    (``NetFlowHandler`` reads it back, except after its last placement round, where a
+    lost reply makes a stored row count as lost).
     """
     if not rows:
         return set()
