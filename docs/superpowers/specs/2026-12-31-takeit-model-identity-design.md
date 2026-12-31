@@ -13,7 +13,7 @@ Both were found on 2026-12-29 by reading code. Neither has changed a score: they
 - `fetchBundleByPath` in `api/_lib/takeit-bundle-loader.ts` downloads the path the manifest gives and runs `assertBundleCompat`, which checks the structure. Nothing compares the file's `alert_type` or `version` with the alert type and path that were asked for.
 - Example: the manifest's `lottery` entry holds the silentboom path. Lottery fires are scored with the silentboom model, and nothing reports it.
 - Correcting the manifest may not help a warm instance. `refreshBundle` rebuilds the lottery path from the cached bundle's `version` (`pathnameForVersion`). When both files carry one version, as today's do (`v2026-05-16`), that path equals the corrected entry, so the wrong model stays cached.
-- The sidecar doesn't catch this one. It never reads a row's model from the manifest: `load_bundle(alert_type, version)` in `sidecar/src/takeit_bundles.py` builds the path from the row. In the example it loads the real lottery model and explains a score that another model gave.
+- The sidecar doesn't catch this one for a row. It never reads a row's model from the manifest: `load_bundle(alert_type, version)` in `sidecar/src/takeit_bundles.py` builds the path from the row. In the example it loads the real lottery model and explains a score that another model gave. Only when it starts does it read the manifest, to load both models early (`current_versions`): there it logs the swapped path and loads neither until a row needs one.
 - Two writers can create a bad manifest. `scripts/takeit-rollback.mjs` writes `PATH_OVERRIDE` without comparing it with `FEED`. `scripts/upload_takeit_bundles.mjs` takes the alert type from the file's name and never reads the one inside.
 
 ### 2. A second export on one day never reaches a warm instance
@@ -58,24 +58,26 @@ The owner made two choices on 2026-12-31: score with the last good model rather 
 - the file is the wrong model (`BundleIdentityError`);
 - the file is damaged (`BundleSchemaError`);
 - anything `fetchFailureKind` already calls `error`: the path names no file, the manifest is missing or isn't JSON, Blob refuses the read;
+- the manifest is JSON but not an object, such as `null`, which today throws a `TypeError` outside every fallback;
 - the manifest has no entry for this alert type.
 
-The owner was asked about the wrong model. The other three get the same treatment because each has the same cost, and a typo in a hand edit or a damaged upload is likelier than a swapped feed. A damaged file is still never scored with, which is what `2026-05-28-takeit-reliability-hardening.md` (1.1) asked for.
+The owner was asked about the wrong model. The others get the same treatment because each has the same cost, and a typo in a hand edit or a damaged upload is likelier than a swapped feed. A damaged file is still never scored with, which is what `2026-05-28-takeit-reliability-hardening.md` (1.1) asked for.
 
 **The last good model** is, in this order:
 
 1. the bundle this instance has cached, whatever its age;
 2. the bundle at the path recorded in Upstash, loaded through the same two checks. It is skipped when it is the path that just failed.
 
-**The record.** After a fresh download from the manifest passes both checks, the loader writes its path under `takeit:last-good:v1:<alertType>`, through `writeLastGood` in `api/_lib/last-good-cache.ts`.
+**The record.** Whenever the manifest names a model that passed both checks, the loader writes its path under `takeit:last-good:v1:<alertType>`, through `writeLastGood` in `api/_lib/last-good-cache.ts`. That is after a fresh download, and also after a refresh that kept the cached bundle because the path is the same. The second matters after a rollback: an instance that still holds the old model never downloads it again, and without the write the record would go on naming the model that was just withdrawn.
 
 - The write isn't awaited, so it adds no time to a run. It never throws.
-- It expires after 30 days. Every cold start writes it again, so a long weekend is well inside that. One key per alert type, so nothing piles up.
-- Two instances that load at once write the same path (R6). A model loaded from the record doesn't write it.
+- It expires after 30 days. Every cold start and every 15-minute refresh writes it again, so a long weekend is well inside that. One key per alert type, so nothing piles up.
+- The last write wins (R6), and it is one path, so a repeat changes nothing. Around a rollback, a slow write from an instance that still held the withdrawn model can land last. The next refresh of any instance on the current model corrects it. A model loaded from the record doesn't write it.
 - `readLastGood` doesn't check what it returns, so the loader ignores a value that isn't a string. The two checks cover the rest.
-- `last-good-cache.ts` uses the default Redis client, which can take about a minute to give up. The loader reads through `untilDeadline`, so the record, the second download and everything before them stay inside `BUNDLE_LOAD_DEADLINE_MS` (10 s).
+- `last-good-cache.ts` uses the default Redis client, which can take about a minute to give up. So the loader reads through `untilDeadline`, and `untilDeadline` changes: it rejects at once when the signal has already aborted. Today it only listens for the abort, which is enough because nothing calls it later. The fallback would: `withRetry` can throw a bad-entry error after the deadline has passed (attempt 1 finds no file, attempt 2 hangs), and the read would then have no limit and could outlast the cron's 60 s. A read that misses the deadline counts as nothing recorded.
+- With that, the record, the second download and everything before them stay inside `BUNDLE_LOAD_DEADLINE_MS` (10 s).
 
-**In the loader's cache.** A bad entry leaves a cached bundle as it was, `fetchedAt` included. A bundle loaded from the record is cached as already expired (`fetchedAt: 0`). So an instance tries the manifest again on every run while the entry is bad: each run reports it, the last good model isn't downloaded twice, and the first run after the correction loads the right one.
+**In the loader's cache.** A bad entry leaves a cached bundle as it was, `fetchedAt` included. A bundle loaded from the record is cached as already expired (`fetchedAt: 0`). So an instance tries the manifest again on every run while the entry is bad: each run that gets an answer from Blob reports it, the last good model isn't downloaded twice, and the first run after the correction loads the right one.
 
 **What `getBundle` tells its caller.** `BundleUnavailable` gets an optional `servedVersion`: the version `getBundle` returns in place of the entry's. With no last good model, a bad entry ends as it does today: null and a report of kind `error`, or a thrown `BundleSchemaError` for a damaged file.
 
@@ -100,6 +102,8 @@ The owner was asked about the wrong model. The other three get the same treatmen
 - For a short while after a retrain, an instance can hold an older good model than the record does. If the entry goes bad in that window, two versions score side by side. Each row names its own.
 - "Last good" means the last one that passed both checks, not one that scores well. If someone edits the manifest by hand to leave a bad model and gets the entry wrong, the bad model goes on scoring. D4 makes the rollback script refuse that.
 - With Upstash down as well, or nothing recorded, a cold instance has no scores, as today.
+- A model doesn't record which lottery weights it was trained on. If a retrain moves the `takeit` weights pointer, an older lottery model from this fallback is fed the newer weights' score, as `make takeit-rollback` and a warm instance's stale model already are. No code moves that pointer today, so this can only matter at a retrain.
+- A lottery run whose scan finds no ticks returns `skipped` before it looks at the report. It writes no rows, the loader's Sentry event is still sent, and the next run with ticks is marked.
 - While the entry is bad, every run on an expired instance downloads the wrong file again (about 3.5 MB; lottery runs once a minute), sends the loader's Sentry event and a `cron-status-error` event, and turns the check-in red. A damaged file does the same today.
 
 ### D2. Every export gets its own version (settled by the owner's request)
@@ -131,7 +135,7 @@ What step 4 finds decides what it prints, and only one case stops the run:
 
 ### D4. The rollback script checks its target
 
-Before it prints or writes the new manifest, dry run included, it downloads `PATH_OVERRIDE` and applies D1's check: the file exists, is for `FEED`, and its version gives that path. A miss exits 1 and writes nothing. There is no override flag.
+Before it prints or writes the new manifest, dry run included, it downloads `PATH_OVERRIDE` and applies D1's check: the file exists, is for `FEED`, and its version gives that path and matches the version pattern. A miss exits 1 and writes nothing. There is no override flag.
 
 ### D5. No loader change for bug 2
 
@@ -163,10 +167,10 @@ Each is one commit on `fix/takeit-model-identity`. They ship in one push.
   - refused with nothing cached and nothing recorded: null, one report of kind `error` with no `servedVersion`, one Sentry exception, one bundle download. Cases: the lottery entry names the silentboom path; the file at the lottery path says `alert_type: 'silentboom'`; the file at `…_v2.json` says version `v1`; a silentboom file with an unsupported `xgb_json_schema`;
   - refused with a good bundle cached and expired: the cached bundle, with its version in `servedVersion`, and the record isn't read. The next call tries again and reports again. When the entry is right again, the next call returns the right model with no report. Both files carry one version here, which is the case that sticks today;
   - refused with nothing cached and a good path recorded: the recorded bundle and one report with its version. The next call doesn't download it again, and still reports;
-  - the same recorded fallback for each other bad entry: a damaged file, a path with no file, no entry for the alert type, a manifest that isn't JSON;
+  - the same recorded fallback for each other bad entry: a damaged file, a path with no file, no entry for the alert type, a manifest that isn't JSON, a manifest that is `null`;
   - the recorded path is the one that failed: not downloaded again. The recorded file is itself wrong, damaged or missing: null, and a Sentry warning. The recorded value isn't a string: ignored;
-  - the record's read hangs: `getBundle` still ends at its deadline;
-  - a good download records its path once. A model loaded from the record, a refresh that skipped the download and a refused file record nothing;
+  - the record's read hangs: `getBundle` still ends at its deadline. Also when the deadline has already passed: the first attempt finds no file, the retry hangs to the deadline, and the record's read hangs too;
+  - a good download records its path, and so does a refresh that kept the cached bundle because the path is the same. A model loaded from the record, a refused file and a fresh cache hit record nothing;
   - Blob gives no answer and nothing is cached: `transient`, and the record isn't read.
 - Loader tests that pass before and after: the silentboom entry with a silentboom file loads (no test loads that alert type today), and a damaged file with no last good model still throws `BundleSchemaError`.
 - Helper tests, each failing first: the first two rows of the helper's table (in the second, the prefetch fails by timeout and the kind is still `error`), and no callback with a last good model: null.
@@ -194,7 +198,7 @@ Each is one commit on `fix/takeit-model-identity`. They ship in one push.
 ### Phase 5: the rollback script (D4)
 
 - Create: `scripts/_lib/takeit-rollback.test.mjs`.
-- Modify: `scripts/takeit-rollback.mjs`, `docs/runbooks/takeit-rollback.md` (what the crons do while an entry is bad; the path form; the script now checks the target; an upload undoes a rollback; "Confirm propagation" says the detect crons log the version they score with, and they don't, so it points to `takeit_model_version` on new rows instead).
+- Modify: `scripts/takeit-rollback.mjs`, `docs/runbooks/takeit-rollback.md` (what the crons do while an entry is bad; the path form; the script now checks the target; an upload undoes a rollback; if a retrain moved the `takeit` weights pointer, move it back with the model; "Confirm propagation" says the detect crons log the version they score with, and they don't, so it points to `takeit_model_version` on new rows instead).
 - Same environment variables, output and exit codes as today, plus the new refusal.
 - Tests: a good flip; the other feed's path; a missing blob; a file whose version doesn't give its path; a dry run with a bad target exits 1; a dry run with a good one writes nothing; no arguments only prints.
 
