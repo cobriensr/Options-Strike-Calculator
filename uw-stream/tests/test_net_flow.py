@@ -1077,6 +1077,46 @@ def test_place_with_all_1000_slots_taken_returns_the_row_as_no_slot():
     assert (placed, repeats) == ([], [])
 
 
+def test_place_searches_each_ticker_and_millisecond_from_its_own_slot_0():
+    pending = [
+        _row(_MS, ncv=1),
+        _row(_MS, ncv=2),
+        _row(_MS, ncv=3),
+        _row(_MS, "QQQ", ncv=1),  # another ticker: its own slot 0
+        _row(_us(1000), ncv=1),  # the next millisecond: its own slot 0
+        _row(_MS, ncv=4),  # back to the first: on from slot 3
+    ]
+
+    placed, repeats, no_slot = net_flow._place(pending, [])
+
+    assert [row[_TS] for row in placed] == [_us(0), _us(1), _us(2), _us(0), _us(1000), _us(3)]
+    assert (repeats, no_slot) == ([], [])
+
+
+def test_place_does_not_search_a_full_millisecond_from_slot_0_for_each_row(monkeypatch):
+    # ``_place`` runs on the event loop. 1,001 different ticks in one millisecond, each
+    # searched from slot 0, would work out about 500,000 slot stamps.
+    offsets: list[int] = []
+
+    def counted_timedelta(*, microseconds: int) -> timedelta:
+        offsets.append(microseconds)
+        return timedelta(microseconds=microseconds)
+
+    pending = [_row(_MS, ncv=k) for k in range(1001)]
+    # The next millisecond's first slot is taken too, so a search that ran past 999 would
+    # give the last row a slot there.
+    stored = [_stored(_us(1000))]
+    monkeypatch.setattr(net_flow, "timedelta", counted_timedelta)
+
+    placed, repeats, no_slot = net_flow._place(pending, stored)
+
+    assert [row[_TS] for row in placed] == [_us(k) for k in range(1000)]
+    assert _ids(no_slot) == _ids(pending[1000:])
+    assert repeats == []
+    # The lower bound shows the count is live; the upper one is a few stamps a row.
+    assert len(placed) <= len(offsets) <= 3 * len(pending)
+
+
 def test_functions_leave_their_inputs_unchanged():
     rows = [_row(_us(456)), _row(_us(456)), _row(_MS, ncv=7), _row(_MS, "QQQ")]
     stored = [_stored(_MS), _stored(_us(1), ncv=9)]

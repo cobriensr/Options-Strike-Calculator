@@ -178,6 +178,10 @@ def _place(
     """
     held = {(ticker, _ms_floor(ts), amounts) for ticker, ts, amounts in stored}
     taken = {(ticker, ts) for ticker, ts, _ in stored}
+    # (ticker, millisecond) → the k its next slot search starts at. It only moves forward: this
+    # call takes slots and frees none, so every slot below it is still taken. Searching each
+    # row from k=0 would be quadratic in a burst, on the event loop.
+    cursors: dict[tuple[str, datetime], int] = {}
     placed: list[tuple] = []
     repeats: list[tuple] = []
     no_slot: list[tuple] = []
@@ -188,11 +192,14 @@ def _place(
         if tick in held:
             repeats.append(row)
             continue
-        slots = (ms + timedelta(microseconds=k) for k in range(_SLOTS_PER_MS))
-        slot = next((at for at in slots if (ticker, at) not in taken), None)
-        if slot is None:
+        k = cursors.get((ticker, ms), 0)
+        while k < _SLOTS_PER_MS and (ticker, ms + timedelta(microseconds=k)) in taken:
+            k += 1
+        cursors[ticker, ms] = k
+        if k == _SLOTS_PER_MS:
             no_slot.append(row)
             continue
+        slot = ms + timedelta(microseconds=k)
         taken.add((ticker, slot))
         held.add(tick)
         placed.append(_with_ts(row, slot))
