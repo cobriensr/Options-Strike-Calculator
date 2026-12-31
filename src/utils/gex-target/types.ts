@@ -109,7 +109,13 @@ export interface MagnetFeatures {
   deltaPct_5m: number | null;
   deltaPct_20m: number | null;
   deltaPct_60m: number | null;
-  /** (callVol - putVol) / (callVol + putVol), in [-1, 1]. */
+  /**
+   * Call share of the strike's gamma volume:
+   * (|callVol| - |putVol|) / (|callVol| + |putVol|), in [-1, 1], and 0
+   * when both are 0. Sizes, because UW sends put volume as a negative
+   * number. A stored value larger than 1 in size is on the old scale and
+   * reads as no value.
+   */
   callRatio: number;
   /** Net charm (dDelta/dt) at the strike, signed. Scored in v1. */
   charmNet: number;

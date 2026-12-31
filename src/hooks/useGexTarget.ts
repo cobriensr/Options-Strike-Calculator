@@ -157,15 +157,14 @@ export interface UseGexTargetReturn {
   /** Previous session close (SPX), or null if not available. */
   previousClose: number | null;
   /**
-   * Strike with the highest call-volume dominance in the OI leaderboard of
-   * the first (opening) snapshot for the active date. Derived from the strike
-   * with the most positive `callRatio` = (callVol - putVol) / (callVol + putVol).
-   * Null until the bulk load resolves.
+   * Call Wall: the strike with the largest `|callGexDollars|` in the OI
+   * leaderboard of the first (opening) snapshot for the active date. Fixed for
+   * the day. Null until the bulk load resolves.
    */
   openingCallStrike: number | null;
   /**
-   * Strike with the highest put-volume dominance (most negative `callRatio`)
-   * in the OI leaderboard of the first snapshot. Null until bulk load resolves.
+   * Put Wall: the strike with the largest `|putGexDollars|` in the OI
+   * leaderboard of the first snapshot. Null until the bulk load resolves.
    */
   openingPutStrike: number | null;
 
