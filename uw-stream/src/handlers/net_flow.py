@@ -133,8 +133,8 @@ def _place(
 ) -> tuple[list[tuple], list[tuple], list[tuple]]:
     """(placed rows with their new ts, repeats, rows with no free slot), each in flush order.
 
-    ``pending`` must hold no two rows of one (ticker, millisecond) with equal amounts
-    (``_group`` drops those), so only a stored row can make one a repeat.
+    A row is a repeat when a stored row, or a row this call placed earlier, has its
+    ticker, millisecond and amounts.
     """
     held = {(ticker, _ms_floor(ts), amounts) for ticker, ts, amounts in stored}
     taken = {(ticker, ts) for ticker, ts, _ in stored}
@@ -144,7 +144,8 @@ def _place(
     for row in pending:
         ticker = row[_TICKER_INDEX]
         ms = _ms_floor(row[_TS_INDEX])
-        if (ticker, ms, _amounts(row)) in held:
+        tick = (ticker, ms, _amounts(row))
+        if tick in held:
             repeats.append(row)
             continue
         slots = (ms + timedelta(microseconds=k) for k in range(_SLOTS_PER_MS))
@@ -153,6 +154,7 @@ def _place(
             no_slot.append(row)
             continue
         taken.add((ticker, slot))
+        held.add(tick)
         placed.append(_with_ts(row, slot))
     return placed, repeats, no_slot
 

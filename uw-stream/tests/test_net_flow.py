@@ -993,6 +993,33 @@ def test_place_gives_a_sub_ms_row_a_slot_of_its_own_millisecond():
     assert [row[_TS] for row in placed] == [_us(1)]
 
 
+def test_place_counts_an_equal_row_it_placed_earlier_as_a_repeat():
+    # Spec, "How" step 5: a stored row, or one placed earlier in this step.
+    first, twin = _row(_MS), _row(_MS)
+
+    placed, repeats, no_slot = net_flow._place([first, twin], [])
+
+    assert [row[_TS] for row in placed] == [_MS]
+    assert _ids(repeats) == _ids([twin])
+    assert no_slot == []
+
+    # Equal amounts in another millisecond or under another ticker are not a twin.
+    apart = [_row(_MS), _row(_us(1000)), _row(_MS, "QQQ")]
+
+    placed, repeats, _ = net_flow._place(apart, [])
+
+    assert [row[_TS] for row in placed] == [_MS, _us(1000), _MS]
+    assert repeats == []
+
+    # A row that got no slot was not placed, so its twin is not a repeat of it.
+    full = [_stored(_us(k), ncv=100 + k) for k in range(1000)]
+
+    _, repeats, no_slot = net_flow._place([first, twin], full)
+
+    assert _ids(no_slot) == _ids([first, twin])
+    assert repeats == []
+
+
 def test_place_resend_burst():
     # Spec, "How" step 2: B is stored at slot 0; a flush then brings A, and B again.
     b_stored = _stored(_MS, "SPX", ncv=8)
