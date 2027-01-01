@@ -709,7 +709,7 @@ def forward_candidates(ledger_store, locked: LockedPlan, locked_at: datetime) ->
   - None of these happened in the 80 sessions with fires (of 84 trading sessions) from 2026-09-01 to 2026-12-30.
   - Default: stuck stays stuck and loud (the stderr line, the finish record's `stuck`, the report). Nothing is counted on unsettled data.
   - Rejected for now: counting a stuck session as settled on whatever values it holds. That lets unchecked data into a verdict.
-- **F14: the fill check may wake the database at night.** The owner's rule keeps Neon SQL out of 18:00–05:00 CT so the compute can sleep. For a forward run's one short read-only query, the owner allows the wake (2026-12-31).
+- **F14: the fill check may wake the database at night.** The owner's rule keeps Neon SQL out of 18:00–05:00 CT so the compute can sleep. For a forward run's one short read-only query, the owner allows the wake (2026-12-31). F20 made it two queries, one at the start and one at the finish.
   - Why: research often runs at night (the spec's reason for rejecting Option B), and refusing then would waste the run.
   - The wake stays short: one `GROUP BY` query under a 60 s `statement_timeout`, then the connection closes.
   - Rejected: refusing a forward run from 18:00 to 05:00 CT.
@@ -723,6 +723,14 @@ def forward_candidates(ledger_store, locked: LockedPlan, locked_at: datetime) ->
   - The ledger refuses any date before a run's window (`Run.observe_dates`), so a window starting at the lock day would bar every such study.
   - Forward runs start after the counted confirmatory run, which closes the holdout, so reading old dates is no new look at it.
   - Rejected: the lock day, as first written.
+- **F19: the first ok finish to land counts, for good** (owner, 2026-12-31, after the final review's I2 and the second reader's claim 3). `family.counted_run` orders by the finish.json object's LastModified, then the start, then the run id, for the confirmatory counted run and the forward verdict's run alike.
+  - Why: by start order, a run that started earlier but finished later replaced the counted run after its result was seen, so letting a slow run finish, or stopping it, chose between two results.
+  - The report also refuses a verdict from a forward run whose start names another counted run, and one report uses one counted run.
+  - Rejected: a finish landing over 24 h after its start never counts (misses short overlaps); leaving it for 6b.
+- **F20: the fill check asks at the start too** (owner, 2026-12-31, after the second reader's claim 4). This amends F14: a forward run makes two short read-only queries, one before the study reads and one at the finish, and a session pending at either counts as pending.
+  - Why: the finish alone showed the fires settled at the finish, not when the study read them, so a run could end `ok` on provisional values the tape pass corrected mid-run.
+  - A start whose fill check cannot run is refused, with nothing written. A study that reads an export must take it after the tape pass; neither query can see an export.
+  - Rejected: one query at the start only (misses a tape day re-landed mid-run); the finish only, as built first.
 
 **The author's:**
 
