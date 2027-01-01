@@ -2,7 +2,7 @@
 
 **Goal:** `npm run review -- --github` runs a branch's full gate on GitHub's Windows machines instead of the owner's PC, and a pass counts like a local one.
 
-**Status:** APPROVED by the owner on 2026-12-31. The trial (Phase 1) is done: the full gate passes on GitHub's Windows machines in about 9 minutes. Phases 2 to 6 wait for the app-lane branch to reach `main`.
+**Status:** APPROVED by the owner on 2026-12-31. The trial (Phase 1) is done: the full gate passes on GitHub's Windows machines in about 9 minutes. Phases 2 to 6 are being built since 2027-01-01, when the app lane reached `main` (`239fcacac`).
 
 ## Why
 
@@ -13,7 +13,7 @@
 
 **How many can move.** Since branch gates went live (07:11 CT on 12-31), 9 full gates passed by 19:46 CT. By the rules below, 6 could have run on GitHub: about 2 hours of a 12.5 hour stretch, at a median of 20 min each. The other 3 were on a branch that changes the gate's own machinery.
 
-**Two other changes aim at the same two problems,** so these numbers may shrink by themselves. One runs every local gate at a lower CPU priority (being built, branch `fix/gate-low-priority`). The other lets an app gate of a few tests run beside a full one (the app-lane branch, `4caaff196`, not pushed). Neither takes the full gate's work off the PC.
+**Two other changes aim at the same two problems,** so these numbers may shrink by themselves. One runs every local gate at a lower CPU priority (`70e0ca8f8`, live since 2026-12-31). The other lets an app gate of a few tests run beside a full one (`239fcacac`, live since 2027-01-01). Neither takes the full gate's work off the PC.
 
 Source for the numbers: `gate-runs.jsonl` and `gate-full-seals.jsonl` in the git common dir, read 2026-12-31 21:16 CT.
 
@@ -150,7 +150,7 @@ The repo is public. A snapshot can be read by anyone who finds its tag or its co
    - **`npm ci` takes 58 to 107 s** in every job, with no cache.
    - **Vercel and CodeQL started nothing** for either tag.
    - **Pushes to `main` overlapped both runs.** Their jobs waited at most 40 s, usually a few seconds.
-   - The trial's file runs each check step after an earlier one failed, and `verdict` after another job failed. Phase 2 keeps the first and drops the second.
+   - The trial's file runs each check step after an earlier one failed, and `verdict` after another job failed. Phase 2 drops the second. It keeps the first, but only when the setup before it worked: a check step runs only if `npm ci` passed, and the tooling syntax check only if Python was installed too. Otherwise a broken install would fail every check, and the outcome table would read "Failed" where it should read "No verdict".
 
 2. **The workflow lands on `main`,** with its block in `scripts/_lib/ci-split.test.mjs`, and as a `guarded` file in `gate-plan.mjs` whose rule runs that test. Until Phase 4 nothing uses it.
 3. **Two writers and a given tree:** `scripts/_lib/full-gate-record.mjs` (append, and the run id) and `scripts/_lib/review-gate.mjs` (seal a given tree, and the new flag in `planFlags`), with their tests.
@@ -160,8 +160,8 @@ The repo is public. A snapshot can be read by anyone who finds its tag or its co
 5. **The messages and the instructions:** the sentence in `gate-plan.mjs`, `full-gate-record.mjs` and `full-gate-push.mjs`, with their tests, then `CLAUDE.md` ("Commit gate"), `.claude/agents/implementer.md` and `scripts/README.md`.
 6. **Measure,** in the follow-up list, after the first 5 GitHub passes: how many gates moved, how long they took, and the misses. A miss is a local gate, or CI on `main`, that fails on files a GitHub pass had covered. One miss turns the instruction off until it is explained. Five is enough to see whether it works in daily use.
 
-- **Phases 2 to 5 are blocked by the app-lane branch,** which rewrites three of these files and isn't pushed. They start from `main` once it lands. Phase 1 isn't blocked.
-- Phases 2 to 5 change the gate itself, so their full gates run on the PC.
+- Phases 2 to 5 change the gate itself, so their full gates run on the PC. Phases 2 and 3 go out in one push, because each push needs a full gate and neither does anything before Phase 4.
+- Phase 5 comes after the app lane's own docs change, which edits the same lines of `CLAUDE.md` and `scripts/README.md`.
 
 **To undo:** make the command refuse every change, with one line in `full-gate-paths.mjs`, and take the sentence out of the messages. Nothing else depends on it.
 
