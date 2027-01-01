@@ -333,7 +333,7 @@ WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped
       not a range up to `HEAD`: a later `uw-stream/` commit from other work would fall inside such a range.
       Outside the window the pre-push hook refuses it; the override needs the owner's go (open question 1). Then tell
       the owner what failed.
-- [ ] **Step 7: Record** an "As built" note in the spec's "P4: step 3" with Edit: commits, deploy id, push time,
+- [x] **Step 7: Record** an "As built" note in the spec's "P4: step 3" with Edit: commits, deploy id, push time,
       what the watch saw.
 
 ### Task 5 (controller): Measure once more and close P4

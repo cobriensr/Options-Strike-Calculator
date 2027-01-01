@@ -773,6 +773,33 @@ Mon 2027-01-04 16:00–16:45 CT window, and settled the plan's open questions:
 - No fallback to `VALUES`.
 - The table shape is kept for the life of the process, with no time limit.
 
+Later on 2026-12-31 the owner moved the push up to that day. It went out with another session's net_flow
+fix on top, which also changes `db.py` (`bulk_insert_returning_keys`, and a shared `_run_batch_with_retry`).
+The owner approved that `db.py` change too. A revert of P4 alone would then conflict, so the go for one
+revert commit now covers either the net_flow fix alone or P4 and the fix together. The session that pushed
+holds that go.
+
+### P4: step 3, as built (2026-12-31)
+
+- **Pushed** 2026-12-31 16:06 CT, on top of the IV feed (`0c195c8fc`). Step 3 is `0c195c8fc..478908bcd`,
+  19 commits, the same patches as the reviewed branch, and `db.py` at `478908bcd` is byte for byte the
+  version the owner approved. The net_flow fix follows as `478908bcd..4efff7911`, 21 commits.
+- **Deploy:** Railway deployment `bbd9679d` reached SUCCESS at 16:06:35 CT. The old process released
+  the lease before the new one took it, with no overlap. All 9 sockets joined, the first minute line had
+  no drops, and there were no warning or error lines.
+- **First live flush:** at 16:35 CT `ws_gex_strike_expiry` wrote 4 flushes and 5,704 rows with none
+  dropped. `db insert path` showed `path=unnest reason=ok`, and Neon had the new rows. Through the 17:22 CT
+  check there were no failed flushes, split recoveries, shape rejects or transient database errors, and
+  no uw-stream Sentry issue.
+- **Later deploy:** the storm-alert change redeployed uw-stream at 17:38 CT (`49b601ec3`, deployment
+  `81bc1a26`), so later flushes run there, with Step 3 unchanged.
+- **Revert:** `git revert --no-commit 478908bcd..4efff7911` undoes the net_flow fix alone, and
+  `0c195c8fc..4efff7911` undoes P4 as well; each is then one commit. Both were tried on `49b601ec3` and
+  applied cleanly, with ruff and the uw-stream suite passing.
+- **Still open:** the other tables and net_flow had not flushed yet; their first writes come at the
+  Sun 2027-01-03 17:00 CT reopen and the Mon 01-04 08:30 CT open. Plan Task 5, the re-measure, runs after
+  the first full trading session on Step 3.
+
 ### P4: files
 
 - Step 2: `uw-stream/src/db.py`, `uw-stream/tests/test_db_bulk.py`, a new scan test
