@@ -28,8 +28,10 @@ from the plan's lock time, the calendar and that run's daily file, and judged at
 the family's threshold (`verdict.forward_verdict`). A later `ok` forward run is
 flagged when its rows under the verdict differ. A forward run the report cannot
 account for is a problem. So is one that records a variant that is no candidate or
-rival, and an `ok` or `incomplete` one that does not record them all: a run that
-died part-way declared only what it had got to.
+rival, or a candidate or rival with params other than the counted confirmatory
+run's, and an `ok` or `incomplete` one that does not record them all: a run that
+died part-way declared only what it had got to. Where the run that counts is one of
+these, there is no verdict: it could stand on a rule nobody picked.
 
 This is the owner's check before a finding is traded: it shows every run behind a
 study and how many candidates they tried. The text is markdown-shaped and is
@@ -50,10 +52,10 @@ A field the report cannot read (the record failed its integrity check, is not
 JSON, or the field is not what the helper writes) is printed as `unreadable`, and
 the run counts toward `problems`, as do every object the helper never writes, every
 plan object that does not count, every confirmatory or forward run the report cannot
-account for, every forward run with the wrong variants (above), candidates it cannot
-pick, every later forward run whose rows it cannot compare and every historical or
-forward verdict it cannot compute. A run with an unreadable record still gets its
-section.
+account for, every forward run with the wrong variants or params (above),
+candidates it cannot pick, every later forward run whose rows it cannot compare and
+every historical or forward verdict it cannot compute. A run with an unreadable
+record still gets its section.
 """
 
 from __future__ import annotations
@@ -89,9 +91,9 @@ class Report:
     text: str
     # Runs with an unreadable record or field, objects the helper never writes,
     # plan objects that do not count, confirmatory and forward runs the report
-    # cannot account for, forward runs with the wrong variants, candidates it could
-    # not pick, later runs whose rows it could not compare and historical and
-    # forward verdicts it could not compute.
+    # cannot account for, forward runs with the wrong variants or params,
+    # candidates it could not pick, later runs whose rows it could not compare and
+    # historical and forward verdicts it could not compute.
     problems: int
 
 
@@ -384,6 +386,7 @@ class _PlanRun:
     facts: family.RunFacts
     variants: tuple[str, ...] | None  # the finish's variant names; None = none read
     daily_sha256: str | None  # of the finish's daily file entry; None = no entry
+    params_digests: tuple[tuple[str, str], ...]  # (name, digest); empty if none read
 
 
 @dataclass
@@ -525,7 +528,7 @@ def _render_run(
             names = records.variant_names(found)
             digest = records.daily_sha256_of(finish)
             kept = runs.confirmatory if facts.mode == "confirmatory" else runs.forward
-            kept.append(_PlanRun(facts, names, digest))
+            kept.append(_PlanRun(facts, names, digest, tuple(found or ())))
     return section.lines
 
 
@@ -610,8 +613,7 @@ def _family_lines(one: family.Family, book: _Book, tally: tuple[int, int]) -> li
         "| --- | --- | --- | --- | --- |",
         *rows,
         "",
-        f"- {passed} of {tried} of this study's forward candidates passed; m = {m} "
-        "across the family",
+        f"- {passed} of {tried} of this study's forward candidates passed",
         f"- m = {m}, forward p ≤ {bar:.6g}",
         *understated_lines(book.scan),
     ]
@@ -804,6 +806,8 @@ def _judge_forward(
     `LedgerError`."""
     end = run.facts.declared_end
     assert end is not None  # an accountable forward run declared one
+    if run.variants is None:
+        raise store.LedgerError("the variants of its finish record cannot be read")
     # From the lock's day, not the tune start: the holiday table is short.
     after_lock = sessions.trading_days(forward.lock_day(locked_at), end)
     eligible = forward.eligible_sessions(locked_at, after_lock)
@@ -884,6 +888,38 @@ def _compared(
     return "rows under the verdict differ from the verdict's run", False
 
 
+def _variant_faults(run: _PlanRun, wanted: Mapping[str, str | None]) -> list[str]:
+    """What is wrong with the variants `run` records, beside `wanted`: each
+    candidate and rival with the digest of the params the counted confirmatory run
+    recorded for it. One clause each, to follow the run's name; none when nothing
+    is wrong, or when the run gives no list to judge."""
+    if run.variants is None:
+        return []
+    faults: list[str] = []
+    extra = set(run.variants) - set(wanted)
+    if extra:
+        faults.append(
+            "records variants that are not candidates or rivals: "
+            f"{_joined(sorted(extra))}"
+        )
+    # A run that died part-way declared only what it had got to.
+    if run.facts.status in ("ok", "incomplete"):
+        lacking = set(wanted) - set(run.variants)
+        if lacking:
+            faults.append(
+                "does not record these candidates or rivals: "
+                f"{_joined(sorted(lacking))}"
+            )
+    other = {
+        name
+        for name, digest in run.params_digests
+        if name in wanted and digest != wanted[name]
+    }
+    if other:
+        faults.append(f"records other params for {_joined(sorted(other))}")
+    return faults
+
+
 def _forward_part(
     ledger_store: store.LedgerStore,
     view: records.PlanView,
@@ -933,11 +969,19 @@ def _forward_part(
         [run.facts for run in runs], *named, mode="forward", after=after
     )
     first = next((run for run in runs if run.facts is counted), None)
+    faults: dict[str, list[str]] = {}
+    if found is not None:
+        wanted = {name: records.params_key(one) for name, one in found.params.items()}
+        faults = {run.facts.run_id: _variant_faults(run, wanted) for run in runs}
     judged: _Judged | None = None
     if first is None:
         outcome = ["- forward verdict: none yet: no forward run counts"]
     elif found is None:
         outcome = ["- forward verdict: not computed: the candidates are not known"]
+    elif faults[first.facts.run_id]:
+        # It could stand on a rule nobody picked. The run's line counts the problem.
+        why = "; ".join(faults[first.facts.run_id])
+        outcome = [f"- forward verdict: not computed: run `{first.facts.run_id}` {why}"]
     else:
         try:
             judged = _judge_forward(
@@ -954,9 +998,6 @@ def _forward_part(
         else:
             outcome = _judged_lines(judged, first, head, locked.locked_sha, alpha)
 
-    expected = None
-    if found is not None:
-        expected = {*found.names, *(name for name, _ in locked.plan.rivals)}
     lines.append("- forward runs:")
     after_first = False
     for run in runs:
@@ -966,24 +1007,9 @@ def _forward_part(
         notes = [f"cannot be accounted for: {'; '.join(why)}"] if why else []
         if run.facts.status == "ok" and run.facts.code_check != "passed":
             notes.append("code check not passed")
-        extra: set[str] = set()
-        lacking: set[str] = set()
-        if expected is not None and run.variants is not None:
-            extra = set(run.variants) - expected
-            # A run that died part-way declared only what it had got to.
-            if run.facts.status in ("ok", "incomplete"):
-                lacking = expected - set(run.variants)
-        if extra:
-            notes.append(
-                "it records variants that are not candidates or rivals: "
-                f"{_joined(sorted(extra))}"
-            )
-        if lacking:
-            notes.append(
-                "it does not record these candidates or rivals: "
-                f"{_joined(sorted(lacking))}"
-            )
-        problems += bool(why or extra or lacking)
+        own = faults.get(run.facts.run_id, [])
+        notes.extend(f"it {fault}" for fault in own)
+        problems += bool(why or own)
         if run is first:
             notes.append("the verdict's run")
             after_first = True

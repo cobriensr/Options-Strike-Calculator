@@ -475,7 +475,7 @@ def word(record: dict[str, Any] | None, name: str) -> str | None:
     return None
 
 
-def _params_key(params: dict[str, Any]) -> str | None:
+def params_key(params: dict[str, Any]) -> str | None:
     """A digest of a variant's params, equal for equal params whatever their key
     order. A digest and not the text, so the tally holds 32 bytes for each
     distinct set of params."""
@@ -499,7 +499,7 @@ def variants_of(finish: dict[str, Any] | None) -> list[tuple[str, str]] | None:
         name, params = item.get("name"), item.get("params")
         if not isinstance(name, str) or not isinstance(params, dict):
             return None
-        key = _params_key(params)
+        key = params_key(params)
         if key is None:
             return None
         found.append((name, key))

@@ -1438,10 +1438,12 @@ def seed_run(
     code_check: str | None = "passed",
     declared_end: date | None = None,
     forward_block: Any = None,
+    variant_params: dict[str, Any] | None = None,
 ) -> str:
     """Put a run's records and daily file, its start stamped `at`: a confirmatory
     run unless `mode` says not. A forward run declares `declared_end`, and its
-    finish holds `forward_block` when one is given."""
+    finish holds `forward_block` when one is given. Each of `variants` has its
+    `variant_params`, or none."""
     run_id = run_id or ledger.mint_run_id(at)
     body = daily() if body is None else body
     end = None if declared_end is None else declared_end.isoformat()
@@ -1467,7 +1469,10 @@ def seed_run(
         "status": status,
         "error": None,
         "metrics": {},
-        "variants": [{"name": name, "params": {}} for name in variants],
+        "variants": [
+            {"name": name, "params": (variant_params or {}).get(name, {})}
+            for name in variants
+        ],
         "observed_window": {
             "start": HOLDOUT[0].isoformat(),
             "end": HOLDOUT[-1].isoformat(),
@@ -2650,6 +2655,7 @@ def counted_plan(
     plan_id: str = PLAN_ID,
     candidates: tuple[str, ...] = ("v1",),
     at: datetime = RUN_AT,
+    variant_params: dict[str, Any] | None = None,
     **changes: Any,
 ) -> tuple[str, str]:
     """A forward plan and its counted confirmatory run: (plan_sha256, run id)."""
@@ -2664,6 +2670,7 @@ def counted_plan(
         plan_id=plan_id,
         variants=names,
         body=daily(variants=names),
+        variant_params=variant_params,
     )
     return digest, run_id
 
@@ -2926,10 +2933,9 @@ def test_the_forward_part_shows_each_candidates_verdict_at_the_family_threshold(
     )
     assert "- 1 of 1 forward candidates passed at p ≤ 0.025" in part
     # The study's tally adds its two plans up.
-    assert (
-        "- 1 of 2 of this study's forward candidates passed; m = 2 across the family"
-        in plan_block(result.text, plan_id="five-v1")
-    )
+    block = plan_block(result.text, plan_id="five-v1")
+    assert "- 1 of 2 of this study's forward candidates passed" in block
+    assert [line for line in block if "m = " in line] == ["- m = 2, forward p ≤ 0.025"]
 
 
 def test_the_family_line_counts_this_studys_passed_candidates(fake, verifies):
@@ -2948,17 +2954,14 @@ def test_the_family_line_counts_this_studys_passed_candidates(fake, verifies):
     assert result.problems == 0
     block = plan_block(result.text)
     at = block.index("- m = 3, forward p ≤ 0.0166667")
-    assert block[at - 1] == (
-        "- 1 of 2 of this study's forward candidates passed; m = 3 across the family"
-    )
+    assert block[at - 1] == "- 1 of 2 of this study's forward candidates passed"
     assert "- 1 of 2 forward candidates passed at p ≤ 0.0166667" in block
     assert any(line.startswith("- candidate v1: pass, ") for line in block)
     assert any(line.startswith("- candidate v2: fail, ") for line in block)
     # A family report counts each study's passes under its own plans.
     together = report.family_report(store.open_store(), STUDY, now=PLANS_BUILT)
-    assert (
-        "- 0 of 1 of this study's forward candidates passed; m = 3 across the family"
-        in plan_block(together.text, OTHER)
+    assert "- 0 of 1 of this study's forward candidates passed" in plan_block(
+        together.text, OTHER
     )
 
 
@@ -2971,9 +2974,8 @@ def test_the_family_line_adds_up_the_passes_of_this_studys_plans(fake, verifies)
     result = study_report_now()
 
     assert result.problems == 0
-    assert (
-        "- 2 of 2 of this study's forward candidates passed; m = 2 across the family"
-        in plan_block(result.text, plan_id="one-v1")
+    assert "- 2 of 2 of this study's forward candidates passed" in plan_block(
+        result.text, plan_id="one-v1"
     )
 
 
@@ -2982,10 +2984,7 @@ def test_a_study_with_no_verdict_yet_counts_no_passed_candidate(fake, verifies):
 
     block = plan_block(study_report_now().text)
 
-    assert (
-        "- 0 of 1 of this study's forward candidates passed; m = 1 across the family"
-        in block
-    )
+    assert "- 0 of 1 of this study's forward candidates passed" in block
 
 
 def test_a_starved_set_is_inconclusive_and_counts_its_sessions_with_trades(
@@ -3051,29 +3050,160 @@ EXTRA = "it records variants that are not candidates or rivals: "
 LACKING = "it does not record these candidates or rivals: "
 
 
+def no_verdict(part: list[str], run_id: str, why: str) -> None:
+    """The Forward part gives no verdict from the run that counts, and says why."""
+    line = f"- forward verdict: not computed: run `{run_id}` {why}"
+    assert line in part, part
+    assert not any(line.startswith("- candidate ") for line in part)
+    assert not any("forward candidates passed" in line for line in part)
+
+
 @pytest.mark.parametrize(
-    "names, problems, note",
+    "names, note",
     [
-        (("current", "v1", "x"), 1, f"{EXTRA}x"),
-        (("v1",), 2, f"{LACKING}current"),
-        (("current",), 2, f"{LACKING}v1"),
+        (("current", "v1", "x"), f"{EXTRA}x"),
+        (("v1",), f"{LACKING}current"),
+        (("current",), f"{LACKING}v1"),
     ],
     ids=["another-variant", "no-rival", "no-candidate"],
 )
 def test_a_forward_run_recording_another_variant_is_a_problem(
-    names, problems, note, fake, verifies
+    names, note, fake, verifies
 ):
     digest, _ = counted_plan(fake)
-    run_id = seed_forward(fake, digest, names=names)
+    # The file has every row, so only the record's variants stop the verdict.
+    run_id = seed_forward(fake, digest, names=names, body=forward_daily())
 
     result = study_report_now()
 
-    # One for the run; where its file lacks a row the verdict needs, one for that.
-    assert result.problems == problems
+    assert result.problems == 1
     part = forward_part(result.text)
     assert listed(part, run_id).endswith(f": {note}; the verdict's run")
-    judged = [line for line in part if line.startswith("- candidate v1: ")]
-    assert len(judged) == (1 if problems == 1 else 0)
+    no_verdict(part, run_id, note.removeprefix("it "))
+    assert "- 0 of 1 of this study's forward candidates passed" in plan_block(
+        result.text
+    )
+
+
+@pytest.mark.parametrize(
+    "recorded, forward, name",
+    [
+        ({"v1": {"k": 2}}, {"v1": {"k": 999}}, "v1"),
+        ({"v1": {"k": 2}}, {"v1": {"k": 2.0}}, "v1"),
+        ({"v1": {"k": 2}}, {}, "v1"),
+        ({}, {"current": {"stop": 1}}, "current"),
+    ],
+    ids=["another-value", "a-float", "no-params", "the-rival"],
+)
+def test_a_forward_run_with_other_params_gets_no_verdict(
+    recorded, forward, name, fake, verifies
+):
+    digest, _ = counted_plan(fake, variant_params=recorded)
+    run_id = seed_forward(fake, digest, variant_params=forward)
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    part = forward_part(result.text)
+    why = f"records other params for {name}"
+    assert listed(part, run_id).endswith(f": it {why}; the verdict's run")
+    no_verdict(part, run_id, why)
+
+
+def test_params_in_another_key_order_are_the_same_params(fake, verifies):
+    params = {"v1": {"a": 1, "b": 2}}
+    digest, _ = counted_plan(fake, variant_params=params)
+    run_id = seed_forward(fake, digest, variant_params=params)
+    key = run_key(run_id, "finish.json")
+    finish = json.loads(fake.objects[key].body)
+    next(one for one in finish["variants"] if one["name"] == "v1")["params"] = {
+        "b": 2,
+        "a": 1,
+    }
+    fake.seed(key, json.dumps(finish).encode("utf-8"))  # the keys as written
+    assert b'{"b": 2, "a": 1}' in fake.objects[key].body
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    part = forward_part(result.text)
+    assert listed(part, run_id).endswith(", status ok: the verdict's run")
+    assert any(line.startswith("- candidate v1: ") for line in part)
+
+
+def test_a_later_forward_run_with_other_params_leaves_the_verdict(fake, verifies):
+    digest, _ = counted_plan(fake)
+    seed_forward(fake, digest)
+    later = seed_forward(
+        fake,
+        digest,
+        at=LATER_AT,
+        end=LATER_THROUGH,
+        status="error",
+        variant_params={"v1": {"k": 1}},
+    )
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    part = forward_part(result.text)
+    assert listed(part, later).endswith(
+        ", status error: it records other params for v1"
+    )
+    assert any(line.startswith("- candidate v1: ") for line in part)
+
+
+def test_a_forged_name_in_the_no_verdict_line_is_escaped(fake, verifies):
+    digest, _ = counted_plan(fake)
+    names = ("current", "v1", "x\u202e\n- status: ok")
+    run_id = seed_forward(fake, digest, names=names, body=forward_daily())
+
+    result = study_report_now()
+
+    no_verdict(
+        forward_part(result.text),
+        run_id,
+        f"{EXTRA.removeprefix('it ')}x\\u202e\\x0a- status: ok",
+    )
+    assert "\u202e" not in result.text
+
+
+def test_a_forward_verdict_run_with_unreadable_variants_gets_no_verdict(fake, verifies):
+    digest, _ = counted_plan(fake)
+    run_id = seed_forward(fake, digest)
+    key = run_key(run_id, "finish.json")
+    finish = json.loads(fake.objects[key].body)
+    fake.seed(key, canonical({**finish, "variants": "v1"}))
+
+    result = study_report_now()
+
+    assert result.problems == 2  # the run's own field, and the verdict
+    part = forward_part(result.text)
+    assert (
+        f"- forward verdict: not computed from run `{run_id}`: "
+        "the variants of its finish record cannot be read" in part
+    )
+    assert not any(line.startswith("- candidate ") for line in part)
+
+
+def test_a_counted_run_that_lists_no_rival_gives_no_candidates(fake, verifies):
+    digest, counted = counted_plan(fake)
+    key = run_key(counted, "finish.json")
+    finish = json.loads(fake.objects[key].body)
+    listed_variants = [one for one in finish["variants"] if one["name"] != "current"]
+    fake.seed(key, canonical({**finish, "variants": listed_variants}))
+    seed_forward(fake, digest)
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    part = forward_part(result.text)
+    assert (
+        f"- forward candidates: not known from confirmatory run `{counted}`: "
+        "variant 'current' has no readable params in the counted confirmatory run's "
+        "finish record" in part
+    )
+    assert "- forward verdict: not computed: the candidates are not known" in part
 
 
 @pytest.mark.parametrize(
@@ -3263,10 +3393,7 @@ def test_a_forward_verdict_that_cannot_be_computed_is_a_problem(
     assert any(line.startswith(failed) for line in part), part
     assert not any("forward candidates passed" in line for line in part)
     block = plan_block(result.text)
-    assert (
-        "- 0 of 1 of this study's forward candidates passed; m = 1 across the family"
-        in block
-    )
+    assert "- 0 of 1 of this study's forward candidates passed" in block
 
 
 def test_a_declared_end_with_no_session_after_the_lock_gets_no_verdict(fake, verifies):
