@@ -507,6 +507,7 @@ def forward_candidates(ledger_store, locked: LockedPlan, locked_at: datetime) ->
 
    - `eligible_through` is the last eligible session in the window, null when there is none. It is never the declared end itself, which may be a weekend or holiday.
    - `stuck` is `forward.stuck(pending, eligible)`, and each stuck session also prints one stderr line: `research-ledger: <date> has fires not settled <n> sessions after it closed (stuck)`.
+     - As built (F20): `pending` is the union of the start's and the finish's answers, and `stuck` comes from the finish's own answer only, so a session settled by the finish is never called stuck.
 
 6. **`daily.parquet`** uploads for `incomplete` runs too, when the code check passed.
 
