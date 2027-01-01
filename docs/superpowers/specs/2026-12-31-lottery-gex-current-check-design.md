@@ -1,5 +1,7 @@
 # Lottery GEX current-reading check (2026-12-31)
 
+**Status:** shipped 2027-01-01 (`ea1c96bca`), and the 194 fires of decision 5 are deleted. See "As built" at the end.
+
 ## Goal
 
 No Periscope lottery fire while the GEX feed is missing, late or bad at the fire time, and none on a strike row that a bad ladder wrote.
@@ -288,3 +290,18 @@ The second review's two owner questions are settled as owner decisions 3 and 4.
 - `MAX_LADDER_AGE_SEC = 300`
 - non-zero `oi` rows that make a ladder good: `GEX_TARGET_CONFIG.universeSize` (10)
 - ET date: `getETDateStr`
+
+## As built (2027-01-01)
+
+- **Shipped** to `main` at about 15:59 CT, 2027-01-01, in 19 commits ending at `ea1c96bca`. The rules are in `64bd82b0c`, `1a3933960` and `2eac008a6`; the comments elsewhere are in `769f8e271`. CI and the Vercel deploy passed. The owner read the finder and types diff and said yes that day.
+- **Where it acts:** the Periscope lottery detectors stay paused on GEXBot days (`isUwTunedRulePausedForDay`). Until the owner un-pauses them, the checks run only in the backfill's `AllForDate` path, which logs refusals and counts none.
+- **Constants as specced:** `MAX_LADDER_AGE_SEC` is 300, the good-ladder count is `GEX_TARGET_CONFIG.universeSize` (10), and the metric is `periscope_lottery.gex_not_current`, live detectors only.
+- **Decision 5's cleanup** ran at 16:12:47 CT, 2027-01-01, with the approved predicate.
+  - It deleted 194 fires: 96 calls and 98 puts, ids 1843 to 13812.
+  - `periscope_lottery_fires` went from 9,269 to 9,075 rows, and 0 of the ids are left.
+  - The rows were first copied to R2 at `backups/periscope_lottery_fires_removed/2026-12-31-gex-current-refused-fires.parquet` (194 rows, sha256 `5f6b77bf959d…`) and checked there by size, ETag and download. The local copy and `apply.log` are in `docs/tmp/lottery-gex-current-2026-12-31/cleanup/`.
+  - Neon's restore point is just before 22:12:47 UTC, within its 7-day window.
+- **The 09-08/09-09 warning:** the owner kept it on 2027-01-01. It was the controller's extension of decision 5, which covered only the removal.
+- **Second reader:** Astra run `20270101-035031-ca29` made 2 claims, both labelled minor.
+  - Claim 1, that a NaN `gex_dollars` counts as non-zero, was checked at 16:13 CT. 0 of the 1,382,730 `gex_target_features` rows hold a NaN in `gex_dollars` or `call_ratio`.
+  - That run was the 15th change item, so Astra stays for changes (section 7 of the Astra spec).
