@@ -1,6 +1,8 @@
 # Futures-silence alert in uw-stream
 
-**Status:** draft, 2026-12-31 ~21:10 CT. The owner asked for it at ~20:30 CT (AskUserQuestion
+**Status:** APPROVED by the owner 2026-12-31 ~22:25 CT, with Open question 1 = reconnect
+and Open question 2 = the owner presses "Send Test Notification". Phase 1 building. Drafted
+2026-12-31 ~21:10 CT. The owner asked for it at ~20:30 CT (AskUserQuestion
 "Build it": a short spec first, then code, tests and review, shipped in a futures break).
 Reviews 1 (21:09 CT), 2 (21:29 CT) and 3 (21:47 CT), all by spec-reviewer, all revise.
 Every `author` finding is settled. Astra, the second reader, then found six real problems,
@@ -424,7 +426,7 @@ soft. Three of the seven are tests, and the change is one feature, reviewed once
 ## Open questions (with default picks)
 
 1. **When rule 1 starts and the futures socket is still connected, should it force one
-   reconnect?** Owner's call.
+   reconnect?** **Owner, 12-31 ~22:25 CT: yes, reconnect.** Build "If yes" below.
    - **What heals a futures-only stall today:** a join UW never acknowledged is re-sent by
      the connector's reconcile pass (`Connector._reconcile_once`). For a channel UW
      acknowledged that then goes quiet, nothing does, at any hour:
@@ -467,8 +469,8 @@ soft. Three of the seven are tests, and the change is one feature, reviewed once
        reports the outcome from when rule 1 started.
    - **If no:** the watcher still takes the connector, for its name, and the email has no
      `reconnect` field.
-2. **Prove the email path?** Rule 6345235 has never fired. Default: **the owner presses "Send
-   Test Notification" on rule 6345235 once**, about 30 seconds. We can't trigger a real event
+2. **Prove the email path?** Rule 6345235 has never fired. **Owner, 12-31 ~22:25 CT: they
+   will press "Send Test Notification" on rule 6345235 once**, about 30 seconds. We can't trigger a real event
    from here without a prod `railway run`, which needs the owner's go.
 3. **Only if Phase 0 shows ZN halting early on 12-31:** keep a bond early-close list for ZN
    in uw-stream, or accept a false "ZN" email on about four days a year? Default: **accept
