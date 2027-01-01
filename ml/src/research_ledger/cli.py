@@ -731,15 +731,17 @@ def _check_tree(sha: str, paths: Sequence[str]) -> None:
     dirty = [line for line in lines if not line.startswith("#")]
     if dirty:
         raise _refusal(
-            "the plan file, its code paths and the study's entry files must be "
-            "clean:\n" + "\n".join(dirty)
+            "the plan file, its code paths, the holiday table and the study's entry "
+            "files must be clean:\n" + "\n".join(dirty)
         )
 
 
 def _check_commit(sha: str, plan: plan_module.Plan) -> list[str]:
     """The pinned commit is on origin/main, holds the plan, its code and its study's
     entry files exactly as they are on disk, and can run its own forward test.
-    Returns the names git tracks under those paths."""
+    The holiday table on disk is the commit's too: the coverage checks that
+    follow read that file, so an uncommitted extension would lock a SHA whose
+    table is short. Returns the names git tracks under the plan's paths."""
     _git_run("fetch", "origin", timeout=_FETCH_SECONDS)
     try:
         _git_run(
@@ -763,7 +765,7 @@ def _check_commit(sha: str, plan: plan_module.Plan) -> list[str]:
             name == path or (folder and name.startswith(path)) for name in tracked
         ):
             raise _refusal(f"{path} is not tracked at {sha[:12]}")
-    _check_tree(sha, paths)
+    _check_tree(sha, [*paths, sessions.TABLE_PATH])
     try:
         _git_run("cat-file", "-e", f"{sha}:{_FORWARD_MODULE}", timeout=_GIT_SECONDS)
     except _GitFailed as error:

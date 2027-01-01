@@ -23,6 +23,9 @@ class CalendarOutOfRange(LedgerError):
     """A date in a year the holiday table does not cover."""
 
 
+# The holiday table, from the repo root. `lock` requires it clean.
+TABLE_PATH = "nightly/src/calendar_nyse.py"
+
 # The loaded calendar and the path it came from, so at most one copy is held. It is
 # never put in sys.modules: scripts/interval_ba_tape_runs.py registers its own copy
 # there under the module's name.
@@ -31,7 +34,7 @@ _loaded: tuple[Path, ModuleType] | None = None
 
 def _calendar() -> ModuleType:
     global _loaded
-    path = (constants.REPO_ROOT / "nightly" / "src" / "calendar_nyse.py").resolve()
+    path = (constants.REPO_ROOT / TABLE_PATH).resolve()
     if _loaded is None or _loaded[0] != path:
         spec = importlib.util.spec_from_file_location("calendar_nyse", path)
         assert spec is not None and spec.loader is not None  # a .py path has both

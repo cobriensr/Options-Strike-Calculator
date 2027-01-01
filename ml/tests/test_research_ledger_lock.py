@@ -744,10 +744,68 @@ def test_lock_refuses_a_dirty_code_path(capsys, fake, signed, fake_git, checkout
     # git's line is shown as a line of its own, and its header is not a change.
     assert f"\n{changed}" in err and "# branch" not in err
     [args] = [args for args, _ in fake_git.calls if args[0] == "status"]
-    assert args[args.index("--") + 1 :] == (PLAN_PATH, CODE)
+    assert args[args.index("--") + 1 :] == (PLAN_PATH, CODE, CALENDAR)
     # A config with status.showUntrackedFiles=no would hide a new file under a
     # code folder, and the lock would pass without it.
     assert "--untracked-files=all" in args
+
+
+def status_for_the_calendar(
+    line: str,
+) -> Callable[[tuple[str, ...]], bytes]:
+    """`git status` with `line` for the holiday table, which git prints only when
+    a pathspec asks for that file."""
+
+    def status(args: tuple[str, ...]) -> bytes:
+        asked = args[args.index("--") + 1 :]
+        changed = [line] if CALENDAR in asked else []
+        return "\n".join([f"# branch.oid {SHA}", *changed, ""]).encode()
+
+    return status
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param(
+            f"1 .M N... 100644 100644 100644 {SHA} {SHA} {CALENDAR}", id="modified"
+        ),
+        pytest.param(f"? {CALENDAR}", id="untracked"),
+    ],
+)
+def test_lock_refuses_a_holiday_table_that_is_not_clean(
+    line, capsys, fake, signed, fake_git, checkout_dir
+):
+    fake_git.answers["status"] = status_for_the_calendar(line)
+
+    err = refused(capsys, fake, checkout_dir, signed)
+
+    assert "must be clean" in err and f"\n{line}" in err
+
+
+def test_lock_takes_a_clean_holiday_table(
+    capsys, fake, signer, signed, fake_git, checkout_dir, typed
+):
+    typed(PLAN_ID, "yes")
+
+    code, _, err = lock(capsys, checkout_dir)
+
+    assert code == 0, err
+    [args] = [args for args, _ in fake_git.calls if args[0] == "status"]
+    assert CALENDAR in args[args.index("--") + 1 :]
+
+
+def test_lock_refuses_a_table_edited_but_not_committed(
+    built, tmp_path, monkeypatch, capsys, fake, signed
+):
+    repo = copy_of(built, tmp_path)
+    table = (repo / CALENDAR).read_text(encoding="utf-8")
+    write(repo / CALENDAR, table + "# extended, not committed\n")
+    monkeypatch.setattr(constants, "REPO_ROOT", repo)
+
+    err = refused(capsys, fake, repo, signed)
+
+    assert "must be clean" in err and CALENDAR in err
 
 
 @pytest.mark.parametrize(
@@ -1037,7 +1095,7 @@ def test_lock_refuses_a_dirty_entry_file_before_it_scans(
 
     assert "the study's entry files must be clean" in err and f"\n{changed}" in err
     [args] = [args for args, _ in fake_git.calls if args[0] == "status"]
-    assert args[args.index("--") + 1 :] == (PLAN_PATH, CODE, ENTRY)
+    assert args[args.index("--") + 1 :] == (PLAN_PATH, CODE, ENTRY, CALENDAR)
     assert blobs_read(fake_git) == []
 
 
