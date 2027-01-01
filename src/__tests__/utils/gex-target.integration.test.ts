@@ -173,7 +173,7 @@ describe('integration: symmetric call wall forming above spot', () => {
     // It's the #1 ranked entry by score.
     expect(result.oi.target?.rankByScore).toBe(1);
     // And the leaderboard has the full universe (10 strikes).
-    expect(result.oi.leaderboard.length).toBe(10);
+    expect(result.oi.leaderboard).toHaveLength(10);
   });
 });
 
@@ -321,7 +321,7 @@ describe('integration: churning board with no dominant trend', () => {
     // which is non-zero). OI leaderboard has all 10 strikes; VOL has
     // up to 10 but volume columns are small and may produce a smaller
     // universe.
-    expect(result.oi.leaderboard.length).toBe(10);
+    expect(result.oi.leaderboard).toHaveLength(10);
     // Every OI strike should be LOW or NONE — nothing clears MEDIUM.
     for (const entry of result.oi.leaderboard) {
       expect(['LOW', 'NONE']).toContain(entry.tier);
@@ -506,8 +506,8 @@ describe('integration: proximity veto for a far-out strike', () => {
     // ≈ 0.946 — it can still reach MEDIUM/HIGH with moderate flow,
     // even though we deliberately give it WEAKER raw flow than 6830.
     //
-    // Key assertion: target is NOT 6830 (a closer, weaker strike wins),
-    // AND the proximity scorer computation for 6830 matches the
+    // Key assertion: the target is 6785, not 6830 (a closer, weaker strike
+    // wins), AND the proximity scorer computation for 6830 matches the
     // analytic Gaussian exp(-d²/2σ²) with σ = 15 points.
     const snapshots = makeHistory({
       count: 61,
@@ -595,22 +595,19 @@ describe('integration: proximity veto for a far-out strike', () => {
     // It's effectively a veto: less than 1% of a full-credit strike.
     expect(proximity(mockFar)).toBeLessThan(0.01);
 
-    // The picked target should NOT be 6830. A closer strike is chosen
-    // as target (or the result is null) even though 6830 has the
-    // strongest raw flow and the biggest gamma.
-    expect(result.oi.target?.strike).not.toBe(6830);
+    // The picked target is the closer, weaker strike at 6785, not 6830,
+    // even though 6830 has the strongest raw flow and the biggest gamma.
+    expect(result.oi.target?.strike).toBe(6785);
 
-    // Find 6830 in the leaderboard and sanity-check its score. It may
-    // not be in the top 10 at all if other strikes out-rank it by size,
-    // but if it's there its finalScore should be small.
+    // 6830 is on the leaderboard: the board holds the top 10 by size, and
+    // this universe has exactly 10 strikes.
     const farEntry = result.oi.leaderboard.find((s) => s.strike === 6830);
-    if (farEntry) {
-      // Far strike's composite should be tiny — less than the 0.3
-      // MEDIUM threshold, regardless of how strong its raw flow looks.
-      // The clarity bias alone caps it at ±0.075, and the multiplicative
-      // terms are crushed by proximity ≈ 0.004.
-      expect(Math.abs(farEntry.finalScore)).toBeLessThan(0.3);
-    }
+    expect(farEntry).toBeDefined();
+    // Far strike's composite should be tiny — less than the 0.3
+    // MEDIUM threshold, regardless of how strong its raw flow looks.
+    // The clarity bias, the one term proximity doesn't gate, is capped at
+    // ±0.075, and the rest are crushed by proximity ≈ 0.004.
+    expect(Math.abs(farEntry!.finalScore)).toBeLessThan(0.3);
   });
 });
 

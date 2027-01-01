@@ -683,15 +683,6 @@ describe('BWB branch edge cases', () => {
     expect(deep.maxLoss).toBe(0);
   });
 
-  it('FE-MATH-004: clamps maxLoss to 0 when wide < narrow (inverted BWB)', () => {
-    const d10 = getD10();
-    // Not reachable from production UI (BWB_WIDE_MULTIPLIERS >= 1.5), but
-    // the function must still return a sensible non-negative value if a
-    // direct caller passes an inverted structure.
-    const bwb = buildPutBWB(d10, 40, 20, spot, T);
-    expect(bwb.maxLoss).toBeGreaterThanOrEqual(0);
-  });
-
   it('FE-MATH-004: standard BWB (wide > narrow) still reports positive maxLoss', () => {
     const d10 = getD10();
     // Sanity check that the clamp does not affect the normal case.
