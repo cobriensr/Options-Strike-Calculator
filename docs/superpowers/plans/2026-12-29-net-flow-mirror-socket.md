@@ -324,6 +324,8 @@ matched`; `primary_only` and `mirror_only` split the singles by source and stay 
     merged into the log line's fields. A raising callback is logged through
     `rate_limited_log.warning` (`scope="mirror_dedupe"`, `kind="interval_callback_failed"`,
     `key=name`), the line goes out with the base fields, and the call that rotated carries on.
+    As built (final review, 639780329): `rate_limited_log.error`, which also sends one Sentry
+    event per window, because in net_flow this callback is the copy-mismatch alarm.
   - `observe(self, key: Hashable, source: int) -> None`: ORs `source` into the key's mask in the
     current generation (or in the previous one when the key lives there, the lagging-copy rule);
     counts no `dupes_dropped`. An instance takes `is_duplicate` calls or `observe` calls, never
