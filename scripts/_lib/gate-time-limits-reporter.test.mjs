@@ -13,11 +13,15 @@
 
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -90,6 +94,23 @@ function thrownBy(check) {
  * node:child_process, which would make this a spawn test.
  */
 const ROOT = process.cwd();
+
+/**
+ * A `node_modules/<package>/<rest>` path, in the install Node loads that
+ * package from for a file in `root`: root's node_modules, or the nearest one
+ * above that holds it, since a worktree may have no packages of its own.
+ * Throws Node's "Cannot find module '<package>/package.json'" when none does.
+ * Not deps-sync.mjs's findInstall: that module starts git.
+ */
+function installedPath(root, relative) {
+  const [, name, rest] = /^node_modules\/((?:@[^/]+\/)?[^/]+)\/(.+)$/.exec(
+    relative,
+  );
+  const manifest = createRequire(path.join(root, 'package.json')).resolve(
+    `${name}/package.json`,
+  );
+  return path.join(path.dirname(manifest), rest);
+}
 
 /** `template` with its `${...}`s filled by `values`, one each, in order. */
 function fill(template, ...values) {
@@ -1167,11 +1188,12 @@ describe('the time-limit reporter', () => {
       const advice =
         `${where} reworded its time-limit message? Change the reporter's ` +
         'pattern in scripts/_lib/gate-time-limits-reporter.mjs and this row together';
+      const folder = row.folder && installedPath(ROOT, row.folder);
       const paths = row.file
         ? [path.resolve(ROOT, row.file)]
-        : readdirSync(path.resolve(ROOT, row.folder))
+        : readdirSync(folder)
             .filter((name) => name.endsWith('.js'))
-            .map((name) => path.resolve(ROOT, row.folder, name));
+            .map((name) => path.join(folder, name));
       const pieces = paths
         .map((each) => {
           const source = readFileSync(each, 'utf8');
@@ -1186,6 +1208,39 @@ describe('the time-limit reporter', () => {
         expect.objectContaining({ kind: row.kind, ms: row.ms }),
       ]);
     });
+  });
+});
+
+describe('the installed package a contract row reads', () => {
+  let main;
+  let worktree;
+
+  beforeEach(() => {
+    main = realpathSync(mkdtempSync(path.join(tmpdir(), 'install-walk-')));
+    const pkg = path.join(main, 'node_modules', 'made-up');
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(path.join(pkg, 'package.json'), '{"name":"made-up"}');
+    // A worktree with no packages of its own, only a tool's cache.
+    worktree = path.join(main, '.worktrees', 'w');
+    mkdirSync(path.join(worktree, 'node_modules', '.vite'), {
+      recursive: true,
+    });
+  });
+
+  afterEach(() => {
+    rmSync(main, { recursive: true, force: true });
+  });
+
+  it('is found in the main folder, for a worktree with no packages of its own', () => {
+    expect(installedPath(worktree, 'node_modules/made-up/dist')).toBe(
+      path.join(main, 'node_modules', 'made-up', 'dist'),
+    );
+  });
+
+  it('fails, naming the package, when no install holds it', () => {
+    expect(() =>
+      installedPath(worktree, 'node_modules/@made-up/absent/dist'),
+    ).toThrow("Cannot find module '@made-up/absent/package.json'");
   });
 });
 
