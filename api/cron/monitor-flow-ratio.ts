@@ -171,10 +171,23 @@ function describeDriver(nppChange: number, ncpChange: number): string {
     : `NCP ${formatSignedMillions(ncpChange)}`;
 }
 
+// ── Comparison readings ─────────────────────────────────────
+
+/**
+ * How stale a comparison reading may be: ratio_roc takes one at most this old,
+ * ratio_surge one at most this much older than its look-back. Without a limit,
+ * the first run after a gap compares with a reading from before it and still
+ * says "in ~1min" or "in 5min". Why 90 s: runs are a minute apart with a few
+ * seconds of jitter, so 90 s always holds a normal previous reading, and a
+ * tighter surge bound would drop normal comparisons.
+ */
+const READING_TOLERANCE_SECONDS = 90;
+
 // ── ROC (1-min rate-of-change) detection ────────────────────
 
 /**
- * Compares the current reading to the most recent prior tick (~1 min ago).
+ * Compares the current reading to the most recent prior tick (~1 min ago):
+ * the newest one more than 30 s and at most READING_TOLERANCE_SECONDS old.
  * Fires an early 'ratio_roc' warning when the 1-minute delta exceeds
  * RATIO_ROC_MIN_DELTA, giving 4-5 minutes of lead time over detectRatioSurge.
  */
@@ -194,6 +207,7 @@ async function detectRatioROC(
       WHERE date = ${today}
         AND ratio IS NOT NULL
         AND timestamp < NOW() - make_interval(secs => 30)
+        AND timestamp >= NOW() - make_interval(secs => ${READING_TOLERANCE_SECONDS})
       ORDER BY timestamp DESC LIMIT 1
     `,
     2,
@@ -268,6 +282,11 @@ function classifyDirection(
   return ncpDelta < 0 ? 'BEARISH' : 'BULLISH';
 }
 
+/**
+ * Compares the current reading to the newest one at least
+ * RATIO_LOOKBACK_MINUTES old, and no more than READING_TOLERANCE_SECONDS older
+ * than that.
+ */
 async function detectRatioSurge(
   today: string,
   current: RatioReading,
@@ -283,6 +302,7 @@ async function detectRatioSurge(
       WHERE date = ${today}
         AND ratio IS NOT NULL
         AND timestamp <= NOW() - make_interval(mins => ${lookback})
+        AND timestamp >= NOW() - make_interval(mins => ${lookback}, secs => ${READING_TOLERANCE_SECONDS})
       ORDER BY timestamp DESC LIMIT 1
     `,
     2,
