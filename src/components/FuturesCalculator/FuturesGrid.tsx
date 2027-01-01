@@ -1,8 +1,8 @@
 /**
  * FuturesGrid — Compact responsive grid showing the six futures
- * symbols (ES, NQ, ZN, RTY, CL, GC) with price, 1H change, day change,
- * and volume ratio. DX and VX have no feed and are not snapshotted; the
- * VIX term structure is VixTermStructure's job.
+ * symbols (ES, NQ, ZN, RTY, CL, GC) with price, 1H change, change since
+ * the 08:30 CT open, and volume ratio. DX and VX have no feed and are not
+ * snapshotted; the VIX term structure is VixTermStructure's job.
  *
  * ES card includes an ES-SPX basis annotation when available.
  */
@@ -134,22 +134,27 @@ const FuturesGrid = memo(function FuturesGrid({
             </div>
 
             {/* Changes row */}
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               <span
-                className="font-mono text-[11px] font-medium"
+                className="font-mono text-[11px] font-medium whitespace-nowrap"
                 style={{ color: changeColor(s.change1hPct) }}
                 title="1-hour change"
               >
                 1H {formatChange(s.change1hPct)}
                 <SrHint>1-hour change</SrHint>
               </span>
+              {/* A 320px phone's card can't hold this figure on one line, so
+                  it may break between the label and the number. */}
               <span
                 className="font-mono text-[11px] font-medium"
                 style={{ color: changeColor(s.changeDayPct) }}
-                title="Day change"
+                title="Change since the 08:30 CT open"
               >
-                D {formatChange(s.changeDayPct)}
-                <SrHint>day change</SrHint>
+                <span className="whitespace-nowrap">Since 8:30</span>{' '}
+                <span className="whitespace-nowrap">
+                  {formatChange(s.changeDayPct)}
+                </span>
+                <SrHint>change since the 8:30 Central open</SrHint>
               </span>
             </div>
 

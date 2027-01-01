@@ -172,9 +172,9 @@ describe('FuturesGrid: change colors', () => {
     expect(visibleText(oneHour)).toBe('1H +0.50%');
     expect(srHintText(oneHour)).toBe('1-hour change');
 
-    const dayChange = screen.getByTitle('Day change');
-    expect(visibleText(dayChange)).toBe('D +1.20%');
-    expect(srHintText(dayChange)).toBe('day change');
+    const sinceOpen = screen.getByTitle('Change since the 08:30 CT open');
+    expect(visibleText(sinceOpen)).toBe('Since 8:30 +1.20%');
+    expect(srHintText(sinceOpen)).toBe('change since the 8:30 Central open');
   });
 
   it('shows red color for negative changes', () => {
@@ -189,9 +189,9 @@ describe('FuturesGrid: change colors', () => {
     expect(visibleText(oneHour)).toBe('1H -0.30%');
     expect(srHintText(oneHour)).toBe('1-hour change');
 
-    const dayChange = screen.getByTitle('Day change');
-    expect(visibleText(dayChange)).toBe('D -0.75%');
-    expect(srHintText(dayChange)).toBe('day change');
+    const sinceOpen = screen.getByTitle('Change since the 08:30 CT open');
+    expect(visibleText(sinceOpen)).toBe('Since 8:30 -0.75%');
+    expect(srHintText(sinceOpen)).toBe('change since the 8:30 Central open');
   });
 
   it('shows dash for null change values, and still tells a screen reader which change it is', () => {
@@ -208,9 +208,29 @@ describe('FuturesGrid: change colors', () => {
     expect(visibleText(oneHour)).toBe('1H —');
     expect(srHintText(oneHour)).toBe('1-hour change');
 
-    const dayChange = screen.getByTitle('Day change');
-    expect(visibleText(dayChange)).toBe('D —');
-    expect(srHintText(dayChange)).toBe('day change');
+    const sinceOpen = screen.getByTitle('Change since the 08:30 CT open');
+    expect(visibleText(sinceOpen)).toBe('Since 8:30 —');
+    expect(srHintText(sinceOpen)).toBe('change since the 8:30 Central open');
+  });
+
+  // jsdom does no layout, so this pins the wrap rules themselves. A 320px
+  // phone's card is narrower than "Since 8:30 +0.42%" on one line.
+  it('lets a narrow card wrap between the figures and before the since-8:30 number, never inside one', () => {
+    render(
+      <FuturesGrid
+        snapshots={[makeSnapshot({ change1hPct: 0.5, changeDayPct: 1.2 })]}
+        esSpxBasis={null}
+      />,
+    );
+
+    const oneHour = screen.getByTitle('1-hour change');
+    expect(oneHour.parentElement).toHaveClass('flex-wrap');
+    expect(oneHour).toHaveClass('whitespace-nowrap');
+    expect(screen.getByText('Since 8:30')).toHaveClass('whitespace-nowrap');
+    expect(screen.getByText('+1.20%')).toHaveClass('whitespace-nowrap');
+    expect(screen.getByTitle('Change since the 08:30 CT open')).not.toHaveClass(
+      'whitespace-nowrap',
+    );
   });
 });
 
@@ -383,7 +403,7 @@ describe('FuturesGrid: every titled element reads to a screen reader', () => {
       />,
     );
 
-    // 6 cards x (volume badge, 1H change, day change) plus the ES basis.
+    // 6 cards x (volume badge, 1H change, since-8:30 change) plus the ES basis.
     expect(container.querySelectorAll('[title]')).toHaveLength(19);
     expect(titledGenericsWithoutHint(container)).toEqual([]);
   });
