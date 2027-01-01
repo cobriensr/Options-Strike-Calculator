@@ -32,13 +32,13 @@ A question in text scrolls away when a dozen sessions are open. A prompt stays o
 
 **What counts as a question** (`findAsks`). Only the payload's `last_assistant_message` is read. These parts are taken out first: fenced and inline code, quoted lines (`>`), text in double quotes, table rows, headings (`#`) and URLs. What is left is split into sentences, and one counts when, in any case:
 
-- it ends in `?` (also `??` or `?!`), with any closing `*`, `_` or `)` after it; or
+- it ends in `?` (also `??` or `?!`), with any closing `*`, `_` or `)` after it. A `?` right after a link counts as the sentence's own, so `Read https://example.com/is-it-done? for the details.` is a hit: that is the price of catching `Should I merge https://example.com/pull/1?`. A lone `(?)` doesn't count; or
 - it says that something waits for the owner: `wait`, `waits` or `waiting` with `on` or `for`, or `on hold for`, and then `you` or `your`; or
 - it says `need your` or `needs your` and then `yes`, `no`, `go`, `OK`, `answer`, `approval`, `decision`, `read`, `reply`, `choice` or `pick`.
 
 The last two don't count when nothing waits or the need is only a possibility: "nothing is waiting on you", "it doesn't need your yes", "anything that needs your decision", "if it needs your decision, I will ask". That is judged one clause at a time, so "nothing is waiting on you for the build, but the migration needs your approval" still counts.
 
-Use this code as it is. It gave the numbers above, and no odd message of 300 KB took it more than 100 ms. It returns each sentence as it was written, code and links included, so that "delete `old.sql`?" and "delete `live.sql`?" aren't taken for the same question.
+Use this code as it is. Replayed on 2027-01-01, after the code reviews had changed it, it gives exactly the numbers above. About 30 odd messages of 300 KB took it less than half a second each. It returns each sentence as it was written, code and links included, so that "delete `old.sql`?" and "delete `live.sql`?" aren't taken for the same question.
 
 ````js
 const WAITS = /\b(?:wait(?:s|ing)? (?:on|for)|on hold for) your?\b/i;
@@ -47,29 +47,30 @@ const NEEDS =
 // Nothing waits, or the need is only a possibility. Tested on one clause.
 const NOT_NOW =
   /^\W*(?:if|once|when|until)\b|\b(?:nothing|nobody|none|neither)\b|\bno (?:\w+ ){1,2}(?:(?:is|are) )?(?:wait|need)|(?:n['’]t|\bnot|\bwithout) (?:\w+ )?(?:wait|need)|\b(?:something|anything|whatever|any|findings?|ones?|points?|questions?) (?:that )?needs? your\b|\b(?:was|were) waiting\b/i;
-const WAIVER = /waive review (?:[^\s`]*\/)?(?:specs|plans)\/[^\s`]/i;
+// Both somewhere in the message: what asks_for in spec-review-stop.sh takes for a waiver request.
+const WAIVER = [/waive review/i, /(?:specs|plans)[\\/]+\w/i];
 
 /** The sentences of `message` that ask the owner for something, in order. */
 export function findAsks(message) {
-  if (message.includes('APPROVAL NEEDED') || WAIVER.test(message)) return [];
-  // Code, quoted text and links can't ask. Each becomes ⟦n⟧ until the end.
+  if (message.includes('APPROVAL NEEDED')) return [];
+  if (WAIVER.every((part) => part.test(message))) return [];
+  // Code, quoted text and links can't ask. Each is a number between two NULs until the end.
   const taken = [];
-  const take = (text) => `⟦${taken.push(text) - 1}⟧`;
-  const putBack = (text, below = taken.length) =>
-    text.replace(/⟦(\d+)⟧/g, (mark, n) =>
-      Number(n) < below ? putBack(taken[n], Number(n)) : mark,
-    );
+  const take = (text) => `\0${taken.push(text) - 1}\0`;
+  const putBack = (text) =>
+    text.replace(/\0(\d+)\0/g, (_mark, n) => putBack(taken[n]));
   return message
-    .replace(/```[\s\S]*?(?:```|$)/g, '')
+    .replaceAll('\0', '')
+    .replace(/```[\s\S]*?(?:```|$)/g, take)
     .replace(/`[^`\n]*`/g, take)
     .replace(/^[ \t]*(?:>|\||#+ ).*$/gm, '')
     .replace(/"[^"\n]{0,400}"|“[^”\n]{0,400}”/g, take)
     .replace(/https?:\/\/\S*[^\s?!.,;:)*_]/g, take)
-    .split(/\n+|(?<=[.!?:][*_)]*)\s+/)
+    .split(/\n+|(?<=[.!?:][*_)]{0,9})\s+/)
     .map((sentence) => sentence.trim())
     .filter(
       (sentence) =>
-        /[^\s?!]!*\?[?!]*[*_)]*$/.test(sentence) ||
+        /[^\s?!(]!*\?[?!]*[*_)]*$/.test(sentence) ||
         sentence
           .split(/[,;:]\s|\s(?:but|and|so|because)\s/i)
           .some(
@@ -84,7 +85,7 @@ export function findAsks(message) {
 **What doesn't count.** Two kinds of message are let go whole, so another question in one slips by:
 
 - One that holds `APPROVAL NEEDED`, the banner for a subagent's permission prompt. That prompt is already on the owner's screen, and another one can't answer it. In the 4 days 49 messages had the banner, and every question in them was about the approval itself.
-- One that asks for `waive review <specs/… or plans/….md>`. `spec-review-waive.sh` takes the waiver only from a typed prompt. `spec-review-stop.sh` lets such a turn end only once per doc, and it runs beside this hook: a block here would use that up, and the next stop would demand the review that the owner was asked to skip. The words without a path don't count.
+- One that asks for a review waiver: it holds `waive review`, in any case, and names something under `specs/` or `plans/` anywhere, with either slash. That is the test `asks_for` in `spec-review-stop.sh` makes, except that `asks_for` looks for one doc's name. `spec-review-waive.sh` takes the waiver only from a typed prompt. `spec-review-stop.sh` lets such a turn end only once per doc, and it runs beside this hook: a block here would use that up, and the next stop would demand the review that the owner was asked to skip. The words without a path don't count.
 
 **The block.** The hook prints `{"decision":"block","reason":…}`. The reason quotes each sentence found, up to 5, and says:
 
@@ -96,7 +97,7 @@ When `session_crons` holds a one-time wake (`recurring` is `false`), one more se
 
 A due wake is the only exception the owner has accepted. A recurring one doesn't count: it fires again.
 
-**A sentence is sent back once per turn, and never in a loop.** The payload's `prompt_id` names the turn. In a probe on 2026-12-31 (Claude Code 2.1.358) it stayed the same through a chain of blocks, and every new turn has its own, one started by a notification included. Each block adds a line to `.claude/state/question-prompt.tsv`: the time, the session id, the `prompt_id` and a hash of each sentence it quoted (a sixth one is new at the next stop). At the next stop with the same session id and `prompt_id`:
+**A sentence is sent back once per turn, and never in a loop.** The payload's `prompt_id` names the turn. In a probe on 2026-12-31 (Claude Code 2.1.358) it stayed the same through a chain of blocks, and every new turn has its own, one started by a notification included. Each block adds a line to `.claude/state/question-prompt.tsv`: the time, the session id, the `prompt_id` and a hash of each sentence it quoted (a sixth one is new at the next stop). The line break goes before each line, not after it, so that a line cut off by a crash or an edit can't swallow the next one. At the next stop with the same session id and `prompt_id`:
 
 - When every sentence found was already sent back, the turn ends. So a session can keep a sentence that wasn't for the owner, however long it worked in between.
 - A new sentence is blocked, and the reason quotes only the new ones.
@@ -121,14 +122,15 @@ A payload without a `prompt_id` is never blocked, because the hook couldn't tell
 
 1. **Build it:** the five files in one commit. The tests cover:
    - a question at the end, in the middle, in a list and in bold: blocked, with the question in the reason;
-   - a `?` only in a code block, inline code, a quoted line, a quoted phrase, a table row, a heading or a URL: not blocked;
+   - a `?` only in a code block, inline code, a quoted line, a quoted phrase, a table row, a heading, the middle of a URL or a lone `(?)`: not blocked;
    - blocked: "still waiting for your yes or no", "**Waiting on you, no rush**", "The push waits for your go", "Migration 12 is still on hold for your go", "it needs your yes first";
    - blocked, because only one clause is excluded: "Nothing is waiting on you for the build, but the migration needs your approval.", "The tests don't need a rerun, and the push needs your yes.", "The migration is still waiting for you, and nothing about it has changed.", "I left it, because that needs your approval and it is late.";
    - not blocked: "Nothing is waiting on you.", "No prompt is waiting for you.", "It doesn't need your yes.", "I will bring you anything that needs your decision.", "I will write then, unless something needs your decision.", "No findings need your decision so far.", "If it needs your decision, I will ask.", "Once it needs your approval, I will open a prompt.";
    - blocked: "Should the floor be 50%?", "Should I keep the [draft]?", "Should I merge https://example.com/pull/1?", "Is it the café?", "Push it now?!", "Lint, types, etc.?", and a question before a CRLF line end;
    - a message with `APPROVAL NEEDED`: not blocked;
-   - "Should we skip the review? It is a one-line change. If so, type `waive review specs/a.md`." and "To skip the review, type `waive review specs/a.md`. Separately, should I push it tonight?": not blocked. "You don't need to waive review. Should I push the approved changes now?": blocked;
-   - two questions in one message: both are in the reason, as they were written;
+   - "Should we skip the review? It is a one-line change. If so, type `waive review specs/a.md`." and "To skip the review, type `waive review specs/a.md`. Separately, should I push it tonight?": not blocked. The same with the words and the path in two code spans, and with a path in backslashes: not blocked. "You don't need to waive review. Should I push the approved changes now?": blocked;
+   - two questions in one message: both are in the reason, as they were written. So is one with a code fence inside it, and one that holds `⟦0⟧` itself;
+   - a log whose last line was cut off: the next block is found again at the stop after it;
    - "Should I delete `old.sql`?", and then "Should I delete `live.sql`?" under the same `prompt_id`: both blocked;
    - six questions in one message: five in the reason, and the sixth blocked at the next stop;
    - a one-time wake in `session_crons`: its schedule is in the reason. A recurring one, or none: no wake sentence;
@@ -137,7 +139,7 @@ A payload without a `prompt_id` is never blocked, because the hook couldn't tell
    - `stop_hook_active` true with no earlier block of its own: blocked;
    - no state file yet: blocked, and the file is there afterwards;
    - a missing state folder, a state file it can't write, a payload that isn't JSON, one with no message and one with no `prompt_id`: not blocked, exit 0;
-   - a message of 300 KB, with and without a question: the right answer within 5 seconds;
+   - a message of 300 KB, with and without a question, of blank lines, and of `*` beside a letter outside Latin-1: the right answer within 5 seconds;
    - a headless run: not blocked;
    - the entry in `settings.json`.
 
