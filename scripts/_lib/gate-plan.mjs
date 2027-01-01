@@ -246,6 +246,7 @@ export const AREA_PATTERNS = Object.freeze({
     'ml/src/utils/__init__.py',
     'ml/src/pin_analysis.py',
     'uw-stream/src/futures_front_month.py',
+    'uw-stream/src/db.py',
     'ml/tests/fixtures/takeit_parity_fixture.json',
     'ml/tests/fixtures/takeit_ci_parity_fixture.json',
     'ml/tests/fixtures/takeit_ci_model.json',
@@ -388,6 +389,11 @@ export const RULES = Object.freeze(
       pattern: 'uw-stream/src/futures_front_month.py',
       tests: ['api/__tests__/futures-front-month-python-sql-pglite.test.ts'],
       why: 'futures-front-month-python-sql-pglite.test.ts runs the SQL it holds',
+    },
+    {
+      pattern: 'uw-stream/src/db.py',
+      tests: ['api/__tests__/uw-stream-table-shape-sql-pglite.test.ts'],
+      why: 'uw-stream-table-shape-sql-pglite.test.ts runs the SQL it holds',
     },
     {
       pattern: 'ml/tests/fixtures/takeit_parity_fixture.json',

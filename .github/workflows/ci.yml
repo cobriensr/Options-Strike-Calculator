@@ -85,6 +85,9 @@ jobs:
               # api/__tests__/futures-front-month-python-sql-pglite.test.ts
               # does the same for the SQL in uw-stream's front-month module.
               - 'uw-stream/src/futures_front_month.py'
+              # api/__tests__/uw-stream-table-shape-sql-pglite.test.ts does
+              # the same for the catalog read in uw-stream's db module.
+              - 'uw-stream/src/db.py'
               # The files below are read by a Vitest test (the `guarded` drift
               # guards). Every push to main runs the app jobs now, so they
               # matter for pull requests only: an edit to one must run the app

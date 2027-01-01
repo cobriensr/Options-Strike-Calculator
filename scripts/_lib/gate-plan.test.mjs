@@ -364,6 +364,7 @@ describe('classifyPath', () => {
     ['ml/src/utils/__init__.py', 'guarded'],
     [PIN_ANALYSIS_PY, 'guarded'],
     ['uw-stream/src/futures_front_month.py', 'guarded'],
+    ['uw-stream/src/db.py', 'guarded'],
     ['ml/tests/fixtures/takeit_parity_fixture.json', 'guarded'],
     ['ml/tests/fixtures/takeit_ci_parity_fixture.json', 'guarded'],
     ['ml/tests/fixtures/takeit_ci_model.json', 'guarded'],
@@ -633,6 +634,10 @@ describe('rulesFor', () => {
     [
       ['uw-stream/src/futures_front_month.py'],
       ['api/__tests__/futures-front-month-python-sql-pglite.test.ts'],
+    ],
+    [
+      ['uw-stream/src/db.py'],
+      ['api/__tests__/uw-stream-table-shape-sql-pglite.test.ts'],
     ],
     [
       ['ml/tests/fixtures/takeit_parity_fixture.json'],
