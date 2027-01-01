@@ -179,7 +179,7 @@ claude plugin disable typescript-lsp@claude-plugins-official --scope user
 - The official plugin has to be off: with two plugins on one file type, Claude Code uses whichever registered first.
 - A session that is open keeps its old server until it is restarted.
 - The plugin runs in place: whatever the main checkout holds is what loads. While it lacks `watch-fix.cjs`, a new session's server can't start and gives no hints.
-- `NODE_OPTIONS` splits on spaces. If the checkout's path ever holds one, the server fails at start (`Cannot find module`) and gives no hints. Quoting the path in `.lsp.json` is no cure on its own: inside quotes, each backslash is read as an escape.
+- `NODE_OPTIONS` splits on spaces. If the checkout's path ever holds one, the server fails at start (`Cannot find module`) and gives no hints. Then put `\"` around the path in `.lsp.json`. That works because Claude Code fills the path in with forward slashes; inside quotes a backslash would be read as an escape.
 
 To undo:
 
@@ -188,14 +188,23 @@ claude plugin enable typescript-lsp@claude-plugins-official --scope user
 claude plugin disable typescript-lsp-watch-fix@strike-local --scope user
 ```
 
+Then restart the open sessions: each keeps its old server until then.
+
 ### What it leaves
 
 - A folder deleted and made again at once gets the error, and TypeScript then doesn't notice the new folder. Files added to it later aren't seen until the session restarts, as without the add-on.
+- After a worktree is removed, TypeScript looks for each of its deleted files twice a second, in case one comes back. For this repo that is about 1,000 files and 0.08 of a core (a stuck server held 0.98), for each removed worktree the session had a file open in, until it restarts. That is TypeScript's own design.
 - It replaces `fs.watch` only, not `fs.promises.watch`, which TypeScript doesn't use.
 
 ### When it can go
 
-Once the Node that runs the server ships libuv 1.53.0 or later (`node -p process.versions.uv`). The "without the add-on" case in `scripts/tests/watch-fix.test.mjs` then fails and says so. Undo the turn-on, then remove `scripts/lsp-watch-fix/`, its test and this section.
+Once the Node that runs the server ships libuv 1.53.0 or later (`node -p process.versions.uv`). The "without the add-on" case in `scripts/tests/watch-fix.test.mjs` then fails and says so. Undo the turn-on first. Then, before the folder goes, take the marketplace out of your user settings, or Claude Code reports a missing folder:
+
+```bash
+claude plugin marketplace remove strike-local
+```
+
+Then remove `scripts/lsp-watch-fix/`, its test, this section, and what this file says about them elsewhere: in the `scripts/` table row and under "Running the tests", the test count included.
 
 ## Credit
 

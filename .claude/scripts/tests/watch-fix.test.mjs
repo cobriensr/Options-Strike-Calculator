@@ -32,11 +32,11 @@ const onWindows = {
 
 const json = (...parts) => JSON.parse(readFileSync(join(...parts), 'utf8'));
 
-/** The server's NODE_OPTIONS, with the path Claude Code fills in. */
+/** The server's NODE_OPTIONS, filled in as Claude Code does: forward slashes. */
 const nodeOptions = () =>
   json(plugin, '.lsp.json').typescript.env.NODE_OPTIONS.replaceAll(
     '${CLAUDE_PLUGIN_ROOT}',
-    plugin,
+    plugin.replaceAll('\\', '/'),
   );
 
 const scratch = [];
@@ -176,8 +176,10 @@ test('the manifests name each other, and the file in .lsp.json exists', () => {
   const [entry] = json(market, '.claude-plugin', 'marketplace.json').plugins;
   assert.equal(resolve(market, entry.source), plugin);
   assert.equal(json(plugin, '.claude-plugin', 'plugin.json').name, entry.name);
-  const [flag, file] = nodeOptions().split(' ');
-  assert.equal(flag, '--require');
+  // The path may be quoted (a space in it needs that), and only then holds one.
+  const found = /^--require (?:"([^"]+)"|([^" ]+))$/.exec(nodeOptions());
+  assert.ok(found, `not one --require of one file: ${nodeOptions()}`);
+  const file = found[1] ?? found[2];
   assert.ok(existsSync(file), `no file at ${file}`);
 });
 
@@ -328,6 +330,36 @@ describe('with the add-on', { ...onWindows, concurrency: 4 }, () => {
       assert.equal(steps.size, changes.length, 'a step gave no event');
     });
   }
+
+  // TypeScript watches a file with a watcher on the file, which has no such bug:
+  // it names the file, not the folder's full path, and Node sends its own error.
+  test('a watched file whose folder is deleted: the same as without it', async () => {
+    const both = [];
+    for (const fix of [true, false]) {
+      const { root, folder } = temp();
+      const parent = join(folder, 'sub');
+      const said = await run(
+        {
+          cwd: root,
+          target: join(parent, 'a.txt'),
+          options: { persistent: true, recursive: false },
+          listener: true,
+          steps: [[remove(parent)]],
+          pauseMs: 150,
+        },
+        { fix },
+      );
+      const { errors, closed } = said;
+      both.push({ events: distinct(said), errors, closed });
+    }
+    const [withIt, without] = both;
+    assert.deepEqual(withIt, without);
+    assert.ok(
+      without.events.includes('[1,"rename","a.txt"]'),
+      'no rename seen',
+    );
+    assert.deepEqual(codes(without), ['EPERM']);
+  });
 
   test('a removed junction to a folder that still exists: no error', async () => {
     const { root, folder } = temp();

@@ -2,7 +2,7 @@
 
 **Goal:** a Claude session's TypeScript server uses almost no CPU between edits, even after a folder it watches is deleted, and Claude keeps its type hints.
 
-**Status:** approved by the owner on 2026-12-31 as "just the small fix". Not built.
+**Status:** approved by the owner on 2026-12-31 as "just the small fix". Phase 1 is built, and the first half of Phase 2 passed ("As built" at the end).
 
 ## Why
 
@@ -26,7 +26,7 @@ Folders go away all the time here, above all when a worktree is removed. (`npm c
 | The same, the project made again                                     | 0.69 core                      | 0.00 core                                  |
 | A real Claude Code 2.1.358 session: a change in `a.ts` breaks `b.ts` | not run again                  | both errors reported, in `a.ts` and `b.ts` |
 
-In both server tests the server still answered afterwards and reported a new error. The test project was tiny, so Phase 2 measures a whole worktree.
+In both server tests the server still answered afterwards and reported a new error. The test project was tiny, so Phase 2 measures a whole worktree (results in "As built").
 
 **What is inferred:** that the live stuck servers have this bug. A 10 second profile of one showed 70% of its time in TypeScript's handler for folder events, with 3,217 `fs.watch` watchers open (it doesn't say how many are on folders), while only 9 real file events happened under the repo in 6 seconds. That fits, but the folder that set it off is unknown.
 
@@ -58,7 +58,7 @@ All under `.claude/scripts/`, which the gate checks as `tooling` (`AREA_PATTERNS
 **The add-on** replaces `fs.watch` with one that calls the real one with the same arguments and returns the same watcher. It changes one thing. When a watcher reports a `rename` whose name is the full path of the watched folder itself, the add-on closes the watcher and, in place of that event, emits one `error` with code `EPERM`, as Node's docs describe.
 
 - Only a name that is already a full path can match. A relative one is never resolved: a child folder can have the same name as the watched folder.
-- Both paths are made plain before they are compared. The watched one is resolved against the current folder when the watch starts. Then both have backslashes, no trailing slash, no `\\?\` prefix, and without case. TypeScript passes `F:/dev/…` and the event says `\\?\F:\dev\…`, so without this the add-on would do nothing for it.
+- Both paths are made plain before they are compared. The watched one is resolved against the current folder when the watch starts. Then both have backslashes, no trailing slash, the `\\?\` prefix that Node puts in front, and without case. TypeScript passes `F:/dev/…` and the event says `\\?\F:\dev\…`, so without this the add-on would do nothing for it.
 - It compares names and doesn't ask whether the folder exists. A folder that was deleted and made again exists, and its old watcher still spins.
 - Every other event passes through as it came. A normal event carries a path relative to the folder, never the full one.
 - **A limit, accepted:** after the error TypeScript waits for the folder to appear, and it doesn't notice one that is already back. So when a folder is deleted and made again at once, files added to it later aren't seen, and an import of one keeps a false "Cannot find module" until the session restarts. It is the same today without the add-on. A folder that comes back a second and a half later is fine.
@@ -93,13 +93,22 @@ claude plugin disable typescript-lsp@claude-plugins-official --scope user
    - the file named in `.lsp.json` exists;
    - **the bug itself, without the add-on:** more than 1,000 events in half a second, not just one. When this one fails, Node has fixed it, and its message says the add-on can go.
 2. **Check it in a real session, turn it on, and check it again.** Use the extension's own binary, `claude.exe` under `~/.vscode/extensions/anthropic.claude-code-<version>-win32-x64/`: first with `--plugin-dir`, and the official plugin turned off for that run with `--settings`. Then, once the main checkout holds the pushed `watch-fix.cjs`, and not before, run the three commands and repeat both checks with neither flag, so it is the installed plugin that is tested. In one session:
-   - edit a file in a throwaway git worktree, remove that worktree, wait 30 seconds, and add up the CPU of all the server's Node processes over the next 10: under 0.05 of a core. Without the add-on this fails, so a pass also shows that the add-on is running;
+   - edit a file in a throwaway git worktree, remove that worktree, wait 90 seconds, and add up the CPU of all the server's Node processes over the next 20: under 0.15 of a core (first set at 30 seconds and 0.05, see "As built"). Without the add-on this fails, so a pass also shows that the add-on is running;
    - then a change in `a.ts` that breaks `b.ts` still reports both errors.
 
    A failure after the three commands means undo.
 
-3. **Check it after a day of normal use,** from the follow-up list: in sessions started after the turn-on, no server holds more than a tenth of a core between edits. It counts only if one of them has been open 8 hours or more and a worktree it worked in was removed. Otherwise the check moves a day. It can't be done sooner, because the servers that got stuck had been open for many hours. If one is stuck, take a CPU profile of it: the cause is then a second one.
+3. **Check it after a day of normal use,** from the follow-up list: in sessions started after the turn-on, no server holds more than half a core for a minute between edits. A stuck one holds 0.8 or more, and each removed worktree that a session had a file open in adds about 0.08. It counts only if one of them has been open 8 hours or more and a worktree it worked in was removed. Otherwise the check moves a day. It can't be done sooner, because the servers that got stuck had been open for many hours. If one is stuck, take a CPU profile of it: the cause is then a second one.
 
 ## Questions for the owner
 
 None. The Python plugin (`pyright-lsp`) also runs on Node. It wasn't among the busy processes, so it is left alone.
+
+## As built
+
+Differences from the design, and what the first real-session check showed (2026-12-31, Claude Code 2.1.358, before the push):
+
+- **The names are compared with the prefix on, not off.** Both go through `path.toNamespacedPath`, which is what Node itself does to a path before it watches it. Taking the prefix off would miss a network folder, whose event says `\\?\UNC\…`. A folder watched by a URL is handled too.
+- **The fix works on a whole worktree.** 30 seconds after the delete, the server held 0.98 of a core with the official plugin and 0.07 with ours. Both errors, in `a.ts` and `b.ts`, were reported.
+- **The limit of 0.05 was too tight, so it is now 0.15 after 90 seconds.** It came from a tiny project. In a whole worktree the server settles at about 0.08 of a core within about a minute, and a session without a delete at about 0.00. A count inside the server showed why: TypeScript looks for each deleted file twice a second, about 1,000 files here. That is its own design, and a Node without the bug would get the same. It adds up by about 0.08 for each removed worktree that a session had a file open in, and a restart ends it.
+- **One thing was seen once and not explained:** in one of five sessions the server stayed busy, at 0.3 to 0.9 of a core, for a minute after the delete. Then it settled like the others. The last two sessions had counters inside the server, and neither showed a repeated event.
