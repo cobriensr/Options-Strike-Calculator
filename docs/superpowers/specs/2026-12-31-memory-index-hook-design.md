@@ -25,14 +25,14 @@ One new file, `.claude/hooks/memory-index-check.mjs`, a PostToolUse hook in Node
 
 1. Read stdin. If the raw text doesn't contain `MEMORY.md`, exit 0. This is the fast path.
 2. Parse the JSON and find the index file:
-   - `Edit` or `Write`: `tool_input.file_path`, when it ends in `/memory/MEMORY.md` after `\` becomes `/`. Otherwise exit 0.
+   - `Edit` or `Write`: `tool_input.file_path`, with `\` turned into `/`, when it ends in `/memory/MEMORY.md`. Open that path, not the raw one, so the backslash tests pass on Linux too. Otherwise exit 0.
    - `Bash`: the folder is the part of `transcript_path` up to and including `/projects/<project>`, then `/memory/MEMORY.md`. A subagent's call carries its parent session's path (memory note `claude-hooks-contract`, which `claim-gate.mjs` relies on); a path to the subagent's own transcript, deeper in the same folder, gives the same result.
 3. Read the file, split it on `\r?\n`, and collect its long project lines. The index is CRLF or LF depending on who wrote it last.
    - A project line starts with `- `, links to at least one `project_*.md`, and links to no `feedback_*.md`.
-   - Its text is what follows the first space-dash-space (an em dash), trimmed. A line with no such dash is measured from the end of its first link.
+   - Its text is what follows the first `—` that comes right after one of its links (a closing `**` may sit between), trimmed. A line with none is measured from the end of its first link. So a dash inside a link's title, or late in the status text, doesn't move the start.
    - Long means more than 150 characters, counted as code points.
 4. Compare them with the long lines seen last time (the snapshot, below). The ones not in the snapshot are new.
-5. Save the current long lines as the snapshot. If the save fails, go on: the worst result is the same flag twice.
+5. Save the current long lines as the snapshot. If the save fails, go on: the hook then works from the old snapshot, or stays quiet if there is none, until a save works again.
 6. If there are new ones, print `hookSpecificOutput.additionalContext`, naming each line's slug and length.
 
 The message:
@@ -46,7 +46,7 @@ It always exits 0. Bad JSON or a missing index file ends it with no output, beca
 A JSON array of the long lines, without their line endings, in `<os.tmpdir()>/claude-memory-index/<key>.json`. The key is the first 12 hex of the sha1 of the index path with `\` turned into `/` and then lower-cased. An Edit sends the path with either slash and Bash's is built from `transcript_path`, so without that step one index would get two snapshots.
 
 - **Why it's needed:** a Bash call doesn't say what it changed. `sed -i 's/old/new/' MEMORY.md` needn't name the line, and `grep x MEMORY.md` changes nothing. Comparing with the last state answers both: a read finds nothing new, and a write finds exactly the lines that became long or changed while long.
-- **No snapshot, or one that can't be read or parsed:** save a fresh one and say nothing. Overwriting a damaged file matters: otherwise it would silence the hook for good.
+- **No snapshot, or one that can't be read or isn't a JSON array:** save a fresh one and say nothing. Overwriting a damaged file matters: otherwise it would silence the hook for good.
 - **What that means for old lines:** lines that were already long are not flagged until someone changes them, which matches the rule ("shortened the next time its project's status changes").
 - **A flagged line that stays as it is** isn't flagged again. One that changes and is still long is.
 - **Writes** go to a temporary file in the same folder, with a name unique to the process, and then a rename, so a reader never sees half a file and two writers never share one. Two sessions at once can each flag the same line or, rarely, one misses it. Both are harmless, so there is no lock.
@@ -72,6 +72,8 @@ Measured over the week to 2026-12-31 23:15 CT, from the session and subagent tra
 
 ## Known limits
 
+- **The first call with no snapshot** saves every long line it finds, including one it has just caused. That is one possible miss at install, or after the temp folder is cleared. The next change to that line flags it.
+- **Two sessions at once:** if another session's call names the index while a long-running write is still going, that session gets the flag and the writer doesn't. At most 4 of 261 Bash writes in the week overlapped that way.
 - **A script that writes the index without naming it in the command** isn't seen at that call. The next call that names the file flags the line, perhaps to another session. The message says to leave a line that isn't yours.
 - **A Bash call that writes the index and then fails** isn't seen either: PostToolUse runs only after a call succeeds. The next call that names the file flags the line.
 - **A session started inside a worktree** has its transcript under another `projects` folder, which holds no index, so its Bash writes aren't checked. Two sessions that week started that way, and neither ran a Bash command that named the index.
@@ -84,7 +86,7 @@ Measured over the week to 2026-12-31 23:15 CT, from the session and subagent tra
 - `.claude/hooks/memory-index-check.mjs`: new.
 - `.claude/hooks/tests/memory-index-check.test.mjs`: new, `node:test`.
 - `.claude/settings.json`: the three entries.
-- `.claude/README.md`: add the test to the combined `node --test` command, and correct its counts of test files that import `node:test` (39 and 6 become 40 and 7).
+- `.claude/README.md`: add the test to the combined `node --test` command, and correct its counts of test files that import `node:test` (39 and 6 become 40 and 7). Add a line to "What opening this repo in Claude Code does", which people read before they trust the hooks: after an Edit or Write of a `memory/MEMORY.md`, or a Bash command that names `MEMORY.md`, `memory-index-check.mjs` reads the index and keeps a copy of its long project lines in the temp folder.
 - `.github/workflows/ci.yml`: no change to the filter, which already covers `.claude/hooks/**` and `.claude/settings.json`. Its comments say "five test files read the hook wiring" and "the twelve files run in about 2.5 min": they become six and thirteen.
 
 One phase, one commit.
@@ -97,7 +99,7 @@ Each test runs the hook as a child process with a made-up payload, a scratch mem
 - A line of exactly 150 characters is quiet, and 151 is flagged. Non-ASCII characters count as one each.
 - The same two lengths in a CRLF file give the same answers.
 - A long feedback line is never flagged, and neither is a long line that links both a project and a feedback note.
-- A line with several links is measured from the first dash. A line with no dash is measured from its first link.
+- A line with several links is measured from the dash after the last of them. A line with no dash after a link is measured from its first link: one test with no dash at all, and one with a dash only late in a long text, which is flagged. A dash inside a link's title is ignored.
 - First run with a long line already there: quiet, and the snapshot is saved.
 - An Edit that is flagged, then a Bash read: the read is quiet, with the Edit's path given in backslashes and in forward slashes.
 - Turning the file from CRLF to LF, with nothing else changed: quiet.
