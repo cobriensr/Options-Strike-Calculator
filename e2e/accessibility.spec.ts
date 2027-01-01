@@ -7,11 +7,12 @@ test.describe('Keyboard Navigation & Accessibility', () => {
     await page.goto('/');
   });
 
-  // WebKit on macOS doesn't Tab-focus links by default (system-level setting)
   test('skip to results link is keyboard accessible', async ({
     page,
     browserName,
   }) => {
+    // This test is about Tab landing on the link first. Whether WebKit does
+    // that is a macOS system setting, which the app can't control.
     test.skip(
       browserName === 'webkit',
       'WebKit/macOS does not Tab-focus links by default',

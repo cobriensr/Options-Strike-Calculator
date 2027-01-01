@@ -156,12 +156,12 @@ test.describe('Options Alerts responsive layout', () => {
     );
   });
 
-  // Axe scans run on Chromium only — Firefox/WebKit report false positives due
-  // to rendering differences in how they expose ARIA attributes.
   test('side-by-side layout has no critical a11y violations', async ({
     page,
     browserName,
   }) => {
+    // Axe scan: Firefox/WebKit report false positives due to rendering
+    // differences in how they expose ARIA attributes.
     test.skip(browserName !== 'chromium', 'Chromium only');
 
     await page.setViewportSize({ width: 1440, height: 900 });

@@ -70,6 +70,8 @@ async function scanA11y(page: import('@playwright/test').Page) {
 }
 
 test.describe('Accessibility with Live Data', () => {
+  // For the axe scans (false positives elsewhere: a11y-automated.spec.ts).
+  // It covers the whole group, so the IVTooltip keyboard test goes with them.
   test.skip(({ browserName }) => browserName !== 'chromium', 'Chromium only');
 
   test('live data page has no critical a11y violations', async ({ page }) => {

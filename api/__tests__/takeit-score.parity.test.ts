@@ -348,6 +348,9 @@ describe('takeit-score TS↔Python parity on the CI model', () => {
 
 describe('takeit-score TS↔Python parity', () => {
   if (missing) {
+    // A deliberate marker: its title says what is absent and how to get it.
+    // With no test at all here, Vitest would fail the suite.
+    // CI and fresh worktrees lack the gitignored bundles (see missingArtifact).
     it.skip(`skipped: ${missing.what} is absent; ${missing.fix}`, () => {});
     return;
   }

@@ -19,9 +19,9 @@ async function scanA11y(page: import('@playwright/test').Page) {
   return critical;
 }
 
-// Axe scans run on Chromium only — Firefox/WebKit report false positives
-// due to rendering differences in how they expose ARIA attributes.
 test.describe('Automated Accessibility Scanning', () => {
+  // Every test here is an axe scan, and Firefox/WebKit report false positives
+  // due to rendering differences in how they expose ARIA attributes.
   test.skip(({ browserName }) => browserName !== 'chromium', 'Chromium only');
   test('home page has no critical a11y violations', async ({ page }) => {
     await page.route('**/api/**', (route) => route.abort());
