@@ -92,7 +92,9 @@ It takes the worktree pipe, so no second gate starts in that worktree, and then 
    | Every job in the table ended in `success`                                                                                                                                  | Passed     |
    | Anything else: a job cancelled, timed out, skipped or missing, a failure in another step such as the checkout or `npm ci`, the 45 minutes ran out, or GitHub didn't answer | No verdict |
 
-   The job and step names come from the workflow file, and a test reads them there.
+   "Passed" also needs every step taken from `review:steps` to have ended in `success`, in each job that holds it. GitHub leaves a job in `success` when one of its steps was skipped, so the jobs alone would pass a check that never ran. A skipped or missing step with every job in `success` is "No verdict".
+
+   The job and step names come from the workflow file, and a test reads them there. "Every shard's blob arrived" is not one of the steps taken from `review:steps`: a blob that didn't arrive is "No verdict".
 
 7. **Passed:** seal the snapshot's tree and put it on the record, with the run's id. An edit made while it ran isn't in that tree, so the commit hook blocks it, as it does today.
 8. **Failed:** drop this worktree's older seal, as a local gate does, print the failed steps with the end of their logs, and exit 1.
@@ -152,9 +154,9 @@ The repo is public. A snapshot can be read by anyone who finds its tag or its co
    - **Pushes to `main` overlapped both runs.** Their jobs waited at most 40 s, usually a few seconds.
    - The trial's file runs each check step after an earlier one failed, and `verdict` after another job failed. Phase 2 drops the second. It keeps the first, but only when the setup before it worked: a check step runs only if `npm ci` passed, and the tooling syntax check only if Python was installed too. Otherwise a broken install would fail every check, and the outcome table would read "Failed" where it should read "No verdict".
 
-2. **The workflow lands on `main`,** with its block in `scripts/_lib/ci-split.test.mjs`, and as a `guarded` file in `gate-plan.mjs` whose rule runs that test. Until Phase 4 nothing uses it.
-3. **Two writers and a given tree:** `scripts/_lib/full-gate-record.mjs` (append, and the run id) and `scripts/_lib/review-gate.mjs` (seal a given tree, and the new flag in `planFlags`), with their tests.
-4. **The command:** the new `full-gate-github.mjs` and `full-gate-paths.mjs`, and `scripts/review-gate.mjs`, with their tests.
+2. **The workflow lands on `main`,** with its block in `scripts/_lib/ci-split.test.mjs`, and as a `guarded` file in `gate-plan.mjs` whose rule runs that test. Until Phase 4 nothing uses it. The step conditions are new since the trial, so on the first real run check that all six steps of `checks` ran.
+3. **Two writers and a given tree:** `scripts/_lib/full-gate-record.mjs` (append, and the run id) and `scripts/_lib/review-gate.mjs` (seal a given tree), with their tests.
+4. **The command:** the new `full-gate-github.mjs` and `full-gate-paths.mjs`, `scripts/review-gate.mjs`, and the new flag in `planFlags` (`scripts/_lib/review-gate.mjs`), with their tests. The flag comes with the command because without it `npm run review --github` would start a local full gate.
    - `gh` is mocked at the module boundary. The tests cover each refusal, a file whose deletion is staged and that was made again, an untracked file and a listed file that appear after the first check, each row of the outcome table, a failed run and one without a verdict with an older seal present, an edit made during the run, a run that isn't ours, and both ways of typing the flag.
    - One test holds the list to the code: every file in `api/` and the three services that uses `secretEquals`, `bearerMatches`, `timingSafeEqual` or `compare_digest` is on it.
 5. **The messages and the instructions:** the sentence in `gate-plan.mjs`, `full-gate-record.mjs` and `full-gate-push.mjs`, with their tests, then `CLAUDE.md` ("Commit gate"), `.claude/agents/implementer.md` and `scripts/README.md`.
