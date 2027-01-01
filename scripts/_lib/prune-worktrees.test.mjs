@@ -951,9 +951,9 @@ describe('the checks pruneWorktrees shares', () => {
         keep: 'uncommitted changes: ?? wip.txt',
         kind: 'dirty',
       });
-      expect(checkSettled(wts.dirty, { statusKnownClean: true }).keep).toBe(
-        null,
-      );
+      expect(
+        checkSettled(wts.dirty, { statusKnownClean: true }).keep,
+      ).toBeNull();
     });
 
     it('still checks the scratch files when the caller knows the tree is clean', () => {

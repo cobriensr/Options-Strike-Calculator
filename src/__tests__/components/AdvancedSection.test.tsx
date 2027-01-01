@@ -671,7 +671,7 @@ describe('AdvancedSection', () => {
     expect(screen.getByText('18.50')).toBeInTheDocument();
     expect(screen.getByText('17.80')).toBeInTheDocument();
     const dashes = screen.getAllByText('\u2014');
-    expect(dashes.length).toBe(2);
+    expect(dashes).toHaveLength(2);
   });
 
   it('does not show OHLC section when vixOHLC is null', () => {

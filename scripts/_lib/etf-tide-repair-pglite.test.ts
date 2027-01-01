@@ -740,7 +740,7 @@ describe('apply', () => {
     );
 
     expect(existsSync(backupOut)).toBe(false);
-    expect((await snapshot()).length).toBe(before.length + 1);
+    expect(await snapshot()).toHaveLength(before.length + 1);
   });
 
   it('says the delete rolled back, by name, when the error came before any commit: the re-count finds the plan’s rows, and the backup path is named', async () => {

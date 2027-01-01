@@ -179,7 +179,7 @@ describe('cronAlertThreshold', () => {
     const all = vi.mocked(span).mock.calls.length;
     fresh.cronAlertThreshold('no-such-job');
     fresh.cronAlertThreshold('no-such-job');
-    expect(vi.mocked(span).mock.calls.length).toBe(all);
+    expect(vi.mocked(span).mock.calls).toHaveLength(all);
   });
 
   it('is 2 for cron-watchdog: three */10 ticks span exactly the limit, so the rule alone would give 3', () => {

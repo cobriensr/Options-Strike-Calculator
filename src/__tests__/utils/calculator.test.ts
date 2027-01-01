@@ -583,7 +583,7 @@ describe('calcThetaCurve', () => {
 
   it('works for calls too', () => {
     const curve = calcThetaCurve(5800, 0.2, 100, 'call');
-    expect(curve.length).toBe(13);
+    expect(curve).toHaveLength(13);
     expect(curve[0]!.premiumPct).toBeCloseTo(100, 0);
   });
 

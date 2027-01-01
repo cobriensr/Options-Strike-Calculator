@@ -1140,7 +1140,7 @@ describe('silent-boom-feed handler', () => {
     const callsWithFloor = mockSql.mock.calls.filter((args) =>
       args.slice(1).some((v) => v === 0.1),
     );
-    expect(callsWithFloor.length).toBe(2);
+    expect(callsWithFloor).toHaveLength(2);
   });
 
   it('defaults aggressivePremium=false; binds false into both queries', async () => {
@@ -1160,7 +1160,7 @@ describe('silent-boom-feed handler', () => {
     const callsWithFalse = mockSql.mock.calls.filter((args) =>
       args.slice(1).some((v) => v === false),
     );
-    expect(callsWithFalse.length).toBe(2);
+    expect(callsWithFalse).toHaveLength(2);
   });
 
   it('echoes aggressivePremium=true and binds true into both queries', async () => {
@@ -1180,7 +1180,7 @@ describe('silent-boom-feed handler', () => {
     const callsWithTrue = mockSql.mock.calls.filter((args) =>
       args.slice(1).some((v) => v === true),
     );
-    expect(callsWithTrue.length).toBe(2);
+    expect(callsWithTrue).toHaveLength(2);
   });
 
   it('binds minTakeitProb to both count + rows queries and echoes it in filters', async () => {

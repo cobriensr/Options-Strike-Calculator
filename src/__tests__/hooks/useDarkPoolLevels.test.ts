@@ -227,7 +227,7 @@ describe('useDarkPoolLevels: polling', () => {
       vi.advanceTimersByTime(POLL_INTERVALS.DARK_POOL * 3);
     });
 
-    expect(mockFetch.mock.calls.length).toBe(callsAfterMount);
+    expect(mockFetch.mock.calls).toHaveLength(callsAfterMount);
   });
 
   it('advances the displayed fetchedAt when polling fetches fresh data', async () => {
@@ -293,7 +293,7 @@ describe('useDarkPoolLevels: polling', () => {
       vi.advanceTimersByTime(POLL_INTERVALS.DARK_POOL * 3);
     });
 
-    expect(mockFetch.mock.calls.length).toBe(callsAfterScrub);
+    expect(mockFetch.mock.calls).toHaveLength(callsAfterScrub);
   });
 });
 
@@ -478,7 +478,7 @@ describe('useDarkPoolLevels: backtest mode', () => {
       vi.advanceTimersByTime(POLL_INTERVALS.DARK_POOL * 3);
     });
 
-    expect(mockFetch.mock.calls.length).toBe(callsAfterDateChange);
+    expect(mockFetch.mock.calls).toHaveLength(callsAfterDateChange);
   });
 
   it('does not fetch in backtest mode when not owner', async () => {

@@ -402,7 +402,7 @@ describe('useGexTarget: polling', () => {
       vi.advanceTimersByTime(POLL_INTERVALS.GEX_TARGET * 3);
     });
 
-    expect(mockFetch.mock.calls.length).toBe(callsAfterMount);
+    expect(mockFetch.mock.calls).toHaveLength(callsAfterMount);
   });
 });
 
@@ -447,7 +447,7 @@ describe('useGexTarget: gating', () => {
       vi.advanceTimersByTime(POLL_INTERVALS.GEX_TARGET * 5);
     });
 
-    expect(mockFetch.mock.calls.length).toBe(callsAfterMount);
+    expect(mockFetch.mock.calls).toHaveLength(callsAfterMount);
   });
 
   it('sets loading to false when market closed', async () => {
@@ -644,7 +644,7 @@ describe('useGexTarget: scrub controls', () => {
     await waitFor(() => expect(result.current.oi?.target?.strike).toBe(5750));
 
     // No new fetch should have fired -- served from cache
-    expect(mockFetch.mock.calls.length).toBe(fetchCalls);
+    expect(mockFetch.mock.calls).toHaveLength(fetchCalls);
     expect(result.current.isLive).toBe(false);
     expect(result.current.isScrubbed).toBe(true);
   });
@@ -671,7 +671,7 @@ describe('useGexTarget: scrub controls', () => {
 
     // A new fetch should fire for the missing timestamp
     await waitFor(() =>
-      expect(mockFetch.mock.calls.length).toBe(fetchCalls + 1),
+      expect(mockFetch.mock.calls).toHaveLength(fetchCalls + 1),
     );
     const scrubUrl = mockFetch.mock.calls[fetchCalls]?.[0] as string;
     expect(scrubUrl).toContain('ts=2026-04-02T19%3A58%3A00Z');
@@ -711,7 +711,7 @@ describe('useGexTarget: scrub controls', () => {
     });
     await act(async () => {});
     expect(result.current.isScrubbed).toBe(false);
-    expect(mockFetch.mock.calls.length).toBe(callsBefore);
+    expect(mockFetch.mock.calls).toHaveLength(callsBefore);
   });
 
   it('visibleCandles filters candles to the scrub timestamp', async () => {
@@ -802,7 +802,7 @@ describe('useGexTarget: scrubLive', () => {
     act(() => {
       result.current.setSelectedDate('2020-01-02');
     });
-    await waitFor(() => expect(result.current.timestamps.length).toBe(1));
+    await waitFor(() => expect(result.current.timestamps).toHaveLength(1));
     expect(result.current.selectedDate).toBe('2020-01-02');
     expect(result.current.isLive).toBe(false);
 
@@ -853,7 +853,7 @@ describe('useGexTarget: live polling and freshness', () => {
     );
 
     const { result } = renderHook(() => useGexTarget(true));
-    await waitFor(() => expect(result.current.timestamps.length).toBe(1));
+    await waitFor(() => expect(result.current.timestamps).toHaveLength(1));
 
     expect(result.current.isLive).toBe(false);
     expect(result.current.isScrubbed).toBe(false);
@@ -1315,7 +1315,7 @@ describe('useGexTarget: hoisted CT session formatter', () => {
     );
 
     const { result } = renderHook(() => useGexTarget(true));
-    await waitFor(() => expect(result.current.candles.length).toBe(2));
+    await waitFor(() => expect(result.current.candles).toHaveLength(2));
 
     expect(result.current.candles.map((c) => c.close)).toEqual([2, 3]);
   });
@@ -1927,7 +1927,7 @@ describe('useGexTarget: session filter with a partial formatter answer', () => {
     );
 
     const { result } = renderHook(() => useGexTarget(true));
-    await waitFor(() => expect(result.current.candles.length).toBe(1));
+    await waitFor(() => expect(result.current.candles).toHaveLength(1));
 
     expect(result.current.candles.map((c) => c.close)).toEqual([2]);
     expect(result.current.error).toBeNull();

@@ -357,19 +357,19 @@ describe.each(TABLES)('wave2-confirmation post-close: %s', (table) => {
 
     it('leaves the last fire alone at 17:20 ET, 74:01 old', async () => {
       const t = await tick(r.t1720);
-      expect(t.sent.length).toBe(2);
+      expect(t.sent).toHaveLength(2);
       expect((await snapshot(table)).get('LAST')).toBe('NULL @ -');
     });
 
     it('fizzles it at 17:25 ET, the first tick that finds it 75 minutes old', async () => {
       const t = await tick(r.t1725);
-      expect(updates(t).length).toBe(1);
+      expect(updates(t)).toHaveLength(1);
       expect((await snapshot(table)).get('LAST')).toBe('fizzled @ -');
     });
 
     it('fizzles it at the 17:30 ET retry when the 17:25 tick never ran', async () => {
       const t = await tick(r.t1730);
-      expect(updates(t).length).toBe(1);
+      expect(updates(t)).toHaveLength(1);
       expect((await snapshot(table)).get('LAST')).toBe('fizzled @ -');
     });
 
@@ -383,13 +383,13 @@ describe.each(TABLES)('wave2-confirmation post-close: %s', (table) => {
 
     it('would still find it at 17:35 ET with force=1 (89:01 of a 90-minute lookback), so the gate ends the retries, not the lookback', async () => {
       const t = await tick(r.t1735, { force: '1' });
-      expect(updates(t).length).toBe(1);
+      expect(updates(t)).toHaveLength(1);
       expect((await snapshot(table)).get('LAST')).toBe('fizzled @ -');
     });
 
     it('no longer finds it at 17:40 ET with force=1 (94:01 old), past the lookback', async () => {
       const t = await tick(r.t1740, { force: '1' });
-      expect(t.sent.length).toBe(2);
+      expect(t.sent).toHaveLength(2);
       expect((await snapshot(table)).get('LAST')).toBe('NULL @ -');
     });
   });
@@ -411,19 +411,19 @@ describe.each(TABLES)('wave2-confirmation missed ticks: %s', (table) => {
 
   it('labels a fire at its third look (age 87) when the two ticks before it never ran', async () => {
     const t = await tick(minuteIso(87));
-    expect(updates(t).length).toBe(1);
+    expect(updates(t)).toHaveLength(1);
     expect((await snapshot(table)).get('W')).toBe('fizzled @ -');
   });
 
   it('still labels it at exactly 90:00 old, the inclusive bound', async () => {
     const t = await tick(minuteIso(90));
-    expect(updates(t).length).toBe(1);
+    expect(updates(t)).toHaveLength(1);
     expect((await snapshot(table)).get('W')).toBe('fizzled @ -');
   });
 
   it('no longer sees it at 90:01 old: that fire is a lost slice for the cron', async () => {
     const t = await tick(new Date(T0 + 90 * 60_000 + 1000).toISOString());
-    expect(t.sent.length).toBe(2);
+    expect(t.sent).toHaveLength(2);
     expect((await snapshot(table)).get('W')).toBe('NULL @ -');
   });
 });
@@ -484,7 +484,7 @@ describe.each(TABLES)('wave2-confirmation lost slice: %s', (table) => {
       [own]: 3,
       [other]: 0,
     });
-    expect(lostSliceCounts(t).length).toBe(2);
+    expect(lostSliceCounts(t)).toHaveLength(2);
     expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
     expect(Sentry.captureMessage).toHaveBeenCalledWith(
       expect.stringContaining('scripts/backfill-wave2-status.ts'),

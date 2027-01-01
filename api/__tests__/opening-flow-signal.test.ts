@@ -88,7 +88,7 @@ describe('opening-flow rule library', () => {
         { strike: 750, side: 'call', premium: 500_000, volume: 5000 },
       ]);
       const r = evaluateSlice1(trades);
-      expect(r.tickets.length).toBe(3);
+      expect(r.tickets).toHaveLength(3);
       expect(r.tickets[0]?.strike).toBe(745); // largest first
       expect(r.tickets[0]?.premium).toBeCloseTo(2_520_000, -2);
       expect(r.biasSide).toBe('call');
@@ -119,7 +119,7 @@ describe('opening-flow rule library', () => {
 
     it('returns empty result when no tickets qualify', () => {
       const r = evaluateSlice1([]);
-      expect(r.tickets.length).toBe(0);
+      expect(r.tickets).toHaveLength(0);
       expect(r.biasSide).toBeNull();
       expect(r.top3SameSide).toBe(false);
     });

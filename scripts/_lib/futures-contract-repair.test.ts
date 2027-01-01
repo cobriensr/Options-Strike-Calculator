@@ -322,7 +322,7 @@ describe('tickChanges', () => {
         volume: 4800,
         nClusters: 3,
       });
-      expect(tickChanges(bar, rb, CARRY_HALF_ES).length).toBe(applies ? 1 : 0);
+      expect(tickChanges(bar, rb, CARRY_HALF_ES)).toHaveLength(applies ? 1 : 0);
     });
   });
 
@@ -649,7 +649,7 @@ describe('buildPlan', () => {
       }
       const plan = planFor(bars);
       const gone = plan.deletes.filter((d) => d.reason === 'junk_window');
-      expect(gone.length).toBe(deleted ? 6 : 0);
+      expect(gone).toHaveLength(deleted ? 6 : 0);
     });
 
     it('counts an ES row once when it is both junk and has no rebuilt minute', () => {

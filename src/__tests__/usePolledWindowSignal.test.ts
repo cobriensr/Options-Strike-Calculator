@@ -754,7 +754,7 @@ describe('usePolledWindowSignal: a day boundary crossed while mounted', () => {
 
     await step(10 * 60_000);
 
-    expect(committed.length).toBe(settled);
+    expect(committed).toHaveLength(settled);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

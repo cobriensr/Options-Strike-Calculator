@@ -646,7 +646,7 @@ describe('repair-futures-blocks handler', () => {
     const res = await run();
 
     expect(mockUwFetch).toHaveBeenCalledTimes(100);
-    expect((upsertColumns(0).tradeId as unknown[]).length).toBe(100);
+    expect(upsertColumns(0).tradeId as unknown[]).toHaveLength(100);
     expect(Sentry.captureMessage).toHaveBeenCalledWith(
       expect.stringContaining('page cap'),
       expect.objectContaining({ level: 'warning' }),

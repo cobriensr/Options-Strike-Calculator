@@ -117,7 +117,7 @@ describe('exportPnLComparison', () => {
       const sheet = getSheet(wb, 'P&L Comparison');
       const data: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1 });
       // 1 header + 126 data rows
-      expect(data.length).toBe(127);
+      expect(data).toHaveLength(127);
     });
 
     it('contains all three side types', async () => {
@@ -309,7 +309,7 @@ describe('exportPnLComparison', () => {
       const wb = getWorkbook();
       const sheet = getSheet(wb, 'IC Summary');
       const data: any[] = XLSX.utils.sheet_to_json(sheet);
-      expect(data.length).toBe(42);
+      expect(data).toHaveLength(42);
     });
 
     it('has per-side credit columns', async () => {
@@ -686,7 +686,7 @@ describe('exportBWBComparison', () => {
       const sheet = getSheet(wb, 'BWB Comparison');
       const data: any[][] = XLSX.utils.sheet_to_json(sheet, { header: 1 });
       // 1 header + 240 data rows
-      expect(data.length).toBe(241);
+      expect(data).toHaveLength(241);
     });
 
     it('contains both BWB side types', async () => {

@@ -1797,7 +1797,7 @@ describe('lottery-finder endpoint', () => {
     const callsWithFloor = mockSql.mock.calls.filter((args) =>
       args.slice(1).some((v) => v === 0.1),
     );
-    expect(callsWithFloor.length).toBe(5);
+    expect(callsWithFloor).toHaveLength(5);
   });
 
   // ============================================================

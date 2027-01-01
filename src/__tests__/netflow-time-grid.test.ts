@@ -247,7 +247,7 @@ describe('sessionMinuteGrid: one poisoned tick is dropped, grid intact', () => {
     ];
     const { points, dropped } = sessionMinuteGrid(poisoned, undefined);
     expect(dropped).toBe(1);
-    expect(points.length).toBe(2);
+    expect(points).toHaveLength(2);
     expect(points.every((p) => Number.isFinite(p.time as number))).toBe(true);
   });
 });
@@ -270,7 +270,7 @@ describe('sessionMinuteGrid: finitely-mis-parsed timestamps are range-clamped', 
     // Cheap assertion first: against unclamped code the grid here is
     // ~13M points and a deep compare on it would dominate the run.
     expect(result.dropped).toBe(1);
-    expect(result.points.length).toBe(sessionSize);
+    expect(result.points).toHaveLength(sessionSize);
     expect(result.points).toEqual(healthy.points);
   });
 
@@ -282,7 +282,7 @@ describe('sessionMinuteGrid: finitely-mis-parsed timestamps are range-clamped', 
     ];
     const result = sessionMinuteGrid(poisoned, DATE);
     expect(result.dropped).toBe(1);
-    expect(result.points.length).toBe(sessionSize);
+    expect(result.points).toHaveLength(sessionSize);
     expect(result.points).toEqual(healthy.points);
   });
 

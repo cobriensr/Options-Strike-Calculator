@@ -322,7 +322,7 @@ describe('TickerNetFlowChart: empty / waiting state', () => {
     const overlays = container.querySelectorAll(
       'div[style*="repeating-linear-gradient"]',
     );
-    expect(overlays.length).toBe(0);
+    expect(overlays).toHaveLength(0);
   });
 });
 
@@ -378,7 +378,7 @@ describe('TickerNetFlowChart: populated rendering', () => {
       (call) =>
         (call[0] as { title?: string } | undefined)?.title === 'prev close',
     );
-    expect(prevCloseCalls.length).toBe(0);
+    expect(prevCloseCalls).toHaveLength(0);
   });
 });
 
@@ -997,7 +997,7 @@ describe('TickerNetFlowChart: malformed-timestamp resilience', () => {
       mockCaptureMessage.mock.calls.filter(
         (c) => c[0] === 'TickerNetFlowChart.droppedMalformedTicks',
       );
-    expect(droppedCalls().length).toBe(1);
+    expect(droppedCalls()).toHaveLength(1);
     expect(droppedCalls()[0]![1]).toMatchObject({
       level: 'warning',
       extra: { symbol: 'SPY', dropped: 1, sampleTs: 'not-a-date' },
@@ -1013,7 +1013,7 @@ describe('TickerNetFlowChart: malformed-timestamp resilience', () => {
         ariaLabel="t"
       />,
     );
-    expect(droppedCalls().length).toBe(1);
+    expect(droppedCalls()).toHaveLength(1);
   });
 
   it('surfaces a clamp-class sample (finite-but-ancient ts) in the Sentry message', () => {

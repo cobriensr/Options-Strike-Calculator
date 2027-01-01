@@ -2063,9 +2063,9 @@ describe('POST /api/analyze', () => {
       );
 
       expect(saveDarkPoolSnapshot).toHaveBeenCalledTimes(1);
-      expect(vi.mocked(saveDarkPoolSnapshot).mock.calls[0]![0].spxPrice).toBe(
-        null,
-      );
+      expect(
+        vi.mocked(saveDarkPoolSnapshot).mock.calls[0]![0].spxPrice,
+      ).toBeNull();
     });
 
     it('still answers, and still embeds, when the snapshot save fails', async () => {

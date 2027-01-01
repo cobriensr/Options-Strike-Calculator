@@ -238,7 +238,7 @@ describe('writeOutcomes', () => {
     const ids = await writeOutcomes(rows(total));
 
     expect(mockSql).toHaveBeenCalledTimes(2);
-    expect((mockSql.mock.calls[0]![1] as number[]).length).toBe(WRITE_CHUNK);
+    expect(mockSql.mock.calls[0]![1] as number[]).toHaveLength(WRITE_CHUNK);
     expect(mockSql.mock.calls[1]![1]).toEqual([total]);
     const text = sqlText(0);
     for (const guard of [

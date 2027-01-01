@@ -50,7 +50,7 @@ describe('computeZeroGammaLevel', () => {
     // Crossing should land within ±1 pt of the symmetric midpoint.
     expect(Math.abs(result.level! - 7105)).toBeLessThan(1);
     expect(result.confidence).toBeGreaterThan(0.5);
-    expect(result.curve.length).toBe(30);
+    expect(result.curve).toHaveLength(30);
   });
 
   it('returns null when dealers are long gamma everywhere', () => {
@@ -137,7 +137,7 @@ describe('computeZeroGammaLevel', () => {
     // anywhere in the kernel window — level should be null.
     expect(result.level).toBeNull();
     expect(result.confidence).toBe(0);
-    expect(result.curve.length).toBe(30);
+    expect(result.curve).toHaveLength(30);
   });
 
   it('respects custom gridPoints and gridRangePct options', () => {
@@ -153,7 +153,7 @@ describe('computeZeroGammaLevel', () => {
       gridRangePct: 0.01,
     });
 
-    expect(result.curve.length).toBe(10);
+    expect(result.curve).toHaveLength(10);
     const firstSpot = result.curve[0]!.spot;
     const lastSpot = result.curve.at(-1)!.spot;
     // ±1% range around 7105

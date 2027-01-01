@@ -3195,7 +3195,7 @@ describe('db.ts', () => {
           expect(result).not.toContain('OI Gamma:');
           expect(result).not.toContain('Price:');
           // The history still prints, pre-open rows and all.
-          expect(historyLabels(result).length).toBe(6);
+          expect(historyLabels(result)).toHaveLength(6);
         },
       );
 

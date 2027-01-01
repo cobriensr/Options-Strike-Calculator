@@ -89,8 +89,8 @@ describe('calcHedge: basic structure', () => {
 
     const crashes = hedge.scenarios.filter((s) => s.direction === 'crash');
     const rallies = hedge.scenarios.filter((s) => s.direction === 'rally');
-    expect(crashes.length).toBe(9); // 100-500 in steps
-    expect(rallies.length).toBe(9);
+    expect(crashes).toHaveLength(9); // 100-500 in steps
+    expect(rallies).toHaveLength(9);
   });
 });
 
@@ -612,7 +612,7 @@ describe('calcHedge: all hedge deltas work', () => {
       expect(hedge.callStrikeSnapped).toBeGreaterThan(spot);
       expect(hedge.recommendedPuts).toBeGreaterThanOrEqual(1);
       expect(hedge.recommendedCalls).toBeGreaterThanOrEqual(1);
-      expect(hedge.scenarios.length).toBe(18); // 9 crash + 9 rally
+      expect(hedge.scenarios).toHaveLength(18); // 9 crash + 9 rally
     });
   }
 });
@@ -871,7 +871,7 @@ describe('calcHedge: 0DTE hedge (hedgeDte=1, intrinsic fallback)', () => {
     expect(hedge.callStrikeSnapped).toBeGreaterThan(0);
     expect(hedge.recommendedPuts).toBeGreaterThanOrEqual(1);
     expect(hedge.recommendedCalls).toBeGreaterThanOrEqual(1);
-    expect(hedge.scenarios.length).toBe(18);
+    expect(hedge.scenarios).toHaveLength(18);
   });
 
   it('recovery is 0 when tHedgeEod=0 (no time value to recover)', () => {

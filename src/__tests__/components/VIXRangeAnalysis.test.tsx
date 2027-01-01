@@ -95,7 +95,7 @@ describe('VIXRangeAnalysis: VIX range table', () => {
     render(<VIXRangeAnalysis vix={null} spot={null} />);
     const table = screen.getByRole('table', { name: /spx daily range/i });
     const pointCells = within(table).queryAllByText(/\(\d+\)/);
-    expect(pointCells.length).toBe(0);
+    expect(pointCells).toHaveLength(0);
   });
 
   it('shows dataset source note with day count', () => {

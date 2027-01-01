@@ -74,7 +74,7 @@ describe('ContractTapeChart: populated rendering', () => {
     );
     // Each bar has bid + ask + mid > 0 → 3 rects per bar = 6 rects total.
     const rects = container.querySelectorAll('rect');
-    expect(rects.length).toBe(6);
+    expect(rects).toHaveLength(6);
   });
 
   it('renders the volume-weighted price overlay path when ≥2 finite prices exist', () => {
@@ -137,15 +137,15 @@ describe('ContractTapeChart: populated rendering', () => {
       <ContractTapeChart series={bars} ariaLabel="t" />,
     );
     // 5-tick axis: 1 'start' + 3 'middle' (indices 1, 2, 3) + 1 'end'.
-    expect(container.querySelectorAll('text[text-anchor="start"]').length).toBe(
-      1,
-    );
     expect(
-      container.querySelectorAll('text[text-anchor="middle"]').length,
-    ).toBe(3);
+      container.querySelectorAll('text[text-anchor="start"]'),
+    ).toHaveLength(1);
+    expect(
+      container.querySelectorAll('text[text-anchor="middle"]'),
+    ).toHaveLength(3);
     // 'end' text-anchor is shared by axis label + max price label, which we
     // suppress here because prices are flat.
-    expect(container.querySelectorAll('text[text-anchor="end"]').length).toBe(
+    expect(container.querySelectorAll('text[text-anchor="end"]')).toHaveLength(
       1,
     );
   });
@@ -267,7 +267,7 @@ describe('ContractTapeChart: historical fire markers', () => {
     const historicalLines = container.querySelectorAll(
       '[data-testid="historical-fire-line"]',
     );
-    expect(historicalLines.length).toBe(3);
+    expect(historicalLines).toHaveLength(3);
     historicalLines.forEach((line) => {
       expect(line.getAttribute('stroke')).toBe('rgb(251, 146, 60)');
       expect(line.getAttribute('stroke-dasharray')).toBe('2 3');
@@ -303,7 +303,7 @@ describe('ContractTapeChart: historical fire markers', () => {
     const historicalLines = container.querySelectorAll(
       '[data-testid="historical-fire-line"]',
     );
-    expect(historicalLines.length).toBe(0);
+    expect(historicalLines).toHaveLength(0);
   });
 
   it('renders no historical lines when historicalFires is empty', () => {
@@ -318,7 +318,7 @@ describe('ContractTapeChart: historical fire markers', () => {
     const historicalLines = container.querySelectorAll(
       '[data-testid="historical-fire-line"]',
     );
-    expect(historicalLines.length).toBe(0);
+    expect(historicalLines).toHaveLength(0);
   });
 
   it('skips a historical fire whose timestamp equals markerTs (no double-draw)', () => {
@@ -337,8 +337,8 @@ describe('ContractTapeChart: historical fire markers', () => {
       />,
     );
     expect(
-      container.querySelectorAll('[data-testid="historical-fire-line"]').length,
-    ).toBe(1);
+      container.querySelectorAll('[data-testid="historical-fire-line"]'),
+    ).toHaveLength(1);
   });
 
   it('clamps a historical fire timestamp outside the series window to the chart edge', () => {

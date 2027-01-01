@@ -1663,7 +1663,9 @@ describe('generateWarnings', () => {
       [],
     );
 
-    expect(warnings.filter((w) => w.code === 'MISSING_SECTION').length).toBe(5);
+    expect(warnings.filter((w) => w.code === 'MISSING_SECTION')).toHaveLength(
+      5,
+    );
   });
 });
 

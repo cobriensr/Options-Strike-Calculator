@@ -58,7 +58,7 @@ describe('Sparkline edge cases', () => {
     const d = zgPath!.getAttribute('d') ?? '';
     // Two segments → two M commands.
     const moveCommands = d.match(/M /g) ?? [];
-    expect(moveCommands.length).toBe(2);
+    expect(moveCommands).toHaveLength(2);
   });
 
   it('renders only the spot line when every zero-gamma is null', () => {

@@ -135,7 +135,7 @@ describe('<GammaCompass>', () => {
     // Row identity check: QQQ row renders; SPX row was filtered out so
     // no <td>SPX</td> in the table body.
     const rows = compass.querySelectorAll('tbody tr');
-    expect(rows.length).toBe(1);
+    expect(rows).toHaveLength(1);
     expect(rows[0]).toHaveTextContent('QQQ');
   });
 

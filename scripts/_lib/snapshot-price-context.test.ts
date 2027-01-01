@@ -1010,13 +1010,13 @@ describe('planDate: previous close against outcomes.settlement (G1b, 3.00)', () 
   });
 
   it('reports no previous close for a date that never got that far', () => {
-    expect(planDate(LIVE_DATE, rows, null, 7560.87).previousClose).toBe(
-      undefined,
-    );
+    expect(
+      planDate(LIVE_DATE, rows, null, 7560.87).previousClose,
+    ).toBeUndefined();
     expect(
       planDate(LIVE_DATE, rows, history(LIVE_DATE, null), 7560.87)
         .previousClose,
-    ).toBe(undefined);
+    ).toBeUndefined();
   });
 });
 

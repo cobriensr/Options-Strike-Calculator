@@ -536,7 +536,7 @@ describe('takeReadyChunks', () => {
   it('keeps every id with its own position', () => {
     const { chunks } = takeReadyChunks(pending, 2, true);
     for (const c of chunks) {
-      expect(c.ids.length).toBe(c.positions.length);
+      expect(c.ids).toHaveLength(c.positions.length);
       c.ids.forEach((id, k) => {
         expect(c.positions[k]).toBe(Number(id) / 10);
       });

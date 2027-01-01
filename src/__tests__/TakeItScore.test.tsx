@@ -307,7 +307,7 @@ describe('<TakeItScore>', () => {
           peakAt="2026-05-29T14:28:00Z"
         />,
       );
-      expect(titledElementsNeedingHint(container).length).toBe(4);
+      expect(titledElementsNeedingHint(container)).toHaveLength(4);
       expect(titledElementsWithoutHint(container)).toEqual([]);
     });
   });

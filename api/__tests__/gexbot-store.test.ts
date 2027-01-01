@@ -81,7 +81,7 @@ describe('insertCaptureRows', () => {
     );
     // We expect 5 spread arrays: tickers, endpoints, categories,
     // sourceTs, rawJsons.
-    expect(arrays.length).toBe(5);
+    expect(arrays).toHaveLength(5);
     const [tickers, endpoints, categories, sourceTs, rawJsons] = arrays as [
       string[],
       string[],

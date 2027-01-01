@@ -1328,7 +1328,7 @@ describe('a history fetch that goes wrong', () => {
       results: [],
     });
     // The other dates are still planned.
-    expect(result.dates.flatMap((d) => d.results).length).toBe(6);
+    expect(result.dates.flatMap((d) => d.results)).toHaveLength(6);
     expect(exitCodeOfDryRun(result)).toBe(1);
     const text = formatReport(result);
     expect(text).toContain('HTTP 500 (1 date): 2026-11-03');
@@ -1500,7 +1500,7 @@ describe('a history fetch that goes wrong', () => {
       });
       // Every other date was still fetched and planned.
       expect(fetchedDates()).toEqual(['2026-11-03', LIVE_DATE, BACKTEST_DATE]);
-      expect(result.dates.flatMap((d) => d.results).length).toBe(6);
+      expect(result.dates.flatMap((d) => d.results)).toHaveLength(6);
       expect(exitCodeOfDryRun(result)).toBe(1);
       expect(formatReport(result)).toContain(
         'HTTP 502 (schwab_fetch_failed) (1 date): 2026-11-03',
@@ -3043,7 +3043,7 @@ describe('writePlanFile', () => {
     const file = readJson(planned.planFile);
 
     expect(file.dbHost).toBe('ep-plan.neon.tech');
-    expect((file.updates as unknown[]).length).toBe(
+    expect(file.updates as unknown[]).toHaveLength(
       planned.dates.flatMap((d) => d.results).filter((r) => r.kind === 'update')
         .length,
     );

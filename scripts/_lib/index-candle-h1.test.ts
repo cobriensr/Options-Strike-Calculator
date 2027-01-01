@@ -1180,7 +1180,7 @@ describe('runH1 --apply', () => {
     expect(text(out)).toContain(
       'wrote 3 row(s) (390 planned, 387 already schwab',
     );
-    expect((await revisions('history-h1')).length).toBe(logged + 3);
+    expect(await revisions('history-h1')).toHaveLength(logged + 3);
     const rows = regularRows(await stored());
     expect(rows.find((r) => r.i === 11)).toMatchObject({
       source: 'schwab',

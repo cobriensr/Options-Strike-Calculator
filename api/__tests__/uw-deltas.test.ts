@@ -706,7 +706,7 @@ describe('computeUwDeltas', () => {
     expect(result!.gex?.classification).toBe('STRENGTHENING');
     expect(result!.whaleFlow?.classification).toBe('AGGRESSIVE_CALL_BIAS');
     expect(result!.etfTide?.classification).toBe('SPY_LEADING_BULL');
-    expect(mockSql.mock.calls.length).toBe(4);
+    expect(mockSql.mock.calls).toHaveLength(4);
   });
 
   it('isolates failures: one rejection does not suppress the others', async () => {

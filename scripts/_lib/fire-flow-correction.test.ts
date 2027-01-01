@@ -1290,8 +1290,8 @@ describe('moveRows', () => {
     expect(written).toBe(1_150);
     expect(mockSql).toHaveBeenCalledTimes(3);
     // The ids array of each statement is that chunk.
-    expect((mockSql.mock.calls[0]![1] as string[]).length).toBe(500);
-    expect((mockSql.mock.calls[2]![1] as string[]).length).toBe(150);
+    expect(mockSql.mock.calls[0]![1] as string[]).toHaveLength(500);
+    expect(mockSql.mock.calls[2]![1] as string[]).toHaveLength(150);
   });
 
   it('counts a row another writer changed as not written', async () => {

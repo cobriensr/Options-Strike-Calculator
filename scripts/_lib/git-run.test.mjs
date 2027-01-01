@@ -122,7 +122,7 @@ describe('git', () => {
     const id = writeBlob('large.txt', body);
     const out = git(['-C', repo, 'cat-file', 'blob', id], cleanEnv());
     // Length only: a failed toBe would print 2 MB.
-    expect(out.length).toBe(body.length);
+    expect(out).toHaveLength(body.length);
   });
 
   it('runs git with the env it is given', () => {

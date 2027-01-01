@@ -106,7 +106,7 @@ describe('VIXRegimeCard: displayed statistics', () => {
     render(<VIXRegimeCard vix={15} spot={6800} />);
     // There are 3 point sub-labels (median, p90, O→C)
     const ptsElements = screen.getAllByText(/pts/);
-    expect(ptsElements.length).toBe(3);
+    expect(ptsElements).toHaveLength(3);
   });
 
   it('shows historical day count', () => {

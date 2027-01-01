@@ -197,7 +197,7 @@ describe.each([
       expect(afterRoll).toBe(1);
       await advance(INTERVAL);
 
-      expect(fetchMock.mock.calls.length).toBe(afterRoll + 1);
+      expect(fetchMock.mock.calls).toHaveLength(afterRoll + 1);
       expect(new Set(datesRequested())).toEqual(new Set([m.morning]));
     });
 

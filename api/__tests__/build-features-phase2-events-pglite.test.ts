@@ -117,12 +117,12 @@ describe('addEventFeatures real SQL', () => {
   it('is unset for a date before the first event row, even one day before', async () => {
     await insertEvents([['2026-03-25', 'Some release', 'CPI']]);
 
-    expect((await eventFeatures('2026-03-24')).days_to_next_event).toBe(
-      undefined,
-    );
-    expect((await eventFeatures('2026-03-18')).days_to_next_event).toBe(
-      undefined,
-    );
+    expect(
+      (await eventFeatures('2026-03-24')).days_to_next_event,
+    ).toBeUndefined();
+    expect(
+      (await eventFeatures('2026-03-18')).days_to_next_event,
+    ).toBeUndefined();
   });
 
   it('treats the first event row day itself as inside the table', async () => {
@@ -151,15 +151,15 @@ describe('addEventFeatures real SQL', () => {
       ['2026-03-27', 'Today', 'PCE'],
     ]);
 
-    expect((await eventFeatures('2026-03-27')).days_to_next_event).toBe(
-      undefined,
-    );
+    expect(
+      (await eventFeatures('2026-03-27')).days_to_next_event,
+    ).toBeUndefined();
   });
 
   it('leaves days_to_next_event unset on an empty calendar', async () => {
-    expect((await eventFeatures('2026-03-27')).days_to_next_event).toBe(
-      undefined,
-    );
+    expect(
+      (await eventFeatures('2026-03-27')).days_to_next_event,
+    ).toBeUndefined();
   });
 
   it('reads the day rows and types them: FED rows on a plain day', async () => {

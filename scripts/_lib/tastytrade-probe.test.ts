@@ -1504,7 +1504,7 @@ describe('redactSecrets', () => {
   it('never truncates a long input', () => {
     const long = `${'x'.repeat(200_000)} ${SECRET} ${'y'.repeat(200_000)}`;
     const out = redactSecrets(long, [SECRET]);
-    expect(out.length).toBe(long.length - SECRET.length + '[redacted]'.length);
+    expect(out).toHaveLength(long.length - SECRET.length + '[redacted]'.length);
   });
 });
 
@@ -1668,7 +1668,7 @@ describe('buildCandleRequests', () => {
       deliveredNames: new Set(),
       namesTried: { SPX: ['SPX', '$SPX', ...many] },
     });
-    expect(requests.length).toBe(100);
+    expect(requests).toHaveLength(100);
     expect(droppedForCap).toBeGreaterThan(0);
     expect(requests.some((r) => r.control)).toBe(true);
   });

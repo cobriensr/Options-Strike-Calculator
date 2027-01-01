@@ -298,7 +298,7 @@ describe('useCalculation', () => {
     const { result } = renderCalc();
     const deltas = result.current.results!.allDeltas;
 
-    expect(deltas.length).toBe(6); // 5, 8, 10, 12, 15, 20
+    expect(deltas).toHaveLength(6); // 5, 8, 10, 12, 15, 20
 
     // Verify each delta target is represented
     const deltaValues = deltas.map((d) => d.delta);

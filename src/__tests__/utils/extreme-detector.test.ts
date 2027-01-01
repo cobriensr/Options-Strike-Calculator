@@ -79,7 +79,7 @@ describe('detectExtremes', () => {
     // All 5 are part of a streak of 5 >= extreme, so all should be
     // pinned (5 >= PINNED_THRESHOLD_MINUTES=3).
     const pinnedEvents = events.filter((e) => e.pinned);
-    expect(pinnedEvents.length).toBe(5);
+    expect(pinnedEvents).toHaveLength(5);
   });
 
   it('does not mark as pinned when streak is shorter than threshold', () => {
@@ -94,7 +94,7 @@ describe('detectExtremes', () => {
 
     // First two are extreme but streak is only 2 — not pinned.
     const pinnedEvents = events.filter((e) => e.pinned);
-    expect(pinnedEvents.length).toBe(0);
+    expect(pinnedEvents).toHaveLength(0);
   });
 
   it('returns elevated band with no directional label for neutral regime at +450', () => {

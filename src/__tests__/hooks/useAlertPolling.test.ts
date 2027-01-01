@@ -189,7 +189,7 @@ describe('useAlertPolling: fetch behavior', () => {
 
     const { result } = renderHook(() => useAlertPolling(true));
 
-    await waitFor(() => expect(result.current.alerts.length).toBe(2));
+    await waitFor(() => expect(result.current.alerts).toHaveLength(2));
 
     expect(result.current.alerts[0]!.id).toBe(1);
     expect(result.current.alerts[1]!.id).toBe(2);
@@ -214,14 +214,14 @@ describe('useAlertPolling: fetch behavior', () => {
 
     const { result } = renderHook(() => useAlertPolling(true));
 
-    await waitFor(() => expect(result.current.alerts.length).toBe(1));
+    await waitFor(() => expect(result.current.alerts).toHaveLength(1));
 
     // Advance to next poll interval
     await act(async () => {
       vi.advanceTimersByTime(POLL_INTERVALS.ALERTS);
     });
 
-    await waitFor(() => expect(result.current.alerts.length).toBe(2));
+    await waitFor(() => expect(result.current.alerts).toHaveLength(2));
   });
 
   it('handles non-ok fetch response silently', async () => {
@@ -346,7 +346,7 @@ describe('useAlertPolling: unacknowledgedCount', () => {
     const { result } = renderHook(() => useAlertPolling(true));
 
     // Only unacknowledged alerts (id 1, 3) are added to state
-    await waitFor(() => expect(result.current.alerts.length).toBe(2));
+    await waitFor(() => expect(result.current.alerts).toHaveLength(2));
 
     expect(result.current.unacknowledgedCount).toBe(2);
   });
@@ -367,7 +367,7 @@ describe('useAlertPolling: unacknowledgedCount', () => {
     // No alerts added — all were acknowledged
     await act(async () => {});
 
-    expect(result.current.alerts.length).toBe(0);
+    expect(result.current.alerts).toHaveLength(0);
     expect(result.current.unacknowledgedCount).toBe(0);
   });
 });
@@ -386,7 +386,7 @@ describe('useAlertPolling: acknowledge', () => {
 
     const { result } = renderHook(() => useAlertPolling(true));
 
-    await waitFor(() => expect(result.current.alerts.length).toBe(1));
+    await waitFor(() => expect(result.current.alerts).toHaveLength(1));
 
     // Reset to capture the ack call
     mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({}) });
@@ -423,7 +423,7 @@ describe('useAlertPolling: acknowledge', () => {
 
     const { result } = renderHook(() => useAlertPolling(true));
 
-    await waitFor(() => expect(result.current.alerts.length).toBe(2));
+    await waitFor(() => expect(result.current.alerts).toHaveLength(2));
 
     mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({}) });
 
@@ -446,7 +446,7 @@ describe('useAlertPolling: acknowledge', () => {
 
     const { result } = renderHook(() => useAlertPolling(true));
 
-    await waitFor(() => expect(result.current.alerts.length).toBe(1));
+    await waitFor(() => expect(result.current.alerts).toHaveLength(1));
 
     const failure = new Error('ack down');
     mockFetch.mockRejectedValueOnce(failure);
@@ -470,7 +470,7 @@ describe('useAlertPolling: acknowledge', () => {
 
     const { result } = renderHook(() => useAlertPolling(true));
 
-    await waitFor(() => expect(result.current.alerts.length).toBe(1));
+    await waitFor(() => expect(result.current.alerts).toHaveLength(1));
 
     // Ack call fails
     mockFetch.mockRejectedValueOnce(new Error('Network error'));
@@ -575,7 +575,7 @@ describe('useAlertPolling: interval polling', () => {
     });
 
     // No new calls after unmount
-    expect(mockFetch.mock.calls.length).toBe(callsAfterMount);
+    expect(mockFetch.mock.calls).toHaveLength(callsAfterMount);
   });
 
   it('fires browser notification on new alert', async () => {
@@ -626,7 +626,7 @@ describe('useAlertPolling: interval polling', () => {
 
     const { result } = renderHook(() => useAlertPolling(true));
 
-    await waitFor(() => expect(result.current.alerts.length).toBe(50));
+    await waitFor(() => expect(result.current.alerts).toHaveLength(50));
   });
 });
 
@@ -762,7 +762,7 @@ describe('useAlertPolling: audio chime', () => {
 
     const { result } = renderHook(() => useAlertPolling(true));
 
-    await waitFor(() => expect(result.current.alerts.length).toBe(1));
+    await waitFor(() => expect(result.current.alerts).toHaveLength(1));
 
     const callsBeforeAck = start.mock.calls.length;
 
@@ -778,7 +778,7 @@ describe('useAlertPolling: audio chime', () => {
     });
 
     // No additional chime plays after acknowledge
-    expect(start.mock.calls.length).toBe(callsBeforeAck);
+    expect(start.mock.calls).toHaveLength(callsBeforeAck);
   });
 
   it('handles AudioContext construction failure silently', async () => {
@@ -799,7 +799,7 @@ describe('useAlertPolling: audio chime', () => {
 
     const { result } = renderHook(() => useAlertPolling(true));
 
-    await waitFor(() => expect(result.current.alerts.length).toBe(1));
+    await waitFor(() => expect(result.current.alerts).toHaveLength(1));
 
     // Alert still added despite audio failure
     expect(result.current.alerts[0]!.id).toBe(103);

@@ -1251,7 +1251,7 @@ describe('runH2 --apply', () => {
     expect(text(out)).toContain(
       'wrote 5 row(s) (390 planned, 385 already as stored',
     );
-    expect((await revisions('history-h2')).length).toBe(logged + 5);
+    expect(await revisions('history-h2')).toHaveLength(logged + 5);
     expect(manifests()).toHaveLength(2);
   });
 

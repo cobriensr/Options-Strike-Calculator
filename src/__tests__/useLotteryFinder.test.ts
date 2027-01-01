@@ -1108,7 +1108,7 @@ describe.each([
     const afterRoll = fetchMock.mock.calls.length;
     await advance(POLL_INTERVALS.OTM_FLOW * 3);
 
-    expect(fetchMock.mock.calls.length).toBe(afterRoll);
+    expect(fetchMock.mock.calls).toHaveLength(afterRoll);
     expect(new Set(datesRequested())).toEqual(new Set([m.night]));
   });
 
@@ -1126,7 +1126,7 @@ describe.each([
     const before = fetchMock.mock.calls.length;
     await advance(POLL_INTERVALS.OTM_FLOW);
 
-    expect(fetchMock.mock.calls.length).toBe(before + 1);
+    expect(fetchMock.mock.calls).toHaveLength(before + 1);
     expect(datesRequested().at(-1)).toBe(m.morning);
   });
 

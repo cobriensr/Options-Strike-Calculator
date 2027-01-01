@@ -90,8 +90,8 @@ describe('GET /api/movers', () => {
     expect(res._status).toBe(200);
     const json = res._json as Record<string, unknown>;
     expect(json.marketOpen).toBe(true);
-    expect((json.up as unknown[]).length).toBe(3);
-    expect((json.down as unknown[]).length).toBe(2);
+    expect(json.up as unknown[]).toHaveLength(3);
+    expect(json.down as unknown[]).toHaveLength(2);
 
     const analysis = json.analysis as {
       concentrated: boolean;

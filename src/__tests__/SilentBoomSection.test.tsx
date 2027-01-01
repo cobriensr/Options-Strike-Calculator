@@ -1912,7 +1912,7 @@ describe.each([
     // is still the night's until 24:00 CT, would lift the cap and offer the
     // whole of a day that has not started.
     expect(bucketSelect).toBeDisabled();
-    expect(bucketSelect.options.length).toBe(1);
+    expect(bucketSelect.options).toHaveLength(1);
     // Every render asked for the night or the morning, never a half state,
     // and the new day was never called historical.
     expect(new Set(feedArgs().map((a) => a.date))).toEqual(

@@ -136,7 +136,7 @@ describe('writeRowsToParquet', () => {
     );
     expect(result.rowCount).toBe(3);
     expect(result.bytes).toBeGreaterThan(0);
-    expect(result.buffer.length).toBe(result.bytes);
+    expect(result.buffer).toHaveLength(result.bytes);
     expect(result.sha256).toMatch(/^[a-f0-9]{64}$/);
   });
 

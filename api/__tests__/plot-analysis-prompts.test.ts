@@ -3834,7 +3834,7 @@ def main() -> None:
       );
       // Should have one per listed plot
       expect(matches).not.toBeNull();
-      expect(matches!.length).toBe(PUBLIC_ML_PLOT_NAMES.size);
+      expect(matches!).toHaveLength(PUBLIC_ML_PLOT_NAMES.size);
     });
 
     it('does not contain filled calibration example tags when all empty', () => {
@@ -3902,6 +3902,6 @@ describe('plot-analysis-prompts.ts (with calibration)', () => {
     // Every listed plot but the one filled (correlations) is self-closing
     const selfClosing = prompt.match(/<calibration_example\/>/g);
     expect(selfClosing).not.toBeNull();
-    expect(selfClosing!.length).toBe(PUBLIC_ML_PLOT_NAMES.size - 1);
+    expect(selfClosing!).toHaveLength(PUBLIC_ML_PLOT_NAMES.size - 1);
   });
 });

@@ -329,8 +329,8 @@ describe('fetch-spot-gex handler', () => {
       (c[0] as string[]).join('?').includes('INSERT INTO spot_exposures'),
     );
     expect(inserts).toHaveLength(2);
-    expect((inserts[0]![2] as unknown[]).length).toBe(500);
-    expect((inserts[1]![2] as unknown[]).length).toBe(1);
+    expect(inserts[0]![2] as unknown[]).toHaveLength(500);
+    expect(inserts[1]![2] as unknown[]).toHaveLength(1);
     // Oldest first, so a failed later chunk leaves a clean high-water mark.
     expect((inserts[0]![2] as string[])[0]).toBe('2026-03-24T04:00:00.000Z');
     expect((inserts[1]![2] as string[])[0]).toBe(rows.at(-1)!.start_time);

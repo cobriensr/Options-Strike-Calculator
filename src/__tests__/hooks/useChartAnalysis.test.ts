@@ -131,7 +131,7 @@ describe('useChartAnalysis', () => {
     const analyzeCalls = mockFetch.mock.calls.filter(
       (call) => call[0] === '/api/analyze',
     );
-    expect(analyzeCalls.length).toBe(1);
+    expect(analyzeCalls).toHaveLength(1);
 
     const [url, options] = analyzeCalls[0]!;
     expect(url).toBe('/api/analyze');
@@ -197,7 +197,7 @@ describe('useChartAnalysis', () => {
     const analyzeCalls = mockFetch.mock.calls.filter(
       (call) => call[0] === '/api/analyze',
     );
-    expect(analyzeCalls.length).toBe(1);
+    expect(analyzeCalls).toHaveLength(1);
     expect(result.current.error).toBe('Unauthorized');
   });
 
@@ -480,7 +480,7 @@ describe('useChartAnalysis: retry prompt', () => {
     const analyzeCalls = mockFetch.mock.calls.filter(
       (call) => call[0] === '/api/analyze',
     );
-    expect(analyzeCalls.length).toBe(2);
+    expect(analyzeCalls).toHaveLength(2);
 
     // Both payloads should be complete JSON
     const body1 = JSON.parse(analyzeCalls[0]![1].body);
@@ -951,9 +951,9 @@ describe('useChartAnalysis: response and error edge cases', () => {
     await act(async () => {
       await result.current.analyze();
     });
-    expect(analyzeBodies().at(-1).context.previousRecommendation).toBe(
-      undefined,
-    );
+    expect(
+      analyzeBodies().at(-1).context.previousRecommendation,
+    ).toBeUndefined();
 
     rerender({ mode: 'review' });
     await act(async () => {
@@ -976,9 +976,9 @@ describe('useChartAnalysis: response and error edge cases', () => {
     await act(async () => {
       await result.current.analyze();
     });
-    expect(analyzeBodies().at(-1).context.previousRecommendation).toBe(
-      undefined,
-    );
+    expect(
+      analyzeBodies().at(-1).context.previousRecommendation,
+    ).toBeUndefined();
   });
 
   it('prompts a retry when the body is empty and no last line exists', async () => {

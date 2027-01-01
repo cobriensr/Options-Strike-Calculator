@@ -134,7 +134,7 @@ describe('rescoreRow', () => {
     ['a later version', REFIT_WEIGHTS],
   ])('under the weights of %s', (_label, weights) => {
     it(`equals the live detector's score on all ${cases.length} rows of a grid`, () => {
-      expect(cases.length).toBe(200);
+      expect(cases).toHaveLength(200);
       let scored = 0;
       for (const r of cases) {
         const expected = liveScore(weights, r);

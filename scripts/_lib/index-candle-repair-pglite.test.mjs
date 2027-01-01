@@ -1326,7 +1326,7 @@ describe('repairDay', () => {
       expect(Math.max(...sizes)).toBeLessThanOrEqual(500);
       expect(Math.min(...sizes)).toBe(500);
     }
-    expect((await snapshot()).length).toBe(1000);
+    expect(await snapshot()).toHaveLength(1000);
   });
 });
 
@@ -2789,7 +2789,7 @@ describe('refitDay', () => {
       expect(Math.max(...sizes)).toBeLessThanOrEqual(500);
       expect(Math.min(...sizes)).toBe(500);
     }
-    expect((await snapshot()).length).toBe(1000);
+    expect(await snapshot()).toHaveLength(1000);
   });
 });
 

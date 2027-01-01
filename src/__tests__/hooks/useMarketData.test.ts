@@ -499,7 +499,7 @@ describe('useMarketData: auto-refresh', () => {
     });
 
     // No additional calls since session is 'closed'.
-    expect(fetchMock.mock.calls.length).toBe(initialCalls);
+    expect(fetchMock.mock.calls).toHaveLength(initialCalls);
   });
 
   it('cleans up interval on unmount', async () => {
@@ -524,7 +524,7 @@ describe('useMarketData: auto-refresh', () => {
     });
 
     // No new calls after unmount
-    expect(fetchMock.mock.calls.length).toBe(callsAfterMount);
+    expect(fetchMock.mock.calls).toHaveLength(callsAfterMount);
   });
 });
 
@@ -1207,7 +1207,7 @@ describe('useMarketData: FE-STATE-002 session gating', () => {
     await act(async () => {
       vi.advanceTimersByTime(120_000);
     });
-    expect(fetchMock.mock.calls.length).toBe(initialCalls);
+    expect(fetchMock.mock.calls).toHaveLength(initialCalls);
     expect(result.current.session).toBe('closed');
   });
 });
@@ -1348,13 +1348,13 @@ describe('useMarketData: only today’s complete opening range stops the intrada
       const { result } = renderHook(() => useMarketData());
       await waitFor(() => expect(result.current.loading).toBe(false));
       expect(result.current.session).toBe('closed');
-      expect(fetchMock.mock.calls.length).toBe(5);
+      expect(fetchMock.mock.calls).toHaveLength(5);
 
       // Six minutes later it is Friday 00:01 ET.
       await act(async () => {
         vi.advanceTimersByTime(6 * 60_000);
       });
-      await waitFor(() => expect(fetchMock.mock.calls.length).toBe(10));
+      await waitFor(() => expect(fetchMock.mock.calls).toHaveLength(10));
 
       // The same five endpoints as the mount fetch made (yesterday's URL
       // carries the ET date, which is the new day's now).
@@ -1387,7 +1387,7 @@ describe('useMarketData: only today’s complete opening range stops the intrada
         vi.advanceTimersByTime(3 * 60_000);
       });
 
-      expect(fetchMock.mock.calls.length).toBe(5);
+      expect(fetchMock.mock.calls).toHaveLength(5);
     });
 
     it('refetches only the events request for a public visitor', async () => {
@@ -1396,12 +1396,12 @@ describe('useMarketData: only today’s complete opening range stops the intrada
       const fetchMock = mockWithIntraday(heldBody('2026-04-09', true));
       const { result } = renderHook(() => useMarketData());
       await waitFor(() => expect(result.current.loading).toBe(false));
-      expect(fetchMock.mock.calls.length).toBe(1);
+      expect(fetchMock.mock.calls).toHaveLength(1);
 
       await act(async () => {
         vi.advanceTimersByTime(6 * 60_000);
       });
-      await waitFor(() => expect(fetchMock.mock.calls.length).toBe(2));
+      await waitFor(() => expect(fetchMock.mock.calls).toHaveLength(2));
 
       expect(
         urlsFrom(fetchMock, 0).every((url) => url.startsWith('/api/events')),
@@ -1450,7 +1450,7 @@ describe('useMarketData: yesterday follows the ET date', () => {
     await act(async () => {
       vi.advanceTimersByTime(6 * 60_000);
     });
-    await waitFor(() => expect(fetchMock.mock.calls.length).toBe(10));
+    await waitFor(() => expect(fetchMock.mock.calls).toHaveLength(10));
 
     expect(urlsFrom(fetchMock, 5)).toContain('/api/yesterday?d=2026-04-10');
   });
@@ -2333,7 +2333,7 @@ describe('useMarketData: access mode', () => {
         rerender();
         await settle();
 
-        expect(fetchMock.mock.calls.length).toBe(callsAfterMount);
+        expect(fetchMock.mock.calls).toHaveLength(callsAfterMount);
       },
     );
 

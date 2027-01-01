@@ -230,9 +230,9 @@ describe('gexbot-queries', () => {
         { ticker: 'QQQ', captured_at: '2026-05-19T13:00:00Z', zcvr: '0.9' },
       ]);
       const result = await getConvexityTrend();
-      expect(result.length).toBe(2);
+      expect(result).toHaveLength(2);
       const spx = result.find((r) => r.ticker === 'SPX')!;
-      expect(spx.series.length).toBe(2);
+      expect(spx.series).toHaveLength(2);
       expect(spx.series[0]![1]).toBe(1);
       expect(spx.series[1]![1]).toBe(1.1);
       expect(spx.minDte).toBeNull();
@@ -288,7 +288,7 @@ describe('gexbot-queries', () => {
         { ticker: 'SPX', captured_at: '2026-05-19T13:01:00Z', zcvr: '1.1' },
       ]);
       const result = await getConvexityTrend();
-      expect(result[0]!.series.length).toBe(1);
+      expect(result[0]!.series).toHaveLength(1);
     });
   });
 

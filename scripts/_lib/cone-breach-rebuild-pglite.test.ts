@@ -656,7 +656,7 @@ describe('a dry run', () => {
       expect(planFile).toBe(
         join(dir, 'plans', planFile.split(/[\\/]/).at(-1) ?? ''),
       );
-      expect(readdirSync(join(dir, 'plans')).length).toBe(2);
+      expect(readdirSync(join(dir, 'plans'))).toHaveLength(2);
       expect(formatReport(result)).toContain(`Plan file: ${planFile}`);
       // The check and the apply name the file they read by its absolute path,
       // not as it was typed.

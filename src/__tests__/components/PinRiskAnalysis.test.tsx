@@ -86,7 +86,7 @@ describe('PinRiskAnalysis', () => {
     render(<PinRiskAnalysis chain={chain} spot={5700} />);
     const rows = screen.getAllByRole('row');
     // 1 header + 8 data rows
-    expect(rows.length).toBe(9);
+    expect(rows).toHaveLength(9);
   });
 
   it('exceeds top 8 when near-spot pin candidates rank below top-N', () => {
@@ -111,7 +111,7 @@ describe('PinRiskAnalysis', () => {
     render(<PinRiskAnalysis chain={chain} spot={5700} />);
     const rows = screen.getAllByRole('row');
     // 1 header + 8 top-by-OI + 2 near-spot = 11 rows
-    expect(rows.length).toBe(11);
+    expect(rows).toHaveLength(11);
     // The near-spot candidates are actually in the rendered table
     expect(screen.getByText('5700')).toBeInTheDocument();
     expect(screen.getByText('5710')).toBeInTheDocument();

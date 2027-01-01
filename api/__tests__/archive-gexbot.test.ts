@@ -611,7 +611,7 @@ describe('archive-gexbot handler', () => {
         s.includes('INSERT INTO gexbot_archive_audit'),
       );
     });
-    expect(auditCalls.length).toBe(2); // one per table
+    expect(auditCalls).toHaveLength(2); // one per table
     for (const call of auditCalls) {
       const joinedSql = ((call[0] as string[]) ?? []).join(' ');
       expect(joinedSql).toMatch(

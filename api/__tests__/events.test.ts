@@ -315,7 +315,7 @@ describe('GET /api/events', () => {
       events: { event: string; source: string; description: string }[];
     };
     const earnings = json.events.filter((e) => e.source === 'finnhub');
-    expect(earnings.length).toBe(2);
+    expect(earnings).toHaveLength(2);
     expect(earnings.some((e) => e.event === 'AAPL Earnings')).toBe(true);
     expect(earnings.some((e) => e.event === 'MSFT Earnings')).toBe(true);
     // Check time labels
@@ -352,7 +352,7 @@ describe('GET /api/events', () => {
     expect(res._status).toBe(200);
     const json = res._json as { events: { source: string }[] };
     const earnings = json.events.filter((e) => e.source === 'finnhub');
-    expect(earnings.length).toBe(0);
+    expect(earnings).toHaveLength(0);
 
     vi.unstubAllGlobals();
   });
@@ -740,7 +740,7 @@ describe('GET /api/events', () => {
     expect(res._status).toBe(200);
     const json = res._json as { events: { source: string }[] };
     const earnings = json.events.filter((e) => e.source === 'finnhub');
-    expect(earnings.length).toBe(0);
+    expect(earnings).toHaveLength(0);
 
     vi.unstubAllGlobals();
   });

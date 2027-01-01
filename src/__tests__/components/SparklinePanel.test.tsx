@@ -170,7 +170,7 @@ describe('SparklinePanel: SVG sparklines', () => {
     const leaderboard = [makeStrike(5800), makeStrike(5750)];
     const { container } = render(<SparklinePanel leaderboard={leaderboard} />);
     const svgs = container.querySelectorAll('svg[aria-hidden="true"]');
-    expect(svgs.length).toBe(2);
+    expect(svgs).toHaveLength(2);
   });
 
   it('renders a polyline when GEX history data is available', () => {

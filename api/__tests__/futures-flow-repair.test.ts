@@ -786,8 +786,8 @@ describe('writeFlowMinutes', () => {
 
     expect(n).toBe(600);
     expect(mockSql).toHaveBeenCalledTimes(2);
-    expect((mockSql.mock.calls[0]![2] as unknown[]).length).toBe(500);
-    expect((mockSql.mock.calls[1]![2] as unknown[]).length).toBe(100);
+    expect(mockSql.mock.calls[0]![2] as unknown[]).toHaveLength(500);
+    expect(mockSql.mock.calls[1]![2] as unknown[]).toHaveLength(100);
   });
 
   it('nothing to write → no query', async () => {

@@ -1529,7 +1529,7 @@ describe('SilentBoomRow: trigger-print leg badge', () => {
           {...props(spreadAlert(LEGS.map((leg) => ({ ...leg }))))}
         />,
       );
-      expect(mockUseContractTape.mock.calls.length).toBe(renders);
+      expect(mockUseContractTape.mock.calls).toHaveLength(renders);
     });
 
     it('re-renders when the badge label changes', () => {

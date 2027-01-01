@@ -472,7 +472,7 @@ describe('useRegime0dte across days while mounted', () => {
     await advanceTo(MON, 8, 29, 45);
     expect(hook.result.current.isWindowOpen).toBe(false);
     expect(hook.result.current.displayData).toBeNull();
-    expect(fetchMock.mock.calls.length).toBe(callsBeforeMonday);
+    expect(fetchMock.mock.calls).toHaveLength(callsBeforeMonday);
     return { ...hook, etMidnight, callsBeforeMonday };
   }
 
@@ -485,7 +485,7 @@ describe('useRegime0dte across days while mounted', () => {
     await advanceTo(MON, 8, 31, 0);
 
     expect(t.result.current.isWindowOpen).toBe(true);
-    expect(fetchMock.mock.calls.length).toBe(t.callsBeforeMonday + 1);
+    expect(fetchMock.mock.calls).toHaveLength(t.callsBeforeMonday + 1);
     expect(t.result.current.displayData?.date).toBe(MON);
     // From ET midnight on, the roll's commit included, no committed render
     // showed Friday's payload.
@@ -547,7 +547,7 @@ describe('useRegime0dte across days while mounted', () => {
     await advanceTo(MON_H, 20, 0);
     expect(result.current.isWindowOpen).toBe(false);
     expect(result.current.displayData).toBeNull();
-    expect(fetchMock.mock.calls.length).toBe(calls);
+    expect(fetchMock.mock.calls).toHaveLength(calls);
     for (const c of commitsFrom(committed, etMidnight)) {
       expect(c.date).toBeNull();
     }
@@ -555,10 +555,10 @@ describe('useRegime0dte across days while mounted', () => {
     // Tuesday is the next session: it opens and fetches at once.
     serverDate = TUE_H;
     await advanceTo(TUE_H, 8, 29, 45);
-    expect(fetchMock.mock.calls.length).toBe(calls);
+    expect(fetchMock.mock.calls).toHaveLength(calls);
     await advanceTo(TUE_H, 8, 31);
     expect(result.current.isWindowOpen).toBe(true);
-    expect(fetchMock.mock.calls.length).toBe(calls + 1);
+    expect(fetchMock.mock.calls).toHaveLength(calls + 1);
     expect(result.current.displayData?.date).toBe(TUE_H);
   });
 });

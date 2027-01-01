@@ -750,7 +750,7 @@ describe('fetch-gex-0dte handler', () => {
     expect(text).toMatch(/INSERT INTO gex_strike_0dte/);
     expect(text).toMatch(/ON CONFLICT \(date, timestamp, strike\) DO NOTHING/);
     expect(Array.isArray(params)).toBe(true);
-    expect((params as unknown[]).length).toBe(150 * 22);
+    expect(params as unknown[]).toHaveLength(150 * 22);
     // Placeholder count matches params: ensure the final placeholder is $3300
     expect(text).toContain('$3300');
   });

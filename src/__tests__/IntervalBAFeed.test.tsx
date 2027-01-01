@@ -940,7 +940,7 @@ describe.each([
     await act(async () => {
       await vi.advanceTimersByTimeAsync(100);
     });
-    expect(fetchSpy.mock.calls.length).toBe(before);
+    expect(fetchSpy.mock.calls).toHaveLength(before);
 
     // The date settles: exactly one request, for the new day.
     await act(async () => {

@@ -969,7 +969,7 @@ describe('runRepair', () => {
 
       await repair();
 
-      expect(backupLines().length).toBe(first * 2);
+      expect(backupLines()).toHaveLength(first * 2);
     });
 
     it('a write that matches no row (the guard turned it away) is reported as changed since the read, not as written', async () => {

@@ -222,7 +222,7 @@ describe('migration #214: the 23 morning-safe columns', () => {
     expect(row.charm_pattern).toBe('all_negative');
     expect(row.dp_total_premium).toBe(31500000.5);
     expect(row.iv_rank).toBe(63.25);
-    expect((await allColumnNames()).length).toBe(before.length + 23);
+    expect(await allColumnNames()).toHaveLength(before.length + 23);
   });
 
   it('can be applied twice, as a migration re-run on a database that already has the columns must be', async () => {

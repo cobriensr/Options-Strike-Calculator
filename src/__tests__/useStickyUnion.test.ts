@@ -641,13 +641,13 @@ describe('useStickyUnion', () => {
       // Snapshot is already current pre-flush.
       expect(result.current.map((r) => r.id).sort()).toEqual(['a', 'b', 'c']);
       // No durable write has landed for those rapid ingests yet.
-      expect(setSpy.mock.calls.length).toBe(writesAfterFirst);
+      expect(setSpy.mock.calls).toHaveLength(writesAfterFirst);
 
       act(() => {
         vi.advanceTimersByTime(1000);
       });
       // The coalesced trailing write lands exactly once.
-      expect(setSpy.mock.calls.length).toBe(writesAfterFirst + 1);
+      expect(setSpy.mock.calls).toHaveLength(writesAfterFirst + 1);
       const lastWrite = setSpy.mock.calls.at(-1);
       expect(lastWrite?.[0]).toBe('debounce');
       expect(lastWrite?.[1]).toContain('"c"');

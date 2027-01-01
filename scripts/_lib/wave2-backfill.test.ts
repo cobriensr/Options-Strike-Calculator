@@ -619,7 +619,7 @@ describe('wave2 backfill: parity with the cron (real Postgres)', () => {
       expect(gridOnly(results.get(table))).toEqual(
         gridOnly(cronResults.get(table)),
       );
-      expect(gridOnly(results.get(table)).length).toBe(
+      expect(gridOnly(results.get(table))).toHaveLength(
         CLUSTERS.length * SCENARIOS.flatMap((s) => s.rows).length,
       );
     });

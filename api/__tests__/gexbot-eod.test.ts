@@ -399,7 +399,7 @@ describe('requestEodReport', () => {
     if (res.kind !== 'ok') throw new Error('expected ok');
     expect(res.servedDate).toBe('2026-10-28');
     expect(res.contentLength).toBe(5);
-    expect((await res.readBody()).length).toBe(5);
+    expect(await res.readBody()).toHaveLength(5);
   });
 
   it('assembles a multi-chunk body', async () => {

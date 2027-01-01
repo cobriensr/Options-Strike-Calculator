@@ -160,7 +160,7 @@ describe('useTrackerContracts — mutate', () => {
         makeContract({ id: 2, ticker: 'TSLA' }),
       ]);
     });
-    expect(result.current.data.length).toBe(2);
+    expect(result.current.data).toHaveLength(2);
   });
 });
 
@@ -283,7 +283,7 @@ describe('useTrackerContracts — update + close', () => {
       useTrackerContracts({ status: 'active' }),
     );
     await waitFor(() => expect(result.current.loading).toBe(false));
-    expect(result.current.data.length).toBe(1);
+    expect(result.current.data).toHaveLength(1);
 
     await act(async () => {
       await result.current.update(1, { status: 'closed' });

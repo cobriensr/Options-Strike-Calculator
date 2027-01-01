@@ -111,7 +111,7 @@ describe('parseVixCSV: edge cases', () => {
     }
     const csv = lines.join('\n');
     const result = parseVixCSV(csv);
-    expect(Object.keys(result).length).toBe(9000);
+    expect(Object.keys(result)).toHaveLength(9000);
   });
 
   it('trims whitespace from values', () => {
@@ -243,7 +243,7 @@ describe('parseVixCSV: bounds and safety', () => {
     }
     const csv = lines.join('\n');
     const result = parseVixCSV(csv);
-    expect(Object.keys(result).length).toBe(15_000);
+    expect(Object.keys(result)).toHaveLength(15_000);
   });
 
   it('handles mixed valid and invalid values in same row', () => {

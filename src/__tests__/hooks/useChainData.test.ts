@@ -241,7 +241,7 @@ describe('useChainData', () => {
     });
 
     // No additional calls — market is closed
-    expect(fetchMock.mock.calls.length).toBe(initialCalls);
+    expect(fetchMock.mock.calls).toHaveLength(initialCalls);
   });
 
   it('auto-refreshes every 60s when market is open', async () => {
@@ -277,7 +277,7 @@ describe('useChainData', () => {
       vi.advanceTimersByTime(120_000);
     });
 
-    expect(fetchMock.mock.calls.length).toBe(callsAfterMount);
+    expect(fetchMock.mock.calls).toHaveLength(callsAfterMount);
   });
 
   it('does not poll while disabled, even with the market open', async () => {
@@ -350,7 +350,7 @@ describe('useChainData', () => {
     await act(async () => {
       vi.advanceTimersByTime(60_000);
     });
-    expect(fetchMock.mock.calls.length).toBe(callsAfter3);
+    expect(fetchMock.mock.calls).toHaveLength(callsAfter3);
     await act(async () => {
       vi.advanceTimersByTime(60_000);
     });

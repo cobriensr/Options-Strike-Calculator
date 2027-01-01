@@ -194,7 +194,7 @@ describe('detectE1 — long-call breakthrough', () => {
   ];
 
   it('fires when breakthrough + 3-bar hold matches', () => {
-    expect(validSequence().length).toBe(E1_HOLD_BARS + 1);
+    expect(validSequence()).toHaveLength(E1_HOLD_BARS + 1);
     const hit = detectE1(validSequence(), [node]);
     expect(hit).not.toBeNull();
     expect(hit?.node.strike).toBe(7400);
