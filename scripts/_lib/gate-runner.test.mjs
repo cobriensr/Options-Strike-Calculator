@@ -4,8 +4,9 @@
  * Tests for the gate runner (gate-runner.mjs): it runs the review chain while
  * holding a gate lock, passes the chain's exit code through, kills the chain's
  * own processes at the hold cap its caller gives, hands the chain the
- * environment its caller adds, and always releases the lock; and `jointLock`,
- * one lock that frees several in order. Spec:
+ * environment its caller adds, runs it at below-normal CPU priority, and always
+ * releases the lock; and `jointLock`, one lock that frees several in order.
+ * Spec:
  * docs/superpowers/specs/gate-lock-2026-11-21.md, Design 1, 6 and 7,
  * docs/superpowers/specs/gate-kill-pid-reuse-2026-12-03.md (the Windows kill:
  * only processes whose start time fits the chain), and
@@ -27,8 +28,17 @@
 import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { chainShell } from './chain-shell.mjs';
 import { HOLD_CAP_MS, SMALL_HOLD_CAP_MS } from './gate-lock.mjs';
 import {
@@ -39,13 +49,22 @@ import {
   runGate,
   survivorsOf,
 } from './gate-runner.mjs';
-import { makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
+import {
+  FIXTURE_TIMEOUT,
+  makeTempDir,
+  setupScratchGit,
+} from './scratch-git.fixtures.mjs';
 import {
   CHILD_TEST_TIMEOUT,
   CHILD_TIMEOUT,
+  SLOW_CHILD_TIMEOUT,
+  spawnChild,
 } from './spawn-timeout.fixtures.mjs';
 
 setupScratchGit();
+
+const { PRIORITY_ABOVE_NORMAL, PRIORITY_NORMAL, PRIORITY_BELOW_NORMAL } =
+  os.constants.priority;
 
 /** A fake-chain test or a quick real one: a hang fails in seconds. */
 const TEST_TIMEOUT = 30_000;
@@ -272,6 +291,27 @@ function expectSignalListenersRestored(before) {
  */
 const cleanups = [];
 
+/** The stand-in for `os.setPriority` that every test runs with. */
+let setPriority;
+
+/** The worker's own priority, which no test here may change. */
+const WORKER_PRIORITY = os.getPriority();
+
+// A call that got past the stand-in would leave the worker lowered, and every
+// test would still pass.
+afterAll(() => {
+  expect(os.getPriority()).toBe(WORKER_PRIORITY);
+});
+
+// The runner lowers the priority of the process it runs in, and most tests here
+// run it in the Vitest worker. Unstubbed, the first would leave the worker, and
+// whatever a later test starts, below normal, on Linux for good (an
+// unprivileged process cannot go back up). The real lowering is tested with a
+// runner in a process of its own.
+beforeEach(() => {
+  setPriority = vi.spyOn(os, 'setPriority').mockImplementation(() => {});
+});
+
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) {
     try {
@@ -419,6 +459,85 @@ describe('runGate, with a fake chain', { timeout: TEST_TIMEOUT }, () => {
     // Given to the chain only: the runner's own environment is unchanged.
     expect(process.env.VITEST_MAX_WORKERS).toBe('6');
   });
+
+  it.each([
+    ['above normal', PRIORITY_ABOVE_NORMAL],
+    ['normal', PRIORITY_NORMAL],
+  ])(
+    'lowers its own priority from %s to below normal before it spawns the chain',
+    async (_what, priority) => {
+      vi.spyOn(os, 'getPriority').mockReturnValue(priority);
+      const { child, spawn } = fakeChain();
+
+      const run = runGate({
+        stepsCmd: 'x',
+        shell: '/bin/sh',
+        lock: fakeLock(),
+        holdCapMs: HOLD_CAP_MS,
+      });
+      child.emit('exit', 0, null);
+      await run;
+
+      // No pid: its own process, which the chain then starts from.
+      expect(setPriority.mock.calls).toEqual([[PRIORITY_BELOW_NORMAL]]);
+      // Before the spawn: a priority set afterwards would miss whatever the
+      // shell had started by then.
+      expect(setPriority.mock.invocationCallOrder[0]).toBeLessThan(
+        spawn.mock.invocationCallOrder[0],
+      );
+    },
+  );
+
+  // A larger number is a lower priority: 19 is low (idle on Windows).
+  it.each([
+    ['below normal', PRIORITY_BELOW_NORMAL],
+    ['low', os.constants.priority.PRIORITY_LOW],
+  ])('leaves a priority that is already %s', async (_what, priority) => {
+    vi.spyOn(os, 'getPriority').mockReturnValue(priority);
+    const { child, spawn } = fakeChain();
+
+    const run = runGate({
+      stepsCmd: 'x',
+      shell: '/bin/sh',
+      lock: fakeLock(),
+      holdCapMs: HOLD_CAP_MS,
+    });
+    child.emit('exit', 0, null);
+    await run;
+
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(setPriority).not.toHaveBeenCalled();
+  });
+
+  it.each(['getPriority', 'setPriority'])(
+    'runs the chain, and says it runs at normal priority and why, when %s throws',
+    async (failing) => {
+      vi.spyOn(os, 'getPriority').mockReturnValue(PRIORITY_NORMAL);
+      vi.spyOn(os, failing).mockImplementation(() => {
+        throw new Error('access denied');
+      });
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { child, spawn } = fakeChain();
+      const lock = fakeLock();
+
+      const run = runGate({
+        stepsCmd: 'x',
+        shell: '/bin/sh',
+        lock,
+        holdCapMs: HOLD_CAP_MS,
+      });
+      child.emit('exit', 3, null);
+
+      expect(await run).toEqual({ code: 3, cap: 'none' });
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls).toEqual([
+        [
+          'review-gate: the gate runs at normal priority, as it could not be lowered: access denied',
+        ],
+      ]);
+      expect(lock.release).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('runs as today with sync-deps arguments', async () => {
     pretendPlatform('linux');
@@ -1418,6 +1537,69 @@ describe('runGate, with a real chain', { timeout: CHILD_TEST_TIMEOUT }, () => {
 
     expect(result).toEqual({ code: 0, cap: 'none' });
   });
+
+  // Its chain runs below normal on purpose, so on a busy machine it waits for
+  // the CPU behind everything else. Hence the limits of a slow child, and a
+  // hold cap in the runner that cannot fire first.
+  it(
+    'runs the chain, down to a grandchild of the shell, at below-normal priority',
+    { timeout: FIXTURE_TIMEOUT },
+    () => {
+      const middle = path.join(makeTempDir('gate-runner-'), 'middle.cjs');
+      // The chain's shell runs this node, which starts one more that prints the
+      // priority it got.
+      writeFileSync(
+        middle,
+        [
+          "const { spawnSync } = require('node:child_process');",
+          "spawnSync(process.execPath, ['-p', \"'grandchild ' + require('node:os').getPriority()\"], { stdio: 'inherit' });",
+        ].join('\n'),
+      );
+      // The runner, in a process of its own (see the beforeEach above). It first
+      // goes back to normal where the OS allows that (Windows), so this shows the
+      // runner's own lowering even under a gate, which is itself below normal.
+      // Elsewhere the raise is refused, and it starts where this worker is.
+      // `--eval` resolves the relative import from the working directory, which
+      // is the repo's for every run of this suite.
+      const runner = [
+        "import os from 'node:os';",
+        "import { runGate } from './scripts/_lib/gate-runner.mjs';",
+        'try { os.setPriority(os.constants.priority.PRIORITY_NORMAL); } catch {}',
+        'console.log(`start ${os.getPriority()}`);',
+        'const { code } = await runGate({ stepsCmd: process.env.GATE_RUNNER_CHAIN, shell: process.env.GATE_RUNNER_SHELL, lock: { release: async () => {} }, holdCapMs: 3_600_000 });',
+        'console.log(`runner ${os.getPriority()}`);',
+        'process.exitCode = code;',
+      ].join('\n');
+
+      const { status, stdout, stderr } = spawnChild(
+        process.execPath,
+        ['--input-type=module', '--eval', runner],
+        {
+          encoding: 'utf8',
+          timeout: SLOW_CHILD_TIMEOUT,
+          windowsHide: true,
+          env: {
+            ...process.env,
+            // The `echo` keeps the shell as the parent: bash runs a lone command
+            // in its own place.
+            GATE_RUNNER_CHAIN: `node "${forBash(middle)}" && echo chain-done`,
+            GATE_RUNNER_SHELL: chainShell(),
+          },
+        },
+      );
+
+      expect(status, stderr).toBe(0);
+      const start = Number(/^start (-?\d+)/m.exec(stdout)?.[1]);
+      expect(Number.isInteger(start), stdout).toBe(true);
+      if (process.platform === 'win32') expect(start).toBe(PRIORITY_NORMAL);
+      // Never raised: a start already lower stays as it is.
+      const lowered = Math.max(start, PRIORITY_BELOW_NORMAL);
+      expect(stdout.split(/\r?\n/)).toEqual(
+        expect.arrayContaining([`grandchild ${lowered}`, `runner ${lowered}`]),
+      );
+      expect(stderr).not.toContain('review-gate:');
+    },
+  );
 
   it('rejects when the shell cannot be started, and still releases the lock', async () => {
     const lock = fakeLock();

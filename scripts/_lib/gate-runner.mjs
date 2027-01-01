@@ -1,9 +1,10 @@
 /**
  * The gate runner: runs the review chain (the `review:steps` script, or the
  * chain a plan builds) while holding a gate lock from gate-lock.mjs, and gives
- * the lock back however the chain ends. Each caller gives the hold cap its lock
- * runs under and any environment its chain needs on top of the runner's own,
- * and hears whether the cap was hit and the kill confirmed.
+ * the lock back however the chain ends. The chain runs at below-normal CPU
+ * priority (lowerPriority). Each caller gives the hold cap its lock runs under
+ * and any environment its chain needs on top of the runner's own, and hears
+ * whether the cap was hit and the kill confirmed.
  * Spec: docs/superpowers/specs/gate-lock-2026-11-21.md, Design 1, 6 and 7; the
  * Windows kill: docs/superpowers/specs/gate-kill-pid-reuse-2026-12-03.md; the
  * cap and environment per call, and `jointLock`:
@@ -15,6 +16,7 @@
  * worktrees that have no node_modules.
  */
 import childProcess from 'node:child_process';
+import os from 'node:os';
 import path from 'node:path';
 
 const MINUTE_MS = 60_000;
@@ -476,11 +478,37 @@ export function jointLock(locks) {
 }
 
 /**
- * Spawn the chain, with the runner's environment plus `env`, and resolve with
- * `{ code, cap }` (see runGate). The hold cap (`holdCapMs`) stops a hung chain:
- * the runner names what was running, kills the chain's own processes
- * (killChain), looks whether any is left (confirmKill) and resolves code 1.
- * Rejects when the chain cannot be spawned.
+ * Lower this process to below-normal CPU priority before it starts a chain, so
+ * the chain and everything it starts inherit that, and the owner's other work
+ * on the machine goes first. Windows passes a below-normal (or idle) class on
+ * to children, Linux the nice value. The runner lowers itself rather than the
+ * child once spawned, which would leave a gap in which the shell may already
+ * have started a process at normal priority.
+ *
+ * Only ever lowers: a larger number is a lower priority, and a process already
+ * at below normal or lower is left as it is. Nothing raises it again, so the
+ * process lists the runner takes at the hold cap run there too. A failure is
+ * printed and the chain runs anyway.
+ */
+function lowerPriority() {
+  const { PRIORITY_BELOW_NORMAL } = os.constants.priority;
+  try {
+    if (os.getPriority() >= PRIORITY_BELOW_NORMAL) return;
+    os.setPriority(PRIORITY_BELOW_NORMAL);
+  } catch (error) {
+    console.error(
+      `review-gate: the gate runs at normal priority, as it could not be lowered: ${error?.message ?? error}`,
+    );
+  }
+}
+
+/**
+ * Spawn the chain, with the runner's environment plus `env` and at the priority
+ * lowerPriority leaves the runner at, and resolve with `{ code, cap }` (see
+ * runGate). The hold cap (`holdCapMs`) stops a hung chain: the runner names
+ * what was running, kills the chain's own processes (killChain), looks whether
+ * any is left (confirmKill) and resolves code 1. Rejects when the chain cannot
+ * be spawned.
  */
 function runChain({
   stepsCmd,
@@ -503,6 +531,8 @@ function runChain({
     // open a visible cmd.exe window for the whole run, which could be closed.
     // env: the runner's own, so `npm_lifecycle_event` and PATH reach the
     // chain, with what the caller adds on top (the small lane's worker cap).
+    // The priority goes down first, so the shell starts with it.
+    lowerPriority();
     const child = childProcess.spawn(stepsCmd, {
       shell,
       stdio: 'inherit',
@@ -590,7 +620,9 @@ function runChain({
  * KILL_WAIT_MS of the kill included. The chain inherits stdio and the runner's
  * environment, so `npm_lifecycle_event` stays `review` and `seal` keeps
  * working; `env` is added on top of it (the small lane's `VITEST_MAX_WORKERS`),
- * for the chain only.
+ * for the chain only. It also inherits the runner's CPU priority, lowered to
+ * below normal before the spawn, and the calling process stays there after the
+ * run (lowerPriority).
  *
  * `lock` is the `{ release }` handle `acquireGateLock` (gate-lock.mjs)
  * resolved to, or a `jointLock` of several. The lock rules from there hold
