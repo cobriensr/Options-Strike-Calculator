@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-29-lottery-streaming-detector-design.md` (Phases 4 and 5; its 2027-01-01 corrections included). Plan A, which built spec Phases 1–3: `docs/superpowers/plans/2026-12-29-lottery-streaming-core.md`. Plan A's ledger, with the notes this plan carries: `docs/tmp/lottery-streaming-core/sdd-progress.md` (untracked).
 
-**Reviews:** two adversarial reads (spec-reviewer, opus), both on 2027-01-01, both "revise" with no blocker at the end. Their findings are settled in the text and cited as "plan review 1, …" and "plan review 2, …". Texts: `docs/tmp/lottery-stream/plan-review-1.md` and `plan-review-2.md` (untracked). Review 2's fixes changed the design (findings 1, 2 and 4–6), so whether a third read runs is the owner's call, and nothing is built from this plan until they answer (CLAUDE.md, "At the limit, ask").
+**Reviews:** three adversarial reads (spec-reviewer, opus), all on 2027-01-01, each "revise" with no blocker at the end. Their findings are settled in the text and cited as "plan review 1, …", "plan review 2, …" and "plan review 3, …". Texts: `docs/tmp/lottery-stream/plan-review-1.md`, `plan-review-2.md` and `plan-review-3.md` (untracked). The owner asked for the third read. Its fixes changed the design: Task 4a is new, stage B now scores from a bundle loaded once a minute, a written entry is final, and a rebuild expires 1 ms before each print (findings 1, 2, 3 and 8). So whether a fourth read runs is the owner's call, and nothing is built from this plan until they answer (CLAUDE.md, "At the limit, ask").
 
 ## Global Constraints
 
@@ -38,7 +38,7 @@
 
 1. **Held fires and `canFire`.** Each chain keeps a held set: its stored fires plus every fire the service emitted and hasn't yet stored (waiting to be written, in the retry queue, or dropped as too old, out of universe or failed). `canFire(t)` is false when the held set has a trigger later than t − 5 min, other than one exactly at t. That keeps the spec's "every emitted fire holds the cooldown, whatever happens to it next" across a rebuild, which starts a fresh stepper.
    - A cost the spec's rule accepts (plan review 2, M-g): a held fire that was never stored (out of universe, or dropped) also blocks an earlier trigger that a late print creates. Case: a Mode B fire at T is out of universe; a late print makes T′ < T trigger while in play; T′ is never written. The cron holds no such fire across runs. It is rare, and the Phase 6 comparison counts it among the fires the service lacks.
-2. **How a rebuild finishes a provisional entry.** The spec's corrections say a held fire is blocked in its own rebuild and then finished "from the chain's prints". This plan does it another way. The exception in decision 1 lets the rebuild's stepper fire again at exactly a held trigger. That re-derived fire isn't run or written again; it is matched to the held fire by chain and trigger ms, and there is at most one fire per chain in 5 minutes. The stepper finds the entry itself: the rebuild calls `expire(print time)` before each push, so the cutoff rule holds in trade time. If the held fire's stored entry is provisional, its cutoff hasn't passed on the wall clock, and the re-derived fire gets a real entry (a non-provisional `'fire'`, or a later `'entry'`), that becomes the held fire's replacement. Once the cutoff has passed, the held entry is final: a re-derived entry that differs is counted as `entryLate`, not written. The cooldown comes out the same as blocking, since the re-derived fire starts its cooldown at the same trigger.
+2. **How a rebuild finishes a provisional entry.** The spec's corrections say a held fire is blocked in its own rebuild and then finished "from the chain's prints". This plan does it another way. The exception in decision 1 lets the rebuild's stepper fire again at exactly a held trigger. That re-derived fire isn't run or written again; it is matched to the held fire by chain and trigger ms, and there is at most one fire per chain in 5 minutes. The stepper finds the entry itself: the rebuild calls `expire(print time − 1 ms)` before each push, so the cutoff rule holds in trade time, and a print at exactly the cutoff counts as it does live (Task 10). If the held fire's stored entry is provisional, its cutoff hasn't passed on the wall clock, and the re-derived fire gets a real entry (a non-provisional `'fire'`, or a later `'entry'`), that becomes the held fire's replacement. Once the cutoff has passed, the held entry is final: a re-derived entry that differs is counted as `entryLate`, not written. The cooldown comes out the same as blocking, since the re-derived fire starts its cooldown at the same trigger.
    - Why not the spec's wording: a stored fire doesn't record its trigger print. The nearest stand-in ("the last print at the trigger ms with the entry price") picks the wrong print on about a fifth of fires ("Data rules, run 2027-01-01" below).
    - If the new data no longer fires exactly at the held trigger, the held fire keeps its provisional entry. That is the cron's rule: a fire written on incomplete data stays.
 3. **`entry_provisional` stays `true`** when the cutoff passes with no usable next print. The column means "written before its entry was known, and never replaced", which Phase 6 counts. It doesn't mean "the entry is the trigger print": a fire whose cutoff came before its 10 s wait, or whose next print came after the cutoff, is written with the trigger print and `false` (plan review 2, M-a). Only a replacement sets a `true` row `false`. Whether an entry is final is not stored: it is final once the wall clock passes its cutoff, which any instance can compute from the trigger.
@@ -91,7 +91,7 @@ On `docs/tmp/lottery-tapes/tape-2026-10-26.jsonl.gz`, which was cut from `ws_opt
   | 10-27 | 4,998 | 5,983   | 3,403                     | 60                              | 15            | 16                      |
   | 10-28 | 6,263 | 7,367   | 4,177                     | 100                             | 24            | 20                      |
   - Every `trigger_vol_to_oi_cum` and entry difference is a fire the two trigger on different prints of the same millisecond. The stepper's day count passes 0.10 on an earlier print than the cron's 7-minute count, so the stepper's next print sits at the trigger ms, and the cron's value is the higher one (198 of 198). It missed none of these: each difference fell in that class.
-  - `spot_at_first`, OI and `minutes_since_prev_fire` are equal on every fire both make. No fire the cron stores only on a later run (395–697 a day) is among them, so the later-run entry exception never shows there.
+  - `spot_at_first` and OI are equal on every fire both make, and `minutes_since_prev_fire` on every such fire with `alert_seq` 1, the only ones the script compares it on (plan review 3, finding 9; Task 17 step 2 compares it on all). No fire the cron stores only on a later run (395–697 a day) is among them, so the later-run entry exception never shows there.
   - The fire sets overlap by a Jaccard of 0.44–0.49 at the fire key. That is the gate change the owner chose ("go with streaming"; the study measured it by contract-day), not a fault; the shadow bar compares against the study's streaming fires (spec Phase 6).
 
 - **A rejected rule: finding a stored fire's trigger print by price.** 1,201,558 of the kept prints (21.5%; `rerun-2027-01-01.txt`) are followed, on the same chain, by a print at the same millisecond and the same price. A rule of "the last print at the trigger ms with the entry price" would pick the wrong print about that often. Decision 2 replaces it, and needs no print matching.
@@ -105,7 +105,7 @@ On `docs/tmp/lottery-tapes/tape-2026-10-26.jsonl.gz`, which was cut from `ws_opt
 
 ## Owner stops and push windows
 
-- **Owner read 1:** Tasks 1, 1a and 2–4. They change the live cron, the streaming stepper's entry rule (the owner's cutoff decision), the pipeline, the flow module and `takeit-fill-shap`. They are held on the branch until the owner's yes, then pushed after the close. Astra reads the diff after the Strict review.
+- **Owner read 1:** Tasks 1, 1a, 2–4 and 4a. They change the live cron, the streaming stepper's entry rule (the owner's cutoff decision), the pipeline, the flow module, `takeit-fill-shap` and `takeit-detect`. They are held on the branch until the owner's yes, then pushed after the close. Astra reads the diff after the Strict review.
 - **Owner read 2:** Tasks 7–16 (the service; "it computes and writes the scores"), after Task 17's checks. Nothing deploys until Task 22.
 - **Not owner reads:** Tasks 0, 5, 6 and 17–22. Task 5 changes `api/_lib/sentry.ts` and the check-in used by every cron, so it is pushed after the close. Tasks 6 and 18–21 change global files and need a full gate before the push.
 - **Push windows:**
@@ -192,9 +192,10 @@ Read-only. No code is committed. The results go in this plan's ledger and in the
   - `PAGE_ROWS` and `LOAD_CONCURRENCY`: the largest page under 16 MiB, and the concurrency that brings step 2 under 3 minutes once its time is scaled linearly from 12-31's row count to 6,159,127 kept prints, the budget day (plan review 2, M-h).
   - Step 1's largest 5-minute window was 11,640, under 20,000, so no head-index task.
   - Step 5's rebuild time. If an average second in any minute needs more than 200 ms of rebuilds, a checkpointed rebuild becomes its own task before Task 10 (decision 14), and the plan is re-reviewed with it.
-- [ ] **Step 7: Live commit-order probe (prod, read-only, the first session day: Monday 2027-01-04, 08:30–09:00 CT).** The blocker is the calendar: 01-01 is a holiday and there is no session before Monday, and only a live poll sees commit order (decision 14). A scratch script reads `DATABASE_URL` from `.env.local` without printing it and polls `ws_option_trades` as the service would: each second, the ids above its high-water mark, plus the ids above the high-water marks of 1, 2, 5, 10, 30 and 60 s ago. It records each row first seen by a re-read rather than the forward read, and how long after the high-water mark passed its id. It reads ids and `executed_at` only, and gives up at 09:00 CT. Report:
+- [ ] **Step 7: Live commit-order probe (prod, read-only, the first session day: Monday 2027-01-04, 08:30–09:00 CT).** The blocker is the calendar: 01-01 is a holiday and there is no session before Monday, and only a live poll sees commit order (decision 14). A scratch script reads `DATABASE_URL` from `.env.local` without printing it and polls `ws_option_trades` as the service would: each second, the ids above its high-water mark, plus the ids above the high-water marks of 1, 2, 5, 10, 30 and 60 s ago, and every 10 s those of `OVERLAP_MS` and `OVERLAP_MS` + 30 s ago (step 6's value). It records each row first seen by a re-read rather than the forward read, and how long after the high-water mark passed its id. It reads ids and `executed_at` only, and stops polling at 09:00 CT. At 09:05 CT it reads every id between the probe's first and last high-water marks once more and counts the ones no read saw. Report:
   - such rows per minute, and the share of the minute's rows;
   - the maximum and the p99.9 of the delay;
+  - the count of ids no read saw, which the re-reads' reach can't show (plan review 3, finding 6). A non-zero count goes to the owner before Task 10, with the ids' delays as the 09:05 read finds them;
   - for each such row, its chain's print count so far, so its rebuild cost joins step 5's.
 
   Record `SHORT_OVERLAP_MS` as the p99.9 delay + 1 s, rounded up to 1 s, with a floor of 5,000. If the maximum delay is over `OVERLAP_MS − 10 s`, raise `OVERLAP_MS` to cover it. Add the late rows to step 5's rebuild budget. Task 10 doesn't start until this step is recorded, because the checkpointed-rebuild decision rests on it.
@@ -341,7 +342,35 @@ The owner's decision of 2027-01-01 (spec question 3 and "Entry" in Phase 1). `sl
 - [ ] **Step 4: Run `npm run review`.**
 - [ ] **Step 5: Commit** `fix(takeit): Write SHAP flags only for the features they explain`.
 
-Then comes owner read 1: a Strict review of Tasks 1–4, Astra `diff`, and the owner's yes before the push.
+### Task 4a: Load the Take-It bundle apart from each fire's context (owner read 1)
+
+**Why** (plan review 3, findings 1 and 7). The service scores one fire at a time in stage B. `loadTakeitDetectContext` calls `getBundle` first. After a transient Blob failure with a bundle cached, `refreshBundle`'s `giveUp` returns the cached bundle without moving `fetchedAt`, and a bad manifest entry served by the last good model does the same (`api/_lib/takeit-bundle-loader.ts`, read 2027-01-01). So every later call asks Blob again, for up to `BUNDLE_LOAD_DEADLINE_MS` (10 s) each. The stepper made 56 fires at 08:40 CT on 10-27, so a Blob stall then would hold stage B for minutes. A cron calls it once a run and isn't hurt. This task splits the load so the service can fetch the bundle once a minute, off stage B (Task 12). The crons' path doesn't change; the loader isn't touched.
+
+**Files:**
+
+- Modify: `api/_lib/takeit-detect.ts`
+- Test: `api/__tests__/takeit-detect.test.ts`
+
+**Interfaces:**
+
+- `export const COFIRE_LOOKBACK_MIN = 10`, today module-private. Task 12's co-fire read passes it.
+- `export type TakeitBundleLoad = { bundle: TakeitBundle; unavailable: BundleUnavailable | null } | { bundle: null; failure: TakeitPrefetchFailure | null }`.
+- `export async function loadTakeitBundle(alertType: AlertType): Promise<TakeitBundleLoad>`: the part of `loadTakeitDetectContext` before the prefetch. It calls `getBundle` with its report held, as today. A throw is sent to Sentry as today, with `where: 'loadTakeitDetectContext'` kept so the issue keeps its group, and returned as a `failure` of kind `'error'`. A null bundle returns the held report as its `failure`.
+- `export async function buildTakeitDetectContext(loaded: TakeitBundleLoad, alertType: AlertType, deps: TakeitContextDeps, onPrefetchFailure?: (f: TakeitPrefetchFailure) => void): Promise<TakeitDetectContext | null>`: the rest, with today's rules. A null bundle reports its `failure` and returns null. A last good model returns null to a caller with no callback. The prefetch runs under `PREFETCH_DEADLINE_MS`, with today's Sentry events and reports.
+- `loadTakeitDetectContext(alertType, deps, onPrefetchFailure)` becomes `buildTakeitDetectContext(await loadTakeitBundle(alertType), alertType, deps, onPrefetchFailure)`. Its signature and behavior stay as they are.
+
+- [ ] **Step 1: Write the failing tests.**
+  - `one bundle load serves many contexts`: one `loadTakeitBundle`, then three `buildTakeitDetectContext` calls → `getBundle` called once, three contexts.
+  - `a last good model is reported on every context built from it`: a load with `unavailable` of kind `'error'` and a `servedVersion` → each build with a callback reports it once and returns a context; a build with no callback returns null.
+  - `a failed load is reported on every build and prefetches nothing`: `{ bundle: null, failure }` → each build reports `failure`, and no dependency is called.
+  - `a thrown load is captured once`: `getBundle` throws a `BundleSchemaError` → `loadTakeitBundle` returns a `failure` of kind `'error'` after one `captureException`; three builds make three reports and no further capture.
+  - Every existing test in `takeit-detect.test.ts` and `takeit-detect-malformed-bundle.test.ts` passes unchanged: that is the crons' path.
+- [ ] **Step 2: Run them and see them fail.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run `npm run review`.**
+- [ ] **Step 5: Commit** `refactor(takeit): Load the bundle apart from each fire's context`.
+
+Then comes owner read 1: a Strict review of Tasks 1–4a, Astra `diff`, and the owner's yes before the push.
 
 ### Task 5: Shared modules outside Vercel (spec Phase 5a)
 
@@ -527,6 +556,9 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
     - A row committed after the re-read, or a backlog row with an older `executed_at`, still slips through; `reconcile` counts it (M7's accepted risk).
   - Each page goes through `withDbRetry`, and a 507 "response too large" halves the page.
 - **The poll** reads `id > highWater ORDER BY id LIMIT PAGE_ROWS`, looping while a page is full. Then the short re-read: `SELECT id … WHERE id > <high-water of SHORT_OVERLAP_MS ago> AND id <= highWater` (same filter), and the full rows for ids not seen (decision 14).
+  - Every read goes through `withDbRetry`. A poll fails only when a read still throws after its retries, so a blip a retry absorbs doesn't count (plan review 3, finding 5).
+  - A poll completes only when both reads succeed. Until then it changes nothing: the high-water mark, the ring and the seen-id set move only on completion, so a failed poll's rows come back in the next one. The loop passes only a completed poll's start to `expire` (Task 16).
+- **A failed load.** A page that still throws after `withDbRetry` rejects `loadDay` (finding 9). Task 16 clears the store, sends the error to Sentry once, makes the minute `error`, and starts the load again after `RETRY_INTERVAL_MS`, until `readEndMs`.
 - **The overlap** reads `SELECT id … WHERE id > <high-water of OVERLAP_MS ago>` (same filter), then fetches full rows with `id = ANY($missing)` for ids not seen.
   - The seen-id set holds only ids above the high-water of `OVERLAP_MS + 2 × OVERLAP_INTERVAL_MS` ago.
   - The high-water history is a ring of one entry per poll, pruned to the same age. Before it holds an entry that old, the re-reads use its oldest entry, M.
@@ -545,6 +577,8 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
   - `the load passes on only the rows keepRow accepts`.
   - `the seen-id set and the ring stay bounded over 10,000 polls`.
   - `resumes from the high-water mark after failed polls`: three polls reject, then the fourth returns every row since.
+  - `a poll whose short re-read fails changes nothing`: the forward read succeeds, the short re-read throws after its retries; the poll rejects, `highWater` is unchanged, and the next poll returns the forward rows.
+  - `a read that succeeds on a retry doesn't fail the poll`: the first attempt throws a timeout, the second succeeds → the poll completes.
   - `filters canceled, zero-price, off-universe, DTE 4 and other-day rows`.
   - `keepRow drops a chain no mode can take`: SPY at DTE 1, and a name only in `LOTTERY_V3_TICKERS` at DTE 2.
   - `reconcile reports the rows read against the table`.
@@ -572,7 +606,7 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
     - `release(chain: string, triggerMs: number): void`, which removes a fire the database blocked with a stored fire at another trigger, before the rebuild (decision 12);
     - `canFire(chain: string, triggerMs: number): boolean`;
     - `get(chain: string, triggerMs: number): HeldFire | undefined`;
-    - `loadStored(rows: readonly { optionChain: string; triggerMs: number; id: number; entryTimeMs: number; entryPrice: number; entryProvisional: boolean; takeitFeaturesJson: string | null }[], nowMs: number): void`, at a restart and after a blocked INSERT (decision 12). A provisional row whose cutoff is at or before `nowMs` is held as `final`;
+    - `loadStored(rows: readonly { optionChain: string; triggerMs: number; id: number; entryTimeMs: number; entryPrice: number; entryProvisional: boolean; takeitFeaturesJson: string | null }[], nowMs: number): void`, at a restart and after a blocked INSERT (decision 12). A row with `entryProvisional` false is held as `final`, and so is a provisional row whose cutoff is at or before `nowMs`;
     - `clear(): void`.
   - `export type EngineEvent = { kind: 'fire'; chain: ChainDay; fire: LotteryFire; entryProvisional: boolean } | { kind: 'entry'; chain: ChainDay; held: HeldFire; fire: LotteryFire }`. An `'entry'` event's `fire` is the fire with its new entry.
   - `export interface ChainEngine`:
@@ -580,17 +614,19 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
     - `expire(nowMs: number): EngineEvent[]`;
     - `rebuild(optionChain: string): EngineEvent[]`;
     - `rebuildAll(): Promise<EngineEvent[]>`, which yields with `setImmediate` after every 500 chains (plan review 2, M-k);
-    - `finish(): EngineEvent[]`, for the dry run.
+    - `finish(): EngineEvent[]`, for the dry run;
+    - `get counts(): { lateRows: number; rebuilds: number; entryLate: number }`, running totals that Task 15's minute report reads.
   - `export function createChainEngine(store: ChainStore, held: HeldFires, plan: SessionPlan): ChainEngine`.
 - **Rules:**
   - `canFire(t)` is false when the chain holds a fire with `triggerMs > t − 5 min` and `triggerMs !== t` (decision 1).
   - `ingest` drops the rows `keepRow` refuses, sorts the rest by `(executedAtMs, id)` (decision 14), and adds them to the store. Then it rebuilds each chain that got a `late` row, once. It pushes each `in-order` row of the other chains to their detector. It doesn't call `expire`; the caller calls `expire(now)` after every ingest (Plan A note: push every print read before `expire`).
   - `expire(nowMs)` takes the start time of the last completed poll. It first calls each waiting detector's `expire(nowMs)`, and then marks `final` every held `provisional` fire whose cutoff, `entryCutoffMs(plan.scanEndsMs, triggerMs)`, is at or before `nowMs`. That is `markEntryFinal`'s caller (plan review 1, S5).
-  - A new `'fire'` event (no held fire at its chain and trigger) is held at once as `pending`, and passed on.
-  - A detector `'entry'` event for a held `provisional` fire is passed on as `'entry'` with that held fire. An `'entry'` for a fire whose entry is already final is dropped and counted as `entryLate`.
-  - `rebuild` makes a fresh detector and calls `expire(timeAt(i))` before each `push(tickAt(i))`, so the cutoff rule holds in trade time (decision 2).
+  - A new `'fire'` event (no held fire at its chain and trigger) is held at once as `pending`, and passed on. It is held `final` when its `entryProvisional` is false (a real next print, or the cutoff came first), else `provisional`.
+  - A detector `'entry'` event for a held `provisional` fire is passed on as `'entry'` with that held fire, and the held fire is then marked `final`. An `'entry'` for a fire whose entry is already final is dropped and counted as `entryLate`.
+    - So once a real next print is written, an earlier print that commits later doesn't move it, though the cutoff hasn't passed (plan review 3, finding 8). A second replacement couldn't land anyway: the UPDATE matches only a row still `entry_provisional` (Task 11), and the held fire would drift from the row. The cron would take the earlier print if it had committed by its scan; Phase 6 counts these through `entryLate`.
+  - `rebuild` makes a fresh detector and calls `expire(timeAt(i) − 1)` before each `push(tickAt(i))`, so the cutoff rule holds in trade time (decision 2). The 1 ms keeps live's order, where a poll pushes every print it read before `expire` runs: a print stamped exactly at the cutoff is the entry both live and rebuilt (Task 1a's "at or before C"; plan review 3, finding 8). The cron reads it too when it has committed, since its last slice has no upper bound (`scanLotteryTicks`, `api/_lib/lottery-tick-scan.ts`).
     - A re-derived `'fire'` at a held fire's exact trigger is not passed on as a fire.
-    - If that held fire is `provisional`, the re-derived fire is not, and its entry time or price differs from the held fire's `entryTimeMs` / `entryPrice`, it is passed on as an `'entry'` for the held fire. An equal entry sends nothing (decision 3). A later detector `'entry'` for it is passed on the same way.
+    - If that held fire is `provisional`, the re-derived fire is not, and its entry time or price differs from the held fire's `entryTimeMs` / `entryPrice`, it is passed on as an `'entry'` for the held fire. An equal entry sends nothing (decision 3). A later detector `'entry'` for it is passed on the same way. If the held fire is `final`, a differing entry is counted as `entryLate` and sends nothing.
   - The DTE for a chain is `chainDte(date, expiry)` (Task 1).
 
 - [ ] **Step 1: Write the failing tests.**
@@ -607,9 +643,12 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
   - `a poll with 1,000 late rows on one chain rebuilds it once`: count detector creations.
   - `prints pushed past the reach resolve a waiting fire but start none`.
   - `a duplicate row changes nothing`.
+  - `a print exactly at the cutoff is the entry, live and rebuilt alike`: T 10:00:05, p at 10:00:16.000 (its cutoff). Live, p is ingested and then `expire(10:00:16.000)` runs → entry p; a rebuild of the same prints → entry p.
+  - `an earlier print committed after a replacement is counted, not sent`: T 10:00:20 held provisional; p at 10:00:55 → `'entry'`, and the held fire is `final`; p′ at 10:00:40 commits late, rebuilt at 10:01:00 → no `'entry'`, and `entryLate` is 1.
+  - `a fire emitted with a real entry is held final`: T 10:00:05, p at 10:00:09 → held `final`; a late p′ at 10:00:07, rebuilt at 10:00:12 → no `'entry'`, and `entryLate` is 1.
 - [ ] **Step 2: Run them and see them fail.**
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run the tests, with mutants on `canFire` and the rebuild's `expire` call killed by a test.**
+- [ ] **Step 4: Run the tests, with mutants on `canFire`, the rebuild's `expire(timeAt(i) − 1)` call and its `− 1` killed by a test.**
 - [ ] **Step 5: Commit** `feat(lottery-stream): Run each chain's detector, with rebuilds on late prints`.
 
 ### Task 11: Fire writer
@@ -640,6 +679,7 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
     - `blocked` → read the chain's stored fires for the day (`SELECT id, trigger_time_ct, entry_time_ct, entry_price, entry_provisional, takeit_features FROM <table> WHERE option_chain_id = $1 AND date = $2`) and `held.loadStored(rows, Date.now())` (decision 12):
       - a row at the fire's own trigger: `held.markStored` with its id, `onStored`, and the `storedOnRetry` count. No rebuild;
       - otherwise: `held.release`, `onBlocked` (the caller rebuilds the chain) and the `blocked` count;
+      - that SELECT throwing after its retries: the fire goes to the retry queue as a thrown INSERT does, and counts in `writeFailures`. Its next attempt runs the INSERT again, which is blocked again and reads again (plan review 3, finding 9);
     - a thrown error → the retry queue, retried every `RETRY_INTERVAL_MS`. Past trigger + 15 min it is dropped: `held.drop`, `onDropped` and a count.
   - A replace waits behind its fire's insert. It runs `UPDATE <table> SET entry_price, entry_time_ct, cheap_call_pm_tagged, takeit_features, takeit_prob, takeit_model_version, entry_provisional = false, takeit_top_features = NULL WHERE id = $id AND entry_provisional AND takeit_features IS NOT DISTINCT FROM $expected::jsonb`.
     - A replace for a dropped fire, or one blocked by another fire, is skipped and counted.
@@ -650,6 +690,7 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
   - `one INSERT in flight per chain`.
   - `an INSERT whose response is lost is not run again`: the first attempt commits and then throws a timeout; the retry is blocked by its own row, the writer marks the fire stored with that row's id, and no rebuild is asked for.
   - `a block by another fire's row loads it, releases the fire and asks for a rebuild`.
+  - `a failed read after a block retries the INSERT`: the follow-up SELECT throws; the fire is still held, `writeFailures` is 1, and the next `retryDue` runs the INSERT and the read again.
   - `every write passes DB_ATTEMPT_TIMEOUT_MS`: `vi.mock` of `withDbRetry` in `api/_lib/db.js`, checking its third argument.
   - `a failed replacement is retried until trigger + 15 min`.
   - `a failed INSERT is retried each minute and dropped at 15 minutes, still held`.
@@ -677,7 +718,7 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
   - from the pipeline: `toFireRecord`, `scoreFireRecord`, `scorePreparedFire`, `fireRecordFromRow`, `fetchFireMacro`, `fetchFireGexbot`, `scoreFireTakeit`, `lotteryTakeitLookbacks`, `buildFireRow`, `LotteryScoringContext`, `createLotteryRunCounters`;
   - `isCheapCallPm(optionType, entryPrice, tod)` (`api/_lib/lottery-finder.ts`), with the record's own `tod`;
   - `FLOW_SERIES_MIN_DEADLINE_MS` (`api/_lib/ticker-flow-snapshot.ts`);
-  - `loadTakeitDetectContext` (`api/_lib/takeit-detect.ts`);
+  - `loadTakeitBundle`, `buildTakeitDetectContext`, `TakeitBundleLoad`, `TakeitPrefetchFailure` and `COFIRE_LOOKBACK_MIN` (Task 4a, `api/_lib/takeit-detect.ts`);
   - `fetchTickerFlowRows`, `seriesFromFlowRows`, `fetchTickerFlowSeries`;
   - `loadLotteryWeights`, and `loadLotteryPriorWinRates(db, beforeDate)` (Task 2) passed to `priorSessionWinRatesForDay('lottery', date, …)`;
   - `FireWriter`, `EngineEvent`, `HeldFires`, `OVERLAP_MS`, `entryCutoffMs`.
@@ -696,26 +737,30 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
   - `export interface FireRunner`:
     - `onEvents(events: readonly EngineEvent[], nowMs: number): void`;
     - `idle(): Promise<void>`;
-    - `get counts(): { fires; provisional; outOfUniverse; tooOld; stageAFailures; takeitWarmupSkips }`;
-    - `warmWinRates(): void`, which starts the day's win-rate load if none is in flight or settled (Task 16 calls it at the warm-up and each minute).
+    - `get counts(): { fires; provisional; outOfUniverse; tooOld; stageAFailures; takeitWarmupSkips; takeitFailures: { timeout; transient; error }; replaceNoTakeit }`. `takeitFailures` counts each `onPrefetchFailure` report by kind; a fire scored with the last good model counts under `error`, as the cron's run status does (`detect-lottery-fires.ts`);
+    - `warmWinRates(): void`, which starts the day's win-rate load if none is in flight or settled (Task 16 calls it at restart step 1 and each minute);
+    - `refreshBundle(): void`, which starts `loadTakeitBundle('lottery')` unless one is in flight, and holds its result once it settles (Task 16 calls it at restart step 1 and at each minute's start). `getBundle` answers from its cache inside its 15-minute TTL, so most calls cost nothing.
   - `export function createFireRunner(deps: { db; config: StreamConfig; plan: SessionPlan; writer: FireWriter; flow: FlowSeriesStore; sameType: SameTypeFires; held: HeldFires; minuteContext(): LotteryScoringContext }): FireRunner`. It reads the clock with `Date.now()` (M1).
 - **Rules:**
   - A `'fire'` event whose trigger is older than 15 min is not run; it is dropped but stays held.
   - `toFireRecord` → null: the fire stays held and is counted out of universe.
-  - **Stage A**, at most `FIRE_CONCURRENCY` at once: `flow.ensureThrough`, `scoreFireRecord`, `fetchFireMacro(ctx, rec)`, `fetchFireGexbot(ctx, rec)`, and the co-fire read from `lotteryTakeitLookbacks(db, date, triggerIso, table).fetchRecentOtherTypeByChain`.
+  - **Stage A**, at most `FIRE_CONCURRENCY` at once: `flow.ensureThrough`, `scoreFireRecord`, `fetchFireMacro(ctx, rec)`, `fetchFireGexbot(ctx, rec)`, and the co-fire read from `lotteryTakeitLookbacks(db, date, triggerIso, table).fetchRecentOtherTypeByChain(COFIRE_LOOKBACK_MIN)`.
     - When `ensureThrough` returns false, `scoreFireRecord` gets a context whose `tickerFlowCache` is a fresh one-fire map, so its own fetch, or the empty series it caches on failure, never enters the store (`scoreFireRecord` caches what it got with `tickerFlowCache.set`; plan review 1, M4).
   - **Stage B**, one at a time, in the order stage A finishes:
-    - build the Take-It context with `loadTakeitDetectContext('lottery', { fetchRecentSameType: (lb) => sameType.recent(triggerMs, lb), fetchRecentOtherTypeByChain: () => <stage A's rows>, fetchPriorSessionWinRateByTicker: () => Promise.resolve(<the settled win rates>) })`;
-    - **Until the day's win-rate load has settled with a value, stage B skips `loadTakeitDetectContext` and scores with `takeitCtx: null` at once**, counted as `takeitWarmupSkips`, and calls `warmWinRates()`. `loadTakeitDetectContext` waits up to `PREFETCH_DEADLINE_MS = 5_000` for each dependency (`api/_lib/takeit-detect.ts`), so a pending 44–60 s load would cost 5 s per fire, one fire at a time (plan review 2, finding 5). The fire is written with `takeit_prob` null, as a cron fire past its deadline is. The load goes through `priorSessionWinRatesForDay('lottery', date, (d) => loadLotteryPriorWinRates(db, d))`, which shares one in-flight load and drops a failed one, so the next `warmWinRates()` starts it again;
+    - build the Take-It context with `buildTakeitDetectContext(<the held bundle load>, 'lottery', { fetchRecentSameType: (lb) => sameType.recent(triggerMs, lb), fetchRecentOtherTypeByChain: () => <stage A's rows>, fetchPriorSessionWinRateByTicker: () => Promise.resolve(<the settled win rates>) }, onPrefetchFailure)`. Stage B never waits on a bundle load: it uses the last one `refreshBundle` settled, so a stalled Blob costs it nothing (plan review 3, finding 1). `onPrefetchFailure` counts each report by kind, and passing it is what lets a last good model score, as in the cron;
+    - **Until the day's win-rate load has settled with a value, and the first bundle load has settled, stage B builds no context and scores with `takeitCtx: null` at once**, counted as `takeitWarmupSkips`, and calls `warmWinRates()`. `buildTakeitDetectContext` waits up to `PREFETCH_DEADLINE_MS = 5_000` for each dependency (`api/_lib/takeit-detect.ts`), so a pending 44–60 s load would cost 5 s per fire, one fire at a time (plan review 2, finding 5). The fire is written with `takeit_prob` null, as a cron fire past its deadline is. The load goes through `priorSessionWinRatesForDay('lottery', date, (d) => loadLotteryPriorWinRates(db, d))`, which shares one in-flight load and drops a failed one, so the next `warmWinRates()` starts it again. A first bundle load that settles with no bundle ends the skip too: from then on each fire reports the load's `failure` and is written unscored;
     - `scoreFireTakeit({ ...ctx, takeitCtx }, prepared, macro)`;
+    - after the awaits, read the fire's entry from its record again. If an `'entry'` event changed it meanwhile, apply it to `prepared` and run `scoreFireTakeit` again with the same `takeitCtx`, and write `entry_provisional = false` (plan review 3, finding 3);
     - `buildFireRow` with `entryProvisional`, `fillsPending = ['anchors', 'cluster']` plus `'range_pos'` in `live`, and the deferred columns null;
-    - `writer.insert`, then `sameType.addStoredFire`.
+    - `writer.insert`, then `sameType.addStoredFire`. The stage-result map keeps the fire's `takeitCtx`, null included (finding 4).
     - On `onDropped`, or on `onBlocked` for a block by another fire, `sameType.remove`. A fire the writer found stored on retry (decision 12) stays in the list.
   - **An `'entry'` event** changes only the entry. The runner takes `entryPrice` and `entryTimeCt` from the event's fire, applies them to the fire's original record, and recomputes `cheapCallPmTagged = isCheapCallPm(rec.optionType, entryPrice, rec.tod)`. Every other field stays the original record's, because a rebuild's re-derived fire can differ in its window and trigger fields (say 9 window prints and 0.135 where the stored row has 8 and 0.12), and the row keeps those columns (plan review 2, finding 4). Where the fire is decides what happens (plan review 1, S4):
-    - **Still in stage A** (not yet in stage B): the entry goes into the fire's record in its slot, and stage B builds and inserts it with `entry_provisional = false`. No replace is sent;
-    - **In stage B or later:** it keeps the fire's first Pass 1 result (with the entry applied to its record), macro and GexBot snapshot (final review, recommendation 3), then reruns `scoreFireTakeit` with the fire's stage B context rebuilt as of its trigger. It sends `writer.replace` with `expectedFeaturesJson` set to the vector stage B built. A fire still queued in the writer gets the replace behind its insert (Task 11).
+    - **Before `writer.insert` is called for it** (in stage A, waiting for stage B, or inside stage B's awaits): the entry goes into the fire's record in its slot, and stage B picks it up after its awaits and inserts with `entry_provisional = false`. No replace is sent. A fire counts as in stage A until that call, so no entry falls between "in stage B" and "queued in the writer" (plan review 3, finding 3);
+    - **After `writer.insert`:** it keeps the fire's first Pass 1 result (with the entry applied to its record), macro and GexBot snapshot (final review, recommendation 3), then reruns `scoreFireTakeit` with the `takeitCtx` stage B used, from the stage-result map. Rebuilding it now would let fires with earlier triggers that were queued after this one into its burst-storm list, so Take-It would move for reasons other than the entry (plan review 3, finding 4). A null `takeitCtx` stays null. It sends `writer.replace` with `expectedFeaturesJson` set to the vector stage B built. A fire still queued in the writer gets the replace behind its insert (Task 11).
     - The runner keeps each fire's stage results in a map until its cutoff (`entryCutoffMs`) + 60 s, then evicts them (a bounded map). After the cutoff the engine sends no `'entry'` event for the fire (Task 10).
-    - **Not in the map**, such as a fire stored before a restart whose cutoff hasn't passed: it reads the stored row by `held.get(key.optionChain, key.triggerMs)?.storedId`. It rebuilds the record with `fireRecordFromRow` and applies the entry to it as above, and builds the `MacroSnapshot` from the row's own macro columns, NUMERIC coerced and null kept as null. It reruns Pass 1 with `scorePreparedFire(ctx, rec, row.cum_ncp_at_fire, row.cum_npp_at_fire)`, so no flow series is read, then stage B as of the trigger. It never calls `fetchFireMacro` or `fetchFireGexbot`, so the vector matches the row's stored macro values (plan review 1, M8). `expectedFeaturesJson` is the held fire's `storedFeaturesJson`, which `loadStored` took from the row's `takeit_features`. GexBot isn't in the Take-It row, and the UPDATE leaves its columns alone. `takeit-backfill-mapper.ts` is no help here: it throws on a missing macro field.
+    - **Not in the map**, such as a fire stored before a restart whose cutoff hasn't passed: it reads the stored row by `held.get(key.optionChain, key.triggerMs)?.storedId`. It rebuilds the record with `fireRecordFromRow` and applies the entry to it as above, and builds the `MacroSnapshot` from the row's own macro columns, NUMERIC coerced and null kept as null. It reruns Pass 1 with `scorePreparedFire(ctx, rec, row.cum_ncp_at_fire, row.cum_npp_at_fire)`, so no flow series is read, then stage B as of the trigger. The queue order before the restart is gone, so its burst-storm list is the stored fires before its trigger; Phase 6 counts where that differs.
+      - **Such a replacement never uses the warm-up skip** (plan review 3, finding 2). After a restart the rebuild's `'entry'` events come before the win-rate load settles (Task 16), and a skip would overwrite a stored score with NULL. It waits, off stage B, until the win-rate load has settled with a value and the first bundle load has settled, then joins stage B's queue. If that hasn't happened by trigger + 15 min, the writer's own limit (Task 11), it is not sent and is counted as `replaceNoTakeit`: the row keeps its provisional entry and its stored score.
+      - It never calls `fetchFireMacro` or `fetchFireGexbot`, so the vector matches the row's stored macro values (plan review 1, M8). `expectedFeaturesJson` is the held fire's `storedFeaturesJson`, which `loadStored` took from the row's `takeit_features`. GexBot isn't in the Take-It row, and the UPDATE leaves its columns alone. `takeit-backfill-mapper.ts` is no help here: it throws on a missing macro field.
   - **The minute context** is built each minute: `source: 'lottery-stream'`; `deadlines.flowSeriesMs = () => FLOW_SERIES_MIN_DEADLINE_MS`, a duration of 5,000 ms, which `scoreFireRecord` passes to `withDeadline(work, ms)` (plan review 2, finding 3); `deadlines.candlesAllowed = () => true`; weights from `loadLotteryWeights`; `takeitCtx: null`, set per fire; `tickerFlowCache = flow.cache`; a fresh `candleCache` and counters.
 
 - [ ] **Step 1: Write the failing tests.** Modules are mocked at their boundary (R3): `vi.mock` of the pipeline module for the runner, and pglite for the flow store.
@@ -731,14 +776,19 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
   - `a replacement changes only the entry fields of the stored record`: the re-derived fire has 9 window prints and `triggerVolToOiWindow` 0.135, the stored record 8 and 0.12; the replacement's Take-It row carries 8 and 0.12, the new entry price, and `cheapCallPmTagged` recomputed from it.
   - `a replacement after a restart rebuilds the record from the row and reads no flow`: `fetchTickerFlowRows` and `fetchTickerFlowSeries` are not called, and Pass 1 gets the row's `cum_ncp_at_fire` and `cum_npp_at_fire`.
   - `scoreFireRecord's own flow fetch gets a 5,000 ms deadline`: `withDeadline` receives 5,000.
-  - `while the win-rate load is pending, stage B scores at once with no Take-It context`: `loadTakeitDetectContext` is not called, `takeitWarmupSkips` is 1, and the row's `takeit_prob` is null; after the load resolves, the next fire gets a Take-It score.
+  - `while the win-rate load is pending, stage B scores at once with no Take-It context`: `buildTakeitDetectContext` is not called, `takeitWarmupSkips` is 1, and the row's `takeit_prob` is null; after the load resolves, the next fire gets a Take-It score.
   - `a failed win-rate load is started again by the next warmWinRates()`.
+  - `a stalled bundle load costs stage B nothing` (plan review 3, finding 1): after one settled load, the next `loadTakeitBundle` never settles; 56 fires in one minute are all scored with the held bundle, and `loadTakeitBundle` is called once however many `refreshBundle()` calls come while it is in flight.
+  - `a last good model scores and counts as an error`: the held load carries `unavailable` of kind `'error'` with a `servedVersion` → each fire gets a Take-It score, and `takeitFailures.error` rises by one per fire.
+  - `an entry that arrives while stage B awaits goes into the INSERT` (finding 3): the `'entry'` event lands while `scoreFireTakeit` is pending; no replace is sent, the row has the new entry with `entry_provisional = false`, and `scoreFireTakeit` ran a second time with the same context.
+  - `a replacement reuses the stage-B context` (finding 4): a fire with an earlier trigger, queued after F, is not in F's replacement's burst-storm list, and `buildTakeitDetectContext` is not called for the replacement.
+  - `a replacement after a restart waits for the win-rate load` (finding 2): the stored row has `takeit_prob` 0.42 and the load is pending; a late entry sends no replace until the load settles, then the replace carries a Take-It score. With the load still pending at trigger + 15 min, no UPDATE is sent and `replaceNoTakeit` is 1.
   - `a replacement after a restart uses the row's stored macro`: `fetchFireMacro` and `fetchFireGexbot` are not called, and the Take-It row's macro fields equal the stored columns, nulls included.
   - `the stage-result map is evicted at the cutoff + 60 s`.
   - `the score is unchanged by a replacement`: `scoreLotteryV2`'s input has no entry price.
   - R4:
     - `a flow fetch error scores with null flow and counts it`;
-    - `a Take-It prefetch failure inserts without a Take-It score and counts it`;
+    - `a Take-It prefetch failure inserts without a Take-It score and counts it by kind`;
     - `a GexBot lookup reject inserts with null GexBot columns`;
     - `an INSERT reject goes to the retry queue`.
   - `a fire older than 15 minutes is held but not run`.
@@ -837,9 +887,10 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
   - `export function startHealthServer(port: number, state: () => { phase: string; leaseHeld: boolean }): Server`. `GET /healthz` returns 200 with that state and makes no database call; anything else is 404.
   - `export const MONITOR_CONFIG = SCHEDULE_MAP['detect-lottery-fires']`. Every check-in sends `monitorConfig: MONITOR_CONFIG` (Global Constraints, Heartbeat).
   - `export function inMonitorSchedule(nowMs: number): boolean` (UTC), read from `MONITOR_CONFIG.schedule`.
-  - `export function minuteStatus(m: MinuteOutcome): 'ok' | 'error'`, where `MinuteOutcome = { idle: boolean; pollFailures: number; pipelineThrows: number; writeFailures: number; drops: number }`. An idle minute is always `ok`. A minute in session is `error` when any poll failed, any pipeline threw, any write failed, or anything was dropped (plan review 2, finding 6). `writeFailures` is the minute's increase in the writer's `writeFailures` plus the fills' `failures`; `drops` is its increase in `droppedTooOld` and `replaceDropped` plus the fills' `expired`. So a write error on every INSERT gives `error` heartbeats from its first minute, not a day of `ok` while fires age out.
+  - `export function minuteStatus(m: MinuteOutcome): 'ok' | 'error'`, where `MinuteOutcome = { idle: boolean; pollFailures: number; pipelineThrows: number; writeFailures: number; drops: number; takeitErrors: number }`. An idle minute is always `ok`. A minute in session is `error` when any poll failed, any pipeline threw, any write failed, anything was dropped (plan review 2, finding 6), or Take-It reported an `'error'`: the minute's increase in the runner's `takeitFailures.error`, a bad bundle or a last good model in its place, which turns the cron's run red too (plan review 3, finding 1).
+    - A poll fails only when it throws after `withDbRetry`'s retries (Task 9), so a blip that a retry absorbs leaves the minute `ok` (finding 5). `writeFailures` is the minute's increase in the writer's `writeFailures` plus the fills' `failures`; `drops` is its increase in `droppedTooOld` and `replaceDropped` plus the fills' `expired`. So a write error on every INSERT gives `error` heartbeats from its first minute, not a day of `ok` while fires age out.
   - `export function createMinuteReport(deps): { record(event): void; flush(nowMs: number): Promise<void> }`. Once a minute in session it:
-    - logs `lottery-stream minute` with prints read, late prints, rebuilds, the rows first seen by each re-read (`takeCounts()`, Task 9), fires, provisional entries, replacements, blocked, write failures, drops, `takeitWarmupSkips`, the trigger-to-insert lag p10/p50/p90, `feedTier1..3` from `countFeedTiers` and `cooldownRepeatsToday` from `countCooldownRepeats`, both on the target table, and the pipeline's degraded counters (the cron's log field names);
+    - logs `lottery-stream minute` with prints read, late prints, rebuilds, the rows first seen by each re-read (`takeCounts()`, Task 9), fires, provisional entries, replacements, blocked, write failures, drops, `takeitWarmupSkips`, `takeitFailures` by kind, `replaceNoTakeit`, the engine's `entryLate`, the trigger-to-insert lag p10/p50/p90, `feedTier1..3` from `countFeedTiers` and `cooldownRepeatsToday` from `countCooldownRepeats`, both on the target table, and the pipeline's degraded counters (the cron's log field names);
     - sends a Sentry warning when `cooldownRepeatsToday` rises, with the first five chains, as the cron does;
     - sends the same payload through `reportCronRun('lottery-stream', …)`;
     - sends the check-in.
@@ -853,6 +904,7 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
   - `a DB reject in a poll makes the minute error`.
   - `a pipeline throw makes the minute error`.
   - `a write failure or a drop makes the minute error`: the writer's `writeFailures` rises by 1 → `error`; a fill expires → `error`; a minute with neither → `ok`.
+  - `a Take-It error makes the minute error`: `takeitFailures.error` rises by 1 → `error`; a rise in `timeout` or `transient` alone → `ok`.
   - `a rise in cooldown repeats sends one warning`.
   - `inMonitorSchedule covers 13:00–21:59 UTC on weekdays only`.
   - `every check-in carries the cron's monitor config`: idle, `ok` and `error` check-ins all send `SCHEDULE_MAP['detect-lottery-fires']`.
@@ -878,14 +930,14 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
   - `export async function runSession(plan: SessionPlan, deps: SessionDeps, signal: AbortSignal): Promise<SessionReport>`;
   - `export async function main(argv: readonly string[], env: NodeJS.ProcessEnv): Promise<void>`.
 - **The restart order** (spec Phase 4), which every start follows, even at 08:10:
-  1. Take the lease, then read the day's stored fires from the target table: `id`, `option_chain_id`, `trigger_time_ct`, `entry_time_ct`, `entry_price`, `underlying_symbol`, `option_type`, `entry_provisional`, and `takeit_features` only where `entry_provisional` (the only rows a replacement needs it for). It reads in pages of 500 by id (R5; plan review 2, M-k).
-  2. Load them into `HeldFires` (`loadStored(rows, Date.now())`, which holds a provisional row whose cutoff has passed as final) and `SameTypeFires`.
-  3. `loadDay` into the store, then `await store.sealAll()` and `await engine.rebuildAll()`, both of which yield every 500 chains.
+  1. Take the lease, then start the prior-session win-rate load with `runner.warmWinRates()` and the bundle load with `runner.refreshBundle()`, neither awaited, so both run while the steps below do (plan review 1, S7; plan review 3, finding 2). Then read the day's stored fires from the target table: `id`, `option_chain_id`, `trigger_time_ct`, `entry_time_ct`, `entry_price`, `underlying_symbol`, `option_type`, `entry_provisional`, and `takeit_features` only where `entry_provisional` (the only rows a replacement needs it for). It reads in pages of 500 by id (R5; plan review 2, M-k).
+  2. Load them into `HeldFires` (`loadStored(rows, Date.now())`, which holds a row as final when its entry isn't provisional or its cutoff has passed) and `SameTypeFires`.
+  3. `loadDay` into the store, then `await store.sealAll()` and `await engine.rebuildAll()`, both of which yield every 500 chains. If `loadDay` rejects, the store is cleared, the error goes to Sentry once, the minute is `error`, and the load starts again after `RETRY_INTERVAL_MS`, until `readEndMs` (Task 9).
   4. Send the rebuild's `'fire'` events to the runner, which skips those past 15 minutes.
-  5. Send its `'entry'` events. They finish the provisional entries whose cutoff the wall clock hasn't passed; for the rest the engine counts `entryLate` and sends nothing (decision 2; Task 10).
-  6. Run `deferredFills.runDue` once. Then start the prior-session win-rate load with `runner.warmWinRates()` (plan review 1, S7), and warm the flow series of the universe tickers. The first win-rate load of an ET day is a 44–60 s Neon scan, which the cron today warms in its pre-open runs; it lands in Upstash for the day (`takeit-winrate-cache.ts`), so a later restart reads it back quickly. At 08:10 the warm-up has 20 minutes before the open. Inside a session the loop starts without waiting for it: until the load settles, stage B scores each fire at once with no Take-It context and counts it (Task 12; plan review 2, finding 5), so those fires are written with `takeit_prob` null.
+  5. Send its `'entry'` events. They finish the provisional entries whose cutoff the wall clock hasn't passed; for the rest the engine counts `entryLate` and sends nothing (decision 2; Task 10). These replacements wait for the Take-It loads of step 1 before they are scored (Task 12).
+  6. Run `deferredFills.runDue` once. Then warm the flow series of the universe tickers: not awaited, at most `FIRE_CONCURRENCY` tickers at once, so the loop starts at once (plan review 3, finding 9). The first win-rate load of an ET day is a 44–60 s Neon scan, which the cron today warms in its pre-open runs; it lands in Upstash for the day (`takeit-winrate-cache.ts`), so a later restart reads it back quickly. At 08:10 the warm-up has 20 minutes before the open. Inside a session the loop starts without waiting for it: until the load settles, stage B scores each fire at once with no Take-It context and counts it (Task 12; plan review 2, finding 5), so those fires are written with `takeit_prob` null.
   7. Start the loop.
-- **The loop**, each second until `readEndMs`: `poll`, `engine.ingest`, `engine.expire(<the last completed poll's start>)` and `runner.onEvents`. Every 10 s it also runs `overlap`, with the same steps. It does `writer.retryDue` and `deferredFills.runDue` on their intervals, and each minute `runner.warmWinRates()` (nothing once the load has settled) and the minute report.
+- **The loop**, each second until `readEndMs`: `poll`, `engine.ingest`, `engine.expire(<the last completed poll's start>)` and `runner.onEvents`. Every 10 s it also runs `overlap`, with the same steps. It does `writer.retryDue` and `deferredFills.runDue` on their intervals, and at each minute's start `runner.refreshBundle()`, `runner.warmWinRates()` (nothing once the load has settled) and the minute report.
 - **After `readEndMs`:** the fills and retries run until `fillsEndMs`. Then reconciliation (logged and sent in the minute report), the lease release, and the day's state cleared.
 - **`main`:**
   - It starts the health server on `PORT` and the heartbeat ticker.
@@ -895,7 +947,9 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
   - `--dry-run --date <d>` runs steps 1 and 3 with no lease and no writes, then prints rows, chains, fires, load ms, rebuild ms and `process.memoryUsage().rss`.
 
 - [ ] **Step 1: Write the failing tests.** All modules are mocked at their boundaries.
-  - `the restart order`: record the calls, the win-rate warm-up included.
+  - `the restart order`: record the calls; `warmWinRates` and `refreshBundle` come right after the lease, before the stored fires are read.
+  - `the loop doesn't wait for the flow warm-up`: the warm-up's reads never settle, and the first poll still runs within a second.
+  - `a failed day load is tried again`: `loadDay` rejects once → the minute is `error`, one Sentry event, and the second load after `RETRY_INTERVAL_MS` starts the loop.
   - `a restart leaves a provisional fire past its cutoff as stored`: no replace is sent, and `entryLate` counts it.
   - `expire gets the last completed poll's start`, not the wall clock.
   - `a restart writes only allowed, unstored fires within 15 minutes`.
@@ -1019,8 +1073,8 @@ These are owner-visible infrastructure steps, done after the close once Tasks 18
   - Variables: `DATABASE_URL`, `UW_API_KEY`, `KV_REST_API_URL`, `KV_REST_API_TOKEN`, `BLOB_READ_WRITE_TOKEN`, `SENTRY_DSN`, `AXIOM_API_KEY`, `AXIOM_DATASET`, `LOG_LEVEL`, `LOTTERY_STREAM_TARGET=shadow`. Secrets go in through the Railway CLI's `--stdin` and are never printed.
   - Config as code isn't offered to new services (recon 2027-01-01), so these settings are set in the dashboard or with the Railway MCP's `update-service`.
 - [ ] **Step 2: The first build.** If it fails on a missing `api/` or `src/` path, Railway didn't honor `Dockerfile.dockerignore` (decision 11). Re-admit the five paths in the root `.dockerignore`, in nightly's push window, and check `nightly/tests/test_image_layout.py`.
-- [ ] **Step 3: Check it, idle.** `/healthz` answers; the lease is taken; idle check-ins create the `lottery-stream` monitor; and rule 6262822 (cron monitors: missed, failed or timed-out) covers it. Check that rule's filters, and that the service's Sentry events carry `source: lottery-stream` (final review, recommendation 7).
-- [ ] **Step 4: The first session.** Shadow rows appear with their `fills_pending` draining, and the minute events reach Axiom.
+- [ ] **Step 3: Check it, idle.** First confirm that the service's `RAILWAY_ENVIRONMENT` is `production`: Railway is expected to set it, unverified, and the check-ins and `sentry.ts` turn on only on that value (Task 5; plan review 3). If it is unset or differs, stop and tell the owner rather than set it by hand. Then: `/healthz` answers; the lease is taken; idle check-ins create the `lottery-stream` monitor; and rule 6262822 (cron monitors: missed, failed or timed-out) covers it. Check that rule's filters, and that the service's Sentry events carry `source: lottery-stream` (final review, recommendation 7).
+- [ ] **Step 4: The first session.** Shadow rows appear with their `fills_pending` draining, and the minute events reach Axiom. After its first hour, read the service's transaction count in Sentry: it polls every second at the production trace rate (0.25), which the reviewer left unchecked. If it is more than the Vercel crons send in the same hour, tell the owner before the second session.
 - [ ] **Step 5: Take `lottery_finder_fires_shadow` off `SKIPPED`** in `nightly/src/stored_values_tables.py`. This is a guarded file, so it needs a seal, and it follows nightly's window.
 - [ ] **Step 6: The first Friday's memory.** No Friday is measured yet (Global Constraints, Memory). On the first Friday session after the deploy, read the service's peak memory in Railway's metrics. Pass: at most 2 GB. Above it, tell the owner with the day's kept-print count. The check falls on a later day, so when the deploy lands, write it to the follow-up list (`.claude/README.md`, "Follow-up list") rather than leaving it in an open session.
 - [ ] **Step 7: Record** the deploy, the first session's counts and the lag in the ledger. Then hand over to Plan C (spec Phases 6–8).
