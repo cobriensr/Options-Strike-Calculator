@@ -44,7 +44,7 @@ from .store import LedgerError
 
 HISTORICAL_ALPHA = 0.05  # the level when one candidate is judged with no correction
 # The forward level that a family's Bonferroni split divides (0.05 / m), and so the
-# loosest alpha a forward verdict takes. `family`'s threshold will use it.
+# loosest alpha a forward verdict takes. `family.threshold` uses it.
 FORWARD_ALPHA = 0.05
 BH_DEFAULT_Q = 0.10  # the false discovery rate when a plan names `bh` without a q
 BOOTSTRAP_RESAMPLES = 10_000

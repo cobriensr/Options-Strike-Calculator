@@ -1,4 +1,8 @@
-"""Families of plans, their shared threshold, and the holdout register.
+"""A plan's counted run and forward candidates, families of plans, their shared
+threshold, and the holdout register.
+
+The report and forward mode both ask which run of a plan counts, what its holdout
+says and which variants go forward, so the answers live here.
 
 Plans that share a search are one family: the same study (so a plan and those it
 supersedes), one naming the other's study as related, or code in common. A forward
@@ -20,7 +24,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime, time
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -28,7 +32,7 @@ from . import constants, records, sessions, store, verdict
 from . import plan as plan_module
 from .plan import LockedPlan, Plan
 
-_FORWARD_ALPHA = 0.05  # over the family's m, the forward p a candidate must reach
+PlanMode = Literal["confirmatory", "forward"]  # the runs a plan must account for
 
 
 def _holds(entry: str, path: str) -> bool:
@@ -54,12 +58,15 @@ class RunFacts:
     started: datetime  # the start.json object's LastModified (UTC)
     status: str  # records.run_status
     window: tuple[date, date] | None  # None = all history up to the day it started
+    # The end the run declared in its start; None = none to read. Not `window`'s
+    # end: that is the last date its loads returned, which can stop short of it.
+    declared_end: date | None
     modules: frozenset[str]
     plan_sha256: str | None
     head: str | None
     clean: bool  # nothing modified or untracked outside constants.OUTPUT_PATHS
     # None = no finish. "unreadable" = a finish with no `code_check` text: one that
-    # cannot be read, or that of a run that was not confirmatory.
+    # cannot be read, or that of a run with no plan to check its code against.
     code_check: str | None
 
 
@@ -79,6 +86,17 @@ def _window(finish: dict[str, Any] | None) -> tuple[date, date] | None:
     except (KeyError, TypeError, ValueError):
         return None
     return (start, end) if start <= end else None
+
+
+def _declared_end(start: dict[str, Any] | None) -> date | None:
+    """The end of the start's `declared_window`; None when there is none to read."""
+    window = records.field_of(start, "declared_window")
+    if not isinstance(window, dict):
+        return None
+    try:
+        return date.fromisoformat(window["end"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _is_clean(git: Any) -> bool:
@@ -117,6 +135,7 @@ def run_facts(view: records.RunView, *, now: datetime) -> RunFacts | None:
         started=view.started,
         status=records.run_status(view, now),
         window=_window(view.finish),
+        declared_end=_declared_end(view.start),
         modules=frozenset(modules) if isinstance(modules, dict) else frozenset(),
         plan_sha256=_text(records.field_of(view.start, "plan_sha256")),
         head=_text(git.get("head")) if isinstance(git, dict) else None,
@@ -146,24 +165,36 @@ def read_facts(
     return run_facts(view, now=now)
 
 
+def _new_york_close(day: date) -> datetime:
+    """16:00 New York on `day`; late for a half day, which errs toward waiting."""
+    return datetime.combine(day, time(16), ZoneInfo("America/New_York"))
+
+
 def unaccountable_reasons(
     run: RunFacts,
     study: str,
     plan_id: str,
     locked: LockedPlan | None,
     locked_at: datetime | None,
+    *,
+    mode: PlanMode = "confirmatory",
+    after: datetime | None = None,
 ) -> list[str]:
-    """Why `run` is not a confirmatory run of this plan that ran it exactly as
+    """Why `run` is not a run of this plan, of `mode`, that ran it exactly as
     locked, after the lock; empty when it is one (`accountable`). The report prints
     these, so a clause added here is named there.
+
+    A forward run must also start after `after`, the start of the plan's counted
+    confirmatory run (None = it has none), and after the New York close of the end
+    it declared: an end still open would count as a session with no trade.
 
     The lock time and the start time are R2's. The other fields are JSON that
     anyone with the R2 key could write before the lock, from the plan's file.
     """
     if locked is None or locked_at is None:
         return ["no locked plan"]
-    clauses = (
-        (run.mode != "confirmatory", "not a confirmatory run"),
+    clauses = [
+        (run.mode != mode, f"not a {mode} run"),
         (
             (run.study, run.plan_id) != (study, plan_id),
             "it names another study or plan",
@@ -172,7 +203,20 @@ def unaccountable_reasons(
         (run.head != locked.locked_sha, "a head other than the locked SHA"),
         (not run.clean, "a dirty or unknown tree"),
         (run.started <= locked_at, "started before the lock"),
-    )
+    ]
+    if mode == "forward":
+        end = run.declared_end
+        clauses += [
+            (after is None, "the plan has no counted confirmatory run"),
+            (
+                after is not None and run.started <= after,
+                "started before the plan's counted confirmatory run",
+            ),
+            (
+                end is None or _new_york_close(end) >= run.started,
+                "its declared end had not closed when it started",
+            ),
+        ]
     return [reason for failed, reason in clauses if failed]
 
 
@@ -182,10 +226,15 @@ def accountable(
     plan_id: str,
     locked: LockedPlan | None,
     locked_at: datetime | None,
+    *,
+    mode: PlanMode = "confirmatory",
+    after: datetime | None = None,
 ) -> bool:
-    """Whether `run` is a confirmatory run of this plan that ran it exactly as
-    locked, after the lock. False for a plan that is not locked."""
-    return not unaccountable_reasons(run, study, plan_id, locked, locked_at)
+    """Whether `unaccountable_reasons` has none. False for a plan that is not
+    locked."""
+    return not unaccountable_reasons(
+        run, study, plan_id, locked, locked_at, mode=mode, after=after
+    )
 
 
 # ── a plan's counted run ────────────────────────────────────────────────────
@@ -197,17 +246,23 @@ def counted_run(
     plan_id: str,
     locked: LockedPlan | None,
     locked_at: datetime | None,
+    *,
+    mode: PlanMode = "confirmatory",
+    after: datetime | None = None,
 ) -> RunFacts | None:
-    """The plan's run that counts: the first by start that is accountable, ended
-    `ok` and has `code_check` passed; None when there is none yet. The historical
-    verdict reads its daily file, and its start cuts the holdout."""
+    """The plan's run of `mode` that counts: the first by start that is
+    accountable, ended `ok` and has `code_check` passed; None when there is none
+    yet. The historical verdict reads the confirmatory one's daily file, and its
+    start cuts the holdout. `after` is that start, for `mode` forward."""
     return min(
         (
             run
             for run in runs
             if run.status == "ok"
             and run.code_check == "passed"
-            and accountable(run, study, plan_id, locked, locked_at)
+            and accountable(
+                run, study, plan_id, locked, locked_at, mode=mode, after=after
+            )
         ),
         key=lambda run: (run.started, run.run_id),  # as a listing orders them
         default=None,
@@ -263,6 +318,57 @@ def historical_verdict_of(
         seed=plan.seeds[0] if plan.seeds else 0,
         seen=seen,
     )
+
+
+@dataclass(frozen=True)
+class Candidates:
+    """The variants a plan sends to the forward test, and the run they came from."""
+
+    run: RunFacts  # the plan's counted confirmatory run
+    names: tuple[str, ...]  # the forward candidates, in pick order
+
+
+def forward_candidates(
+    ledger_store: store.LedgerStore, locked: LockedPlan, locked_at: datetime
+) -> Candidates:
+    """The plan's forward candidates, picked from its counted confirmatory run's
+    recorded variants (rivals aside) by their historical results
+    (`verdict.pick_candidates`). Reads every run of the study. With no counted run,
+    or a verdict it cannot compute, it raises a `LedgerError`; `LedgerUnavailable`
+    means R2 failed.
+    """
+    plan = locked.plan
+    # Only a run with no finish has a status that depends on the time, and it is
+    # never `ok`, so the clock cannot change which run counts.
+    now = datetime.now(UTC)
+    runs: list[RunFacts] = []
+    listed: dict[str, tuple[tuple[str, ...] | None, str | None]] = {}
+    for keys in records.list_runs(ledger_store, study=plan.study).runs:
+        view = records.read_run(ledger_store, keys)
+        facts = run_facts(view, now=now)
+        if facts is None:
+            continue
+        runs.append(facts)
+        found = records.variants_of(view.finish)
+        names = None if found is None else tuple(name for name, _ in found)
+        listed[facts.run_id] = (names, records.daily_sha256_of(view.finish))
+    counted = counted_run(runs, plan.study, plan.plan_id, locked, locked_at)
+    if counted is None:
+        raise store.LedgerError("the plan has no counted confirmatory run")
+    variants, daily_sha256 = listed[counted.run_id]
+    result = historical_verdict_of(
+        ledger_store,
+        plan,
+        study=counted.study,
+        run_id=counted.run_id,
+        daily_sha256=daily_sha256,
+        variants=variants,
+        seen=False,  # it only caps the label; the p values are the same
+    )
+    assert variants is not None  # the verdict refuses a list it cannot read
+    recorded = plan_module.candidates(plan, variants)
+    picked = verdict.pick_candidates(result, recorded, plan.forward_candidates)
+    return Candidates(counted, picked)
 
 
 # ── families ────────────────────────────────────────────────────────────────
@@ -344,7 +450,7 @@ def families(
 def threshold(family: Family) -> tuple[int, float]:
     """(m, 0.05 / m), where m counts every forward candidate in the family."""
     m = sum(plan.forward_candidates for plan, _ in family.plans)
-    return m, _FORWARD_ALPHA / m
+    return m, verdict.FORWARD_ALPHA / m
 
 
 def in_family(run: RunFacts, family: Family) -> bool:

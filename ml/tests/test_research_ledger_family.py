@@ -1,13 +1,17 @@
-"""Families, the Bonferroni threshold, the holdout register and the trading calendar.
+"""Families, the Bonferroni threshold, the holdout register, a plan's counted run and
+its forward candidates, and the trading calendar.
 
 A plan is the template (`ml/plans/_template.yaml`, holdout 2026-04-01..2026-06-30)
 with fields replaced. A run is either `RunFacts` built by hand or records read by
-`run_facts`. No test runs git or reaches R2, and every name, date and hash is made up.
+`run_facts`. The forward candidates are read from runs seeded into the conftest's
+in-memory ledger. No test runs git or reaches R2, and every name, date and hash is
+made up.
 """
 
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import sys
 from dataclasses import replace
@@ -16,8 +20,17 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pytest
+from ledger_fakes import FakeS3, client_error
 
-from research_ledger import constants, family, records, sessions, store
+from research_ledger import (
+    constants,
+    family,
+    ledger,
+    records,
+    sessions,
+    store,
+    verdict,
+)
 from research_ledger import plan as plan_module
 from research_ledger.family import Family, HoldoutStatus, RunFacts
 from research_ledger.plan import LockedPlan, Plan
@@ -41,6 +54,8 @@ START: dict[str, Any] = {
     "plan_id": PLAN_ID,
     "plan_sha256": DIGEST,
     "git": {"head": SHA, "modified": [], "untracked": []},
+    # A later end than the finish's observed one, to tell the two apart.
+    "declared_window": {"start": "2026-04-06", "end": "2026-04-17"},
 }
 FINISH: dict[str, Any] = {
     "status": "ok",
@@ -75,6 +90,7 @@ def a_run(run_id: str = "run-1", **changes: Any) -> RunFacts:
         "started": STARTED,
         "status": "ok",
         "window": (date(2026, 4, 6), date(2026, 4, 10)),
+        "declared_end": date(2026, 4, 10),
         "modules": frozenset(),
         "plan_sha256": None,
         "head": SHA,
@@ -325,6 +341,14 @@ def test_threshold_is_bonferroni_over_forward_candidates():
     assert family.threshold(found) == (5, 0.01)
 
 
+def test_the_threshold_divides_the_verdicts_forward_alpha(monkeypatch):
+    # One constant: the forward verdict's ceiling is what the family splits.
+    monkeypatch.setattr(verdict, "FORWARD_ALPHA", 0.04)
+    [found] = families_of(a_plan(forward_candidates=4))
+
+    assert family.threshold(found) == (4, 0.01)
+
+
 @pytest.mark.parametrize(
     ("changes", "member"),
     [
@@ -521,10 +545,10 @@ def test_counted_run_takes_the_first_ok_passed_accountable_run_in_start_order():
 
     errored = own_run("own-1", started=at(0), status="error")
     unchecked = own_run("own-2", started=at(1), code_check="failed: load.py")
-    first = own_run("own-3", started=at(2))
+    first = own_run("own-9", started=at(2))
     later = own_run("own-4", started=at(3))
     dirty = own_run("own-0", started=at(0), clean=False)  # not accountable
-    # Listed out of order: the start decides, not the place in the list.
+    # Listed and named out of order: the start alone decides.
     runs = [later, first, unchecked, errored, dirty]
 
     found = family.counted_run(runs, STUDY, PLAN_ID, locked(a_plan()), LOCKED_AT)
@@ -551,6 +575,128 @@ def test_before_the_lock_every_run_of_the_family_is_a_look():
     got = family.holdout_status(plan, None, None, found, runs, epoch=EPOCH)
 
     assert looks(got) == ["own-1"]
+
+
+# ── forward mode ────────────────────────────────────────────────────────────
+
+NOT_CLOSED = "its declared end had not closed when it started"
+NO_COUNTED_RUN = "the plan has no counted confirmatory run"
+BEFORE_COUNTED = "started before the plan's counted confirmatory run"
+# The counted confirmatory run's start, which a forward run must come after.
+COUNTED_AT = STARTED
+
+
+def forward_run(run_id: str = "fwd-1", **changes: Any) -> RunFacts:
+    """A forward run of the plan that ran it exactly as locked, a month after the
+    counted confirmatory run, to an end that had closed."""
+    as_forward = {
+        "mode": "forward",
+        "started": COUNTED_AT + timedelta(days=30),
+        "declared_end": date(2026, 7, 31),
+    }
+    return own_run(run_id, **{**as_forward, **changes})
+
+
+def forward_reasons(
+    run: RunFacts, after: datetime | None = COUNTED_AT, *, lock: Any = LOCKED_AT
+) -> list[str]:
+    return family.unaccountable_reasons(
+        run, STUDY, PLAN_ID, locked(a_plan()), lock, mode="forward", after=after
+    )
+
+
+def test_forward_mode_names_its_own_clause():
+    run = forward_run()
+    assert forward_reasons(run) == []
+    confirmatory = forward_run(mode="confirmatory")
+    assert forward_reasons(confirmatory) == ["not a forward run"]
+    # Nor is a forward run a confirmatory one.
+    given = (STUDY, PLAN_ID, locked(a_plan()), LOCKED_AT)
+    assert family.unaccountable_reasons(run, *given) == ["not a confirmatory run"]
+    assert forward_reasons(run, lock=None) == ["no locked plan"]
+
+    odd = forward_run(
+        plan_id="v9",
+        plan_sha256="e" * 64,
+        head="b" * 40,
+        clean=False,
+        started=LOCKED_AT,
+    )
+
+    assert forward_reasons(odd) == [  # every confirmatory clause still applies
+        "it names another study or plan",
+        "a different plan_sha256",
+        "a head other than the locked SHA",
+        "a dirty or unknown tree",
+        "started before the lock",
+        BEFORE_COUNTED,
+        NOT_CLOSED,
+    ]
+
+
+@pytest.mark.parametrize(("seconds", "reasons"), [(-1, 1), (0, 1), (1, 0)])
+def test_a_forward_run_before_the_counted_confirmatory_run_is_unaccountable(
+    seconds, reasons
+):
+    run = forward_run(
+        started=COUNTED_AT + timedelta(seconds=seconds), declared_end=date(2026, 6, 30)
+    )
+
+    assert forward_reasons(run) == [BEFORE_COUNTED] * reasons
+
+
+def test_a_forward_run_with_no_counted_confirmatory_run_is_unaccountable():
+    run = forward_run()
+
+    assert forward_reasons(run, after=None) == [NO_COUNTED_RUN]
+    given = (run, STUDY, PLAN_ID, locked(a_plan()), LOCKED_AT)
+    assert family.accountable(*given, mode="forward", after=COUNTED_AT) is True
+    assert family.accountable(*given, mode="forward") is False
+
+
+@pytest.mark.parametrize(
+    ("started", "end", "closed"),
+    [
+        # 16:00 New York is 21:00 UTC in January and 20:00 UTC in July.
+        (datetime(2027, 1, 5, 20, 59, tzinfo=UTC), date(2027, 1, 5), False),
+        (datetime(2027, 1, 5, 21, 0, tzinfo=UTC), date(2027, 1, 5), False),
+        (datetime(2027, 1, 5, 21, 1, tzinfo=UTC), date(2027, 1, 5), True),
+        (datetime(2027, 7, 6, 19, 59, tzinfo=UTC), date(2027, 7, 6), False),
+        (datetime(2027, 7, 6, 20, 1, tzinfo=UTC), date(2027, 7, 6), True),
+    ],
+)
+def test_a_forward_run_whose_end_had_not_closed_by_its_r2_start_is_unaccountable(
+    started, end, closed
+):
+    # The declared end's session had no fires, so the loads observed nothing there.
+    window = (date(2026, 1, 5), end - timedelta(days=1))
+    run = forward_run(started=started, declared_end=end, window=window)
+
+    assert forward_reasons(run) == ([] if closed else [NOT_CLOSED])
+
+
+def test_a_forward_run_with_no_declared_end_to_read_is_unaccountable():
+    assert forward_reasons(forward_run(declared_end=None)) == [NOT_CLOSED]
+
+
+def test_counted_run_in_forward_mode_takes_the_first_forward_run_after_the_other():
+    def at(hours: int) -> datetime:
+        return COUNTED_AT + timedelta(hours=hours)
+
+    closed = date(2026, 6, 30)
+    confirmatory = own_run(started=COUNTED_AT)
+    early = forward_run("fwd-0", started=at(-1), declared_end=closed)
+    incomplete = forward_run("fwd-1", started=at(1), status="incomplete")
+    first = forward_run("fwd-2", started=at(2), declared_end=closed)
+    later = forward_run("fwd-3", started=at(3), declared_end=closed)
+    runs = [confirmatory, early, incomplete, first, later]
+    given = (runs, STUDY, PLAN_ID, locked(a_plan()), LOCKED_AT)
+
+    found = family.counted_run(*given, mode="forward", after=COUNTED_AT)
+
+    assert found is first
+    assert family.counted_run(*given, mode="forward") is None  # no confirmatory run
+    assert family.counted_run(*given) is confirmatory
 
 
 @pytest.mark.parametrize(
@@ -667,6 +813,7 @@ def test_run_facts_reads_the_start_and_the_finish():
         started=STARTED,
         status="ok",
         window=(date(2026, 4, 6), date(2026, 4, 10)),
+        declared_end=date(2026, 4, 17),
         modules=frozenset({LOADED}),
         plan_sha256=DIGEST,
         head=SHA,
@@ -677,6 +824,28 @@ def test_run_facts_reads_the_start_and_the_finish():
 
 def test_run_facts_needs_a_start_in_the_listing():
     assert family.run_facts(a_view(start="missing"), now=NOW) is None
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [
+        None,
+        [],
+        {},
+        {"start": "2026-04-06", "end": None},
+        {"start": "2026-04-06", "end": 20260417},
+        {"start": "2026-04-06", "end": "April"},
+    ],
+)
+def test_a_start_with_no_readable_declared_end_gives_none(declared):
+    view = a_view(start={**START, "declared_window": declared})
+
+    assert facts_of(view).declared_end is None
+
+
+@pytest.mark.parametrize("state", ["unreadable", "unread"])
+def test_an_unreadable_start_gives_no_declared_end(state):
+    assert facts_of(a_view(start=state)).declared_end is None
 
 
 @pytest.mark.parametrize(
@@ -759,3 +928,159 @@ def test_a_run_of_a_study_without_a_plan_reads_only_its_finish(ledger_store):
     # The finish alone gives what decides whether the run is a look.
     assert found[OTHER].window == (date(2026, 4, 6), date(2026, 4, 10))
     assert found[OTHER].modules == {LOADED}
+
+
+# ── forward candidates ──────────────────────────────────────────────────────
+
+# A week before the lock: the made-up plan's holdout, five sessions.
+WEEK = tuple(date(2026, 6, day) for day in range(22, 27))
+# The counted run's variants in the order it recorded them, a rival among them.
+RECORDED = ("b-mid", "current-rule", "a-weak", "c-strong")
+# The sessions of WEEK each variant wins: the more, the smaller its p.
+HITS = {"a-weak": 3, "b-mid": 4, "c-strong": 5, "current-rule": 0}
+COUNTED_ID = "20260702T140000000Z-0000000c"
+
+
+def picking_plan(**changes: Any) -> Plan:
+    """Three candidates and a rival, judged by `rate_above` over WEEK."""
+    fields = {
+        "holdout": plan_module.Window(WEEK[0], WEEK[-1]),
+        "rule": "rate_above",
+        "thresholds": {"min_rate": 0.5, "min_n": 5},
+        "max_variants": 4,
+        "forward_candidates": 2,
+        "rivals": (("current-rule", 0),),
+    }
+    return a_plan(**{**fields, **changes})
+
+
+def daily_file(hits: dict[str, int]) -> bytes:
+    """One trade a session of WEEK for each variant: the first `hits` of them make
+    1%, the rest lose 1%."""
+    tables = []
+    for variant, won in hits.items():
+        returns = [1.0] * won + [-1.0] * (len(WEEK) - won)
+        rows = {
+            "date": list(WEEK),
+            "n_trades": [1] * len(WEEK),
+            "sum_return_pct": returns,
+            "n_wins": [int(value > 0) for value in returns],
+        }
+        added = ledger._daily_table(variant, rows, (None, None))
+        assert added is not None
+        tables.append(added[0])
+    return ledger._daily_parquet(tables)
+
+
+def seed_confirmatory(
+    fake: FakeS3,
+    run_id: str = COUNTED_ID,
+    *,
+    at: datetime = STARTED,
+    hits: dict[str, int] = HITS,
+    listed: bytes | None = None,
+    status: str = "ok",
+) -> None:
+    """A confirmatory run's three objects, stamped `at`. Its finish lists the
+    sha256 of `listed`, by default that of the daily file it holds."""
+    body = daily_file(hits)
+    digest = hashlib.sha256(body if listed is None else listed).hexdigest()
+    finish = {
+        **FINISH,
+        "status": status,
+        "variants": [{"name": name, "params": {}} for name in RECORDED],
+        "attachments": [
+            {"name": constants.DAILY_NAME, "size": len(body), "sha256": digest}
+        ],
+    }
+    fake.now = at
+    for name, content in (
+        ("start.json", json.dumps(START).encode("utf-8")),
+        (f"files/{constants.DAILY_NAME}", body),
+        ("finish.json", json.dumps(finish).encode("utf-8")),
+    ):
+        fake.seed(records.run_key(STUDY, run_id, name), content)
+
+
+def test_forward_candidates_reads_the_counted_runs_daily_file(ledger_store):
+    fake = ledger_store.client
+    other = {"a-weak": 5, "b-mid": 0, "c-strong": 0, "current-rule": 0}
+    # An errored run before the counted one and a good one after it: either would
+    # pick `a-weak` first.
+    seed_confirmatory(
+        fake,
+        "20260702T130000000Z-0000000a",
+        at=STARTED - timedelta(hours=1),
+        hits=other,
+        status="error",
+    )
+    seed_confirmatory(fake)
+    seed_confirmatory(
+        fake,
+        "20260702T150000000Z-0000000b",
+        at=STARTED + timedelta(hours=1),
+        hits=other,
+    )
+    # A folder with no start is no run, whatever its finish says.
+    stray = records.run_key(STUDY, "20260702T120000000Z-0000000d", "finish.json")
+    fake.seed(stray, json.dumps(FINISH).encode("utf-8"))
+
+    found = family.forward_candidates(ledger_store, locked(picking_plan()), LOCKED_AT)
+
+    assert (found.run.run_id, found.run.mode) == (COUNTED_ID, "confirmatory")
+    # By historical p, neither the recorded order nor the names', and no rival.
+    assert found.names == ("c-strong", "b-mid")
+
+
+def test_forward_candidates_with_no_holdout_takes_every_recorded_candidate(
+    ledger_store,
+):
+    seed_confirmatory(ledger_store.client)
+    plan = picking_plan(holdout=None, forward_candidates=3)
+
+    found = family.forward_candidates(ledger_store, locked(plan), LOCKED_AT)
+
+    assert found.names == ("b-mid", "a-weak", "c-strong")  # as recorded, no rival
+
+
+def test_forward_candidates_with_no_counted_run_raises(ledger_store):
+    refusal = "^the plan has no counted confirmatory run$"
+    given = (ledger_store, locked(picking_plan()), LOCKED_AT)
+    with pytest.raises(store.LedgerError, match=refusal):
+        family.forward_candidates(*given)
+
+    seed_confirmatory(ledger_store.client, status="error")
+
+    with pytest.raises(store.LedgerError, match=refusal):
+        family.forward_candidates(*given)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({}, id="holdout"),
+        pytest.param({"holdout": None, "forward_candidates": 3}, id="no-holdout"),
+    ],
+)
+def test_forward_candidates_refuses_a_daily_file_that_is_not_the_one_listed(
+    ledger_store, changes
+):
+    seed_confirmatory(ledger_store.client, listed=b"another file")
+    plan = locked(picking_plan(**changes))
+
+    with pytest.raises(store.LedgerError, match="not the file its finish record lists"):
+        family.forward_candidates(ledger_store, plan, LOCKED_AT)
+
+
+def test_forward_candidates_lets_an_r2_outage_through(ledger_store):
+    fake = ledger_store.client
+    seed_confirmatory(fake)
+    fake.fail_next(
+        "get_object",
+        client_error(500, "InternalError", "GetObject"),
+        key=records.run_key(STUDY, COUNTED_ID, "finish.json"),
+    )
+
+    # Not "no counted run": an outage says nothing about the runs.
+    with pytest.raises(store.LedgerUnavailable, match="InternalError"):
+        family.forward_candidates(ledger_store, locked(picking_plan()), LOCKED_AT)
