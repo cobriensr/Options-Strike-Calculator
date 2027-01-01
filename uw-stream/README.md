@@ -48,8 +48,9 @@ Lottery tickers plus `net_flow:SPX`, which the universe lacks: it holds SPXW,
 not SPX), 89 `gex_strike_expiry` (SPX, NDX and RUT are not in the Lottery
 universe either), `periscope:SPX`, the four global channels, and the three IV
 channels when on. Either way they run on 9 sockets: 7, plus 2 mirror sockets
-that join the 86 `option_trades` channels a second time (see
-Architecture).
+that join the 86 `option_trades` channels a second time. One of the two also
+joins four `net_flow` channels a second time, unless `WS_REDUNDANT_NET_FLOW`
+is `off` (see Architecture).
 
 `gex_strike_expiry:RUT` carries RUTW's chain: UW folds RUTW into `RUT`, as
 it does SPXW into `SPX` and NDXP into `NDX`. Measured from the join's first
@@ -143,17 +144,17 @@ Single asyncio process:
    for all of them. With the production list that gives 7 sockets, then 2 mirror
    sockets (below), 9 in all:
 
-   | Socket  | Channels                                                | Count |
-   | ------- | ------------------------------------------------------- | ----- |
-   | `conn0` | `option_trades:AAOI` … `option_trades:OKLO`             | 45    |
-   | `conn1` | `option_trades:ORCL` … `option_trades:XOM`, 4 globals   | 45    |
-   | `conn2` | the first 45 `gex_strike_expiry` (SPY, QQQ, SPX, NDX …) | 45    |
-   | `conn3` | the other 44 `gex_strike_expiry`                        | 44    |
-   | `conn4` | `net_flow:AAOI` … `net_flow:OKLO`                       | 45    |
-   | `conn5` | `net_flow:ORCL` … `net_flow:XOM`, `net_flow:SPX`, IV    | 42–45 |
-   | `conn6` | `periscope:SPX`, alone                                  | 1     |
-   | `conn7` | mirror of `conn0`'s `option_trades` channels            | 45    |
-   | `conn8` | mirror of `conn1`'s 41 `option_trades` channels         | 41    |
+   | Socket  | Channels                                                                                                           | Count |
+   | ------- | ------------------------------------------------------------------------------------------------------------------ | ----- |
+   | `conn0` | `option_trades:AAOI` … `option_trades:OKLO`                                                                        | 45    |
+   | `conn1` | `option_trades:ORCL` … `option_trades:XOM`, 4 globals                                                              | 45    |
+   | `conn2` | the first 45 `gex_strike_expiry` (SPY, QQQ, SPX, NDX …)                                                            | 45    |
+   | `conn3` | the other 44 `gex_strike_expiry`                                                                                   | 44    |
+   | `conn4` | `net_flow:AAOI` … `net_flow:OKLO`                                                                                  | 45    |
+   | `conn5` | `net_flow:ORCL` … `net_flow:XOM`, `net_flow:SPX`, IV                                                               | 42–45 |
+   | `conn6` | `periscope:SPX`, alone                                                                                             | 1     |
+   | `conn7` | mirror of `conn0`'s `option_trades` channels                                                                       | 45    |
+   | `conn8` | mirror of `conn1`'s 41 `option_trades` channels, + the 4 `net_flow` mirrors (`net_flow:QQQ`, `SPX`, `SPXW`, `SPY`) | 45    |
 
    `conn1`'s 4 globals are `flow-alerts`, `off_lit_trades`,
    `futures_trades` and `futures_blocks`: they fold into the first shard
@@ -164,7 +165,9 @@ Single asyncio process:
    `test_periscope_gets_its_own_shard_before_the_mirrors`). Without it in
    `WS_CHANNELS` there is no Periscope socket and each mirror's number is
    one lower. With `WS_REDUNDANT_OPTION_TRADES=false` there is no `conn7` or
-   `conn8`: the seven above are the whole layout.
+   `conn8`: the seven above are the whole layout. With
+   `WS_REDUNDANT_NET_FLOW=off`, `conn8` holds its 41 `option_trades` channels
+   only.
 
    `conn5`'s IV channels are there only once `WS_CHANNELS` names them: it
    holds 45 channels with all three, 44 without `iv_term_structure:SPXW`,
@@ -190,11 +193,11 @@ Single asyncio process:
    mirror up by one. A trade then arrives twice, as identical frames, one per
    socket.
    `OptionTradesHandler.enqueue` drops the second copy by (trade `id`,
-   `canceled` flag) before the queue: two generations of keys rotate every
-   60 s on a monotonic clock, so a key is remembered for 60–120 s under
-   steady traffic, and up to just under 180 s when frames are sparse (about
-   160k keys at the open). A payload with no usable `id` passes through to
-   `_transform` unchanged. The three Interval B/A handlers inherit
+   `canceled` flag) before the queue: two generations of keys (about 160k
+   at the open) rotate every 60 s on a monotonic clock, so a key is
+   remembered for 60–120 s under steady traffic, and up to just under
+   180 s when frames are sparse. A payload with no usable `id` passes through
+   to `_transform` unchanged. The three Interval B/A handlers inherit
    `enqueue`, so a duplicate frame cannot double-count their premium.
    `Settings()` fails at boot when the socket count, mirrors included,
    exceeds UW's 10 connections per token. `WS_REDUNDANT_OPTION_TRADES=false`
@@ -209,6 +212,76 @@ Single asyncio process:
    its backpressure policy evicts the first copy after its key was
    recorded, the second copy is dropped as a duplicate; that needs the
    overload the drop counters already report to Sentry.
+
+   **The `net_flow` mirror.** The net-flow rollup sums `flow_data`'s
+   `spy_flow`, `qqq_flow` and `spx_flow` rows from the ticks of SPY, QQQ, SPX
+   and SPXW (`NET_FLOW_SOURCES`), and in production those four channels sit
+   on one socket, `conn5`. Each tick is a signed delta and UW replays nothing
+   after a drop, so without a second copy the ticks of a `conn5` drop are
+   lost from `ws_net_flow_per_ticker` for good, and a lost tick can move a
+   minute's sum either way. So unless `WS_REDUNDANT_NET_FLOW` is `off`,
+   `channel_shards` also joins the four channels on a trade mirror shard
+   (`conn8`), and the variable says what happens to `conn8`'s copies:
+
+   - `shadow` (the default): they are compared, never written. Their frames
+     go to a queue of their own, not to the router, and
+     `NetFlowHandler.run_shadow` compares them with `conn5`'s copies, which
+     are written as before. The queue holds 10,000 frames; a full one drops
+     the new frame and counts it in `mirror_frames_dropped`.
+   - `live`: their frames go to the router like any other, and
+     `NetFlowHandler.enqueue` drops the second copy of a tick before the
+     queue, keyed by ticker, time and the four amounts
+     (`src/mirror_dedupe.py`). A copy that differs in any of them is stored
+     as a second tick. So `live` waits for 3 clean shadow sessions and the
+     owner's yes (spec
+     `docs/superpowers/specs/2026-12-29-net-flow-mirror-socket-design.md`
+     §3, "Shadow, then live", which says what a clean session is).
+
+   The `subscribed` flag limit above applies in `live`: `conn8`'s ack can
+   hide a lost join of one of the four on `conn5`, and then `conn5` does not
+   re-send it. The ticks keep coming from `conn8`, whose copies are written,
+   and the alarm below counts them as one-socket ticks. In `shadow` `conn8`
+   leaves the four's flags alone (it does not reset them, re-join them or
+   report them), so that can't happen; but a join `conn8` loses isn't re-sent
+   before its next reconnect.
+
+   **The copy-mismatch alarm.** Copies that differ (stamped per connection,
+   say) would both be written in `live` and count a tick twice. So each
+   dedupe interval is also judged when its line is logged, every 5 to 6
+   minutes under traffic: `net_flow mirror shadow` in `shadow`,
+   `net_flow redundant-socket dedupe` in `live`, each with the verdict as
+   `judged`. An interval is judged only when all of these hold: 20 or more
+   keys retired in it; no frame was dropped for load since its oldest key, at
+   the receive queue or the shadow queue; `conn5` and `conn8` have each been
+   connected on one session for that whole span; and the span lies inside the
+   regular session. A judged interval with 1% or more of its keys from one
+   socket only files a Sentry error,
+   `uw-stream net_flow copies do not match` (with `(shadow)` on the end in
+   `shadow`), and no more goes out until a judged interval is under 1%. A
+   socket that stays connected but delivers nothing for a few seconds trips
+   it too.
+
+   **When it fires.** In `shadow`, read the split in the event:
+   `primary_only` (`conn5` only) and `mirror_only` (`conn8` only), which the
+   log line carries as `primary_only_interval` and `mirror_only_interval`.
+
+   - Both rising about equally: the copies differ, so don't set `live`.
+   - One side only: a delivery gap, either a lost `conn8` join (not re-sent
+     in `shadow`) or a quiet socket.
+
+   Before `live`, even with no alarm: an interval with no `conn5` or `conn8`
+   reconnect in which both `primary_only_interval` and `mirror_only_interval`
+   are above 0 may hold copies whose amounts differ, and `live` would store
+   each as a second tick (spec §3, "Equal amounts before `live`").
+
+   In `live` there is no split. First look for a `uw-stream socket silent`
+   event or a reconnect of `conn5` or `conn8` within 6 minutes of the alarm:
+   a quiet stretch on one socket trips it while the mirror is doing its job.
+   A repeat with neither means the copies differ: set
+   `WS_REDUNDANT_NET_FLOW=off` in a uw-stream window. A mismatch that never
+   lets up files only the one event, so read the lines after it too: it is
+   still on while `judged` lines show `single_copy_interval` at 1% of
+   `retired_interval` or more.
 3. **Router** (`src/router.py`): parses `[channel, payload]` frames from
    the shared receive queue, drops join acks, and dispatches to handler
    queues.
@@ -423,17 +496,29 @@ Single asyncio process:
      many pushes raised) and `sample` (the first one). The other alerts still
      pushed, and none go back, so nothing is pushed twice.
 
-     `dupes_dropped` counts the
-     second copies of a trade that the mirror sockets deliver and the
-     option-trade handlers drop before their queue. It is not backpressure,
-     so it never reaches `drop_count` or the drop reporter. `single_copy`
-     counts trades that only one socket delivered, once the trade's 2-minute
-     window closes (so it lags by up to ~2 minutes). It records no socket,
-     so it can't say which socket missed the trade. Both stay 0 on
-     every other handler, and on these while the kill switch is off. Each
-     option-trade handler logs both, plus their change since its previous
-     line, at info level about every 5 minutes (message
-     `option_trades redundant-socket dedupe`), and never per frame.
+     `dupes_dropped` counts the second copies of a mirrored message that a
+     handler drops before its queue: trades on the option-trade handlers, and
+     ticks on `net_flow` in `live`. It is not backpressure, so it never
+     reaches `drop_count` or the drop reporter. `single_copy` counts trades
+     (on `net_flow`, ticks) that only one socket delivered; it records no
+     socket, so it can't say which socket missed one (`net_flow`'s `shadow`
+     line does split them). A trade is counted once its 2-minute window
+     closes, so it lags by up to ~2 minutes under steady traffic.
+     `net_flow`'s dedupe sees only the mirrored tickers' ticks and rotates
+     when one arrives, so a one-socket tick is counted about 2 minutes after
+     it at most while ticks are steady, under 240 s after it while each
+     rotation runs less than 60 s late, and otherwise only at whatever call
+     finally retires it, which in a quiet market can be hours later (a later
+     copy is matched for at least 60 s and never 180 s or more). Both stay 0
+     on every other handler, on the option-trade ones while
+     `WS_REDUNDANT_OPTION_TRADES` is `false`, and on `net_flow` while its
+     mirror is `off` or left out. In `shadow` `net_flow` drops nothing, so its
+     `dupes_dropped` stays 0. Each handler that counts them logs both, plus
+     their change since its previous line, at info level about every 5
+     minutes under traffic and never per frame. The messages are
+     `option_trades redundant-socket dedupe`, and for `net_flow`
+     `net_flow redundant-socket dedupe` (`live`) or `net_flow mirror shadow`
+     (`shadow`).
      `filtered` counts payloads a handler discarded before its queue
      because they can never become rows. `gex_strike_expiry` sets it for
      frames whose expiry is not today's (ET): they are about 85% of what
@@ -2086,6 +2171,8 @@ Interval B/A handlers):
 - `<name>.dedupe_keys`: trade keys the redundant-socket dedupe holds across
   its two generations, about 160,000 at the open. All four option-trade
   handlers have one: the Interval B/A handlers inherit the dedupe.
+  `net_flow.dedupe_keys` is the same count for the mirrored tickers' ticks,
+  registered only while their channels are on two sockets.
 - `<name>.chains`: contracts held in an Interval B/A handler's tick store. It
   is swept only past 5,000 contracts, so it is the suspected slow grower: it
   holds yesterday's contracts until then.
@@ -2235,10 +2322,10 @@ sends one Sentry event a minute per shard, and the receive loop carries on.
 redundant-socket dedupe` (every 5 to 6 minutes under traffic), carries
 `single_copy_interval`: the trades only one socket delivered since the
 previous line. The running total is `single_copy` on `/metrics`. A trade
-counts as a single copy once its 2-minute window closes, so a miss shows up
-there up to about 2 minutes after the silence. The figure is per handler, not
-per socket: the silence names the socket, and `single_copy_interval` says
-whether anything was lost.
+counts as a single copy once its 2-minute window closes, so under steady
+traffic a miss shows up there up to about 2 minutes after the silence. The
+figure is per handler, not per socket: the silence names the socket, and
+`single_copy_interval` says whether anything was lost.
 
 - A silence with a matching rise in `single_copy_interval` means trades were
   lost on that socket: its twin delivered them and it did not.
@@ -2342,10 +2429,12 @@ their own 300 s cooldown.
 **Who gets the email.** Every Sentry event tagged `component=stuck_sockets` (the
 stuck-shard alert and escalation, the silent-feed alert and escalation, the
 non-trade socket alerts `socket_silent` and `socket_down`, the IV handlers'
-`iv_move_missing`, the subscription watchdog's `iv_feed_silent`, and the
-`check failed` errors of the stuck-socket watchdog and of the IV feed check)
-emails the owner through Sentry Alert
-6345235, at most once per issue per 5 minutes. The project's high-priority rule
+`iv_move_missing`, the subscription watchdog's `iv_feed_silent`, the
+`net_flow` mirror's `net_flow_mirror_mismatch`, `net_flow_mirror_skipped` and
+`net_flow_mirror_bad_setting` (see Architecture), and the `check failed`
+errors of the stuck-socket watchdog and of the IV feed check) emails the
+owner through Sentry Alert 6345235, at most once per issue per 5 minutes. The
+project's high-priority rule
 (3176627) cannot do it alone: it emails nobody for a repeat on an issue that is
 already open.
 
@@ -2787,7 +2876,9 @@ alone (`err` is `null`).
   too, in both directions. A twin that resets the shared flag after this
   socket's ack can make this shard name a channel in `unacked` that its own
   socket acked. That is harmless: the re-join pass sends it again on this
-  socket. Two gaps in what the line reports:
+  socket. In `shadow`, `conn8` leaves the four mirrored `net_flow` channels
+  out of its line: its `channels` is 41, not 45, and neither `acked` nor
+  `unacked` covers them. Two gaps in what the line reports:
   - Recovery is not logged. After a `shard join incomplete`, the ack of a
     re-sent join is a debug line. To see that the channels came back, read
     `subscribed` on `/metrics`, or note that the next minute's
@@ -2974,9 +3065,12 @@ alone (`err` is `null`).
 - **Single process.** One process holds every shard's connection. If one
   socket drops, only that shard's channels go quiet while it reconnects.
   An `option_trades` channel is the exception: its mirror socket keeps
-  delivering, so the gap is covered unless both drop together. If the process dies during market hours, all data goes dark until
-  Railway restarts it. Acceptable for a personal trading tool, but worth
-  knowing.
+  delivering, so the gap is covered unless both drop together. When `conn5`
+  drops, the `net_flow` ticks of SPY, QQQ, SPX and SPXW are covered the same
+  way in `live`. In `shadow` `conn8`'s copies of those four are only
+  compared, so they go quiet with `conn5` and that gap is lost as before. If
+  the process dies during market hours, all data goes dark until Railway
+  restarts it. Acceptable for a personal trading tool, but worth knowing.
 - **Checking the mirror sockets.** After a deploy that has them on,
   `/metrics` should list `conn0` to `conn8` under `connections`, and the
   `option_trades` `dupes_dropped` should climb at about the rate of that
