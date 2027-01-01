@@ -42,14 +42,14 @@ Three cases check Windows-only path rules and run only on Windows, so CI never r
 
 Run them from Git Bash. Most hook tests start `bash`, and from PowerShell that resolves to WSL; several test headers say so (for example `hooks/tests/market-hours.test.mjs`).
 
-40 test files import `node:test`: 30 in `scripts/weekly-review/tests/`, 6 in `hooks/tests/` and 4 in `scripts/tests/`. Six more files in `hooks/tests/` don't import it. They are plain scripts that print an `ok` or `FAIL` line per case, then `all N passed`, and exit 1 if any case failed.
+41 test files import `node:test`: 30 in `scripts/weekly-review/tests/`, 7 in `hooks/tests/` and 4 in `scripts/tests/`. Six more files in `hooks/tests/` don't import it. They are plain scripts that print an `ok` or `FAIL` line per case, then `all N passed`, and exit 1 if any case failed.
 
 Node 24 rejects a bare folder path (`node --test .claude/scripts/tests` fails with `Cannot find module`). Give it file paths, or a quoted glob so Node expands it on every shell.
 
 ```bash
 node --test ".claude/scripts/tests/*.test.mjs"
 node --test ".claude/scripts/weekly-review/tests/*.test.mjs"
-node --test .claude/hooks/tests/agent-watch.test.mjs .claude/hooks/tests/claim-gate.test.mjs .claude/hooks/tests/market-hours.test.mjs .claude/hooks/tests/pipe-exit-guard.test.mjs .claude/hooks/tests/readonly-agent-guard.test.mjs
+node --test .claude/hooks/tests/agent-watch.test.mjs .claude/hooks/tests/claim-gate.test.mjs .claude/hooks/tests/market-hours.test.mjs .claude/hooks/tests/memory-index-check.test.mjs .claude/hooks/tests/pipe-exit-guard.test.mjs .claude/hooks/tests/readonly-agent-guard.test.mjs
 node --test .claude/hooks/tests/main-ff-after-push.test.mjs
 node .claude/hooks/tests/env-guard.test.mjs
 node .claude/hooks/tests/env-shell-guard.test.mjs
@@ -95,6 +95,7 @@ Once you accept Claude Code's folder trust prompt for a clone, `settings.json` r
 - The env guards are set to block when they fail to start, crash or time out. For `env-shell-guard.sh`, a failure to start blocks every shell call: on a machine with no bash, none runs until `settings.json` is fixed.
 - Before an Edit or Write, `env-guard.sh` asks first for a `.env` file, and `claim-gate.mjs` stops an `implementer` subagent from editing before it has written a claims list. To judge that list it reads the subagent's own transcript and its `.meta.json` file, which Claude Code keeps under `~/.claude/projects/`.
 - After a Write or Edit, reminders and checks print a warning (tests, bot protection, cron registration, migrations, spec review). Only the spec-review one also writes a line to the review log.
+- After an Edit or Write of a `memory/MEMORY.md`, or a Bash command that names `MEMORY.md`, `memory-index-check.mjs` reads the index and keeps a copy of its long project lines in the temp folder. When a project line has grown past 150 characters, it tells Claude to shorten it. It blocks nothing and leaves the index as it is.
 - On every prompt, hooks inject a live git snapshot, the market status and a one-line reminder. At most once every 3 hours across all sessions, a prompt also gets the follow-up list's reminder, when a check is due, stuck or misnamed. `spec-review-waive.sh` and `agent-watch.sh` also read and append to logs in `.claude/state/`: the first to the review log, where it records the owner's review waiver, the second to its own agent-watch log. Both warn about a gate that let a turn end.
 - After an Agent call, when a subagent stops and when a teammate goes idle, `spec-review-record.sh` logs `spec-reviewer` runs in the review log. After an Agent or SendMessage call, `agent-watch-remind.mjs` prints the Monitor command to arm for a background agent. Both it and `agent-watch.sh` put instructions in Claude's context: arm that Monitor, and on a pending approval prompt send a push notification and lead the reply with an approval banner.
 - At the end of a turn, `spec-review-stop.sh` and `agent-watch.sh` can block it: a spec or plan was written without a review, or a background subagent runs with no watcher.

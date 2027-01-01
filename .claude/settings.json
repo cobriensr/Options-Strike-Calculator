@@ -184,6 +184,39 @@
             "async": true
           }
         ]
+      },
+      {
+        "matcher": "Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/memory-index-check.mjs\"",
+            "if": "Edit(//**/memory/MEMORY.md)",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/memory-index-check.mjs\"",
+            "if": "Write(//**/memory/MEMORY.md)",
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/memory-index-check.mjs\"",
+            "if": "Bash(*MEMORY.md*)",
+            "timeout": 30
+          }
+        ]
       }
     ],
     "Stop": [
