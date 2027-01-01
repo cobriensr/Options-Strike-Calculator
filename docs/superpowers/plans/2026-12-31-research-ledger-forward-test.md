@@ -557,6 +557,7 @@ def forward_candidates(ledger_store, locked: LockedPlan, locked_at: datetime) ->
   - A plan with no forward run says `no forward run yet`.
 - **Forward runs under a plan that does not count** are listed in `_uncounted_section` as problems, beside the confirmatory ones. A forward run always names a plan, because `forward=True` without one is refused.
 - **The family lines** add `k of c of this study's forward candidates passed; m = <m> across the family`.
+  - As built (final review M6): m is printed once, on the threshold line: `- k of c of this study's forward candidates passed`, then `- m = <m>, forward p ≤ <bar>`.
   - A study's report reads only its own runs. The other studies' runs are skipped (`facts_of(skip=…)`).
   - Counting passes across the family would mean reading their forward runs and daily files. Each study's report shows its own.
 
