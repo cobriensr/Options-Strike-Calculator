@@ -1900,7 +1900,9 @@ function addExtras(p: Piece, line: ExtraLine, ctx: Ctx): void {
     addCp = false;
     const ye = paper.yearEnd ? `, by year-end relation ${paper.yearEnd}` : '';
     paperMarks.push(`CP inside STB (STB = CP + OSTB${ye})`);
-  } else if (paper?.open && addStb && addCp) {
+  } else if (paper?.open && addCp) {
+    // STB is added beside the paper or sits inside the line by a check: either
+    // way the paper added may be inside it.
     p.paper = cp ?? 0;
     paperMarks.push(paper.mark);
   }
@@ -2077,7 +2079,14 @@ function noncurrentPiece(id: NoncurrentId, ctx: Ctx): Piece {
 interface LeaseAdd {
   strictOk: boolean;
   lenientOk: boolean;
-  /** The current part is known (it can be missing while the non-current one is). */
+  /**
+   * The route's current part counts. False only where the lease is missing,
+   * where `zero-combined` can't show the current side's 0, and wherever only
+   * the lease total is tagged and the other line holds part of it: the
+   * current part is then dropped, even where the current line holds its
+   * lease and only the non-current part is unknown. Under `zero-combined` it
+   * can hold while the non-current side is missing.
+   */
   curOk: boolean;
   why: string | null;
   value: number;
@@ -2755,11 +2764,11 @@ interface EndOut {
   ownRoutes: Record<string, number | null> | null;
   ownLease: LeaseFig | null;
   ownConflicts: string[];
-  /** Accessions the last-filed reading's route tags come from. */
+  /** Accessions the last-filed reading's route and check-only tags come from. */
   accns: string[];
-  /** At a mixed end, the route tags read from another filing than the end's own. */
+  /** At a mixed end, the route and check-only tags read from another filing than the end's own. */
   mixTags: string[];
-  /** Route tags whose last-filed and own values differ (or one is absent). */
+  /** Route and check-only tags whose last-filed and own values differ (or one is absent). */
   readingDiffs: { tag: string; last: number | null; own: number | null }[];
   /** Route-tag facts the last-filed reading takes from a filing made before the end itself. */
   early: { tag: string; value: number; form: string; filed: string }[];
@@ -2960,6 +2969,12 @@ function analyze(loaded: Loaded): Analysis | null {
   const ends = endsOf(facts);
   const allowed = allowedRoutes(loaded.type);
   const routeTags = routeTagsFor(loaded.type);
+  // What a reading reads: the route tags and the check-only ones, since a
+  // check on those moves totals too (R44's STB = CP + OSTB at KO and JPM).
+  const readTags = new Set([
+    ...routeTags,
+    ...[...CHECK_ONLY].map((s) => TAG[s]),
+  ]);
   const inventory = inventoryOf(facts, ends, routeTags);
   const yearEndOnly = new Map<Short, { nonZero: number; fyCount: number }>();
   for (const s of ['STB', 'CP'] as const) {
@@ -3052,31 +3067,31 @@ function analyze(loaded: Loaded): Analysis | null {
       doubles.push(...doubleCounts(ownBuilt, ctxOwn, 'own filing'));
       repeats.push(...repeatedTerms(ctxOwn, 'own filing'));
       papers.push(...paperOpen(ownBuilt, ctxOwn, 'own filing'));
-      for (const tag of routeTags) {
+      for (const tag of readTags) {
         const a = reading.get(tag)?.value ?? null;
         const b = own.reading.get(tag)?.value ?? null;
         if (a !== b) readingDiffs.push({ tag, last: a, own: b });
       }
     }
-    const routeFacts = [...reading.entries()].filter(([tag]) =>
-      routeTags.has(tag),
+    const readFacts = [...reading.entries()].filter(([tag]) =>
+      readTags.has(tag),
     );
-    const accns = [...new Set(routeFacts.map(([, f]) => f.accn))].sort((a, b) =>
+    const accns = [...new Set(readFacts.map(([, f]) => f.accn))].sort((a, b) =>
       a.localeCompare(b),
     );
-    // The route tags read from another filing than the end's own (with no own
+    // The tags read from another filing than the end's own (with no own
     // filing, than the one most of them come from).
     const byAccn = new Map<string, number>();
-    for (const [, f] of routeFacts) bump(byAccn, f.accn);
+    for (const [, f] of readFacts) bump(byAccn, f.accn);
     const mainAccn =
       e.own?.accn ??
       [...byAccn.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ??
       '';
     const mixTags =
       accns.length > 1
-        ? routeFacts
+        ? readFacts
             .filter(([, f]) => f.accn !== mainAccn)
-            .map(([tag]) => shortName(tag))
+            .map(([tag]) => readName(tag))
         : [];
     const early: EndOut['early'] = [];
     for (const [tag, f] of reading) {
@@ -3243,6 +3258,13 @@ function nearestEnd(ends: readonly string[], date: string): string | null {
 
 function shortName(tag: string): string {
   return SHORT_OF.get(tag) ?? tag;
+}
+
+/** A read tag's short name, the check-only ones (OSTB) included, as the tags line prints them. */
+function readName(tag: string): string {
+  return (
+    SHORT_OF.get(tag) ?? [...CHECK_ONLY].find((s) => TAG[s] === tag) ?? tag
+  );
 }
 
 function formText(
@@ -3416,7 +3438,7 @@ function printEnd(a: Analysis, ev: EndOut): void {
     const mixed = ev.accns.length > 1;
     if (mixed || ev.readingDiffs.length > 0 || changed.length > 0) {
       const diffs = ev.readingDiffs
-        .map((d) => `${shortName(d.tag)} ${mm(d.last)} vs own ${mm(d.own)}`)
+        .map((d) => `${readName(d.tag)} ${mm(d.last)} vs own ${mm(d.own)}`)
         .join('; ');
       const flag = mixed ? 'MIXED ' : '';
       const other = mixed
@@ -3611,7 +3633,7 @@ function summarizeFiler(a: Analysis, all: boolean): void {
       .map((r) => `${r.id} ${mm(r.strict)} vs own ${mm(own[r.id])}`);
     const diffs = e.readingDiffs
       .slice(0, 6)
-      .map((d) => `${shortName(d.tag)} ${mm(d.last)}/${mm(d.own)}`);
+      .map((d) => `${readName(d.tag)} ${mm(d.last)}/${mm(d.own)}`);
     log(
       `         ${e.end}: ${changed.join('; ')} | tags last/own: ${diffs.join('; ')}`,
     );
