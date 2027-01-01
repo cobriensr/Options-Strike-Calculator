@@ -14,7 +14,7 @@ The third review found that the rule makes the count less accurate on days with 
 
 - **Why.** With one reading missing, counting by rows compares some readings six minutes apart instead of five, which gives nearly the same answer. This rule drops two comparisons: the missing reading's own, and the one five minutes later. After a long gap, the false spikes by rows partly stand in for the ones nobody saw.
 - **The outage days can't be counted by any rule.** They have at most 75 of the 385 comparisons. The refill (`summer-gap-rebuild-2026-10-29.md`) is their fix.
-- **Dropping doubled readings alone** does help, but it changes 12 stored days: 04-02 from 66 to 60, and 11 others by 1. The owner chose to leave those too.
+- **Dropping doubled readings alone** changes 12 stored days: 04-02 from 66 to 60, nearer the 57 its backfilled set gives alone, and 11 others by 1. The owner chose to leave those too.
 
 ## Goal (as it was)
 
