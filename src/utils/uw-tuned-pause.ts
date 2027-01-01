@@ -7,17 +7,17 @@
  * Periscope's market-maker position (per-strike Spearman ~ +0.04 on the
  * cutover day). The gamma setups (E1/E5/PCS) and the Periscope lottery
  * filters were tuned and backtested on the UW data only, so they stay off
- * on GEXBot data until GEXBot-specific rules exist. Nothing is deleted: the
- * code, the tables and the historical fires stay.
+ * on GEXBot data until GEXBot-specific rules exist. The pause deletes nothing:
+ * the code, the tables and the historical fires stay.
  *
  * The GEX lookup gap described at `fetchGexTarget`
  * (api/_lib/periscope-lottery-finder.ts) is closed by checkGexReadingCurrent
  * and the strike rule. One part stays open (row (d) there), so don't re-run
  * the backfill (scripts/backfill-periscope-lottery-fires.ts) over
- * 2026-05-01 – 07-17 (owner decision 3, 2026-12-31) or the September days of
- * the 2026-12-31 cleanup (owner decision 5): it could re-create deleted fires
- * if those days' option trades were restored. Un-pausing the Periscope lottery
- * filters stays an owner decision.
+ * 2026-05-01 – 07-17 (owner decision 3, 2026-12-31) or over 2026-09-08 and
+ * 09-09 (owner decision 5): it could re-create deleted fires if those days'
+ * option trades were restored. Un-pausing the Periscope lottery filters stays
+ * an owner decision.
  *
  * No runtime imports beyond periscope-source, so `api/` can pull it in under
  * Node's strict ESM resolver.

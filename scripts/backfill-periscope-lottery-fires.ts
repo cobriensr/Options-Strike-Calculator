@@ -6,6 +6,15 @@
  * slice-pair in each day, not just the latest. Upserts qualifying
  * fires with ON CONFLICT DO NOTHING — idempotent re-runs.
  *
+ * WARNING: "idempotent" does not cover deleted fires, because the conflict
+ * clause protects a fire only while its row exists. A re-run must not cover
+ * 2026-05-01 – 07-17, or 2026-09-08 and 09-09 (owner decisions 3 and 5): it
+ * could re-create deleted fires if those days' option trades were restored.
+ * The default (no dates) reaches into the first span, because it reads every
+ * expiry up to 2026-05-26; with --include-gexbot it reads every expiry, both
+ * spans included. No code enforces this. See row (d) of the `fetchGexTarget`
+ * docblock in api/_lib/periscope-lottery-finder.ts.
+ *
  * Outcomes (peak_px, peak_pct, realized_r_*) are NOT filled here —
  * `ws_option_trades` retention is 2 days, so historical days have no
  * trade data on hand. Run `scripts/backfill-periscope-lottery-outcomes.ts`
@@ -21,7 +30,7 @@
  * Usage:
  *   DATABASE_URL=... npx tsx scripts/backfill-periscope-lottery-fires.ts
  *   npx tsx scripts/backfill-periscope-lottery-fires.ts --dry-run
- *   npx tsx scripts/backfill-periscope-lottery-fires.ts --start 2026-04-13 --end 2026-05-16
+ *   npx tsx scripts/backfill-periscope-lottery-fires.ts --start 2026-04-13 --end 2026-04-30
  *   npx tsx scripts/backfill-periscope-lottery-fires.ts 2026-04-23
  */
 

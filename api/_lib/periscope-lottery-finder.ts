@@ -234,17 +234,18 @@ async function fetchCandidates(
  *       bad_ladder for as long as it is its strike's latest row.
  *   (d) Not closed for the strike's own row: the 2026-12-28 cleanup deleted the
  *       1,710 rows of the 35 mostly-zero and 23 all-zero ladders, so an older
- *       real row answers there and both rules pass. Do not re-run the backfill
- *       (scripts/backfill-periscope-lottery-fires.ts) over 2026-05-01 – 07-17
- *       (owner decision 3, 2026-12-31), nor over the September days of the
- *       2026-12-31 cleanup (owner decision 5: 23 of the puts it removes pass
- *       both rules, 7 of them September fires). Either could re-create deleted
- *       fires if those days' option trades were restored; today
- *       ws_option_trades keeps 2 days, so the put filter finds no entry price
- *       and writes none of them. No code enforces this. Record of the
- *       2026-12-28 cleanup: docs/superpowers/specs/
- *       live-data-integrity-2026-11-06.md, P2.2's status note, "Widened zero
- *       batch".
+ *       real row answers there. For the fires deleted that day, both rules pass
+ *       for 337 of the 341 (the other 4 are good_ladder_too_old). Do not re-run
+ *       the backfill (scripts/backfill-periscope-lottery-fires.ts) over
+ *       2026-05-01 – 07-17 (owner decision 3, 2026-12-31), nor over 2026-09-08
+ *       and 09-09 (owner decision 5, the 2026-12-31 cleanup: 23 of the puts it
+ *       removes pass both rules, 17 of them September fires; up to 7 of those
+ *       could be re-created). Either could re-create deleted fires if those
+ *       days' option trades were restored; today ws_option_trades keeps 2 days,
+ *       so the put filter finds no entry price and writes none of them. No code
+ *       enforces this. Record of the 2026-12-28 cleanup: docs/superpowers/
+ *       specs/live-data-integrity-2026-11-06.md, P2.2's status note, "Widened
+ *       zero batch".
  *   (e) A run that stores no ladder at all: judgeLadder's empty, stale and
  *       outside_window verdicts, a missing or stale spot (fetchUwSpot returns
  *       null, or the run is stale_spot), a failed request, a malformed payload,
@@ -378,7 +379,8 @@ function countGexRefusal(
 /**
  * The strike's reading at the slot, or null: slot not current, no row, or a
  * bad-ladder row. The feed check runs once per slot, and its refusal is logged
- * and counted then. The strike is read for each candidate.
+ * then (and counted, in the live detectors). The strike is read for each
+ * candidate.
  */
 async function readGexForCandidate(
   step: GexStep,

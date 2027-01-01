@@ -29,7 +29,7 @@ After the Phase 2 report (about 22:20 and 22:38 CT):
 5. **Remove the 194 stored fires the rules refuse** ("Remove all 194"), **after this code ships** ("Yes, after the code ships").
    - They are the 171 the feed check refuses (96 call, 75 put), plus 23 puts that read a row of a mostly-zero ladder. The 2026-12-28 cleanup deleted those ladders' rows but kept these fires, because it removed only fires whose stored `gex_dollars` and `call_ratio` were 0. The 23 pass both rules on today's tables; the strike rule would have refused them when they fired. A verifier checked all 102 fires that read such rows (79 of them are calls among the 96).
    - The owner approved the exact predicate: one transaction, `DELETE FROM periscope_lottery_fires WHERE id = ANY(<the 194 ids>) RETURNING id`, committed only if exactly those 194 rows go. The dry run, the id list, the parquet backup and `apply.py` are local and untracked, in `docs/tmp/lottery-gex-current-2026-12-31/cleanup/`. `--apply` first copies the backup to R2 under `backups/periscope_lottery_fires_removed/`, as on 2026-12-28.
-   - Decision 3's warning doesn't cover 7 of the 23, which are September fires. With the feed check wired in, a backfill re-run could re-create them only if those days' SPXW trades were restored.
+   - Decision 3's span doesn't cover 17 of the 23, which are September fires (2026-09-08 and 09-09). A replay found a re-run with `--include-gexbot` could re-create up to 7 of them, only if those days' SPXW trades were restored.
 
 ## Why
 
@@ -279,7 +279,7 @@ What happens to the refused fires is open question 2.
 3. **Record which ladder a fire used** (`gex_ladder_ts` on `periscope_lottery_fires`). Default: **no**. It needs a migration, which is an owner read; the Phase 2 report recomputes it from history.
 4. **`math_version`.** Default: **match `fetchGexTarget`** (no filter). If a second version is ever written, the lookup and both counts must filter on the live version together.
 5. **Cron metadata.** Default: **log and metric only**. Putting `gexCheck` in each detector's run metadata (Axiom `meta`) would change the four detectors' return type from a fire list.
-6. **The backfill's missing pause check** (`scripts/backfill-periscope-lottery-fires.ts` never calls `isUwTunedRulePausedForDay`). Default: **out of scope**. The pause is about GEXBot-era Periscope data, which `--include-gexbot` already gates. The rules make a re-run safe on GEX except over the 2026-12-28 delete span (owner decision 3).
+6. **The backfill's missing pause check** (`scripts/backfill-periscope-lottery-fires.ts` never calls `isUwTunedRulePausedForDay`). Default: **out of scope**. The pause is about GEXBot-era Periscope data, which `--include-gexbot` already gates. The rules make a re-run safe on GEX except over the 2026-12-28 delete span (owner decision 3) and the September days 2026-09-08 and 09-09 (owner decision 5).
 
 The second review's two owner questions are settled as owner decisions 3 and 4.
 
