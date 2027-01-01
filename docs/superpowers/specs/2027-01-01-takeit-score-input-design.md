@@ -49,7 +49,8 @@ the training label.
 - **What it misses:** nothing was dropped. A ticker outside its table of 15 scores 0 for the ticker
   part, as in training.
 
-What changes at the panel's 0.70 floor (`DEFAULT_TAKEIT_FLOOR`), per fire:
+What changes at the panel's 0.70 floor (`DEFAULT_TAKEIT_FLOOR`), per fire, before the panel's other
+filters:
 
 | Month | At or above now | New   | Win rate now / new | Left, and their win rate | Joined, and their win rate |
 | ----- | --------------- | ----- | ------------------ | ------------------------ | -------------------------- |
@@ -62,23 +63,26 @@ The December win-rate gain at the floor is not certain (95% interval -0.1 to +2.
 three are. Between 34% and 41% of fires move by 5 points or more.
 
 **What the panel shows.** The feed filters on the chain's highest Take-It value of the day
-(`chain_max_takeit` in `api/lottery-finder.ts`), so this was measured per chain too: every scored
-fire of 22 sessions (every fifth session from 09-10 to 12-18, plus the last seven of December), 17,687
-chains.
+(`chain_max_takeit` in `api/lottery-finder.ts`), over fires at or above `MIN_ALERT_ENTRY_PRICE`
+(0.10), and it hides tickers in inversion quintiles 1 and 2 (`keptSuppressionSql`). So this was
+measured per chain too, with both filters: 22 sessions (every fifth from 09-10 to 12-18, plus the last
+seven of December), 14,631 chains.
 
 |                                            | Now   | New                     |
 | ------------------------------------------ | ----- | ----------------------- |
-| Chains at 0.70 or above, a day             | 409   | 370 (55 leave, 17 join) |
-| Won, from the fire that first reaches 0.70 | 70.6% | 72.1%                   |
-| Won, from any fire of the chain            | 87.7% | 87.6%                   |
+| Chains at 0.70 or above, a day             | 331   | 302 (42 leave, 13 join) |
+| Won, from the fire that first reaches 0.70 | 70.8% | 72.0%                   |
+| Won, from any fire of the chain            | 86.9% | 86.8%                   |
 
-- The gain from the first fire at 0.70 is 1.5 points (95% interval by day +0.7 to +2.3). September
-  shows none (64.4% both ways, 3 sessions).
-- Ranking whole chains by their highest value does not improve: AUC 0.839 now, 0.835 new (95%
-  interval of the change -0.009 to 0.000). A chain that fires often both reaches a high value and has
-  more chances to win, so this measure mostly follows the number of fires.
-- So the owner should expect about 10% fewer chains at 0.70, slightly better at the moment they
+- The gain from the first fire at 0.70 is 1.2 points (95% interval by day +0.4 to +2.0). September
+  shows almost none (65.9% to 66.1%, 3 sessions).
+- Ranking whole chains by their highest value gets slightly worse: AUC 0.837 now, 0.833 new (95%
+  interval of the change -0.008 to 0.000).
+- So the owner should expect about 9% fewer chains at 0.70, slightly better at the moment they
   appear, and not a large change in results.
+- Not exact: only today's quintiles are stored, so they stand in for each past day's, and a ticker that
+  `lottery_kept_tickers` kept on screen counts as hidden. Without the two filters the result is the
+  same: 409 to 370 chains a day, 70.6% to 72.1%.
 
 "Won" is a peak gain of 20%, not a profitable trade. This change does not claim one.
 
@@ -99,7 +103,7 @@ chains.
   - "New fires only" (2026-12-25, `2026-12-26-takeit-float32-scoring-design.md`, "Non-goals") left
     stored values alone, but for a change under 0.001. This one moves a third of fires by 5 points.
   - The standing rule is that a data-bug fix also repairs history (2026-10-28).
-  - **Default: new fires only, with the cut-over date recorded here and in the drift report's notes.**
+  - **Default: new fires only, with the cut-over date recorded here.**
     The stored value is what the owner saw when the alert fired. Repairing it would make the past look
     better than it was shown. The cost: `takeit_model_version` stays `v2026-05-16`, so the drift
     report's 30-day figures mix both inputs until early February.
@@ -141,7 +145,8 @@ Files:
 
 The `takeit` slot of `loadLotteryWeights`, the `takeit` field of `LotteryScoringContext.weights` and
 the `takeit` row of `lottery_score_pointers` feed no score after this phase. They stay until Phase 3:
-another session is changing the same pipeline and cron files for the lottery stream service.
+another session is changing the same pipeline and cron files for the lottery stream service. Until then
+a broken `takeit` row still sends the feed to the seed weights too, as it does today.
 
 Tests, by behavior:
 
@@ -151,24 +156,28 @@ Tests, by behavior:
 3. An aligned fire: the feed `score` is the V2 number, Take-It gets the V1 number, and the two differ.
 4. Moving the `active` or the `takeit` weights changes nothing Take-It gets, and `scoreLotteryV2`
    runs once per fire.
-5. The fixture covers every combination of mode, tod, option type, a price either side of 0.50 and
-   1.00 (and exactly on them), and a ticker from each weight group and from none. Its scores are
-   written out, not computed from the code under test. The mapper and `computeLotteryScore` both give
-   them, and a failure says the live model depends on the formula.
+5. The fixture covers every combination of mode, tod, option type and a price either side of 0.50 and
+   1.00 (and exactly on them), each of the 15 tickers in the table, and a ticker outside it. Its scores
+   are written out, not computed from the code under test. It also holds the ticker table itself, which
+   must equal `LOTTERY_TICKER_WEIGHTS`, so an entry added, dropped or changed fails. The mapper and
+   `computeLotteryScore` both give the scores, and a failure says the live model depends on the formula.
 6. `scoreFireTakeit` with the same `prepared` but the record's entry moved from 0.48 to 0.52: the
    `score` input falls by 2.
 7. The mapper throws on an unknown `tod` and on an unknown `mode`.
 
-**Live checks, Monday 2027-01-04** (two files in `docs/tmp/follow-ups/`):
+**Live check, Monday 2027-01-04 after 08:45 CT**, pass or fail (a file in `docs/tmp/follow-ups/`). All of:
 
-- **After 08:45 CT, pass or fail.** Every new lottery fire with `takeit_features` has a whole number
-  from 0 to 25 in `takeit_features->>'score'`, equal to the formula on its own row, and none is null. A
-  miss means revert.
-- **After 17:40 CT, for information.** `enrich-lottery-outcomes` has its last run at 17:40 CT. Predicted
-  against won, for fires whose feed `score` is null and for the rest. One session can't pass or fail
-  this; the nightly drift report carries it from there.
+- there are new lottery fires, and at most 5% of them have a null `takeit_prob` or `takeit_features`
+  (the limit `audit-takeit-health` uses), so a scoring outage can't pass;
+- every fire with `takeit_features` has a whole number from 0 to 25 in `takeit_features->>'score'`, equal
+  to the formula on its own row, and none is null.
 
-**Roll back:** `git revert` of the one commit. There is no data to undo.
+A miss means revert. There is no second check of predicted against won: once the live input equals the
+formula, the live score is the one measured above, and one session is too few to say more.
+
+**Roll back:** `git revert`, the Phase 2 commit first (its test reads Phase 1's fixture), then Phase 1's.
+Fires scored between the deploy and the revert keep their values. The panel uses them for that day only,
+and the drift report for 30 days.
 
 ## Phase 2: the training set, right after Phase 1
 
@@ -179,8 +188,10 @@ back: `build_lottery_from_raw` reads the `score` column, which has held V2 and i
   formula, from `underlying_symbol`, `mode`, `entry_price`, `tod` and `option_type`. An unknown `mode`
   or `tod` raises.
 - `ml/tests/test_takeit_build_training_set.py`: reads `api/__tests__/fixtures/takeit-lottery-score.json`
-  and checks every case, so the two languages hold each other. A raw frame with a null `score` gives a
-  training row with the formula's number.
+  and checks every case and the ticker table, so the two languages hold each other. A raw frame with a
+  null `score` gives a training row with the formula's number.
+- The rule can't raise on today's rows: all 1.34 million stored fires have one of the two modes, one of
+  the four times of day, an entry price, and C or P (2027-01-01).
 - `.github/workflows/ci.yml`: the fixture joins the ML job's path list, beside
   `lottery-score-parity.json`.
 - Silent Boom's frame is untouched: its stored `score` is the one its model takes.
