@@ -76,12 +76,13 @@ Everything else is computed by the cron's code, unchanged.
 | `trigger_vol_to_oi_day` | none | new column, the gate's day count / OI |
 | `trigger_vol_to_oi_cum`, `spot_at_first`, the sequence fields | the slice's | the same values, from a virtual slice (Phase 2; owner questions 2 and 6) |
 | `open_interest` | max over the slice | running max over the chain-day |
-| Entry | next print if the run sees it (16–76 s after the trigger), else the trigger print | next print; provisional after 10 s, replaced if the print comes within the cap (owner question 3) |
+| Entry | next print if the run sees it (0–60 s after the trigger, about 30 s on average), else the trigger print | next print; provisional after 10 s, replaced if the print comes within the cap (owner question 3) |
 | Macro, flow, GexBot, net flow context | as of the trigger, read 40–105 s later | as of the trigger, read after it (the flow series is extended past the trigger first), so a row not yet written is missing |
 | Take-It's same-type and co-fire lookbacks | back from the run time | back from the trigger |
 | `range_pos` (research only) | before the insert | a deferred fill; skipped in shadow |
 | SPXW/NDXP spot (once the index spec's Phase 1 ships) | the newest index bar stored by the run | the newest stored at processing, often one bar older |
-| Burst-storm and co-fire inputs | stored before the run, so same-run fires don't see each other | every fire stored before this one |
+| Burst-storm inputs (the same-type lottery fires) | stored before the run, so same-run fires don't see each other | every fire stored before this one |
+| Co-fire inputs | `silent_boom_alerts`, back from the run time | `silent_boom_alerts`, back from the trigger (the service writes none) |
 | `cluster_bonus` (no reader) | symmetric within a run | symmetric over ±5 min, filled 6 min after the trigger |
 | Silent Boom's lottery co-fire inputs | see fires 40–105 s late | see them seconds later |
 
@@ -145,7 +146,7 @@ The cron's handler holds Pass 1 (enrich, flow, score), the anchor lookup and Pas
 - The service warms each universe ticker's series when polling starts, so the cold first read (5.7–7.6 s at the open, `api/_lib/fire-flow-repair.ts`) is off the alert path.
 - The cron's context keeps today's run-age cutoffs (`CANDLE_RUN_CUTOFF_MS`, the flow deadline). The service's context uses per-fire deadlines.
 - The lookbacks take an `asOf` from the context. That covers Take-It's same-type 35 minutes and co-fire 10 minutes (`SEQ_LOOKBACK_MIN`, `COFIRE_LOOKBACK_MIN` in `api/_lib/takeit-detect.ts`) and the burst-storm and co-fire reads. The cron passes its run time, as today. The service passes the fire's trigger, so a fire written late sees what it would have seen on time.
-- The context has an `addStoredFire` method. The service calls it after each insert, so a later fire in the same minute sees it in its burst-storm and co-fire lists.
+- The context has an `addStoredFire` method. The service calls it after each insert, so a later fire in the same minute sees it in its burst-storm list (the same-type lottery fires). It doesn't touch the co-fire list, which the lottery reads only from `silent_boom_alerts`.
 
 **Cut the barrel import.** `uw-stock-candles.ts` imports `uwFetch` from `./uw-fetch.js`, not `api-helpers.ts`.
 
@@ -240,8 +241,8 @@ Its first commit also brings its tsconfig, the vitest include, ESLint and a gate
 
 **The poller.**
 - Every second it reads full rows for `id > high_water`.
-- Every 10 s it reads only the ids above the high-water mark of L = 60 s ago, and fetches full rows for any it hasn't seen.
-- L is set above the longest uw-stream write transaction, which the plan measures (`interval_flush_max_s`).
+- Every 10 s it reads only the ids above the high-water mark of L ago (at least 60 s), and fetches full rows for any it hasn't seen.
+- L is set above the longest uw-stream write transaction, which the plan measures (`interval_flush_max_s`), plus the 10 s between overlap reads and the 1 s poll. Example: id 100 is assigned at 5.5 s and commits at 60.5 s, while id 101 commits at 6 s. The overlap read at 70 s starts from the high-water mark at the 10 s mark, which already includes 101, so with L = 60 s id 100 is lost.
 - So each row is read in full about once, plus a cheap id overlap. The cron reads each row seven times.
 
 **Late prints and the write rule.** A print older than its chain's last processed tick is a late print. The chain is re-derived from its stored day in `streaming` mode.
@@ -249,6 +250,7 @@ Its first commit also brings its tsconfig, the vitest include, ESLint and a gate
 - The rule is the stepper's check (b), so a re-derived chain takes its cooldown from its stored fires, as the cron's seed does. A derived trigger the rule blocks starts no cooldown. An emitted fire holds the cooldown from its trigger through its entry wait and its pipeline (check (a)), so a later print in the same burst can't fire while the first is unstored.
 - A chain has at most one INSERT in flight. The INSERT enforces the rule in SQL: `INSERT … SELECT … WHERE NOT EXISTS` a stored fire on the chain that day with `trigger_time_ct > t − 5 min`, plus `ON CONFLICT … DO NOTHING`. Inside one writer that is race-free. It doesn't serialize two writers, and the lease (below) is the only guard across instances.
 - A fire the database blocks means the chain holds a stored fire the service didn't know of. The block is counted and logged, the fire is dropped, and the chain is re-derived from its stored fires.
+- **A re-derivation keeps the entry cap.** It calls `expire(print time)` before it pushes each print, so a fire waiting for its entry goes provisional at 10 s of trade time and the 60 s cap holds, as live. Without it, a trigger at 10:00:00 with the next print at 10:08:00, re-derived at 10:10, would be stored with the 10:08 price as final. After every re-derivation, as at a restart, each stored `entry_provisional` fire on the chain is finished from the chain's prints: the first print after the trigger if it came within 60 s, else the trigger print is final. Check (b) blocks such a fire in the re-derivation itself, so it would otherwise never get its entry.
 - **A failed INSERT** (one that `withDbRetry` gives up on) goes to a retry queue, retried each minute until 15 minutes after its trigger (owner question 7's limit). While queued it holds the cooldown. Past the limit it is dropped, logged and counted, and it still holds the cooldown for the rest of the day.
 - Example: F1 is stored at 10:00:05.0. A print at 10:00:04.2 commits 3 s late, and re-derivation triggers at 10:00:04.2, which the rule blocks. A passing tick at 10:05:04.5 doesn't fire. The first passing tick at or after 10:05:05.0 does.
 
@@ -264,14 +266,14 @@ Its first commit also brings its tsconfig, the vitest include, ESLint and a gate
 - It runs the Phase 1 pipeline with the current minute's scoring context, with a bounded number at once.
 - It inserts into the target table with `ON CONFLICT (option_chain_id, trigger_time_ct) DO NOTHING`.
 - It calls `addStoredFire`.
-- Same-day cross-fire reads go to the target table, so in shadow the service sees its own fires: burst storm, co-fire, cluster bonus, the write rule and the rebuild's stored keys.
+- Same-day cross-fire reads go to the target table, so in shadow the service sees its own fires: burst storm, cluster bonus, the write rule and the rebuild's stored keys. The co-fire read stays on `silent_boom_alerts`.
 - Reads of earlier sessions stay on the live tables: Take-It's win rates (`loadPriorWinRates`, over `lottery_finder_fires.peak_ceiling_pct`), `lottery_ticker_stats` and outcomes.
 - **Deferred fills:**
-  - at trigger + 90 s (the ±30 s window plus L), the anchor and spread columns;
+  - at trigger + 30 s + L (the ±30 s window plus the poller's overlap, about 90 s), the anchor and spread columns;
   - at trigger + 6 min, `cluster_bonus` over stored fires ±5 min;
   - `range_pos`, which is research only and not a Take-It input, off the alert path. It is skipped in shadow, so the service doesn't share the UW candle limiter with the cron.
 
-  The INSERT writes NULL explicitly in each deferred column, since `cluster_bonus` defaults to 0, and lists the fire's deferred fills in `fills_pending`. A fill removes its name when it is done, whether its value is a value or NULL (a fire with no anchor print, or `range_pos` on a cash-index root, is done). A minute sweep runs the fills still pending on fires 90 s–15 min old, which covers a crash. A fill still failing at 15 minutes is removed from the list and counted.
+  The INSERT writes NULL explicitly in each deferred column, since `cluster_bonus` defaults to 0, and lists the fire's deferred fills in `fills_pending`. A fill removes its name when it is done, whether its value is a value or NULL (a fire with no anchor print, or `range_pos` on a cash-index root, is done). A minute sweep runs the fills still pending on fires past their fill time and under 15 min old, which covers a crash. A fill still failing at 15 minutes is removed from the list and counted.
 - Data stamped at or before the trigger but not yet written (net flow, macro, GexBot) is read as missing. That is what a real-time system can know. It can move `direction_gated` and the score on some fires; Phase 6 counts how many.
 
 **A restart** works in this order:
@@ -381,7 +383,7 @@ It isn't an owner read.
 
 - **Reads:**
   - `ws_option_trades`;
-  - the target table (stored keys, burst/co-fire/cluster look-backs);
+  - the target table (stored keys, burst-storm and cluster look-backs);
   - `silent_boom_alerts`;
   - the macro tables `fetchMacroSnapshot` reads (`flow_data`, `spot_exposures`, `strike_exposures`);
   - `ws_net_flow_per_ticker` (flow series);
@@ -435,7 +437,7 @@ Each phase ships on its own:
    - Default: wait up to 10 s, then write the fire with the trigger print as a provisional entry (`entry_provisional`), and replace it and rescore Take-It once when the next print comes. The feed's entry and Take-It value can change once on about 38% of first fires.
    - Alternatives: always wait for the next print, which costs a quarter of first fires more than 30 s; or never wait.
    - **A time cap on the replacement (review 2). Decided 2026-12-29: 60 s.** Only 84% of first fires get a next print within 60 s, so with no cap some entries and Take-It values would change tens of minutes after the owner saw the fire.
-     - Default: replace only when the next print comes within 60 s of the trigger. After that, the provisional entry is final. That is about what the cron sees today: its run reads the slice 16–76 s after the trigger.
+     - Default: replace only when the next print comes within 60 s of the trigger. After that, the provisional entry is final. 60 s is the longest the cron waits today: the first run after the trigger reads up to 0–60 s past it, about 30 s on average. (Corrected 2027-01-01: this line first said the run reads the slice 16–76 s after the trigger.)
      - Alternatives: a shorter cap such as 30 s, or no cap.
 4. **Delivery to the feed.** **Decided 2026-12-29: the 5 s check (Phase 8), with the 30 s full poll kept.** Seconds from trigger to when the owner sees a fire:
 
@@ -467,8 +469,8 @@ Each phase ships on its own:
 
 ### The author's calls, open to correction
 
-9. The poller: full rows every second, an id re-read of the last L = 60 s every 10 s, and L set from a measurement.
-10. Deferred fills: anchors at trigger + 90 s, `cluster_bonus` at + 6 min, `range_pos` (skipped in shadow), each written NULL at insert, and a minute sweep for NULLs.
+9. The poller: full rows every second, an id re-read of the last L every 10 s, and L set from a measurement: the longest write transaction plus 11 s, at least 60 s.
+10. Deferred fills: anchors at trigger + 30 s + L (about 90 s), `cluster_bonus` at + 6 min, `range_pos` (skipped in shadow), each written NULL at insert, and a minute sweep for NULLs.
 11. OI is the running maximum, not the whole day's.
 12. Polling starts at 08:10 CT, 8 minutes before the reach.
 13. The bundle is built with esbuild in a repo-root Dockerfile.
@@ -553,3 +555,9 @@ Each phase ships on its own:
   - a lost lease means exit and restart.
 
 **Owner decisions after review 3, 2026-12-29 ~23:40 CT.** Every remaining question took its default: the 60 s replacement cap (3); the 5 s check (4); the cron's sequence values (6); late fires written within 15 minutes (7); and the shadow bar with the lag from trigger to insert, median ≤ 10 s, on the main group only (8). No owner question is open.
+
+**Corrections before Plan B, 2027-01-01.** From a peer read of the spec (2026-12-30, each point checked by a verifier) and Plan A's final review. None changes an owner decision.
+- **A re-derivation keeps the entry cap** (Phase 4, "Late prints"): it calls `expire(print time)` before each push, and finishes the chain's stored provisional fires afterwards.
+- **The poller's overlap** (Phase 4, question 9): L also covers the 10 s between overlap reads and the 1 s poll. The anchor fill moves with it, to trigger + 30 s + L.
+- **`addStoredFire`** (Phase 1) feeds only the burst-storm list. The lottery's co-fire inputs come from `silent_boom_alerts`, which the service doesn't write ("What changes for a fire", Phase 4, Data dependencies).
+- **The cron's entry wait** (question 3, "What changes for a fire") is 0–60 s after the trigger, not 16–76 s. The 60 s cap is the cron's longest wait, not its typical one.
