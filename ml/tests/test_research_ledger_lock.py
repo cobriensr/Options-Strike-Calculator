@@ -845,7 +845,8 @@ def test_lock_refuses_without_forward_py(capsys, fake, signed, fake_git, checkou
 
     err = refused(capsys, fake, checkout_dir, signed)
 
-    assert f"has no {FORWARD}" in err and "Phase 5a" in err
+    assert f"has no {FORWARD}" in err and "lock at the tip of main" in err
+    assert "Phase" not in err
     assert fake_git.calls[-1][0] == ("cat-file", "-e", f"{SHA}:{FORWARD}")
 
 

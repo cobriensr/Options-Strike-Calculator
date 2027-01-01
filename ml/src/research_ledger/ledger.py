@@ -22,10 +22,10 @@ it ends `error` unless the code it loaded by the finish was still that commit's
 (`_locked_code_problem`) and its daily rows cover every variant and holdout
 session a verdict needs. With `forward=True` too it is a `forward` run: it passes
 the same checks, needs the plan's counted confirmatory run, and records only the
-candidates picked from that run and the plan's rivals. Its rows must cover each of
-them for every eligible session, and it ends `incomplete`, which never counts,
-while a candidate's set is still growing or a session of a set is not settled
-(`_check_forward`).
+candidates picked from that run and the plan's rivals, each with the params that
+run recorded for it. Its rows must cover each of them for every eligible session,
+and it ends `incomplete`, which never counts, while a candidate's set is still
+growing or a session of a set is not settled (`_check_forward`).
 
 Reports and results go in as files under the run's own key prefix. `Run.attach`
 reads a report's bytes at the call and scans a text file's bytes, and every file's
@@ -1165,9 +1165,9 @@ def _forward_start(
 
     The window starts at the tune start, as a confirmatory run's does, so a study
     can read the history its features need; only the eligible sessions, all after
-    the lock, are for the sets and the verdict. It ends on or before the last
-    session that has closed, so no session still trading can pass for one with no
-    trade.
+    the lock, are for the sets and the verdict. The 16:00 New York close of its
+    end has passed, so no session still trading can pass for one with no trade.
+    It is the test the report puts to the run (`family.unaccountable_reasons`).
     """
     from . import family, fills, forward, sessions
 
@@ -1183,25 +1183,21 @@ def _forward_start(
         raise _refusal("forward", why)
     if end is None:
         raise _refusal("forward", "declared_window needs an end")
-    now = _now()
-    # `end` is on or before the last closed session exactly when a session from
-    # `end` on has closed.
+    if family._new_york_close(end) >= _now():
+        why = f"declared_window ends {end}, whose 16:00 New York close has not passed"
+        raise _refusal("forward", why)
+    # From the lock's day: no earlier one opened after the lock, and a tune start
+    # can lie before the first year of the holiday table.
     try:
-        since = sessions.trading_days(end, now.astimezone(_new_york()).date())
+        days = sessions.trading_days(forward.lock_day(locked_at), end)
     except sessions.CalendarOutOfRange as error:
         raise _refusal("forward", str(error)) from error
-    if not any(family._new_york_close(day) < now for day in since):
-        why = f"declared_window ends {end}, after the last session that has closed"
-        raise _refusal("forward", why)
     try:
         picked = family.forward_candidates(ledger_store, locked, locked_at)
     except store.LedgerUnavailable:
         raise  # R2 failed, which says nothing about the runs
     except LedgerError as error:
         raise _refusal("forward", str(error)) from error
-    # From the lock's day: no earlier one opened after the lock, and a tune start
-    # can lie before the first year of the holiday table.
-    days = sessions.trading_days(forward.lock_day(locked_at), end)
     return _ForwardStart(
         locked_at=locked_at,
         counted_run_id=picked.run.run_id,
@@ -2463,9 +2459,10 @@ def research_run(
 
     With `forward=True` as well it is a forward run, and `plan` is required. It
     passes the same checks, except that its window starts at the plan's tune start
-    and ends on or before the last session that has closed, and the plan needs a
+    and ends on a day whose 16:00 New York close has passed, and the plan needs a
     counted confirmatory run, from which its candidates are picked
-    (`_forward_start`). At its finish the candidates and rivals need a daily row for
+    (`_forward_start`). It records each candidate and rival with the params that
+    run recorded (`Run.forward_variants`). At its finish they need a daily row for
     every eligible session (else `error`), and it ends `incomplete`, which never
     counts, while its sets or their fills are not all in (`_check_forward`).
 

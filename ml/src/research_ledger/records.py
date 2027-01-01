@@ -18,7 +18,7 @@ What a listing alone can say about the keys under `runs/` is the key grammar the
 helper writes (`_helpers_own`): `start.json`, `finish.json`, `files/{name}` and
 `notes/{run id shaped}.json`. A key that does not fit is a stray, counted and
 never shown. That is a check of names only: a forgery that fits a name the helper
-writes is for Plan 3's audit to find.
+writes is for the transcript audit (Phase 6a) to find.
 
 `scan_plans` reads every plan object under `plans/`, whole: there is one a locked
 plan. The signature is checked first (plan decision P6), over the study and id of

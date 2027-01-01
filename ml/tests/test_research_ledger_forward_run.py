@@ -325,40 +325,50 @@ def test_a_row_before_the_lock_is_recorded_but_is_no_eligible_session(counted, p
         pytest.param((2027, 2, 10, 20, 59), (2027, 2, 10), id="15:59"),
         pytest.param((2027, 2, 10, 21, 0), (2027, 2, 10), id="16:00"),
         pytest.param((2027, 3, 15, 19, 59), (2027, 3, 15), id="15:59-summer-time"),
-        # Fri 02-12 is the last session closed by Sunday.
-        pytest.param((2027, 2, 14, 17, 0), (2027, 2, 13), id="a-saturday"),
+        pytest.param((2027, 2, 13, 20, 59), (2027, 2, 13), id="a-saturday-at-15:59"),
         pytest.param((2027, 2, 10, 21, 30), (2027, 2, 11), id="tomorrow"),
     ],
 )
-def test_forward_window_refuses_an_end_past_the_last_closed_session(
+def test_forward_window_refuses_an_end_whose_close_has_not_passed(
     counted, planned, monkeypatch, now, end
 ):
     set_clock(monkeypatch, planned.fake, datetime(*now, tzinfo=UTC))
 
     refused_forward(
         planned.fake,
-        "after the last session that has closed",
+        "whose 16:00 New York close has not passed",
         declared_window=(TUNE[0], date(*end)),
     )
 
 
 @pytest.mark.parametrize(
-    ("now", "end"),
+    ("now", "end", "last"),
     [
-        pytest.param((2027, 2, 10, 20, 59), (2027, 2, 9), id="the-session-before"),
-        pytest.param((2027, 2, 10, 21, 0, 1), (2027, 2, 10), id="just-closed"),
-        pytest.param((2027, 3, 15, 20, 30), (2027, 3, 15), id="summer-time"),
-        pytest.param((2027, 2, 14, 17, 0), (2027, 2, 12), id="friday-on-sunday"),
+        pytest.param((2027, 2, 10, 20, 59), (2027, 2, 9), 9, id="the-session-before"),
+        pytest.param((2027, 2, 10, 21, 0, 1), (2027, 2, 10), 10, id="just-closed"),
+        pytest.param((2027, 2, 14, 17, 0), (2027, 2, 12), 12, id="friday-on-sunday"),
+        # A day with no session: its own 16:00 has passed, and Fri 02-12 is last.
+        pytest.param((2027, 2, 13, 21, 0, 1), (2027, 2, 13), 12, id="a-saturday"),
+        pytest.param((2027, 2, 15, 21, 0, 1), (2027, 2, 15), 12, id="a-holiday"),
     ],
 )
-def test_forward_window_takes_an_end_on_a_closed_session(
-    counted, planned, monkeypatch, now, end
+def test_forward_window_takes_an_end_whose_close_has_passed(
+    counted, planned, monkeypatch, now, end, last
 ):
     set_clock(monkeypatch, planned.fake, datetime(*now, tzinfo=UTC))
     declared = (TUNE[0], date(*end))
 
     with forward_run(declared_window=declared) as run:
-        assert eligible_of(run)[-1] == date(*end)
+        assert eligible_of(run)[-1] == date(2027, 2, last)
+
+
+def test_forward_window_takes_an_end_on_a_closed_summer_session(
+    counted, planned, monkeypatch
+):
+    set_clock(monkeypatch, planned.fake, datetime(2027, 3, 15, 20, 30, tzinfo=UTC))
+
+    with forward_run(declared_window=(TUNE[0], date(2027, 3, 15))) as run:
+        assert eligible_of(run)[-1] == date(2027, 3, 15)
 
 
 @pytest.mark.parametrize(
@@ -375,31 +385,23 @@ def test_forward_window_may_end_before_the_first_eligible_session(
         assert eligible_of(run) == ()
 
 
-@pytest.mark.parametrize(
-    ("tune", "end", "now"),
-    [
-        pytest.param(
-            TUNE, END, datetime(2029, 1, 3, 15, 0, tzinfo=UTC), id="clock-past-it"
-        ),
-        pytest.param(
-            (date(2024, 10, 1), date(2024, 12, 31)),
-            date(2024, 12, 31),
-            NOW,
-            id="end-before-it",
-        ),
-    ],
-)
-def test_forward_refuses_a_window_the_calendar_cannot_place(
-    locked, monkeypatch, tune, end, now
-):
-    lock_plan(locked, plan_text(windows=windows(tune)))
-    set_clock(monkeypatch, locked.fake, now)
+def test_forward_refuses_an_end_past_the_holiday_table(counted, planned, monkeypatch):
+    set_clock(monkeypatch, planned.fake, datetime(2029, 1, 3, 15, 0, tzinfo=UTC))
 
     refused_forward(
-        locked.fake,
+        planned.fake,
         "holiday table does not cover",
-        declared_window=(tune[0], end),
+        declared_window=(TUNE[0], date(2029, 1, 2)),
     )
+
+
+def test_a_clock_past_the_holiday_table_does_not_refuse_an_end_inside_it(
+    counted, planned, monkeypatch
+):
+    set_clock(monkeypatch, planned.fake, datetime(2029, 1, 3, 15, 0, tzinfo=UTC))
+
+    with forward_run() as run:
+        assert eligible_of(run) == tuple(ELIGIBLE)
 
 
 def test_forward_window_needs_an_end(counted, planned):

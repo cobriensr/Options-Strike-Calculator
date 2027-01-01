@@ -31,9 +31,9 @@ What the helper writes inside `runs/{study}/{run_id}/` is `start.json`,
 `notes/{run id shaped}.json`; any other key there is counted, a run folder with a
 start.json included. That is a check of key names only. A forgery that fits a
 name the helper writes (a `files/` name finish.json does not list, a note the
-CLI did not write) is not flagged: the spec leaves it to Plan 3's audit, which
-detects it and does not prevent it. `list` does not look outside `runs/`;
-`report` counts the strays under `plans/`.
+CLI did not write) is not flagged: the spec leaves it to the transcript audit
+(Phase 6a), which detects it and does not prevent it. `list` does not look outside
+`runs/`; `report` counts the strays under `plans/`.
 
 `report <study>` prints the study report (`report.study_report`) to stdout as
 UTF-8 bytes: every run behind the study, how many candidates they tried, and its
@@ -768,8 +768,7 @@ def _check_commit(sha: str, plan: plan_module.Plan) -> list[str]:
     except _GitFailed as error:
         raise _refusal(
             f"commit {sha[:12]} has no {_FORWARD_MODULE}, so it could not run its "
-            "own forward test: no plan can be locked until Phase 5a lands "
-            f"({error})"
+            f"own forward test: lock at the tip of main ({error})"
         ) from None
     return tracked
 
