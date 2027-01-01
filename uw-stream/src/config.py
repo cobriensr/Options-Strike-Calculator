@@ -337,7 +337,7 @@ class Settings(BaseSettings):
     r2_endpoint_url: str = ""
     r2_bucket_fulltape: str = ""
 
-    model_config = {"env_file": ".env", "extra": "ignore"}
+    model_config = {"env_file": ".env", "extra": "ignore", "hide_input_in_errors": True}
 
     @field_validator("ws_log_sample_rate")
     @classmethod
