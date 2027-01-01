@@ -1478,7 +1478,7 @@ without one, `build_passes` leaves it out and the service logs
   two inserts. Before the same-millisecond rule that tick was never stored, so
   the label is no worse than it was.
 - **After an outage.** The pass never rewrites a label (`DO NOTHING`), so a gap in
-  the ticks leaves every later label of the session low. After the close, the
+  the ticks leaves every later label of the session off. After the close, the
   `fetch-net-flow-history` cron (Vercel, 21:25 UTC: 15:25 CT in winter, 16:25 CT
   under daylight time) re-derives today's and the three trading days before it
   (looks 1 to 3, nearest first) for `spy_flow` and `qqq_flow` from these ticks
@@ -1488,28 +1488,29 @@ without one, `build_passes` leaves it out and the service logs
   replaces goes to `flow_data_revisions` (writer `fetch-net-flow-history`; the
   original is seeded as `uw-stream-rollup`), and every correction emails
   (Sentry, `component=rollups`). The three looks are the retry, with no one
-  acting: a day whose repair did not happen (REST failed, Neon was down, the save
-  failed, the run was skipped) is repaired by the next run that reaches it, and
-  a day already repaired trips nothing, so it costs a read. A later REST answer
-  with a hole in it leaves a repaired day alone (see REST incomplete below).
-  `build-features` rebuilds every day a repair rewrote since look 3
-  (`repairedDaysRebuilt` in its metadata). A check that ran and failed (a read or the save rejected, an
-  unreadable or empty REST answer, another day's ticks) emails on every look, as
-  `net_flow_repair_failed` or `net_flow_repair_skipped`, and its text says
-  whether a later look comes (`The next run re-checks <date>.` or
+  acting: a day whose repair did not happen (REST failed, Neon was down, the
+  save failed, the run was skipped) is repaired by the next run that reaches it,
+  and a day already repaired trips nothing, so it costs a read. A later REST
+  answer with a hole in it leaves a repaired day alone, except for a hole at
+  08:25 CT (see REST incomplete below). `build-features` rebuilds every day a
+  repair rewrote since look 3 (`repairedDaysRebuilt` in its metadata). A check
+  that ran and failed (a read or the save rejected, an unreadable or empty REST
+  answer, another day's ticks) emails on every look, as `net_flow_repair_failed`
+  or `net_flow_repair_skipped`, and its text says whether a later look comes
+  (`The next run re-checks <date>.` or
   `This was the last re-check of <date>; no later run looks at it.`). A check
   that could not run (Neon unavailable, out of time, REST fetch failed, or REST
   incomplete) is silent while a later look covers the day; on its last look it
   is named in one `net_flow_repair_unchecked` message for the run. REST
   incomplete is one of two things, and both write nothing. Either REST has no
   flow for a short minute, which the repair would fill with zeros. Or neither
-  feed answers for a trading minute (the websocket was silent for 10 s or more
-  in it and REST has no flow for it), and the labels already hold a correction or
-  the day does not trip. When the labels hold none and the day trips, the repair
-  writes what REST covers, and its email says what is `still missing`. The
-  08:25 CT minute is not tested this way, because on many days it has no flow at
-  all. A save Neon did not answer, the 60 s abort included, may
-  have landed: it sends one warning on every look,
+  feed answers for a trading minute (a stretch of 10 s or more with no websocket
+  tick overlaps it, and REST has no flow for it), and the labels already hold a
+  correction or the day does not trip. When the labels hold none and the day
+  trips, the repair writes what REST covers, and its email says what is
+  `still missing`. The 08:25 CT minute is not tested this way, because on many
+  days it has no flow at all. A save Neon did not answer, the 60 s abort
+  included, may have landed: it sends one warning on every look,
   `net_flow_repair_write_uncertain`, with the same ending, and stops the later
   checks. A check starts only within 150 s of the run's start.
   `spx_flow` is checked in shadow (against the websocket-only rebuild, writing
