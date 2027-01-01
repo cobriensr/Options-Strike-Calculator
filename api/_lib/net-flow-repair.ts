@@ -14,7 +14,7 @@
  * answer carries one total per minute and does not drop ticks, so REST is the
  * check, and the stand-in for the minutes the websocket missed.
  *
- * What this file decides, in the order the cron uses it:
+ * What this file decides, in the order a check uses it:
  *
  *  1. `summarizeRest`: turn REST's ticks into one total per minute, the way
  *     the history table would store them (a repeated timestamp counts once).
@@ -27,34 +27,44 @@
  *     stamped in one minute by REST and in the next by the websocket. Such a
  *     pair of minutes is not a gap. A minute next to a short one that also
  *     differs is taken in too, so a tick REST stamped in one minute and the
- *     websocket in the next is replaced once, not twice.
+ *     websocket in the next is replaced once, not twice. A "hole", a silent
+ *     minute REST has no flow for, is not taken in, except the minute that
+ *     holds the close cutoff.
  *  4. `zeroFilledMinutes`: which of those short minutes REST has no flow for.
  *     The cron skips the check when there is one, because `repairedValues`
  *     would replace such a minute with zeros (the spec's check 5).
- *  5. `repairedValues`: each label's repaired value R. The websocket's ticks,
+ *  5. `unansweredMinutes` and `holdsCorrection`: the spec's check 6. The first
+ *     lists the trading minutes that are holes, so neither feed has an answer
+ *     for them. The second says whether the stored labels already differ from
+ *     the websocket's own recompute, most likely from an earlier repair, which
+ *     an answer with a hole must not rewrite.
+ *  6. `repairedValues`: each label's repaired value R. The websocket's ticks,
  *     except that a short minute is replaced by REST's total for it, once the
  *     label's cutoff is at or after the end of that minute. A label never takes in
  *     flow from after its own cutoff.
- *  6. `decideRepair`: compare R with what is stored. Nothing is written unless
+ *  7. `decideRepair`: compare R with what is stored. Nothing is written unless
  *     the day "trips": a label has an R but no stored row, or some label is off
  *     by at least 1% of the day's largest value in `ncp` or in `npp`. That
  *     floor keeps rounding-size differences from rewriting a day. When the day
  *     trips, every differing label is rewritten, small ones included.
- *  7. `repairAlertText`, `shortMinuteCounts`: the words for the alert email and
- *     the counts for the cron's metadata.
+ *  8. `repairAlertText`, `unansweredGapText`, `shortMinuteCounts`: the words for
+ *     the alert emails and the counts for the cron's metadata.
  *
  * Money is integer cents everywhere here, so sums and comparisons are exact.
  * `toCents` is the one place money is parsed. This file does no I/O: it reads
  * nothing from the database or the network.
  */
 import { getCTTime, getETMarketOpenUtcIso } from '../../src/utils/timezone.js';
-import type { NetFlowGridLabel } from './net-flow-labels.js';
+import type {
+  NetFlowGridLabel,
+  NetFlowTradingSpan,
+} from './net-flow-labels.js';
 import {
   REPAIR_LOOKBACK_DAYS,
   netFlowSessionStartIso,
 } from './net-flow-labels.js';
 
-/** A stretch with no websocket tick this long (in seconds) or longer can mark a minute short. */
+/** A stretch with no websocket tick this long (in seconds) or longer can mark a minute short, or a hole. */
 export const SHORT_GAP_S = 10;
 /** A label is off by enough to trip the day at this percent of the day's largest value in its column. */
 export const REPAIR_FLOOR_PERCENT = 1;
@@ -332,13 +342,36 @@ function hasFlow(sums: MinuteSums | undefined): boolean {
   );
 }
 
+/** Whether a stretch of `SHORT_GAP_S` or more with no websocket tick overlaps the minute starting at `minute`. */
+function silentIn(gaps: readonly WsGap[], minute: number): boolean {
+  return gaps.some(
+    (g) =>
+      g.endMs - g.startMs >= SHORT_GAP_S * 1000 &&
+      g.startMs < minute + MINUTE_MS &&
+      g.endMs > minute,
+  );
+}
+
+/**
+ * Whether the minute starting at `minute` is a hole: the websocket was silent in
+ * it and REST has no flow for it, so neither feed has an answer for it.
+ */
+function isHole(
+  rest: ReadonlyMap<number, MinuteSums>,
+  gaps: readonly WsGap[],
+  minute: number,
+): boolean {
+  return silentIn(gaps, minute) && !hasFlow(rest.get(minute));
+}
+
 /**
  * The minutes the websocket under-counted, as sorted minute starts. Only
  * minutes from `startMs` up to (not including) `closeCutoffMs` are looked at.
  * A minute REST has no flow for counts as all zeros. It can never start a
  * short run, because REST has nothing to put in its place, but it can join one
- * through the neighbors rule below. The cron's check 5 then skips the check
- * (`zeroFilledMinutes`), so the repair never fills such a minute with zeros.
+ * through the neighbors rule below unless it is a hole. The cron's check 5 then
+ * skips the check (`zeroFilledMinutes`), so the repair never fills such a
+ * minute with zeros.
  *
  * Short means all three: REST has flow in it, the websocket's total differs
  * from REST's in any of the four fields, and a silent stretch of
@@ -349,6 +382,13 @@ function hasFlow(sums: MinuteSums | undefined): boolean {
  * differs and sits next to a short minute is short too. Without it, a tick
  * REST stamped in one minute and the websocket in the next would be counted
  * twice once the first minute was replaced by REST.
+ *
+ * The rule leaves a hole out (check 6). The websocket has part of the first and
+ * the last minute of an outage, so they differ; where REST lacks one, taking it
+ * in would have check 5 skip the whole day's repair. The cost: a tick the two
+ * feeds stamped on opposite sides of that edge counts twice or not at all. The
+ * minute holding the close cutoff is the exception: it is taken in, hole or
+ * not, so check 5 still fires on it (see `zeroFilledMinutes`).
  */
 export function classifyShortMinutes(a: {
   rest: ReadonlyMap<number, MinuteSums>;
@@ -367,9 +407,6 @@ export function classifyShortMinutes(a: {
     }
     addInto(total, b);
   }
-  const silences = a.gaps.filter(
-    (g) => g.endMs - g.startMs >= SHORT_GAP_S * 1000,
-  );
   // Outside REST's and the websocket's minutes both sides are zero, so no other minute can differ.
   const minutes = [...new Set([...a.rest.keys(), ...ws.keys()])]
     .filter((m) => m >= a.startMs && m < a.closeCutoffMs)
@@ -385,16 +422,21 @@ export function classifyShortMinutes(a: {
       w.putVol !== r.putVol
     );
   };
-  const restHasFlow = (m: number): boolean => hasFlow(a.rest.get(m));
-  const silentIn = (m: number): boolean =>
-    silences.some((g) => g.startMs < m + MINUTE_MS && g.endMs > m);
 
   const differing = minutes.filter(differs);
-  const short = new Set(differing.filter((m) => restHasFlow(m) && silentIn(m)));
+  const short = new Set(
+    differing.filter((m) => hasFlow(a.rest.get(m)) && silentIn(a.gaps, m)),
+  );
+  // What the neighbors rule may take in: every differing minute but a hole, and
+  // the close minute even then (see above).
+  const closeMinuteMs = minuteOf(a.closeCutoffMs);
+  const joinable = differing.filter(
+    (m) => m === closeMinuteMs || !isHole(a.rest, a.gaps, m),
+  );
   let added: boolean;
   do {
     added = false;
-    for (const m of differing) {
+    for (const m of joinable) {
       if (short.has(m)) continue;
       if (short.has(m - MINUTE_MS) || short.has(m + MINUTE_MS)) {
         short.add(m);
@@ -410,10 +452,11 @@ export function classifyShortMinutes(a: {
  * is a minute `summarizeRest`'s `minutes` (the `rest` argument) holds no entry
  * for, or an entry whose `ncp`, `npp`, `callVol` and `putVol` are all 0.
  *
- * Such a minute can be short only through the neighbors rule, and
- * `repairedValues` would replace it with zeros. It applies no time window: a
- * minute before the open counts as any other, since a zeroed early minute lowers
- * every later label of the day.
+ * Such a minute can be short only through the neighbors rule: one the websocket
+ * has whole (no silence over it), or the minute holding the close cutoff, which
+ * the rule takes in even when it is a hole. `repairedValues` would replace it
+ * with zeros. It applies no time window: a minute before the open counts as any
+ * other, since a zeroed early minute lowers every later label of the day.
  *
  * The minute holding the close cutoff stays in the list. `repairedValues`
  * replaces only minutes that end by the cutoff, so it never writes that one,
@@ -426,6 +469,26 @@ export function zeroFilledMinutes(
   short: readonly number[],
 ): number[] {
   return short.filter((m) => !hasFlow(rest.get(m))).sort((x, y) => x - y);
+}
+
+/**
+ * Check 6's list, sorted: the trading minutes (`netFlowTradingSpans`) that are
+ * holes. The websocket was silent somewhere in each, so it may have missed
+ * flow, and REST's answer has none to put back. A partly silent minute counts:
+ * REST's missing minute would undo an earlier repair of it just the same.
+ */
+export function unansweredMinutes(
+  rest: ReadonlyMap<number, MinuteSums>,
+  gaps: readonly WsGap[],
+  spans: readonly NetFlowTradingSpan[],
+): number[] {
+  const minutes: number[] = [];
+  for (const { startMs, endMs } of spans) {
+    for (let m = startMs; m < endMs; m += MINUTE_MS) {
+      if (isHole(rest, gaps, m)) minutes.push(m);
+    }
+  }
+  return minutes.sort((x, y) => x - y);
 }
 
 /**
@@ -493,6 +556,40 @@ export function valuesAsStored(
     npp: v.npp,
     netVolume: v.netVolume,
   }));
+}
+
+/** Whether a stored row holds exactly `value` in all three columns; a null column never does. */
+function sameValue(
+  row: Pick<StoredLabel, 'ncp' | 'npp' | 'netVolume'>,
+  value: LabelValue,
+): boolean {
+  return (
+    row.ncp === value.ncp &&
+    row.npp === value.npp &&
+    row.netVolume === value.netVolume
+  );
+}
+
+/**
+ * Check 6: whether the stored labels already hold a correction. They do when a
+ * stored row on the grid differs from `plain`, the websocket-only recompute
+ * (`repairedValues` with no short minutes), or has no value there. The rollup
+ * writes what that recompute gives, so a difference most likely comes from an
+ * earlier repair (a label written a tick early also makes one). A grid label
+ * with no stored row is not one: the repair would insert it.
+ */
+export function holdsCorrection(
+  grid: readonly NetFlowGridLabel[],
+  plain: ReadonlyMap<string, LabelValue>,
+  stored: readonly StoredLabel[],
+): boolean {
+  const storedByMs = new Map(stored.map((s) => [s.labelMs, s]));
+  return grid.some((g) => {
+    const s = storedByMs.get(Date.parse(g.label));
+    if (s == null) return false;
+    const p = plain.get(g.label);
+    return p == null || !sameValue(s, p);
+  });
 }
 
 function exceedsFloor(diff: number, largest: number): boolean {
@@ -581,17 +678,8 @@ export function decideRepair(a: {
     }
     largestNcp = pickLargest(largestNcp, g.label, ncpDiff);
     largestNpp = pickLargest(largestNpp, g.label, nppDiff);
-    // A null stored `ncp` or `npp` reads as 0 above, so it needs its own test
-    // here; a null `net_volume` already differs from R's number.
-    if (
-      s.ncp == null ||
-      s.npp == null ||
-      ncpDiff !== 0 ||
-      nppDiff !== 0 ||
-      r.netVolume !== s.netVolume
-    ) {
-      differingRows.push(row);
-    }
+    // Not the differences above: those read a null stored column as 0.
+    if (!sameValue(s, r)) differingRows.push(row);
   }
 
   const tripped = missingRows.length > 0 || columnTrips;
@@ -600,12 +688,7 @@ export function decideRepair(a: {
   const updates = tripped ? differingRows : [];
   const changedWithoutShort = [...inserts, ...updates].some((row) => {
     const p = a.plain.get(row.label);
-    return (
-      p != null &&
-      p.ncp === row.ncp &&
-      p.npp === row.npp &&
-      p.netVolume === row.netVolume
-    );
+    return p != null && sameValue(row, p);
   });
   return {
     tripped,
@@ -662,12 +745,28 @@ function largestChangeText(
 }
 
 /**
+ * The `<gap>` of check 6's emails: how many trading minutes neither feed has an
+ * answer for, and the first of them in Central time. `minutes` is
+ * `unansweredMinutes`' list, earliest first. Null when there is none.
+ */
+export function unansweredGapText(minutes: readonly number[]): string | null {
+  const first = minutes[0];
+  if (first == null) return null;
+  const noun = minutes.length === 1 ? 'minute' : 'minutes';
+  return `${minutes.length} ${noun} with a websocket gap and no REST flow, first ${centralClock(first)} CT`;
+}
+
+/**
  * The alert text for one source and day. `inserted` and `updated` are what the
  * write reported (or would have), not the decision's counts. Times are
  * Central. Sign convention: a positive change means the stored value was too
  * low and the repair raises it. A `shadow` check (see `valuesAsStored`) says so,
  * because its "stored" side is the websocket-only rebuild, not `flow_data`. An
  * earlier day's text names its look: `(re-check, look 2 of 3)`.
+ *
+ * `unanswered` is check 6's list. With a minute in it the text says what is
+ * `still missing`, so a partial repair never reads as a whole one, and leaves
+ * out the rollup-bug phrase, because a feed gap is the cause there.
  */
 export function repairAlertText(a: {
   kind: 'net_flow_repaired' | 'net_flow_repair_would_write';
@@ -681,6 +780,7 @@ export function repairAlertText(a: {
   short: readonly number[];
   decision: RepairDecision;
   shadow?: boolean;
+  unanswered?: readonly number[];
 }): string {
   const wouldWrite = a.kind === 'net_flow_repair_would_write';
   const verb = wouldWrite ? 'would write' : 'wrote';
@@ -701,11 +801,13 @@ export function repairAlertText(a: {
     largestChangeText('ncp', a.decision.largestNcp),
     largestChangeText('npp', a.decision.largestNpp),
   ];
-  if (a.decision.changedWithoutShort) {
+  const gap = unansweredGapText(a.unanswered ?? []);
+  if (a.decision.changedWithoutShort && gap == null) {
     parts.push(
       'some changes came without a short minute (a rollup bug, not a feed gap)',
     );
   }
+  if (gap != null) parts.push(`still missing: ${gap}`);
   if (wouldWrite) parts.push('report only; nothing written');
   return parts.join('; ');
 }

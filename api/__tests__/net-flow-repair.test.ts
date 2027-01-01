@@ -1,7 +1,10 @@
 // @vitest-environment node
 
 import { describe, expect, it } from 'vitest';
-import { netFlowLabelGrid } from '../_lib/net-flow-labels.js';
+import {
+  netFlowLabelGrid,
+  netFlowTradingSpans,
+} from '../_lib/net-flow-labels.js';
 import {
   BUCKET_S,
   REPAIR_FLOOR_PERCENT,
@@ -10,12 +13,15 @@ import {
   centsToText,
   classifyShortMinutes,
   decideRepair,
+  holdsCorrection,
   repairAlertText,
   repairWindow,
   repairedValues,
   shortMinuteCounts,
   summarizeRest,
   toCents,
+  unansweredGapText,
+  unansweredMinutes,
   valuesAsStored,
   zeroFilledMinutes,
 } from '../_lib/net-flow-repair.js';
@@ -576,6 +582,247 @@ describe('classifyShortMinutes', () => {
         gaps: [stretch('00:00:00', '06:31:40')],
       }),
     ).toEqual([at('06:31:00')]);
+  });
+});
+
+describe('classifyShortMinutes: a hole is not taken in (check 6)', () => {
+  // The websocket lost 10:03:10 to 10:07:40 ET, but for a reconnect from
+  // 10:05:10 to 10:05:25. It has part of 10:03, 10:05 and 10:07, so all five
+  // minutes differ from REST, and all five have a silence over them.
+  const OUTAGE = ['10:03:00', '10:04:00', '10:05:00', '10:06:00', '10:07:00'];
+  const classify = (restMinutes: Map<number, MinuteSums>): number[] =>
+    classifyShortMinutes({
+      rest: restMinutes,
+      buckets: [
+        bucket('10:03:00', usd(100)),
+        bucket('10:05:00', usd(100)),
+        bucket('10:07:30', usd(100)),
+      ],
+      gaps: [stretch('10:03:10', '10:05:10'), stretch('10:05:25', '10:07:40')],
+      startMs: at('00:00:00'),
+      closeCutoffMs: at('16:01:30'),
+    });
+
+  it('takes all five minutes of the outage when REST has them all', () => {
+    expect(classify(rest(OUTAGE.map((m) => [m, usd(500)])))).toEqual(
+      OUTAGE.map(at),
+    );
+  });
+
+  it.each([
+    ['the first', '10:03:00'],
+    ['an inner', '10:05:00'],
+    ['the last', '10:07:00'],
+  ])(
+    'leaves %s minute of the outage out when REST has no flow for it, and keeps the others',
+    (_name, hole) => {
+      const others = OUTAGE.filter((m) => m !== hole);
+      // With no REST row, and with a row of all zeros.
+      expect(classify(rest(others.map((m) => [m, usd(500)])))).toEqual(
+        others.map(at),
+      );
+      expect(
+        classify(rest(OUTAGE.map((m) => [m, m === hole ? 0 : usd(500)]))),
+      ).toEqual(others.map(at));
+    },
+  );
+
+  it('still takes in REST-less minutes the websocket has whole', () => {
+    // Only 10:03 has a silence over it; 10:04 and 10:05 differ with none.
+    expect(
+      classifyShortMinutes({
+        rest: rest([['10:03:00', usd(500)]]),
+        buckets: [bucket('10:04:00', usd(100)), bucket('10:05:00', usd(100))],
+        gaps: [stretch('10:03:05', '10:03:45')],
+        startMs: at('00:00:00'),
+        closeCutoffMs: at('16:01:30'),
+      }),
+    ).toEqual([at('10:03:00'), at('10:04:00'), at('10:05:00')]);
+  });
+
+  it('still takes in the minute holding the close cutoff, hole or not', () => {
+    // 16:00 is short. 16:01 holds the 16:01:30 cutoff, is silent and has no
+    // REST row: it joins, so check 5 fires on it as it did before check 6.
+    const restMinutes = rest([['16:00:00', usd(500)]]);
+    const short = classifyShortMinutes({
+      rest: restMinutes,
+      buckets: [bucket('16:00:00', usd(100)), bucket('16:01:00', usd(100))],
+      gaps: [stretch('16:00:10', '16:01:20')],
+      startMs: at('00:00:00'),
+      closeCutoffMs: at('16:01:30'),
+    });
+    expect(short).toEqual([at('16:00:00'), at('16:01:00')]);
+    expect(zeroFilledMinutes(restMinutes, short)).toEqual([at('16:01:00')]);
+  });
+});
+
+describe('unansweredMinutes', () => {
+  const SPY_SPANS = netFlowTradingSpans(DAY, true);
+  const SPX_SPANS = netFlowTradingSpans(DAY, false);
+  /** SPY's list for these gaps, with REST answering `restMinutes`. */
+  const listed = (
+    gaps: WsGap[],
+    restMinutes = new Map<number, MinuteSums>(),
+  ): number[] => unansweredMinutes(restMinutes, gaps, SPY_SPANS);
+
+  it('gives none without a gap, whatever REST lacks', () => {
+    expect(listed([])).toEqual([]);
+  });
+
+  it('gives none for a gap REST covers', () => {
+    expect(
+      listed(
+        [stretch('10:00:00', '10:03:00')],
+        rest([
+          ['10:00:00', usd(1)],
+          ['10:01:00', usd(1)],
+          ['10:02:00', usd(1)],
+        ]),
+      ),
+    ).toEqual([]);
+  });
+
+  it('lists all 30 minutes of a 30-minute gap REST lacks', () => {
+    expect(listed([stretch('10:00:00', '10:30:00')])).toEqual(
+      Array.from({ length: 30 }, (_, i) => at('10:00:00') + i * 60_000),
+    );
+  });
+
+  it('lists a minute a 33 s gap sits inside, though the websocket has the rest of it', () => {
+    expect(listed([stretch('10:03:12', '10:03:45')])).toEqual([at('10:03:00')]);
+  });
+
+  it('gives none for a 9 s gap', () => {
+    expect(listed([stretch('10:03:12', '10:03:21')])).toEqual([]);
+  });
+
+  it('lists both minutes of a 12 s gap across a minute edge, or only the one REST lacks', () => {
+    const gaps = [stretch('10:02:54', '10:03:06')];
+    expect(listed(gaps)).toEqual([at('10:02:00'), at('10:03:00')]);
+    expect(listed(gaps, rest([['10:02:00', usd(5)]]))).toEqual([
+      at('10:03:00'),
+    ]);
+  });
+
+  it('counts a REST row of all zeros as no flow', () => {
+    expect(
+      listed([stretch('10:03:12', '10:03:45')], rest([['10:03:00', sums(0)]])),
+    ).toEqual([at('10:03:00')]);
+  });
+
+  // The wall clock here is ET, an hour ahead of the CT of the spec.
+  it.each([
+    ['06:29 CT', '07:29:00', false, false],
+    ['06:30 CT', '07:30:00', true, false],
+    ['08:24 CT', '09:24:00', true, false],
+    ['08:25 CT', '09:25:00', false, false],
+    ['08:29 CT', '09:29:00', false, false],
+    ['08:30 CT', '09:30:00', true, true],
+  ])(
+    'a hole at %s (%s ET) is listed for SPY: %s, for SPX: %s',
+    (_ct, et, spy, spx) => {
+      const minute = at(et);
+      const gaps = [{ startMs: minute + 20_000, endMs: minute + 32_000 }];
+      expect(unansweredMinutes(new Map(), gaps, SPY_SPANS)).toEqual(
+        spy ? [minute] : [],
+      );
+      expect(unansweredMinutes(new Map(), gaps, SPX_SPANS)).toEqual(
+        spx ? [minute] : [],
+      );
+    },
+  );
+
+  it.each([
+    ['a full day', DAY, '16:01:00', '16:02:00'],
+    ['a half day', '2026-11-27', '13:01:00', '13:02:00'],
+  ])(
+    'on %s, lists the minute holding the close cutoff and not the next one',
+    (_name, date, closeMinute, next) => {
+      const et = (clock: string): number =>
+        Date.parse(`${date}T${clock}-05:00`);
+      // A silence over both minutes: only the first is a trading minute.
+      const gaps = [
+        { startMs: et(closeMinute) + 10_000, endMs: et(next) + 40_000 },
+      ];
+      expect(
+        unansweredMinutes(new Map(), gaps, netFlowTradingSpans(date, true)),
+      ).toEqual([et(closeMinute)]);
+    },
+  );
+
+  it('returns them sorted, whatever order the spans come in', () => {
+    const gaps = [
+      stretch('07:45:00', '07:45:20'),
+      stretch('10:00:00', '10:00:20'),
+    ];
+    expect(
+      unansweredMinutes(new Map(), gaps, [...SPY_SPANS].reverse()),
+    ).toEqual([at('07:45:00'), at('10:00:00')]);
+  });
+});
+
+describe('holdsCorrection', () => {
+  // One tick at 10:03 ET: every label from 10:05 on holds it, none before.
+  const plain = repairedValues(
+    GRID,
+    [bucket('10:03:00', usd(300), usd(-50), 4, 1)],
+    new Map(),
+    [],
+  );
+  const asStored = valuesAsStored(plain);
+  const changedAt = (et: string, over: Partial<StoredLabel>): StoredLabel[] =>
+    asStored.map((s) => (s.labelMs === at(et) ? { ...s, ...over } : s));
+
+  it('is false for stored rows equal to the plain recompute, as a shadow check has them', () => {
+    expect(holdsCorrection(GRID, plain, asStored)).toBe(false);
+  });
+
+  it.each<[string, Partial<StoredLabel>]>([
+    ['ncp', { ncp: usd(301) }],
+    ['npp', { npp: usd(-49) }],
+    ['net_volume', { netVolume: 6 }],
+    ['a null ncp', { ncp: null }],
+  ])('is true for a stored row that differs in %s alone', (_name, over) => {
+    expect(holdsCorrection(GRID, plain, changedAt('11:00:00', over))).toBe(
+      true,
+    );
+  });
+
+  it('is true for a stored row the recompute has no value for', () => {
+    // 10:00 has no tick, so no plain value: something else put a row there.
+    const extra = { labelMs: at('10:00:00'), ncp: 0, npp: 0, netVolume: 0 };
+    expect(holdsCorrection(GRID, plain, [...asStored, extra])).toBe(true);
+  });
+
+  it('does not count a grid label with no stored row, which the repair would insert', () => {
+    const stored = asStored.filter((s) => s.labelMs !== at('11:00:00'));
+    expect(holdsCorrection(GRID, plain, stored)).toBe(false);
+  });
+
+  it('does not look at a stored row off the grid', () => {
+    const offGrid = { labelMs: at('10:02:00'), ncp: 1, npp: 2, netVolume: 3 };
+    expect(holdsCorrection(GRID, plain, [...asStored, offGrid])).toBe(false);
+  });
+});
+
+describe('unansweredGapText', () => {
+  it.each([
+    [
+      'one minute',
+      [at('10:12:00')],
+      '1 minute with a websocket gap and no REST flow, first 09:12 CT',
+    ],
+    [
+      'thirty minutes',
+      Array.from({ length: 30 }, (_, i) => at('10:00:00') + i * 60_000),
+      '30 minutes with a websocket gap and no REST flow, first 09:00 CT',
+    ],
+  ])('says %s and the first of them', (_name, minutes, text) => {
+    expect(unansweredGapText(minutes)).toBe(text);
+  });
+
+  it('is null for no minute', () => {
+    expect(unansweredGapText([])).toBeNull();
   });
 });
 
@@ -1454,6 +1701,60 @@ describe('repairAlertText', () => {
     expect(repairAlertText({ ...base, decision: decision() })).not.toContain(
       'shadow',
     );
+  });
+
+  // 09:12 CT is 10:12 ET; 09:00 CT is 10:00 ET.
+  const ONE_MISSING = [at('10:12:00')];
+  const THIRTY_MISSING = Array.from(
+    { length: 30 },
+    (_, i) => at('10:00:00') + i * 60_000,
+  );
+  const ONE_TEXT =
+    '1 minute with a websocket gap and no REST flow, first 09:12 CT';
+  const THIRTY_TEXT =
+    '30 minutes with a websocket gap and no REST flow, first 09:00 CT';
+
+  it.each([
+    ['net_flow_repaired', ONE_MISSING, ONE_TEXT, ''],
+    ['net_flow_repaired', THIRTY_MISSING, THIRTY_TEXT, ''],
+    [
+      'net_flow_repair_would_write',
+      ONE_MISSING,
+      ONE_TEXT,
+      '; report only; nothing written',
+    ],
+    [
+      'net_flow_repair_would_write',
+      THIRTY_MISSING,
+      THIRTY_TEXT,
+      '; report only; nothing written',
+    ],
+  ] as const)(
+    'ends a %s text with what is still missing (%#)',
+    (kind, unanswered, gap, ending) => {
+      const text = repairAlertText({
+        ...base,
+        kind,
+        unanswered,
+        // A change without a short minute is a feed gap here, not a rollup bug.
+        decision: decision({ changedWithoutShort: true }),
+      });
+      expect(
+        text.endsWith(
+          `; largest npp change -12.50 at 10:05 CT; still missing: ${gap}${ending}`,
+        ),
+      ).toBe(true);
+      expect(text).not.toContain('rollup bug');
+    },
+  );
+
+  it('leaves the text as it is when no minute is missing', () => {
+    for (const changedWithoutShort of [false, true]) {
+      const args = { ...base, decision: decision({ changedWithoutShort }) };
+      const today = repairAlertText(args);
+      expect(repairAlertText({ ...args, unanswered: [] })).toBe(today);
+      expect(today).not.toContain('still missing');
+    }
   });
 
   it('names no minute range when no minute was short, and pads a morning hour', () => {

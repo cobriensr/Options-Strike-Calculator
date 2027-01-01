@@ -16,8 +16,14 @@
  * `SPXW` (REST's `SPX` is both chains), on this same grid. `NET_FLOW_SOURCES`
  * below carries all three sources, each with its REST ticker and its websocket
  * tickers, and the fixture holds the same three.
+ *
+ * The module also says when each source's options trade
+ * (`netFlowTradingSpans`, from `tradesPreOpen`), which the repair's check 6
+ * reads. That part is the repair's own: the writer has no twin of it, so the
+ * fixture does not pin it.
  */
 import {
+  CASH_OPEN_MIN_ET,
   getMarketCloseHourET,
   isTradingDay,
 } from '../../src/data/marketHours.js';
@@ -37,6 +43,12 @@ export interface NetFlowSource {
   restTicker: string;
   /** The `ws_net_flow_per_ticker` tickers the rollup sums into the source (`rollups.NET_FLOW_SOURCES`). */
   wsTickers: readonly string[];
+  /**
+   * Whether the source's options also trade before the 08:30 CT open, as SPY's
+   * and QQQ's do. `netFlowTradingSpans` adds the pre-open minutes for one that
+   * does. `SPX` has no flow before 08:30 CT.
+   */
+  tradesPreOpen: boolean;
   /**
    * Until this session the stored rows are not the rollup's. `spx_flow` is the
    * cron's REST value until the cron is deleted (Task 11, commit B2, which sets
@@ -58,15 +70,27 @@ export interface NetFlowSource {
 
 /**
  * The repair's sources, keyed by `flow_data` source as `rollups.NET_FLOW_SOURCES`
- * is. Not a twin of it: this one adds the REST ticker and the start date, and the
- * fixture pins the keys and the websocket tickers.
+ * is. Not a twin of it: this one adds the REST ticker, whether the options trade
+ * before the open and the start date, and the fixture pins the keys and the
+ * websocket tickers.
  */
 export const NET_FLOW_SOURCES: Readonly<Record<string, NetFlowSource>> = {
-  spy_flow: { restTicker: 'SPY', wsTickers: ['SPY'], checkFrom: 'always' },
-  qqq_flow: { restTicker: 'QQQ', wsTickers: ['QQQ'], checkFrom: 'always' },
+  spy_flow: {
+    restTicker: 'SPY',
+    wsTickers: ['SPY'],
+    tradesPreOpen: true,
+    checkFrom: 'always',
+  },
+  qqq_flow: {
+    restTicker: 'QQQ',
+    wsTickers: ['QQQ'],
+    tradesPreOpen: true,
+    checkFrom: 'always',
+  },
   spx_flow: {
     restTicker: 'SPX',
     wsTickers: ['SPX', 'SPXW'],
+    tradesPreOpen: false,
     checkFrom: 'not_yet',
   },
 };
@@ -112,6 +136,11 @@ const FIRST_LIVE_RUN_MIN = 9 * 60 + 26;
 const CUTOFF_S = 90;
 // A whole-window label's cutoff is one label step.
 const WHOLE_WINDOW_CUTOFF_S = LABEL_STEP_MIN * 60;
+// The pre-open trading minutes, 06:30 up to 08:25 CT, in ET. SPY and QQQ
+// options pause from there to the open, and the 08:25 CT minute has REST flow
+// on only some days, so a silence in it cannot be told from a quiet minute.
+const PRE_OPEN_FROM_MIN = 7 * 60 + 30;
+const PRE_OPEN_TO_MIN = 9 * 60 + 25;
 
 /**
  * ET wall-clock minute of a trading `date` as a UTC ISO string; throws on any
@@ -144,6 +173,43 @@ export function netFlowLabelGrid(date: string): NetFlowGridLabel[] {
     });
   }
   return grid;
+}
+
+/** A span of minutes as epoch ms: a minute belongs when it starts in [`startMs`, `endMs`). */
+export interface NetFlowTradingSpan {
+  startMs: number;
+  endMs: number;
+}
+
+/**
+ * Check 6's trading minutes: when `date`'s options trade, earliest first. The
+ * session runs from the 08:30 CT open to the close label's cutoff, so the minute
+ * holding that cutoff is in (15:01 CT on a full day, 12:01 on a half day). A
+ * source that trades before the open (`tradesPreOpen`) also has 06:30 up to
+ * 08:25 CT. Throws on a date that is not a trading day, as
+ * `netFlowSessionStartIso` does.
+ */
+export function netFlowTradingSpans(
+  date: string,
+  tradesPreOpen: boolean,
+): NetFlowTradingSpan[] {
+  const etMs = (etMinutes: number): number =>
+    Date.parse(tradingDayEtIso(date, etMinutes));
+  // A day with no session has an empty grid, and `etMs` throws on it.
+  const session = {
+    startMs: etMs(CASH_OPEN_MIN_ET),
+    // The grid's latest cutoff is the close label's.
+    endMs: Math.max(
+      ...netFlowLabelGrid(date).map(
+        (g) => Date.parse(g.label) + g.cutoffS * 1000,
+      ),
+    ),
+  };
+  if (!tradesPreOpen) return [session];
+  return [
+    { startMs: etMs(PRE_OPEN_FROM_MIN), endMs: etMs(PRE_OPEN_TO_MIN) },
+    session,
+  ];
 }
 
 /**

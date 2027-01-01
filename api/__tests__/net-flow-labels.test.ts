@@ -8,6 +8,7 @@ import {
   isBeforeCheckFrom,
   netFlowLabelGrid,
   netFlowSessionStartIso,
+  netFlowTradingSpans,
 } from '../_lib/net-flow-labels.js';
 
 // The fixture pins this module to `_label_grid` and `NET_FLOW_SOURCES` in
@@ -95,6 +96,18 @@ describe('net-flow label grid fixture parity', () => {
     });
   });
 
+  // The repair's own: not in the fixture, which pins only the keys and the tickers.
+  it('says SPY and QQQ options trade before the open, and SPX ones do not', () => {
+    expect(
+      Object.fromEntries(
+        Object.entries(NET_FLOW_SOURCES).map(([source, e]) => [
+          source,
+          e.tradesPreOpen,
+        ]),
+      ),
+    ).toEqual({ spy_flow: true, qqq_flow: true, spx_flow: false });
+  });
+
   it('starts every source at the fixture session start', () => {
     for (const e of Object.values(fx.sources)) {
       expect(e.sessionStart).toBe(NET_FLOW_SESSION_START);
@@ -171,6 +184,70 @@ describe('netFlowLabelGrid', () => {
     expect(netFlowLabelGrid('2026-12-25')).toEqual([]);
     expect(netFlowLabelGrid('2026-12-19')).toEqual([]); // Saturday
     expect(netFlowLabelGrid('2026-13-01')).toEqual([]);
+  });
+});
+
+describe('netFlowTradingSpans', () => {
+  /** A span from two UTC instants. */
+  const span = (from: string, to: string) => ({
+    startMs: Date.parse(from),
+    endMs: Date.parse(to),
+  });
+
+  // The pre-open span runs 06:30 to 08:25 CT, the session from 08:30 CT to the
+  // close label's cutoff (15:01:30 CT, or 12:01:30 CT on a half day). Central is
+  // UTC-6 in winter and UTC-5 under daylight time.
+  it.each([
+    [
+      'a full day in winter',
+      '2026-12-15',
+      span('2026-12-15T12:30:00Z', '2026-12-15T14:25:00Z'),
+      span('2026-12-15T14:30:00Z', '2026-12-15T21:01:30Z'),
+    ],
+    [
+      'a half day',
+      '2026-11-27',
+      span('2026-11-27T12:30:00Z', '2026-11-27T14:25:00Z'),
+      span('2026-11-27T14:30:00Z', '2026-11-27T18:01:30Z'),
+    ],
+    [
+      'the last trading day before the fall DST change',
+      '2026-10-30',
+      span('2026-10-30T11:30:00Z', '2026-10-30T13:25:00Z'),
+      span('2026-10-30T13:30:00Z', '2026-10-30T20:01:30Z'),
+    ],
+    [
+      'the first trading day after the fall DST change',
+      '2026-11-02',
+      span('2026-11-02T12:30:00Z', '2026-11-02T14:25:00Z'),
+      span('2026-11-02T14:30:00Z', '2026-11-02T21:01:30Z'),
+    ],
+    [
+      'the first trading day after the spring DST change',
+      '2027-03-15',
+      span('2027-03-15T11:30:00Z', '2027-03-15T13:25:00Z'),
+      span('2027-03-15T13:30:00Z', '2027-03-15T20:01:30Z'),
+    ],
+  ])(
+    'on %s (%s), adds the pre-open span only for a source that trades then',
+    (_name, date, preOpen, session) => {
+      expect(netFlowTradingSpans(date, true)).toEqual([preOpen, session]);
+      expect(netFlowTradingSpans(date, false)).toEqual([session]);
+    },
+  );
+
+  it.each([
+    ['2026-11-01', 'DST ends'],
+    ['2027-03-14', 'DST starts'],
+    ['2026-12-25', 'holiday'],
+    ['2026-12-19', 'Saturday'],
+    ['2026-13-01', 'malformed'],
+  ])('throws on %s (%s), naming it', (day) => {
+    for (const tradesPreOpen of [true, false]) {
+      expect(() => netFlowTradingSpans(day, tradesPreOpen)).toThrow(
+        `not a trading day: ${day}`,
+      );
+    }
   });
 });
 
