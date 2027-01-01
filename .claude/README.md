@@ -29,7 +29,7 @@ Run `mkdir .claude/state` first, from your own terminal: the spec-review guard d
 
 ## Running the tests
 
-CI runs the files in `hooks/tests/` on Linux: the `Hook Tests` job in `.github/workflows/ci.yml` runs every `*.test.mjs` there, one file at a time with plain `node`. That job is outside the Deploy Gate, so a failure shows on the commit and holds no deploy. Nothing else below runs in CI, and `package.json` runs none of it. Locally, run one command at a time. Several spawn many shells, and three have timing budgets.
+CI runs the files in `hooks/tests/` on Linux: the `Hook Tests` job in `.github/workflows/ci.yml` runs every `*.test.mjs` there, one file at a time with plain `node`. That job is outside the Deploy Gate, so a failure shows on the commit and holds no deploy. Nothing else below runs in CI, and `package.json` runs none of it. Locally, run one command at a time. Several spawn many shells or have timing budgets.
 
 The commit gate (`npm run review`) runs Prettier and a syntax check over the hooks, the scripts and `settings.json`, but none of their tests. Prettier reads the JavaScript. The syntax check runs `bash -n`, `node --check`, a Python compile or a JSON parse, by file type, and skips the `tests/` folders. So after changing one of those files, run the tests that read it, from Git Bash:
 
@@ -42,14 +42,14 @@ Three cases check Windows-only path rules and run only on Windows, so CI never r
 
 Run them from Git Bash. Most hook tests start `bash`, and from PowerShell that resolves to WSL; several test headers say so (for example `hooks/tests/market-hours.test.mjs`).
 
-41 test files import `node:test`: 30 in `scripts/weekly-review/tests/`, 7 in `hooks/tests/` and 4 in `scripts/tests/`. Six more files in `hooks/tests/` don't import it. They are plain scripts that print an `ok` or `FAIL` line per case, then `all N passed`, and exit 1 if any case failed.
+42 test files import `node:test`: 30 in `scripts/weekly-review/tests/`, 8 in `hooks/tests/` and 4 in `scripts/tests/`. Six more files in `hooks/tests/` don't import it. They are plain scripts that print an `ok` or `FAIL` line per case, then `all N passed`, and exit 1 if any case failed.
 
 Node 24 rejects a bare folder path (`node --test .claude/scripts/tests` fails with `Cannot find module`). Give it file paths, or a quoted glob so Node expands it on every shell.
 
 ```bash
 node --test ".claude/scripts/tests/*.test.mjs"
 node --test ".claude/scripts/weekly-review/tests/*.test.mjs"
-node --test .claude/hooks/tests/agent-watch.test.mjs .claude/hooks/tests/claim-gate.test.mjs .claude/hooks/tests/market-hours.test.mjs .claude/hooks/tests/memory-index-check.test.mjs .claude/hooks/tests/pipe-exit-guard.test.mjs .claude/hooks/tests/readonly-agent-guard.test.mjs
+node --test .claude/hooks/tests/agent-watch.test.mjs .claude/hooks/tests/claim-gate.test.mjs .claude/hooks/tests/market-hours.test.mjs .claude/hooks/tests/memory-index-check.test.mjs .claude/hooks/tests/pipe-exit-guard.test.mjs .claude/hooks/tests/question-prompt.test.mjs .claude/hooks/tests/readonly-agent-guard.test.mjs
 node --test .claude/hooks/tests/main-ff-after-push.test.mjs
 node .claude/hooks/tests/env-guard.test.mjs
 node .claude/hooks/tests/env-shell-guard.test.mjs
@@ -98,7 +98,7 @@ Once you accept Claude Code's folder trust prompt for a clone, `settings.json` r
 - After an Edit or Write of a `memory/MEMORY.md`, or a Bash command that names `MEMORY.md`, `memory-index-check.mjs` reads the index and keeps a copy of its long project lines in the temp folder. When a project line has grown past 150 characters, it tells Claude to shorten it. It blocks nothing and leaves the index as it is.
 - On every prompt, hooks inject a live git snapshot, the market status and a one-line reminder. At most once every 3 hours across all sessions, a prompt also gets the follow-up list's reminder, when a check is due, stuck or misnamed. `spec-review-waive.sh` and `agent-watch.sh` also read and append to logs in `.claude/state/`: the first to the review log, where it records the owner's review waiver, the second to its own agent-watch log. Both warn about a gate that let a turn end.
 - After an Agent call, when a subagent stops and when a teammate goes idle, `spec-review-record.sh` logs `spec-reviewer` runs in the review log. After an Agent or SendMessage call, `agent-watch-remind.mjs` prints the Monitor command to arm for a background agent. Both it and `agent-watch.sh` put instructions in Claude's context: arm that Monitor, and on a pending approval prompt send a push notification and lead the reply with an approval banner.
-- At the end of a turn, `spec-review-stop.sh` and `agent-watch.sh` can block it: a spec or plan was written without a review, or a background subagent runs with no watcher.
+- At the end of a turn, `spec-review-stop.sh`, `agent-watch.sh` and `question-prompt.sh` can block it: a spec or plan was written without a review, a background subagent runs with no watcher, or the last message asks you something in text instead of in a prompt. `question-prompt.sh` does nothing in a headless run, and logs each block in `.claude/state/`.
 - At session start, three things run. The first two run only for a new session; the third also on resume, clear and fork:
   - `node scripts/prune-merged-worktrees.mjs`, in the background. It removes finished worktrees under `.worktrees/` (not locked, every commit already in local `main`, clean, idle for 24 hours or more; the rules are in `scripts/_lib/prune-worktrees.mjs`). For each one it removes, it also deletes the local branch (`git branch -D`, only if the branch still points at the commit it checked). Removing a worktree deletes that worktree's ignored files with it (for example a `.env.local`, or a `node_modules` folder; a `node_modules` junction is unlinked, never followed). Only the gitignored `.superpowers/` ledger is copied out first, if the worktree has one, into `docs/tmp/worktree-ledgers/`; a worktree with ignored files under `docs/tmp/` is kept instead. At the end of a run it also runs `git worktree prune`, which clears the admin entry of any unlocked worktree whose folder is already gone. It appends its output to `.claude/worktree-prune.log`.
   - The weekly-review reminder, which prints one line when no report under `docs/tmp/weekly-review/` is newer than 7 days, but only in a checkout that has the weekly-review skill (`.claude/skills/weekly-review/SKILL.md`). That skill isn't published, so a fresh clone or a worktree gets nothing from it.
