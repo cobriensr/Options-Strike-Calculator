@@ -37,7 +37,7 @@ Neon confirms the data side in Phase 0.
 | Days | Cause | Evidence | Confidence |
 | --- | --- | --- | --- |
 | The 9 Fridays and eves, from 14:00 CT | The cron's first version had no `timeCheck`, so `cronGuard` defaulted to `isMarketHours()` (`api/_lib/cron-helpers.ts`). The last tick was 15:00 CT. A fire needs its full hour after it, so fires after 14:00 CT were never valued. | `a4272987f` (05-16) added the cron with that gate. `dbc29ebcc` removed it (author date 10-02, commit date 10-22). | confirmed by code |
-| 05-18 | Late-inserted fires. The detect crons failed at the open (`54d66db14`), and the replay `scripts/replay-lottery-fires-2026-05-18.ts` (`b42489b0c`, committed 16:16 CT) walked from 08:30 CT to its own run time (`REPLAY_END_UTC = new Date()`). It recovered 1,795 fires, the day's whole NULL count, so they were very likely all inserted after the day's last tick at 15:00 CT. On 05-19 the cron's 24 h floor (`CATCHUP_FLOOR_HOURS`, measured from `NOW()` on each tick) let each fire in only until 24 h after it fired, so fires before 09:00 CT never were. The ticks that could still reach the rest were 05-19's, in the timeout stretch below (`ff6979ee6`). The May cron had no `ORDER BY`; newest-first came with `b7911860f`. The replay seeded the cooldown from the DB, so 05-18 is not a duplicate day. | those commits; `vercel.json` at `a4272987f` | likely; Phase 0 (b) confirms with the rows' `inserted_at` |
+| 05-18 | Late-inserted fires. The detect crons failed at the open (`54d66db14`), and the replay `scripts/replay-lottery-fires-2026-05-18.ts` (`b42489b0c`, committed 16:16 CT) walked from 08:30 CT to its own run time (`REPLAY_END_UTC = new Date()`). It recovered 1,795 fires, the day's whole NULL count, which points to late inserts. But not all of them came late: `cron-followups-2026-11-03.md` records a wave2-labelled 05-18 lottery row at 09:40:40 CT, and wave2's first version (`75d404eb0`) labels only rows fired in the previous 70 min (`LOOKBACK_MIN`), so that fire was in the table by 10:50 CT, while the day's ticks still ran. Either those ticks failed or the cron did not run that day; the repo can't say which. On 05-19 the cron's 24 h floor (`CATCHUP_FLOOR_HOURS`, measured from `NOW()` on each tick) let each fire in only until 24 h after it fired, so fires before 09:00 CT never were. The ticks that could still reach the rest were 05-19's, in the timeout stretch below (`ff6979ee6`). The May cron had no `ORDER BY`; newest-first came with `b7911860f`. The replay seeded the cooldown from the DB, so 05-18 is not a duplicate day. | those commits; `vercel.json` at `a4272987f` | open; Phase 0 (b) settles it with the rows' `inserted_at` |
 | 05-26 | A Railway throughput dip. Its fires were recovered from the bot-eod parquet by `backfill_lottery_fires_for_ticker.py` (`1196cca6e`, 05-26 21:28 CT, +6,475 fires, +679 Silent Boom). The day's trades were re-ingested from the Full Tape on 05-27 (`457a382f0`, `scripts/backfill-ws-option-trades-2026-05-26.py`), with microsecond print times. It is also a replay-duplicate day (Open question 1). | those commits | likely |
 | 06-10 | uw-stream was down from 08:30 to 09:51 CT. The morning trades were loaded into `ws_option_trades` from a GEXBot EOD CSV with microsecond times (`scripts/backfill-ws-option-trades-2026-06-10.py`, `_parse_executed_at`). The fires were replayed at 21:30 CT (`6a5de1255`, 3,562 fires). Rows before 09:00 CT were already past the floor at the next morning's first tick; later ones could only be valued on 06-11. | those commits | likely |
 | 05-20 | Its fires were deleted and regenerated on 06-10 (`7a93656fa`), weeks past the floor. | `7a93656fa` | confirmed by code |
@@ -105,8 +105,8 @@ An hour with fewer than 100 valued fires of its own, including every hour of an 
 
 ### Script changes (Phase 1)
 
-1. **`REFERENCE_FIRST`** moves from 09-01 to 05-18, the first weekday the cron ran.
-   - Days before it were filled by `scripts/backfill_round_trip_score.py` (`a4272987f`) from the same tapes, so as references they would check the recompute against itself.
+1. **`REFERENCE_FIRST`** moves from 09-01 to 05-18, the first weekday after the cron landed (`a4272987f`, Sat 05-16).
+   - No row before it can hold a cron value, because of the cron's 24 h floor. The values that exist there were written by `scripts/backfill_round_trip_score.py` (`a4272987f`: `dte <= 7` rows with post-fire prints), so as references they would check the recompute against itself. Thousands of rows before 05-17 are still NULL (`2026-12-30-round-trip-older-days-backfill.md`, Phase 0).
    - Every trading day from 05-18 to 05-26 is a target (05-25 was a holiday), so in practice the earliest reference is 05-27.
    - `REFERENCE_LAST` stays 10-26.
 2. **`TARGET_DAYS`** gains the 20 dates and keeps the October six, so no target or filled day can serve as a reference.
@@ -133,6 +133,7 @@ The script writes trade-relevant history, so Phase 1 is an owner read (CLAUDE.md
   - NULL and valued counts;
   - the last valued fire;
   - for 06-10, the valued rows split into inserted-late and live (see "Microsecond-era days");
+  - for 05-18, the rows wave2 labelled with their `inserted_at`, and the valued Silent Boom count;
   - the neighbours' fire volume from 05-15 to 07-20. There are no fires from 07-23 to 09-04, and 07-22 is a partial day (`summer-gap-rebuild-2026-10-29.md`, "Edges", which also calls 07-21 normal). So 07-17's after-reference is 07-20, else 07-21.
 - (c) 05-26 duplicates: the share of lottery fires within 5 min of the same contract's previous fire. Live days run about 6–7%. A replay-corrupted day runs 32–53% (`2026-11-16-handoff-lottery-scoring-and-data-repairs.md`, 4.6).
 - (d) The first and last print of each target's and each reference's tape, and each tape's share of prints whose side comes out `no_side`.
@@ -181,6 +182,6 @@ Order: September Fridays, then June–July, then late May.
 - **`REFERENCE_FIRST` is 05-18, not 05-27.** The target list, not the constant, is what keeps 05-18..05-26 from serving as references. The constant states the real limit: cron-written values.
 - **The `no_side` guard's 10-point bar** (Phase 0 (d)) is an author call, checked against the recorded shares before Phase 2.
 - **No re-review after the spec review (12-31).** Every change settled a finding. It added a guard, widened the bracket exception by one date under the same rule, or corrected the causes. None changed the method. This follows the parent specs.
-- **Unverified:** that `scripts/backfill_round_trip_score.py` was never run for a day after 05-15.
-  - Its git history has only `a4272987f` (05-16) and a doc fix, and its input is a fixed EDA parquet, so a later run is unlikely.
-  - If it did run, that day's values are tape-derived, and (a)'s counts can't tell.
+- **Settled (12-31):** `scripts/backfill_round_trip_score.py` cannot have filled a day after 05-15.
+  - It takes no dates; it writes by `alert_id` from `ml/experiments/round-trip-suppression-eda/alert_features.parquet` (gitignored, regenerated by `notebook.py`).
+  - That file in the main checkout holds dates 01-02 to 05-15 and was last written 05-16 02:17 (read 12-31). Its git history has only `a4272987f` (05-16) and a doc fix.
