@@ -99,6 +99,7 @@ The owner was asked about the wrong model. The others get the same treatment bec
 **What this costs, and accepts:**
 
 - An instance that refreshed less than 15 minutes ago doesn't look at the manifest, so it scores with the last good model and reports `success` until its time runs out.
+- If Blob stops answering while an entry is bad, an instance that holds a last good model scores with it and that run reports `success`, as it does for any stale model. Sentry still gets the loader's event, and the next run that gets an answer reports `error` again.
 - For a short while after a retrain, an instance can hold an older good model than the record does. If the entry goes bad in that window, two versions score side by side. Each row names its own.
 - "Last good" means the last one that passed both checks, not one that scores well. If someone edits the manifest by hand to leave a bad model and gets the entry wrong, the bad model goes on scoring. D4 makes the rollback script refuse that.
 - With Upstash down as well, or nothing recorded, a cold instance has no scores, as today.
@@ -190,7 +191,7 @@ Each is one commit on `fix/takeit-model-identity`. They ship in one push.
 
 - Create: `scripts/_lib/takeit-bundles.mjs`, `scripts/_lib/takeit-bundles.test.mjs`, `scripts/_lib/upload-takeit-bundles.test.mjs`.
 - Modify: `scripts/upload_takeit_bundles.mjs`, the Take-It line of `scripts/README.md`.
-- The module holds what both scripts share: the path rule, the version pattern, the identity check, and reading a blob by its exact path (absent, or its bytes, or an error). It imports `list` from `@vercel/blob` and Node built-ins, nothing else, because the retrain job installs only that package. It doesn't import `put`: `unchecked-writers.test.mjs` fails on a new `.mjs` that does, and the uploads stay in the two scripts that are already waived.
+- The module holds what both scripts share: the path rule, the version pattern, the identity check, and reading a blob by its exact path (absent, or its bytes, or an error). It imports `list` from `@vercel/blob` and Node built-ins, nothing else, so the retrain job, which runs `npm install @vercel/blob@3.0.1` for this step, needs no other package. It doesn't import `put`: `unchecked-writers.test.mjs` fails on a new `.mjs` that does, and the uploads stay in the two scripts that are already waived.
 - The tests of a script import it with `@vercel/blob`, `fetch` and its input files mocked at the module boundary. So the scripts wait for their work with a top-level `await` and set `process.exitCode` instead of calling `process.exit`.
 - The uploader's header stops recommending a hand edit of the manifest and names `make takeit-rollback`, which checks its target.
 - Upload tests: both new; one already there with the same bytes; one there with different bytes (nothing written, manifest untouched); the wrong `alert_type` in a file (nothing uploaded); a bad version; a failed `put` (manifest untouched); a failed read of the existing file (stops, never "treat as absent"); the old and new paths are printed; a missing manifest prints "none" and is written; a manifest that isn't JSON prints "unreadable" and is replaced; a failed manifest request stops the run (manifest untouched).
@@ -201,6 +202,14 @@ Each is one commit on `fix/takeit-model-identity`. They ship in one push.
 - Modify: `scripts/takeit-rollback.mjs`, `docs/runbooks/takeit-rollback.md` (what the crons do while an entry is bad; the path form; the script now checks the target; an upload undoes a rollback; if a retrain moved the `takeit` weights pointer, move it back with the model; "Confirm propagation" says the detect crons log the version they score with, and they don't, so it points to `takeit_model_version` on new rows instead).
 - Same environment variables, output and exit codes as today, plus the new refusal.
 - Tests: a good flip; the other feed's path; a missing blob; a file whose version doesn't give its path; a dry run with a bad target exits 1; a dry run with a good one writes nothing; no arguments only prints.
+
+## As built (2026-12-31)
+
+- Phase 1 also changed the header comment of `api/_lib/last-good-cache.ts`, which named one caller of `readLastGood`. `fetchFailureKind` returns `error` for a refused file before it reaches the Blob `instanceof` checks.
+- Phase 3 also changed the path comment in the loader's header.
+- The uploader's missing-token message now starts with `upload failed:`, as its other failures do.
+- The detect crons' `takeitPrefetchFailures` count is 1 for a run that scored with a last good model.
+- A last small commit: a model loaded from the record never replaces one that another run cached meanwhile, and the crons' log line says "scoring with" because it is written before anything is scored.
 
 ## Data dependencies
 
