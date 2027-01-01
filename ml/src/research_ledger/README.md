@@ -222,6 +222,8 @@ A stored plan is read by `parse_plan` alone, not by today's policy, with one flo
   - a historical verdict that cannot be computed (the report names the run and why);
   - a forward run the plan's [accountability rules](#forward-runs) reject;
   - a forward run that records a variant that is no candidate or rival, or a candidate or rival with other params than the counted confirmatory run's, whatever its status, or an `ok` or `incomplete` one that does not record every candidate and rival;
+  - a forward run whose start names another run than the counted confirmatory one as the source of its candidates, or names none;
+  - a forward verdict's run whose recomputed sets differ from what it recorded (a candidate's state, sessions with trades, trades or last session), or hold a session it recorded as pending, or whose `forward` block cannot be read;
   - forward candidates that could not be picked (one problem when the historical verdict already failed for the same run);
   - a forward verdict that cannot be computed;
   - a later `ok` forward run whose rows could not be compared;
@@ -391,7 +393,7 @@ note         {schema, study, run_id, text, author_kind, claudecode, hostname, cl
 
 - `mode` is `exploratory` for a study run, `confirmatory` or `forward` for a study run under a locked plan, and `scheduled` for a nightly parent.
 - A confirmatory or forward run's `start.json` also holds `plan_id` and `plan_sha256`, and its `finish.json` holds `code_check`. The other modes' records have none of the three.
-- A forward run's records also hold a `forward` block each. In `start.json` it is `{locked_at_utc, counted_run_id, candidates}`. In `finish.json` it is `{eligible_through, fill_check, candidates: [{name, state, with_trades, trades, last_session}], pending, stuck, fill_error}`, and it is absent when a candidate or rival is not recorded or lacks an eligible session's row.
+- A forward run's records also hold a `forward` block each. In `start.json` it is `{locked_at_utc, counted_run_id, candidates, pending_at_start}`, the last being the eligible sessions the fill check left pending before the study read anything. In `finish.json` it is `{eligible_through, fill_check, candidates: [{name, state, with_trades, trades, last_session}], pending, stuck, fill_error}`, and it is absent when a candidate or rival is not recorded or lacks an eligible session's row.
 - `seeds` is a list, or `null`. `railway_deployment_id` is `RAILWAY_DEPLOYMENT_ID` or `null`.
 - Each `git` field is read from the checkout the package sits in, never the current folder, and is the string `"unknown"` when git cannot answer (as in the nightly image).
 - `lock_verified: false` means the lock check found a key that could be overwritten. The run still goes ahead, with a warning on stderr; run `verify-lock`.
