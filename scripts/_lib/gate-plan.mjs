@@ -273,6 +273,8 @@ export const AREA_PATTERNS = Object.freeze({
     'nightly/tests/fixtures/stored_values_sql.json',
     'docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md',
     '.github/workflows/ci.yml',
+    // ci-split.test.mjs holds the full gate on GitHub to review:steps.
+    '.github/workflows/full-gate.yml',
     // private-content.hook.test.mjs reads its "Push scan setup" lines. Markdown
     // is `docs`, which runs nothing, so without this entry an edit to the
     // README would run no test; `guarded` comes ahead of `docs` in AREAS.
@@ -505,6 +507,11 @@ export const RULES = Object.freeze(
         'scripts/_lib/deploy-gate.test.mjs',
       ],
       why: "deploy-gate.test.mjs pins the Deploy Gate job's name and if:; ci-split.test.mjs pins the split jobs against review:steps",
+    },
+    {
+      pattern: '.github/workflows/full-gate.yml',
+      tests: [CI_SPLIT_TEST],
+      why: 'ci-split.test.mjs holds its jobs to review:steps, and pins its trigger, permissions, runners and step conditions',
     },
     {
       pattern: 'scripts/README.md',

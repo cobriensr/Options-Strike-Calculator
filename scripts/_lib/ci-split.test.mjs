@@ -18,6 +18,10 @@ import { AREA_PATTERNS, TOOLING_PATTERNS, classifyPath } from './gate-plan.mjs';
  * Spec: docs/superpowers/specs/2026-12-05-ci-test-split-design.md, "Kept in
  * step by a test", "Folders the local gate never formats" and "Gate-tiers
  * classification fixes in the same work".
+ *
+ * The last blocks hold `.github/workflows/full-gate.yml`, the full gate on
+ * GitHub's Windows runners, to `review:steps` too (spec:
+ * docs/superpowers/specs/2026-12-31-github-full-gates-design.md).
  */
 
 // vitest runs from the repo root (same convention as eslint-api-guard.test.mjs).
@@ -145,42 +149,56 @@ describe('vitest.shard.config.ts', () => {
   });
 });
 
+/** A workflow's lines that say something: no blank line, no comment line. */
+function codeLines(text) {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim() !== '' && !line.trimStart().startsWith('#'));
+}
+
 /**
- * A line reader for one job of ci.yml, test-local on purpose: no YAML parser is
- * installed, and adding one means two `global` files and new audit surface.
- * It reads the forms the spec's "How the test reads ci.yml" names and throws
- * `ci.yml job <id>: <what>` on any other, so a reformatted ci.yml fails here
- * loudly instead of reading as something it is not (in the style of
+ * A line reader for one job of a workflow, test-local on purpose: no YAML
+ * parser is installed, and adding one means two `global` files and new audit
+ * surface. It reads the forms the spec's "How the test reads ci.yml" names and
+ * throws `<file> job <id>: <what>` on any other, so a reformatted workflow
+ * fails here loudly instead of reading as something it is not (in the style of
  * `ciJobField` in deploy-gate.test.mjs).
  *
  * The job runs from its two-space `<id>:` line to the next line indented two
  * spaces or less. Blank lines and comment lines are dropped first, so neither
  * ends a job. Then, by indent:
- * - 4 spaces: a job key, wherever it sits. `name:`, `needs:`, `if:` and
- *   `timeout-minutes:` are kept, `steps:` opens the step list, `env:` opens a
- *   block of entries, and any other key closes the section (its deeper lines
- *   are skipped), apart from `fail-fast:` and `shard:` under `strategy:` (the
- *   latter under `matrix:`).
+ * - 4 spaces: a job key, wherever it sits. `name:`, `needs:`, `if:`,
+ *   `runs-on:` and `timeout-minutes:` are kept, `steps:` opens the step list,
+ *   `env:` opens a block of entries, and any other key closes the section (its
+ *   deeper lines are skipped), apart from `fail-fast:` and `shard:` under
+ *   `strategy:` (the latter under `matrix:`). A matrix `include:` or
+ *   `exclude:` throws, because the shard list would no longer be what runs.
  * - 6 spaces, under `env:`: an entry, `KEY: value`.
  * - 6 spaces, in the step list: `- ` opens a step, and the text after the dash
  *   is that step's first key.
- * - 8 spaces: a step key. `uses`, `run`, `if` and `timeout-minutes` are kept,
- *   the rest skipped.
- * - 10 spaces: an entry of the step key above it, kept only under `with:`.
+ * - 8 spaces: a step key. `name`, `id`, `uses`, `run`, `if`, `env` and
+ *   `timeout-minutes` are kept, the rest skipped.
+ * - 10 spaces: an entry of the step key above it, kept under `with:` and
+ *   `env:`.
  *
  * A key the job doesn't set is absent from the result, never defaulted.
+ * `required` names the job keys that must be there; ci.yml's jobs all set
+ * `needs:` and `if:`.
  *
- * @returns {{ name?: string, needs: string[], if: string, timeout?: number,
- *   env?: Record<string, string>, failFast?: boolean, shards?: number[],
- *   steps: Array<{ uses?: string, run?: string, if?: string, timeout?: number,
- *   with: Record<string, string> }> }}
+ * @returns {{ name?: string, needs?: string[], if?: string, runsOn?: string,
+ *   timeout?: number, env?: Record<string, string>, failFast?: boolean,
+ *   shards?: number[], steps: Array<{ name?: string, id?: string,
+ *   uses?: string, run?: string, if?: string, timeout?: number,
+ *   env?: Record<string, string>, with: Record<string, string> }> }}
  */
-function readCiJob(text, id) {
-  const fail = (what) => new Error(`ci.yml job ${id}: ${what}`);
-  const lines = text
-    .split(/\r?\n/)
-    .map((line) => line.trimEnd())
-    .filter((line) => line.trim() !== '' && !line.trimStart().startsWith('#'));
+function readCiJob(
+  text,
+  id,
+  { file = 'ci.yml', required = ['needs', 'if'] } = {},
+) {
+  const fail = (what) => new Error(`${file} job ${id}: ${what}`);
+  const lines = codeLines(text);
   const start = lines.indexOf(`  ${id}:`);
   if (start === -1) throw fail('not found');
 
@@ -198,10 +216,27 @@ function readCiJob(text, id) {
       readStepLine(indent, content, job, at, fail);
   }
 
-  if (!job.needs) throw fail('has no needs:');
-  if (job.if === undefined) throw fail('has no if:');
+  for (const key of required) {
+    if (job[key] === undefined) throw fail(`has no ${key}:`);
+  }
   if (job.steps.length === 0) throw fail('has no steps:');
   return job;
+}
+
+/**
+ * The lines under one top-level key of a workflow, as written, without blank
+ * and comment lines. It reads the block form alone, `<key>:` on its own line,
+ * and throws on anything else.
+ *
+ * @returns {string[]}
+ */
+function readTopBlock(text, key, file = 'ci.yml') {
+  const lines = codeLines(text);
+  const start = lines.indexOf(`${key}:`);
+  if (start === -1) throw new Error(`${file} ${key}: not found as a block`);
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((line) => !line.startsWith(' '));
+  return end === -1 ? rest : rest.slice(0, end);
 }
 
 const BLOCK_SCALARS = new Set(['|', '>', '|-', '>-', '|+', '>+']);
@@ -266,6 +301,8 @@ function readJobKey(content, job, at, fail) {
     job.if = oneLine(value, 'if', fail);
   } else if (key === 'name') {
     job.name = oneLine(value, 'name', fail);
+  } else if (key === 'runs-on') {
+    job.runsOn = oneLine(value, 'runs-on', fail);
   } else if (key === 'timeout-minutes') {
     job.timeout = wholeNumber(value, 'timeout-minutes', fail);
   } else if (key === 'env') {
@@ -293,13 +330,21 @@ function readStrategy(indent, content, job, at, fail) {
     if (pair[0] === 'fail-fast') {
       job.failFast = readBoolean(pair[1], 'fail-fast', fail);
     }
-  } else if (indent === 8 && at.matrix && pair[0] === 'shard') {
-    const list = flowList(pair[1]);
-    if (!list?.every((item) => /^\d+$/.test(item))) {
-      throw fail('shard is not a one-line flow list of numbers');
-    }
-    job.shards = list.map(Number);
+  } else if (indent === 8 && at.matrix) {
+    readMatrixKey(pair, job, fail);
   }
+}
+
+function readMatrixKey([key, value], job, fail) {
+  if (key === 'include' || key === 'exclude') {
+    throw fail(`matrix ${key} changes which shards run`);
+  }
+  if (key !== 'shard') return;
+  const list = flowList(value);
+  if (!list?.every((item) => /^\d+$/.test(item))) {
+    throw fail('shard is not a one-line flow list of numbers');
+  }
+  job.shards = list.map(Number);
 }
 
 function readStepLine(indent, content, job, at, fail) {
@@ -311,6 +356,8 @@ function readStepLine(indent, content, job, at, fail) {
     readStepKey(content, at, fail);
   } else if (indent === 10 && at.step) {
     readStepEntry(content, at, fail);
+  } else if (indent > 10 && at.key === 'env') {
+    throw fail('step env continues on another line');
   }
 }
 
@@ -319,25 +366,35 @@ function readStepKey(text, at, fail) {
   at.key = pair ? pair[0] : '';
   if (!pair || !at.step) return;
   if (at.key === 'uses') at.step.uses = unquote(pair[1]);
+  else if (at.key === 'name') {
+    at.step.name = oneLine(pair[1], 'step name', fail);
+  } else if (at.key === 'id') at.step.id = oneLine(pair[1], 'step id', fail);
   else if (at.key === 'run') at.step.run = oneLine(pair[1], 'run', fail);
   else if (at.key === 'if') at.step.if = oneLine(pair[1], 'step if', fail);
   else if (at.key === 'timeout-minutes') {
     at.step.timeout = wholeNumber(pair[1], 'step timeout-minutes', fail);
+  } else if (at.key === 'env') {
+    if (pair[1] !== '') {
+      throw fail('step env is not a block of KEY: value lines');
+    }
+    at.step.env = {};
   }
 }
 
 function readStepEntry(content, at, fail) {
   if (at.key === 'run') throw fail('run continues on another line');
-  const pair = at.key === 'with' ? splitKey(content) : null;
+  const block =
+    at.key === 'with' || at.key === 'env' ? at.step[at.key] : undefined;
+  const pair = block ? splitKey(content) : null;
   if (!pair) return;
   if (BLOCK_SCALARS.has(pair[1])) {
-    throw fail(`with ${pair[0]} is a block scalar`);
+    throw fail(`${at.key} ${pair[0]} is a block scalar`);
   }
-  at.step.with[pair[0]] = unquote(pair[1]);
+  block[pair[0]] = unquote(pair[1]);
 }
 
-// A job in the shape ci.yml keeps for the jobs this file reads, with the keys
-// the reader skips (a step's `env:` and a matrix `os:`) mixed in among the ones
+// A job in the shape ci.yml keeps for the jobs this file reads, with keys the
+// reader skips (a step's `shell:` and a matrix `os:`) mixed in among the ones
 // it reads. A second job follows it.
 const JOB_X = [
   'jobs:',
@@ -360,9 +417,12 @@ const JOB_X = [
   '          name: blob-${{ matrix.shard }}',
   "          retention-days: '7'",
   '      - name: Install',
+  '        id: install',
   '        timeout-minutes: 5',
+  '        shell: bash',
   '        env:',
   '          TOKEN: abc',
+  "          TEMP: '${{ runner.temp }}'",
   '        run: npm ci',
   '      - run: "npm test"',
   '  y:',
@@ -375,6 +435,7 @@ const JOB_X_RESULT = {
   name: 'Job X',
   needs: ['changes', 'app'],
   if: "a == 'b'",
+  runsOn: 'ubuntu-latest',
   env: { FORCE: 'true' },
   failFast: false,
   shards: [1, 2],
@@ -384,7 +445,14 @@ const JOB_X_RESULT = {
       if: 'always()',
       with: { name: 'blob-${{ matrix.shard }}', 'retention-days': '7' },
     },
-    { run: 'npm ci', timeout: 5, with: {} },
+    {
+      name: 'Install',
+      id: 'install',
+      run: 'npm ci',
+      timeout: 5,
+      env: { TOKEN: 'abc', TEMP: '${{ runner.temp }}' },
+      with: {},
+    },
     { run: 'npm test', with: {} },
   ],
 };
@@ -437,7 +505,7 @@ describe('readCiJob', () => {
       },
       steps: [
         { if: 'failure()', run: 'one', with: {} },
-        { timeout: 15, run: 'two', with: {} },
+        { name: 'Slow', timeout: 15, run: 'two', with: {} },
       ],
     });
   });
@@ -649,6 +717,78 @@ describe('readCiJob', () => {
   it('throws on a missing job', () => {
     expect(() => readCiJob(lf(JOB_X), 'nope')).toThrow(
       /ci.yml job nope: not found/,
+    );
+  });
+  it('reads a job with no needs: or if: when neither is required', () => {
+    const job = readCiJob(jobX(...STEPS), 'x', { required: [] });
+    expect(job).toStrictEqual({ steps: [{ run: 'one', with: {} }] });
+  });
+  it('names the file it was given, and the keys it was told to require', () => {
+    const options = { file: 'other.yml', required: ['runsOn'] };
+    expect(() => readCiJob(jobX(...STEPS), 'x', options)).toThrow(
+      'other.yml job x: has no runsOn:',
+    );
+  });
+  it('reads a step env: with no entries as empty', () => {
+    const text = jobX(NEEDS, IF, ...STEPS, '        env:');
+    expect(readCiJob(text, 'x').steps[0].env).toEqual({});
+  });
+  it.each([
+    ['runs-on:', ['    runs-on:', '      - self-hosted'], /runs-on/],
+    ['step name', ['    steps:', '      - name: >-'], /step name/],
+    ['step id', ['    steps:', '      - id: |'], /step id/],
+    ['step env', ['    steps:', '      - env: { A: b }'], /step env is not a/],
+    [
+      'step env value',
+      ['    steps:', '      - env:', '          A: |', '            x'],
+      /env A is a block scalar/,
+    ],
+    [
+      'step env continuation',
+      ['    steps:', '      - env:', '          A: one', '            two'],
+      /step env continues on another line/,
+    ],
+    [
+      'matrix exclude:',
+      ['    strategy:', '      matrix:', '        exclude:'],
+      /matrix exclude/,
+    ],
+    [
+      'matrix include:',
+      ['    strategy:', '      matrix:', '        include:'],
+      /matrix include/,
+    ],
+  ])('throws on a %s it cannot read', (_what, body, message) => {
+    const text = jobX(NEEDS, IF, ...body, ...STEPS);
+    expect(() => readCiJob(text, 'x')).toThrow(message);
+  });
+});
+
+describe('readTopBlock', () => {
+  const WORKFLOW = lf([
+    'name: X',
+    '',
+    'on:',
+    '  push:',
+    '# not a line of it',
+    "    tags: ['a']",
+    '',
+    'permissions:',
+    '  contents: read',
+  ]);
+  it('reads the lines under a key, to the next top-level key', () => {
+    expect(readTopBlock(WORKFLOW, 'on')).toEqual([
+      '  push:',
+      "    tags: ['a']",
+    ]);
+  });
+  it('reads the last key to the end of the file, CRLF too', () => {
+    const crlf = WORKFLOW.replaceAll('\n', '\r\n');
+    expect(readTopBlock(crlf, 'permissions')).toEqual(['  contents: read']);
+  });
+  it.each(['on: [push]', 'on: push'])('throws on "%s"', (line) => {
+    expect(() => readTopBlock(line, 'on', 'x.yml')).toThrow(
+      'x.yml on: not found as a block',
     );
   });
 });
@@ -1167,6 +1307,282 @@ describe('.github/workflows/ci.yml job settings', () => {
       'scripts-vitest': 'Scripts Tests (Vitest)',
       app: 'App Quality Gate',
       e2e: `E2E Tests (\${{ matrix.shard }}/${e2eCount})`,
+    });
+  });
+});
+
+// The full gate on GitHub's Windows runners. A pass there is to seal a tree as
+// a local full gate does, so these pins hold two things: it runs every check of
+// review:steps, and no job can end in success with a check skipped, ignored or
+// run on another tree.
+const FULL_GATE_YML = readFileSync(
+  path.join(ROOT, '.github/workflows/full-gate.yml'),
+  'utf8',
+);
+const gateJob = (id) =>
+  readCiJob(FULL_GATE_YML, id, { file: 'full-gate.yml', required: [] });
+const gateBlock = (key) => readTopBlock(FULL_GATE_YML, key, 'full-gate.yml');
+const gateLines = (pattern) =>
+  codeLines(FULL_GATE_YML).filter((line) => pattern.test(line));
+const GATE_JOB_IDS = ['checks', 'app-tests', 'scripts', 'verdict'];
+const fromGate = (pick) =>
+  Object.fromEntries(GATE_JOB_IDS.map((id) => [id, pick(gateJob(id))]));
+
+// review:steps without the local gate's own bookkeeping: `clear`, the scripts
+// stage marker and `seal`. The workflow must run all the rest.
+const GATE_ONLY =
+  /^node scripts\/review-gate\.mjs (?:clear|stage scripts-vitest|seal)$/;
+const CHECK_SEGMENTS = SEGMENTS.filter((segment) => !GATE_ONLY.test(segment));
+const [
+  TYPE_CHECK,
+  ESLINT,
+  PRETTIER,
+  TOOLING_SYNTAX,
+  VITE_BUILD,
+  BUILD_OUTPUT,
+  APP_RUN,
+  COVERAGE_FLOOR,
+  SCRIPTS_RUN,
+] = CHECK_SEGMENTS;
+
+const LINE_ENDINGS = 'git config --global core.autocrlf input';
+const CHECKOUT = 'actions/checkout@v6';
+const SETUP_PYTHON = 'actions/setup-python@v6';
+const SETUP = [LINE_ENDINGS, CHECKOUT, 'actions/setup-node@v6', 'npm ci'];
+/** Every step of a job, as the action it uses or the command it runs. */
+const sequence = (job) =>
+  job.steps.map((step) => step.uses ?? npx(step.run ?? ''));
+
+describe('.github/workflows/full-gate.yml against review:steps', () => {
+  it('leaves out only clear, the stage marker and seal', () => {
+    expect(CHECK_SEGMENTS).toHaveLength(9);
+    expect(SEGMENTS).toHaveLength(CHECK_SEGMENTS.length + 3);
+  });
+
+  // The local chain writes with Prettier; a runner can only check.
+  it('checks runs segments 2-7 after the setup, with Prettier checking', () => {
+    expect(sequence(gateJob('checks'))).toEqual([
+      ...SETUP,
+      TYPE_CHECK,
+      ESLINT,
+      PRETTIER.replace('prettier --write', 'prettier --check'),
+      SETUP_PYTHON,
+      TOOLING_SYNTAX,
+      VITE_BUILD,
+      BUILD_OUTPUT,
+    ]);
+    expect(withOf(gateJob('checks'), SETUP_PYTHON)).toEqual({
+      'python-version': '3.14',
+    });
+  });
+
+  it('each app shard runs segment 8 with the shard flags', () => {
+    const job = gateJob('app-tests');
+    expect(sequence(job)).toEqual([
+      ...SETUP,
+      `${APP_RUN} --config vitest.shard.config.ts --shard=\${{ matrix.shard }}/${job.shards?.length} --reporter=default --reporter=blob --reporter=github-actions`,
+      'actions/upload-artifact@v7',
+    ]);
+  });
+
+  it('each scripts shard runs segment 11 with the shard flag', () => {
+    const job = gateJob('scripts');
+    expect(sequence(job)).toEqual([
+      ...SETUP,
+      `${SCRIPTS_RUN} --shard=\${{ matrix.shard }}/${job.shards?.length}`,
+    ]);
+  });
+
+  it('verdict counts a blob for every app shard, merges them, then runs segment 9', () => {
+    const shards = gateJob('app-tests').shards?.length;
+    expect(sequence(gateJob('verdict'))).toEqual([
+      ...SETUP,
+      'actions/download-artifact@v8',
+      `test "$(ls .vitest-reports | wc -l)" -eq ${shards}`,
+      `${APP_RUN} --merge-reports`,
+      COVERAGE_FLOOR,
+    ]);
+  });
+
+  it('the shard lists run 1..N, and a failed shard stops no other', () => {
+    for (const id of ['app-tests', 'scripts']) {
+      const { shards, failFast } = gateJob(id);
+      expect(shards.length, id).toBeGreaterThanOrEqual(2);
+      expect(shards, id).toEqual(oneTo(shards.length));
+      expect(failFast, id).toBe(false);
+    }
+  });
+
+  it('the artifact steps take each blob from its shard to the verdict', () => {
+    expect(withOf(gateJob('app-tests'), 'actions/upload-artifact@v7')).toEqual({
+      name: 'gate-blob-${{ matrix.shard }}',
+      path: '.vitest-reports/',
+      'include-hidden-files': 'true',
+      'if-no-files-found': 'error',
+      'retention-days': '1',
+      overwrite: 'true',
+    });
+    expect(withOf(gateJob('verdict'), 'actions/download-artifact@v8')).toEqual({
+      pattern: 'gate-blob-*',
+      'merge-multiple': 'true',
+      path: '.vitest-reports/',
+    });
+  });
+
+  // The outcome table (spec, "The command", step 6) reads jobs and steps by
+  // these names.
+  it('has the four jobs the outcome table reads, under their names', () => {
+    expect(gateBlock('jobs').filter((line) => !/^ {3}/.test(line))).toEqual(
+      GATE_JOB_IDS.map((id) => `  ${id}:`),
+    );
+    const app = gateJob('app-tests').shards?.length;
+    const scripts = gateJob('scripts').shards?.length;
+    expect(fromGate((job) => job.name)).toEqual({
+      checks: 'Gate Checks',
+      'app-tests': `Gate App Tests (\${{ matrix.shard }}/${app})`,
+      scripts: `Gate Scripts Tests (\${{ matrix.shard }}/${scripts})`,
+      verdict: 'Gate Verdict',
+    });
+  });
+
+  it('names the steps as the outcome table reads them', () => {
+    const named = fromGate((job) =>
+      job.steps.filter((step) => step.run !== undefined).map((s) => s.name),
+    );
+    const setup = ['Line endings', 'Install dependencies'];
+    expect(named).toEqual({
+      checks: [
+        ...setup,
+        'Type-check',
+        'ESLint',
+        'Prettier',
+        'Tooling syntax',
+        'Build',
+        'Build output',
+      ],
+      'app-tests': [...setup, 'Vitest shard'],
+      scripts: [...setup, 'Scripts tests'],
+      verdict: [
+        ...setup,
+        "Every shard's blob arrived",
+        'Merge shards (thresholds, lcov)',
+        'Coverage floor',
+      ],
+    });
+  });
+
+  // No `if:` on verdict: it runs only when all three passed. The others need
+  // nothing, so one run shows every failure.
+  it('verdict needs the three other jobs and no job has an if:', () => {
+    expect(fromGate((job) => job.needs)).toStrictEqual({
+      checks: undefined,
+      'app-tests': undefined,
+      scripts: undefined,
+      verdict: ['checks', 'app-tests', 'scripts'],
+    });
+    for (const id of GATE_JOB_IDS) expect(gateJob(id).if, id).toBeUndefined();
+  });
+});
+
+// A step that was skipped leaves its job in success, so a condition that never
+// holds would pass a gate that checked nothing. Hence the ids and the exact
+// conditions.
+describe('.github/workflows/full-gate.yml step conditions', () => {
+  const AFTER_INSTALL =
+    "${{ !cancelled() && steps.install.outcome == 'success' }}";
+  const AFTER_PYTHON =
+    "${{ !cancelled() && steps.install.outcome == 'success' && steps.python.outcome == 'success' }}";
+  const conditions = (job) =>
+    job.steps
+      .filter((step) => step.id !== undefined || step.if !== undefined)
+      .map((step) => ({
+        step: step.name ?? step.uses,
+        id: step.id,
+        if: step.if,
+      }));
+
+  it('runs each check after a failed one, but none after a failed npm ci', () => {
+    expect(conditions(gateJob('checks'))).toEqual([
+      { step: 'Install dependencies', id: 'install' },
+      { step: 'Type-check', if: AFTER_INSTALL },
+      { step: 'ESLint', if: AFTER_INSTALL },
+      { step: 'Prettier', if: AFTER_INSTALL },
+      { step: SETUP_PYTHON, id: 'python', if: '${{ !cancelled() }}' },
+      { step: 'Tooling syntax', if: AFTER_PYTHON },
+      { step: 'Build', if: AFTER_INSTALL },
+      { step: 'Build output', if: AFTER_INSTALL },
+    ]);
+  });
+
+  it.each(['app-tests', 'scripts', 'verdict'])(
+    '%s skips every later step after a failed one',
+    (id) => {
+      expect(conditions(gateJob(id))).toEqual([]);
+    },
+  );
+
+  it('lets no failed step or job pass', () => {
+    expect(gateLines(/continue-on-error/)).toEqual([]);
+  });
+});
+
+describe('.github/workflows/full-gate.yml trigger, reach and runners', () => {
+  it('starts only on a pushed tag full-gate/**', () => {
+    expect(gateBlock('on')).toEqual([
+      '  push:',
+      '    tags:',
+      "      - 'full-gate/**'",
+    ]);
+  });
+
+  // A job-level `permissions:` would replace the workflow's, so the top-level
+  // one is the only line that may name it.
+  it('can only read the repo, in every job', () => {
+    expect(gateBlock('permissions')).toEqual(['  contents: read']);
+    expect(gateLines(/permissions/)).toEqual(['permissions:']);
+  });
+
+  it('names no secret and no token', () => {
+    expect(gateLines(/secrets|github\.token/i)).toEqual([]);
+  });
+
+  it('runs every job on windows-latest, under Git Bash', () => {
+    expect(fromGate((job) => job.runsOn)).toEqual(
+      fromGate(() => 'windows-latest'),
+    );
+    expect(gateBlock('defaults')).toEqual(['  run:', '    shell: bash']);
+    expect(gateLines(/\bshell:/)).toEqual(['    shell: bash']);
+  });
+
+  it.each(GATE_JOB_IDS)(
+    '%s sets the line endings before its checkout',
+    (id) => {
+      const { steps } = gateJob(id);
+      const set = steps.findIndex((step) => step.run === LINE_ENDINGS);
+      const checkout = steps.findIndex((step) => step.uses === CHECKOUT);
+      expect(set).toBeGreaterThanOrEqual(0);
+      expect(set).toBeLessThan(checkout);
+      expect(steps[set].if).toBeUndefined();
+    },
+  );
+
+  // No `ref:`, so the checkout is the commit of the pushed tag.
+  it.each(GATE_JOB_IDS)('%s checks out the tagged commit', (id) => {
+    expect(withOf(gateJob(id), CHECKOUT)).toEqual({
+      'fetch-depth': '1',
+      'persist-credentials': 'false',
+    });
+  });
+
+  // The runner's own TEMP is a short 8.3 path, which one scripts test fails
+  // under.
+  it('runs the scripts tests with TEMP and TMP in the runner temp', () => {
+    const step = gateJob('scripts').steps.find((s) =>
+      s.run?.includes(SCRIPTS_RUN),
+    );
+    expect(step?.env).toEqual({
+      TEMP: '${{ runner.temp }}',
+      TMP: '${{ runner.temp }}',
     });
   });
 });

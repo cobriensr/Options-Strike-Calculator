@@ -1,0 +1,194 @@
+# The full commit gate (package.json's review:steps) on GitHub's Windows
+# runners, for a snapshot pushed as a `full-gate/` tag, which is the only thing
+# that starts it. The local command that pushes the tag and reads the result,
+# `npm run review -- --github`, comes with Phase 4 of
+# docs/superpowers/specs/2026-12-31-github-full-gates-design.md.
+# It uses no secrets and can only read the repo. ci-split.test.mjs (in
+# scripts/_lib/) holds its jobs to review:steps.
+name: Full Gate
+
+on:
+  push:
+    tags:
+      - 'full-gate/**'
+
+permissions:
+  contents: read
+
+# Git Bash, the shell the local gate runs its steps under.
+defaults:
+  run:
+    shell: bash
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  NODE_OPTIONS: '--max-old-space-size=6144'
+
+jobs:
+  checks:
+    name: Gate Checks
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      # As on the owner's machine. The runner's default would check out files
+      # that .gitattributes doesn't name with CRLF, which Prettier rejects.
+      - name: Line endings
+        run: git config --global core.autocrlf input
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        id: install
+        run: npm ci
+
+      # A check runs even if an earlier one failed, so one run shows them all.
+      # None runs unless `npm ci` passed: after a broken install every check
+      # would fail, and the run would read as a failed gate rather than as one
+      # with no result.
+      - name: Type-check
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run type-check
+
+      - name: ESLint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npx eslint . --cache --cache-strategy content --cache-location .cache/eslint/
+
+      - name: Prettier
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npx prettier --check --cache --cache-location .cache/prettier/.prettier-cache "**/*.{ts,tsx,js,jsx,mjs,cjs}"
+
+      - uses: actions/setup-python@v6
+        id: python
+        if: ${{ !cancelled() }}
+        with:
+          python-version: '3.14'
+
+      - name: Tooling syntax
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.python.outcome == 'success' }}
+        run: node scripts/check-tooling-syntax.mjs
+
+      - name: Build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npx vite build
+
+      - name: Build output
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: node scripts/check-build-output.mjs
+
+  app-tests:
+    name: Gate App Tests (${{ matrix.shard }}/4)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Line endings
+        run: git config --global core.autocrlf input
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Vitest shard
+        run: npx vitest run --coverage --config vitest.shard.config.ts --shard=${{ matrix.shard }}/4 --reporter=default --reporter=blob --reporter=github-actions
+
+      - name: Upload blob
+        uses: actions/upload-artifact@v7
+        with:
+          name: gate-blob-${{ matrix.shard }}
+          path: .vitest-reports/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  scripts:
+    name: Gate Scripts Tests (${{ matrix.shard }}/3)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - name: Line endings
+        run: git config --global core.autocrlf input
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The runner's own TEMP is a short 8.3 path (RUNNER~1). A test that compares
+      # a temp path with the one TypeScript resolves fails under it.
+      - name: Scripts tests
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: npx vitest run --config vitest.scripts.config.ts --shard=${{ matrix.shard }}/3
+
+  # No `if:`, so it runs only when every job above passed.
+  verdict:
+    name: Gate Verdict
+    needs: [checks, app-tests, scripts]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Line endings
+        run: git config --global core.autocrlf input
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download shard blobs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: gate-blob-*
+          merge-multiple: true
+          path: .vitest-reports/
+
+      - name: Every shard's blob arrived
+        run: test "$(ls .vitest-reports | wc -l)" -eq 4
+
+      - name: Merge shards (thresholds, lcov)
+        run: npx vitest run --coverage --merge-reports
+
+      - name: Coverage floor
+        run: node scripts/check-coverage-floor.mjs

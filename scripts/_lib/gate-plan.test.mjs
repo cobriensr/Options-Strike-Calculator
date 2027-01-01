@@ -380,6 +380,7 @@ describe('classifyPath', () => {
     [`${TAKEIT_FIXTURES}/xgb-3.4.1_classifier.json`, 'guarded'],
     ['docs/superpowers/specs/cron-monitor-coverage-2026-10-29.md', 'guarded'],
     ['.github/workflows/ci.yml', 'guarded'],
+    ['.github/workflows/full-gate.yml', 'guarded'],
     // private-content.hook.test.mjs reads its "Push scan setup" lines, so an
     // edit to the README needs a seal and that test
     ['scripts/README.md', 'guarded'],
@@ -687,6 +688,7 @@ describe('rulesFor', () => {
       ['api/__tests__/cron-schedules.test.ts'],
     ],
     [['.github/workflows/ci.yml'], [CI_SPLIT_TEST, DEPLOY_GATE_TEST]],
+    [['.github/workflows/full-gate.yml'], [CI_SPLIT_TEST]],
     // a backslash path finds its rule too
     [['nightly\\src\\main.py'], [NIGHTLY_TEST]],
   ])('%j names %j', (paths, tests) => {
@@ -1271,6 +1273,15 @@ describe('buildPlan', () => {
       full: false,
       areas: ['guarded'],
       extraTests: [CI_SPLIT_TEST, DEPLOY_GATE_TEST],
+    });
+  });
+
+  it('plans full-gate.yml as guarded, with the ci-split test alone', () => {
+    expect(planFor(['.github/workflows/full-gate.yml'])).toMatchObject({
+      full: false,
+      areas: ['guarded'],
+      extraTests: [CI_SPLIT_TEST],
+      vitest: ['scripts-vitest'],
     });
   });
 
