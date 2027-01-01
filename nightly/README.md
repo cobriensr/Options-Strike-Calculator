@@ -15,11 +15,10 @@ Each run:
    days of catch-up (`CATCHUP_MAX_DAYS`). The calendar starts at 2026-01-02
    (`TAPE_START`). A planned day starts only inside the window under "How much of
    the run the tape gets". At the measured pace (204 s a day at the median, 324 s
-   the slowest) its 6,000 s start about 30 days a night, 19 at the slowest, so
-   the 30 just fit at the median pace and not at the slowest: a night lands up to
-   30 days, and a longer backlog or the slowest pace takes more nights. With the
-   enrich budget at its cap the window is 5,100 s and a night starts about 25
-   days at the median pace, so a 30-day catch-up no longer fits one night.
+   the slowest) its 5,880 s start about 29 days a night, 19 at the slowest, so a
+   full 30-day catch-up does not fit one night even at the median pace: the rest
+   lands the next night. With the enrich budget at its cap the window is 4,980 s
+   and a night starts about 25 days at the median pace.
 2. For each planned day, newest first: downloads the zip from UW, converts it to
    Parquet with polars (zstd level 3), checks it (see "Row and day checks"), and
    uploads it to R2. The upload is checked against the local byte count. A
@@ -61,6 +60,9 @@ Each run:
      and the active weights. The others read Neon alone. The seven steps that run a
      script do it as a subprocess with no R2, UW or Sentry secret in its environment,
      and its output goes to the step's log in R2, not to the job's logs or Sentry.
+   - `research-forward-check` tells you when a locked research plan's forward test is due
+     or overdue (see "Alert meanings"). It reads the research ledger in R2, writes nothing
+     there, and runs last.
 
    Each step has its own deadline, which leaves every later step its reserve. A
    step never starts work its budget cannot cover, but a unit of work that
@@ -88,21 +90,23 @@ and, in the last column, at its 1,800 s cap:
 | Quantity                                           | Seconds (enrich 900) | Seconds (enrich at its 1,800 cap) |
 | -------------------------------------------------- | -------------------- | --------------------------------- |
 | Run deadline (`RUN_DEADLINE_SECONDS`)              | 18,000 (5 h)         | 18,000 (5 h)                      |
-| Steps' reserve (the sum below)                     | 8,400                | 9,300                             |
-| Tape stop: 18,000 − reserve                        | 9,600 (2 h 40 min)   | 8,700 (2 h 25 min)                |
+| Steps' reserve (the sum below)                     | 8,520                | 9,420                             |
+| Tape stop: 18,000 − reserve                        | 9,480 (2 h 38 min)   | 8,580 (2 h 23 min)                |
 | Minimum left to start a day (`DAY_BUDGET_SECONDS`) | 3,600                | 3,600                             |
-| Window in which a day may start: tape stop − 3,600 | 6,000 (1 h 40 min)   | 5,100 (1 h 25 min)                |
+| Window in which a day may start: tape stop − 3,600 | 5,880 (1 h 38 min)   | 4,980 (1 h 23 min)                |
 
-The reserve is the sum of the fifteen steps' `min_seconds`: `enrich-outcomes` 900
+The reserve is the sum of the sixteen steps' `min_seconds`: `enrich-outcomes` 900
 (`ENRICH_DAY_BUDGET_SECONDS`), `outcome-check` 300 (`OUTCOME_CHECK_BUDGET_SECONDS`),
 `interval-ba-tape` 900 (`INTERVAL_BA_DAY_BUDGET_SECONDS`), `lottery-refit` 1,800
 (`REFIT_BUDGET_SECONDS`), `research-derive` 900 (`RESEARCH_DAY_BUDGET_SECONDS`), eight
-report steps at 300 (`REPORT_BUDGET_SECONDS`) and `exit-policy-report` and
-`flow-timing-report` at 600 (`LARGE_REPORT_BUDGET_SECONDS`):
-900 + 300 + 900 + 1,800 + 900 + 8 × 300 + 2 × 600 = 8,400. The cap's 9,300 is 8,400 − 900 +
-1,800. Every step added to `STEPS` takes its `min_seconds` out of the window:
-`interval-ba-tape` took 900 s, which cut the window from 6,900 s to 6,000 s (and at the
-cap from 6,000 s to 5,100 s).
+report steps at 300 (`REPORT_BUDGET_SECONDS`), `exit-policy-report` and
+`flow-timing-report` at 600 (`LARGE_REPORT_BUDGET_SECONDS`) and `research-forward-check`
+at 120 (`FORWARD_CHECK_BUDGET_SECONDS`):
+900 + 300 + 900 + 1,800 + 900 + 8 × 300 + 2 × 600 + 120 = 8,520. The cap's 9,420 is
+8,520 − 900 + 1,800. Every step added to `STEPS` takes its `min_seconds` out of the window:
+`interval-ba-tape` took 900 s, which cut the window from 6,900 s to 6,000 s, and
+`research-forward-check` took 120 s more, down to 5,880 s (at the cap, 6,000 s to 5,100 s
+to 4,980 s).
 
 A night starts about the window divided by the seconds one day takes, rounded up: the
 first day starts at once, so a window of W seconds admits the starts at 0, p, 2p, ...
@@ -110,23 +114,22 @@ below W. On Railway a day takes 204 s to land at the median (86 days, 2026-10-29
 11-12; 245 s at the 90th percentile, 324 s the slowest), and the two 30-day catch-up
 nights took 5,956 s and 6,110 s in all. The window bounds when a day starts, not when
 the night ends: the 30th day of each started about one day earlier, at about 5,750 s
-and 5,900 s, inside the 6,000 s window with little to spare. Worked from those pace
-figures, the 6,000 s window starts about 30 days at the median pace (6,000 ÷ 204 =
-29.4) and about 19 at the slowest (6,000 ÷ 324 = 18.5). At the cap's 5,100 s it is
-about 25 (5,100 ÷ 204 = 25.0: the starts run 0 to 4,896 s, and a 26th would be at
-5,100 s, not below it) and 16 (15.7). So at the median pace the 30-day cap
-(`CATCHUP_MAX_DAYS`) and the window are about equal at the shipped 900 s, and at the
-enrich cap a 30-day catch-up no longer fits one night: about 25 days land the first
-night and the rest the next. At the slowest pace a full 30-day backlog takes two
-nights either way. These are calculated from the earlier pace, not measured on a night
-with the research steps and `interval-ba-tape` in; Task 16, Step 4 of
+and 5,900 s, so today's 5,880 s would have started the first of those days and not the
+second. Worked from those pace figures, the 5,880 s window starts about 29 days at the
+median pace (5,880 ÷ 204 = 28.8) and about 19 at the slowest (5,880 ÷ 324 = 18.1). At
+the cap's 4,980 s it is about 25 (4,980 ÷ 204 = 24.4) and 16 (15.4). So at the median
+pace the window is already one day short of the 30-day cap (`CATCHUP_MAX_DAYS`) at the
+shipped 900 s, and about five short at the enrich cap: the rest lands the next night. At
+the slowest pace a full 30-day backlog takes two nights either way. These are calculated
+from the earlier pace, not measured on a night with the research steps and
+`interval-ba-tape` in; Task 16, Step 4 of
 `docs/superpowers/plans/2026-11-05-nightly-pipeline-phase3.md` adds the measured days
 per night.
 
 `test_pipeline_order_and_reserve` (`tests/test_pipeline.py`) pins the step order and
 each step's reserve, and `test_deadline_constants_bound_the_run`
 (`tests/test_main.py`) fails if the reserve leaves less than two
-`DAY_BUDGET_SECONDS` of the run for the tape (at the cap, 9,300 + 2 × 3,600 = 16,500 is
+`DAY_BUDGET_SECONDS` of the run for the tape (at the cap, 9,420 + 2 × 3,600 = 16,620 is
 within the 18,000 s run).
 
 Constants (deadlines, retries, thresholds) live in `src/constants.py`, not in
@@ -1690,7 +1693,7 @@ Otherwise it is empty. It never changes the grouping.
 | `nightly step partial`                          | warning | A step ran out of time with work left for the next night (`days_left` in `step_counts`). Expected while the history drains; look only if it persists. `lottery-refit`: a promotion was deferred (`promotion_deferred`); the shadow stays and the next night judges it again (the third night in a row also sends `promotion deferred repeatedly`). |
 | `nightly step skipped_deadline`                 | error   | A step started with less than its own reserve left, so it did not run (the later steps still did). The tape or an earlier step overran its share; the next night runs it again.                                                                                                                                                                    |
 | `nightly step failed` with a research `detail`  | error   | A research step ended `failed`. The `detail` is one of the fixed phrases in "Research step alerts", each with its meaning and fix.                                                                                                                                                                                                                 |
-| `nightly step partial` with a research `detail` | warning | `research-derive`: stale days left (expected on catch-up nights) or the last session's tape not landed. `eod-flow-rollup`: the latest session is not in the rollup. A fire-family report: `derived day missing`. `lottery-tracking`: `tracking dates dropped` (a date the stored state had has no row tonight). See "Research step alerts".        |
+| `nightly step partial` with a research `detail` | warning | `research-derive`: stale days left (expected on catch-up nights) or the last tape not landed. `eod-flow-rollup`: the latest session is missing. A fire-family report: `derived day missing`. `lottery-tracking`: `tracking dates dropped` (a stored date has no row). `research-forward-check`: an unreadable record. See "Research step alerts".  |
 | `nightly research day set aside`                | warning | `research-derive`: a day failed its third session (or a killed run left its third marker) and is set aside, then retried later. Tags `step`, `day`; extra `cause` (the exception class, or `run died`). One issue per day; it auto-resolves after 12 quiet hours. See "The derive failure memory".                                                 |
 | `nightly outcomes all null`                     | error   | `outcome-check`: a table has fires on one of the last 3 sessions (`OUTCOME_CHECK_SESSIONS`) and none has an outcome. Tags `table`, `day`; extras `rows`, `with_outcome`. One issue per table and day. See below.                                                                                                                                   |
 | `nightly outcomes mostly null`                  | warning | `outcome-check`: fewer than 95% (`LOW_OUTCOME_SHARE`) of a table-day's fires have an outcome. One warning per run; `days` lists `table:day`. Fires the tape cannot price stay without one (see "Enrichment").                                                                                                                                      |
@@ -1703,6 +1706,8 @@ Otherwise it is empty. It never changes the grouping.
 | `nightly refit promotion deferred repeatedly`   | error   | `lottery-refit`: a passing shadow's promotion was deferred on its third night (`deferred_nights` in the `refit` context). It does not fit its window; the next night defers it again. One issue per version. See "Refit".                                                                                                                          |
 | exception tagged `step`                         | error   | A step raised (a database error, an import error). The step is `failed` and the log names the exception class; no `nightly step failed` event follows. `lottery-refit` also raises on invalid stored weights, a judged session with no feed rows, a second shadow, or a pointer or score that moved under a promotion.                             |
 | exception tagged `step` and `day`               | error   | One day of `enrich-outcomes` raised (its download, its connection, either script's pass), or of `interval-ba-tape` (its download, a connection, the settings read, `heal_day`). Counted in `days_failed`; the step goes on with the next day and retries this one next night.                                                                      |
+| `research forward test due`                     | warning | `research-forward-check`: a locked plan reached its `n_sessions`th session since the lock. Run its forward test: `python -m research_ledger checkout <study> <plan_id>`, then the study there ("Forward runs" in `ml/src/research_ledger/README.md`). Sent once per plan: if that night's step failed, only `overdue` follows.                     |
+| `research forward test overdue`                 | error   | `research-forward-check`: 5 or more sessions past due, and no forward run of the plan has ended `ok`. Run it as for `due`; an `incomplete` run is run again later. Sent on Tuesdays, unless a forward run covers one of the last 5 sessions, up to `2 × n_sessions + 5` sessions; after that only the report carries it.                           |
 | `nightly config invalid`                        | error   | Bad config. `fields` names the invalid settings. Sent only if `SENTRY_DSN` is valid.                                                                                                                                                                                                                                                               |
 | `NYSE holiday table ends in {year}; ...`        | warning | From Oct 1 of the table's last year. Add the next year to `calendar_nyse.py`, or the job refuses to run.                                                                                                                                                                                                                                           |
 
@@ -1813,6 +1818,7 @@ step publishes only its log.
 | `lottery-tracking`                                                                              | partial | `tracking dates dropped`                     | A date the stored state had has no row tonight: its fires were deleted or lost their outcomes. The snapshot and the state are published all the same, so the next night compares against the new state and alerts once. `dates_dropped` in `counts` is how many.                                                                                          | The tracker's log in R2 (`research/_logs/{session}/lottery-tracking.log`) names the dates, ten at most; this alert does not. Check the enrich-outcomes log and Neon for them: the previous night's snapshot, `research/lottery-tracking/{session}/lottery-tracking.csv`, has the lost row. If a date comes back the next night there is nothing to fix. The issue auto-resolves after 12 quiet hours, so a lost date on a later night mails again.                                |
 | `quality-sim`                                                                                   | failed  | `no scored fires`                            | The simulation CSV has no data row: no scored fire in its 90-day window. Only the log is published.                                                                                                                                                                                                                                                       | Read the log; check that recent fires carry scores.                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `takeit-drift`                                                                                  | failed  | `no drift metrics`                           | The run wrote no `ml_` metric row to `takeit_health_daily`, whether or not plots were drawn. Nothing is published under `research/takeit-drift/`.                                                                                                                                                                                                         | Read the log: it ends with the report's text, which says why.                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `research-forward-check`                                                                        | partial | `a new ledger record is unreadable`          | A plan or run record under `research-ledger/` written since the previous scheduled run cannot be read (not JSON, bad forward terms, or not matching its sha256). Every other plan is still checked. An R2 failure instead fails the step, with the exception `LedgerUnavailable`.                                                                         | The log line `research-forward-check unreadable <key> (<Class>)` names the object. Ledger objects are written once, so it stays: later nights only count it (`unreadable`). Find what wrote it.                                                                                                                                                                                                                                                                                   |
 | a report step whose script is registered in the ledger                                          | failed  | none: the exception `LedgerUnavailable`      | The ledger could not use R2. Before the script (the store did not open, the lock check (`store.check_lock`) could not complete, or the start record was refused): the script did not run and nothing was published, not even the log. After the outputs (the finish record was refused): they and the log are in R2, and the run shows as never finished. | The message names the missing `R2_*` variable or the failed call, never a value. Check those variables and R2's status; the next night writes a new record. The unfinished one stays, because the ledger never overwrites: explain it with `python -m research_ledger note` (see `ml/src/research_ledger/README.md`).                                                                                                                                                             |
 | a report step whose script is registered in the ledger                                          | failed  | none: the exception `SecretInAttachment`     | An output holds the value of a secret the job holds; the message names the file and the variable, never the value. The ledger keeps that file out of its record and ends the run as `error`. The step publishes every output first, the refused one too, as it did before the ledger, then fails.                                                         | The report is in R2, and the alert comes every night until the cause is gone. Find where the script prints that value and stop it, then delete the published copy under `research/{family}/{session}/` if it should not stay.                                                                                                                                                                                                                                                     |
 | a report step whose script is registered in the ledger                                          | failed  | none: the exception `AttachmentTooLarge`     | An output is over the ledger's per-file attachment cap, or would take the run past its total cap; the message names the file and the cap. The ledger keeps that file out of its record and ends the run as `error`. The step publishes every output first, as it did before the ledger, then fails.                                                       | The report is in R2, and the alert comes every night until the output is smaller. Shrink what the script writes. The caps are in the ledger package (`ml/src/research_ledger/constants.py`), which the owner reads before any change.                                                                                                                                                                                                                                             |

@@ -265,15 +265,15 @@ def _image_pythonpath(root: Path) -> str:
 # The steps follow: lazy_step defers refit_step and interval_ba_step (with the replay module it
 # loads), so a missing file would go unseen until 07:15. The research reports come next: a
 # missing file or dependency there fails a report step at 07:15, not the boot. The three
-# research step modules close the list: pipeline registers them lazily (lazy_step and
-# lazy_group_step import nothing at load), so a missing file or dependency would go unseen
-# until a run here too. The research ledger package is imported last, as `research_ledger` and
-# each of its eight files as `research_ledger.<stem>`: its __init__ refuses any other name, and
-# the image leaves out the package's cli.py, __main__.py and README.md, so this proves the eight
-# files need none of them. The venv has no scipy, scikit-learn or SQLAlchemy, so the closing loop
-# holds where they are installed too: the reports import lottery_weights and lottery_scoring,
-# and a module-level import of one of the three would make the image need a package it does
-# not install.
+# research step modules and the forward check close the list: pipeline registers them lazily
+# (lazy_step and lazy_group_step import nothing at load), so a missing file or dependency would
+# go unseen until a run here too. The research ledger package is imported last, as
+# `research_ledger` and each of its eight files as `research_ledger.<stem>`: its __init__ refuses
+# any other name, and the image leaves out the package's cli.py, __main__.py and README.md, so
+# this proves the eight files need none of them. The venv has no scipy, scikit-learn or
+# SQLAlchemy, so the closing loop holds where they are installed too: the reports import
+# lottery_weights and lottery_scoring, and a module-level import of one of the three would make
+# the image need a package it does not install.
 IMAGE_IMPORT_CHECK = "\n".join(
     [
         "import sys",
@@ -286,6 +286,7 @@ IMAGE_IMPORT_CHECK = "\n".join(
         "import feature_audit, daily_tracker, mine_outcome_patterns, score_lineage_audit",
         "import whale_plots, takeit_drift_monitor, score_components",
         "import research_derive, research_reports, research_db_steps",
+        "import research_forward_step",
         "import research_ledger, research_ledger.constants, research_ledger.envfiles",
         "import research_ledger.store, research_ledger.redact, research_ledger.ledger",
         "import research_ledger.registry, research_ledger.forward",

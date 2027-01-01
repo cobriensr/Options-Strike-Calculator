@@ -1074,9 +1074,9 @@ jobs:
       # requirements (moto alone pulls in requests, werkzeug and cryptography), so a
       # shared script that gains an import the image lacks still passes them. This
       # imports the steps, including the refit step, the Interval B/A step and its
-      # replay module, the research store, the research files and the research ledger
-      # package (the eight files the image copies, without its cli.py), inside the
-      # built image, which has only requirements.txt.
+      # replay module, the research store, the research files, the forward check and
+      # the research ledger package (the eight files the image copies, without its
+      # cli.py), inside the built image, which has only requirements.txt.
       # weights_store and lottery_scoring come first: the enrich and report scripts
       # put ml/src on sys.path when they load, so after them a PYTHONPATH without
       # /app/ml/src would still pass. As in nightly/tests/test_image_layout.py, only
@@ -1095,6 +1095,7 @@ jobs:
           enrich_step, refit_step, interval_ba_step, interval_ba_replay,
           research_store, research_derive,
           research_ledger, research_ledger.ledger, research_ledger.registry,
+          research_ledger.forward, research_forward_step,
           research_reports, research_db_steps, backfill_lottery_scores,
           _eod_flow, _report_weights, exit_policy_search, flow_inversion_timing,
           feature_audit, daily_tracker, mine_outcome_patterns,
