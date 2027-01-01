@@ -419,8 +419,9 @@ def _study_report(args: argparse.Namespace) -> int:
             "with a record or field that could not be read (shown as "
             f"{records.UNREADABLE}), objects the helper never writes (counted, their "
             "keys not shown), plan objects that do not count, confirmatory and forward "
-            "runs the report cannot account for, forward runs that record other "
-            "variants and historical and forward verdicts it could not compute",
+            "runs the report cannot account for, forward runs that record the wrong "
+            "variants, candidates it could not pick, later runs whose rows it could "
+            "not compare and historical and forward verdicts it could not compute",
             file=sys.stderr,
         )
     return 1 if result.problems else 0

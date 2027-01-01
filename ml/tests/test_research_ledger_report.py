@@ -3047,17 +3047,21 @@ def test_an_unaccountable_forward_run_is_a_problem_with_its_reason(
     assert "- forward verdict: none yet: no forward run counts" in part
 
 
+EXTRA = "it records variants that are not candidates or rivals: "
+LACKING = "it does not record these candidates or rivals: "
+
+
 @pytest.mark.parametrize(
-    "names, problems, shown",
+    "names, problems, note",
     [
-        (("current", "v1", "x"), 1, "current, v1, x"),
-        (("v1",), 2, "v1"),
-        (("current",), 2, "current"),
+        (("current", "v1", "x"), 1, f"{EXTRA}x"),
+        (("v1",), 2, f"{LACKING}current"),
+        (("current",), 2, f"{LACKING}v1"),
     ],
     ids=["another-variant", "no-rival", "no-candidate"],
 )
 def test_a_forward_run_recording_another_variant_is_a_problem(
-    names, problems, shown, fake, verifies
+    names, problems, note, fake, verifies
 ):
     digest, _ = counted_plan(fake)
     run_id = seed_forward(fake, digest, names=names)
@@ -3067,12 +3071,47 @@ def test_a_forward_run_recording_another_variant_is_a_problem(
     # One for the run; where its file lacks a row the verdict needs, one for that.
     assert result.problems == problems
     part = forward_part(result.text)
-    assert listed(part, run_id).endswith(
-        f": it records the variants {shown}, not the candidates and rivals; "
-        "the verdict's run"
-    )
+    assert listed(part, run_id).endswith(f": {note}; the verdict's run")
     judged = [line for line in part if line.startswith("- candidate v1: ")]
     assert len(judged) == (1 if problems == 1 else 0)
+
+
+@pytest.mark.parametrize(
+    "status, names, problems, ending",
+    [
+        # A run that died part-way declared only what it had got to.
+        ("error", (), 0, ""),
+        ("interrupted", (), 0, ""),
+        ("error", ("current",), 0, ""),
+        ("error", ("x",), 1, f": {EXTRA}x"),
+        ("ok", ("current",), 1, f": {LACKING}v1; the verdict's run"),
+        ("incomplete", ("current",), 1, f": {LACKING}v1"),
+        ("ok", ("x",), 1, f": {EXTRA}x; {LACKING}current, v1; the verdict's run"),
+    ],
+    ids=[
+        "error-none",
+        "interrupted-none",
+        "error-some",
+        "error-extra",
+        "ok-lacking",
+        "incomplete-lacking",
+        "ok-both",
+    ],
+)
+def test_a_missing_variant_is_a_problem_only_on_a_run_that_finished(
+    status, names, problems, ending, fake, verifies
+):
+    digest, _ = counted_plan(fake)
+    # The file has every row, whatever the record lists.
+    run_id = seed_forward(
+        fake, digest, status=status, names=names, body=forward_daily()
+    )
+
+    result = study_report_now()
+
+    assert result.problems == problems
+    line = listed(forward_part(result.text), run_id)
+    assert line.endswith(f", status {status}{ending}")
 
 
 def test_a_forward_run_with_no_finish_records_no_variant_to_judge(fake, verifies):
@@ -3087,14 +3126,15 @@ def test_a_forward_run_with_no_finish_records_no_variant_to_judge(fake, verifies
 
 
 @pytest.mark.parametrize(
-    "changed, same",
+    "rows, same",
     [
         ({}, True),
-        ({("v1", date(2027, 1, 20)): -1.0}, True),
-        ({("current", date(2027, 1, 22)): -1.0}, True),
-        ({("v1", date(2027, 1, 14)): -1.0}, False),
-        ({("v1", date(2027, 1, 12)): NO_TRADE}, False),
-        ({("current", date(2027, 1, 19)): 2.0}, False),
+        ({"changed": {("v1", date(2027, 1, 20)): -1.0}}, True),
+        ({"changed": {("current", date(2027, 1, 22)): -1.0}}, True),
+        ({"changed": {("v1", date(2027, 1, 14)): -1.0}}, False),
+        ({"changed": {("v1", date(2027, 1, 12)): NO_TRADE}}, False),
+        ({"changed": {("current", date(2027, 1, 19)): 2.0}}, False),
+        ({"missing": (("v1", date(2027, 1, 14)),)}, False),
     ],
     ids=[
         "more-sessions",
@@ -3103,10 +3143,11 @@ def test_a_forward_run_with_no_finish_records_no_variant_to_judge(fake, verifies
         "candidate-on-the-set",
         "a-trade-gone",
         "rival-on-the-set",
+        "a-row-gone",
     ],
 )
 def test_a_later_ok_forward_run_is_flagged_only_when_rows_under_the_verdict_differ(
-    changed, same, fake, verifies
+    rows, same, fake, verifies
 ):
     digest, _ = counted_plan(fake)
     first = seed_forward(fake, digest)  # the set is 01-12 to 01-19
@@ -3115,7 +3156,7 @@ def test_a_later_ok_forward_run_is_flagged_only_when_rows_under_the_verdict_diff
         digest,
         at=LATER_AT,
         end=LATER_THROUGH,
-        body=forward_daily(LATER_THROUGH, changed=changed),
+        body=forward_daily(LATER_THROUGH, **rows),
     )
 
     result = study_report_now()
@@ -3144,7 +3185,7 @@ def test_an_ok_run_before_the_verdicts_run_is_not_compared(fake, verifies):
 
     part = forward_part(study_report_now().text)
 
-    assert listed(part, failed).endswith(", status ok")
+    assert listed(part, failed).endswith(", status ok: code check not passed")
     assert listed(part, first).endswith(": the verdict's run")
 
 
@@ -3165,6 +3206,7 @@ def test_a_later_forward_run_that_did_not_end_ok_is_not_compared(fake, verifies)
     [
         ("body", "daily.parquet is not the file its finish record lists"),
         ("gone", "daily file missing"),
+        ("format", "the daily file is not readable Parquet (ArrowInvalid)"),
     ],
 )
 def test_a_later_forward_run_whose_daily_file_fails_is_a_problem(
@@ -3172,11 +3214,13 @@ def test_a_later_forward_run_whose_daily_file_fails_is_a_problem(
 ):
     digest, _ = counted_plan(fake)
     seed_forward(fake, digest)
-    later = seed_forward(fake, digest, at=LATER_AT, end=LATER_THROUGH)
+    # With "format" the finish lists this file's own sha256.
+    body = b"not parquet" if broken == "format" else None
+    later = seed_forward(fake, digest, at=LATER_AT, end=LATER_THROUGH, body=body)
     key = run_key(later, "files/daily.parquet")
     if broken == "gone":
         del fake.objects[key]
-    else:
+    elif broken == "body":
         fake.seed(key, forward_daily())
 
     result = study_report_now()
@@ -3196,8 +3240,12 @@ def test_a_later_forward_run_whose_daily_file_fails_is_a_problem(
             "variant 'v1' has no row for the session 2027-01-14",
         ),
         ({"end": date(2029, 1, 2)}, "2029-01-02: "),
+        (
+            {"body": b"not parquet"},
+            "the daily file is not readable Parquet (ArrowInvalid)",
+        ),
     ],
-    ids=["growing-set", "missing-row", "calendar-past-it"],
+    ids=["growing-set", "missing-row", "calendar-past-it", "not-parquet"],
 )
 def test_a_forward_verdict_that_cannot_be_computed_is_a_problem(
     changes, why, fake, verifies

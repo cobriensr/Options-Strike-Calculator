@@ -27,8 +27,9 @@ run that ended `ok` with `code_check` passed. Each candidate's set is recomputed
 from the plan's lock time, the calendar and that run's daily file, and judged at
 the family's threshold (`verdict.forward_verdict`). A later `ok` forward run is
 flagged when its rows under the verdict differ. A forward run the report cannot
-account for, or one that records other variants than the candidates and rivals, is
-a problem.
+account for is a problem. So is one that records a variant that is no candidate or
+rival, and an `ok` or `incomplete` one that does not record them all: a run that
+died part-way declared only what it had got to.
 
 This is the owner's check before a finding is traded: it shows every run behind a
 study and how many candidates they tried. The text is markdown-shaped and is
@@ -49,8 +50,10 @@ A field the report cannot read (the record failed its integrity check, is not
 JSON, or the field is not what the helper writes) is printed as `unreadable`, and
 the run counts toward `problems`, as do every object the helper never writes, every
 plan object that does not count, every confirmatory or forward run the report cannot
-account for and every historical or forward verdict it cannot compute. A run with an
-unreadable record still gets its section.
+account for, every forward run with the wrong variants (above), candidates it cannot
+pick, every later forward run whose rows it cannot compare and every historical or
+forward verdict it cannot compute. A run with an unreadable record still gets its
+section.
 """
 
 from __future__ import annotations
@@ -86,7 +89,9 @@ class Report:
     text: str
     # Runs with an unreadable record or field, objects the helper never writes,
     # plan objects that do not count, confirmatory and forward runs the report
-    # cannot account for and historical and forward verdicts it could not compute.
+    # cannot account for, forward runs with the wrong variants, candidates it could
+    # not pick, later runs whose rows it could not compare and historical and
+    # forward verdicts it could not compute.
     problems: int
 
 
@@ -585,9 +590,9 @@ def understated_lines(scan: records.PlanScan) -> list[str]:
     ]
 
 
-def _family_lines(one: family.Family, book: _Book, study: tuple[int, int]) -> list[str]:
+def _family_lines(one: family.Family, book: _Book, tally: tuple[int, int]) -> list[str]:
     """The family's plans in lock order, how many of the study's forward
-    candidates passed (`study`: passed, of how many), then m and the forward
+    candidates passed (`tally`: passed, of how many), then m and the forward
     threshold."""
     views = {(view.study, view.plan_id): view for view in book.scan.plans}
     rows = [
@@ -597,7 +602,7 @@ def _family_lines(one: family.Family, book: _Book, study: tuple[int, int]) -> li
         for plan, locked_at in one.plans
     ]
     m, bar = family.threshold(one)
-    passed, tried = study
+    passed, tried = tally
     return [
         "- family plans, in lock order:",
         "",
@@ -959,17 +964,26 @@ def _forward_part(
             run.facts, *named, mode="forward", after=after
         )
         notes = [f"cannot be accounted for: {'; '.join(why)}"] if why else []
-        other = (
-            expected is not None
-            and run.variants is not None
-            and set(run.variants) != expected
-        )
-        if other:
+        if run.facts.status == "ok" and run.facts.code_check != "passed":
+            notes.append("code check not passed")
+        extra: set[str] = set()
+        lacking: set[str] = set()
+        if expected is not None and run.variants is not None:
+            extra = set(run.variants) - expected
+            # A run that died part-way declared only what it had got to.
+            if run.facts.status in ("ok", "incomplete"):
+                lacking = expected - set(run.variants)
+        if extra:
             notes.append(
-                f"it records the variants {_joined(run.variants or ())}, not the "
-                "candidates and rivals"
+                "it records variants that are not candidates or rivals: "
+                f"{_joined(sorted(extra))}"
             )
-        problems += bool(why or other)
+        if lacking:
+            notes.append(
+                "it does not record these candidates or rivals: "
+                f"{_joined(sorted(lacking))}"
+            )
+        problems += bool(why or extra or lacking)
         if run is first:
             notes.append("the verdict's run")
             after_first = True
@@ -1065,9 +1079,9 @@ def _counted_plan(
 
 
 def _counted_section(
-    one: _CountedPlan, book: _Book, study: tuple[int, int]
+    one: _CountedPlan, book: _Book, tally: tuple[int, int]
 ) -> list[str]:
-    """One counted plan's section. `study` is as in `_family_lines`."""
+    """One counted plan's section. `tally` is as in `_family_lines`."""
     view, locked, holdout = one.view, one.locked, one.holdout
     return [
         f"### Plan {view.study} / {view.plan_id}",
@@ -1075,7 +1089,7 @@ def _counted_section(
         f"- locked SHA: {locked.locked_sha}",
         f"- signature: {_signature_text(view)}",
         *_plan_text(view),
-        *_family_lines(one.mine, book, study),
+        *_family_lines(one.mine, book, tally),
         f"- holdout: {holdout.state}",
         *(f"  - {inline(reason)}" for reason in holdout.reasons),
         *one.history,
