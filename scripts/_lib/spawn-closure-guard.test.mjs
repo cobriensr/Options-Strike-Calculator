@@ -49,6 +49,7 @@ import {
   DECLARED_SPAWNS,
   QUOTED_STRING,
   fixtureModulesOf,
+  hookScriptsOf,
   scriptFilesOf,
   spawnTestsReaching,
   spawnedScriptsOf,
@@ -934,6 +935,17 @@ describe('what a spawn test shows it runs', () => {
         .flat()
         .filter((file) => !statExists(file)),
     ).toEqual([]);
+    // A declared hook also stands for every script it runs, and
+    // spawnTestsReaching throws when it walks one that is gone.
+    expect(
+      [...new Set(Object.values(DECLARED_SPAWNS).flat())]
+        .filter((file) => file.startsWith('.githooks/'))
+        .flatMap((hook) =>
+          hookScriptsOf(readFileSync(path.join(REPO_ROOT, hook), 'utf8')),
+        )
+        .filter((file) => !statExists(file)),
+      'a declared hook runs a script that is not there',
+    ).toEqual([]);
   });
 
   it("follows a declared hook: the hook file, the script it runs and that script's imports", () => {
@@ -941,15 +953,19 @@ describe('what a spawn test shows it runs', () => {
       'scripts/_lib/nightly-push-window.test.mjs',
       'scripts/_lib/pre-push.test.mjs',
     ];
+    // spawnTestsReaching judges each test on its own, so it gets only these
+    // two: the whole spawn list would add time and nothing else to prove. This
+    // assertion holds them in that list.
+    expect(SCRIPTS_SPAWN_TEST_FILES).toEqual(expect.arrayContaining(pushTests));
     for (const changed of [
       '.githooks/pre-push',
       'scripts/pre-push.mjs',
       'scripts/_lib/pre-push.mjs',
     ]) {
       expect(
-        spawnTestsReaching(REPO_ROOT, SCRIPTS_SPAWN_TEST_FILES, [changed]),
+        spawnTestsReaching(REPO_ROOT, pushTests, [changed]),
         changed,
-      ).toEqual(expect.arrayContaining(pushTests));
+      ).toEqual(pushTests);
     }
   });
 });
