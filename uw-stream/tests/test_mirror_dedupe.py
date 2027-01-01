@@ -114,6 +114,33 @@ def test_stale_rotation_retires_both_generations(mirror, clock):
     assert state.handler(_NAME).single_copy == 1
 
 
+# The two bounds the ``DEDUPE_ROTATE_S`` comment states. Rotation runs on calls, so
+# each test times its calls to make a rotation as late as it can be and not stale.
+
+
+@pytest.mark.parametrize(("second_copy_at", "matched"), [(179.75, True), (180.0, False)])
+def test_a_copy_can_match_almost_three_periods_after_the_first(
+    mirror, clock, second_copy_at, matched
+):
+    mirror.is_duplicate("k")
+    clock.at(119.875)  # the first rotation, all but a whole period late
+    mirror.is_duplicate("other")
+    clock.at(second_copy_at)
+
+    assert mirror.is_duplicate("k") is matched
+
+
+def test_a_single_can_be_counted_almost_four_periods_after_its_message(mirror, clock):
+    mirror.is_duplicate("k")
+    clock.at(119.875)  # "k" moves to the older generation, almost a period late
+    mirror.is_duplicate("a")
+    assert state.handler(_NAME).single_copy == 0
+    clock.at(239.75)  # and is retired by a rotation that is as late again
+    mirror.is_duplicate("b")
+
+    assert state.handler(_NAME).single_copy == 1
+
+
 def test_logs_its_message_with_the_existing_fields_at_the_log_interval(mirror, clock, info_logs):
     mirror.is_duplicate("paired")
     mirror.is_duplicate("paired")

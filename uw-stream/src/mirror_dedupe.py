@@ -22,9 +22,13 @@ from time import monotonic
 from logger_setup import log, rate_limited_log
 from state import state
 
-# A key is remembered for at least this many seconds: at most about twice that
-# under steady calls, and just under three times when sparse calls run a
-# rotation late.
+# A generation's period in seconds. Rotation runs on the first call once it is due,
+# never on a timer, so how long a key lasts depends on the calls:
+# - a later copy is still matched for at least 60 s, and never 180 s or more after
+#   the first (about 120 s at most while calls are steady);
+# - a key only one socket delivered is counted when it retires: about 120 s after
+#   it at most while calls are steady, under 240 s while each rotation runs less
+#   than 60 s late, and otherwise at whatever call finally retires it.
 DEDUPE_ROTATE_S = 60.0
 # How often the counters go to the log (checked at each rotation, so the real
 # cadence is 5-6 minutes under traffic and nothing is logged in a quiet market).

@@ -144,10 +144,10 @@ class HandlerMetrics:
     delivered; which socket isn't recorded here. ``net_flow`` counts them for
     the ticks of the mirrored tickers. In ``shadow`` it drops nothing, so its
     ``dupes_dropped`` stays 0. A single is counted when its key's generation
-    retires, which takes a call (rotation is lazy, see ``mirror_dedupe``): up
-    to ~2 minutes after the message under steady calls, just under three when
-    sparse calls run a rotation late, and with no calls at all not until the
-    next one, so a quiet market can hold a count for hours.
+    retires, which takes a call (rotation is lazy, see ``mirror_dedupe``): at
+    most about 2 minutes after the message while calls are steady, under 4
+    while each rotation runs less than a minute late, and otherwise only at the
+    call that finally retires it, so a quiet market can hold a count for hours.
 
     ``mirror_frames_dropped`` counts the mirror socket's frames that
     ``net_flow``'s shadow comparison had no room for. They are never written,
