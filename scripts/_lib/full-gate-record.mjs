@@ -2,23 +2,30 @@
  * The record of full gates, which a push can be checked against: one JSON line
  * for each full gate that sealed, in `gate-full-seals.jsonl` in the git common
  * dir, so a push from the main folder sees a gate that ran in a worktree. The
- * `seal` command of scripts/review-gate.mjs writes it, after the marker.
+ * `seal` command of scripts/review-gate.mjs writes a local gate's line, after
+ * the marker (recordFullGate). A gate that ran on GitHub has its own writer,
+ * recordGithubGate, and can write while a local gate holds the gate lock, so a
+ * line is appended and no writer takes a lock. Lines added at once are all
+ * kept, unless two writers find the file full: the rotation can then lose the
+ * older lines, which is accepted, since it costs only full gates run again
+ * (appendJsonLine).
  *
  * A line says that the gate's whole chain ran on the `global` and `unknown`
  * files of its tree. `seal` takes that tree at the end of the chain, so an
  * edit made while the chain ran is in it without all the checks having seen
- * it. So a gate goes on the record only when each such path holds, at the end,
- * what it held when the chain started, or what Prettier makes of that (the
+ * it. So a local gate goes on the record only when each such path holds, at the
+ * end, what it held when the chain started, or what Prettier makes of that (the
  * chain runs `prettier --write`). The two ends are all it compares: an edit
- * that was undone before the seal does not show.
+ * that was undone before the seal does not show. A gate on GitHub ran on a
+ * snapshot, which cannot change, so it has no such check.
  *
  * Node builtins and this repo's builtin scripts/_lib modules only, at load
  * time, so a push hook can read the record in a worktree with no node_modules.
  * `prettier` is loaded with import(), inside a gate, when a code file changed
- * while it ran. Spec:
- * docs/superpowers/specs/2026-12-30-gate-reach-and-branch-gates-design.md, 2.3.
+ * while it ran. Specs:
+ * docs/superpowers/specs/2026-12-30-gate-reach-and-branch-gates-design.md, 2.3,
+ * and 2026-12-31-github-full-gates-design.md, "The record's second writer".
  */
-import { renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { changedPaths } from './gate-changes.mjs';
 import { needsFullGate } from './gate-plan.mjs';
@@ -26,15 +33,20 @@ import { git, runGit } from './git-run.mjs';
 import { EXTENSIONS, prettierText } from './prettier-text.mjs';
 import {
   OBJECT_ID,
+  appendJsonLine,
   isRecord,
   isStringList,
   jsonLinesIn,
+  pathsBetween,
 } from './review-gate.mjs';
 
 /** The record's file name inside the git common dir. */
 export const FULL_SEALS_FILE = 'gate-full-seals.jsonl';
 
-/** The most lines the record keeps. */
+/** The one older file kept: what the record becomes when it is full. */
+const OLD_FULL_SEALS_FILE = 'gate-full-seals.1.jsonl';
+
+/** The most full gates a reader gets: the newest ones. */
 export const MAX_FULL_SEALS = 100;
 
 /**
@@ -45,6 +57,8 @@ export const MAX_FULL_SEALS = 100;
  * @property {string} worktree
  * @property {string[]} paths The `global` and `unknown` paths that differed
  *   from origin/main.
+ * @property {number} [githubRun] The id of the run, for a gate that ran on
+ *   GitHub.
  */
 
 /**
@@ -64,40 +78,42 @@ function isFullSeal(value) {
 }
 
 /**
- * The full gates on the record, oldest first; none when there is no file. A
- * line that is not one (a torn write) is skipped: that can only cost a gate.
- * Throws when the file is there and can't be read.
+ * The last MAX_FULL_SEALS full gates on the record, oldest first: the older
+ * file's, then the current one's; none when there is no file. A line that is
+ * not one (a torn write) is skipped before the count, so it takes no place:
+ * that can only cost a gate. Throws when a file is there and can't be read.
+ *
+ * The current file is read first. A rotation between the two reads then gives
+ * lines twice, and each is given once; read the other way round, it would hide
+ * almost every line, and a push at that moment would be refused.
  *
  * @param {string} commonDir `git rev-parse --git-common-dir`'s folder.
  * @returns {FullSeal[]}
  */
 export function readFullSeals(commonDir) {
-  return jsonLinesIn(path.join(commonDir, FULL_SEALS_FILE)).filter(isFullSeal);
+  const current = jsonLinesIn(path.join(commonDir, FULL_SEALS_FILE));
+  const older = jsonLinesIn(path.join(commonDir, OLD_FULL_SEALS_FILE));
+  const seals = [...older, ...current].filter(isFullSeal);
+  // A Map keeps a repeated line where it came first.
+  const once = new Map(seals.map((seal) => [JSON.stringify(seal), seal]));
+  return [...once.values()].slice(-MAX_FULL_SEALS);
 }
 
 /**
- * Put `entry` on the record, which keeps its last MAX_FULL_SEALS lines. The
- * whole file is written beside itself and renamed over, so a reader never sees
- * half of it. That is a read and then a write, with no lock of its own: only a
- * full gate writes here, and it holds the main gate lock, so there is one
- * writer at a time.
+ * Put `entry` on the record: one line appended, and the file rotated, as the
+ * gate-runs ledger's is (appendJsonLine). A worktree on older code rewrites the
+ * file whole, which can lose a line added at that moment: that costs one more
+ * full gate. Throws when the file fails.
  *
  * @param {string} commonDir `git rev-parse --git-common-dir`'s folder.
  * @param {FullSeal} entry
  */
 export function addFullSeal(commonDir, entry) {
-  const file = path.join(commonDir, FULL_SEALS_FILE);
-  const lines = [
-    ...readFullSeals(commonDir).slice(-(MAX_FULL_SEALS - 1)),
+  appendJsonLine(
+    path.join(commonDir, FULL_SEALS_FILE),
+    path.join(commonDir, OLD_FULL_SEALS_FILE),
     entry,
-  ].map((seal) => `${JSON.stringify(seal)}\n`);
-  const temp = `${file}.${process.pid}.tmp`;
-  try {
-    writeFileSync(temp, lines.join(''));
-    renameSync(temp, file);
-  } finally {
-    rmSync(temp, { force: true });
-  }
+  );
 }
 
 /**
@@ -176,21 +192,7 @@ async function onlyPrettierChanged({ root, file, startTree, tree }) {
  * @returns {string[]}
  */
 function fullGatePaths(from, to) {
-  return git(
-    [
-      'diff',
-      '--name-only',
-      '--no-renames',
-      '--no-relative',
-      '-z',
-      from,
-      to,
-      '--',
-    ],
-    process.env,
-  )
-    .split('\0')
-    .filter((file) => file !== '' && needsFullGate(file));
+  return pathsBetween(from, to).filter(needsFullGate);
 }
 
 /**
@@ -209,6 +211,37 @@ async function editedBetween({ root, startTree, tree }) {
     }
   }
   return edited;
+}
+
+/**
+ * Add the line of a full gate that passed on `tree` to this repository's
+ * record, with the `global` and `unknown` paths that differ from `mergeBase`.
+ *
+ * @param {object} gate
+ * @param {string} gate.tree
+ * @param {string} gate.mergeBase
+ * @param {string} gate.worktree
+ * @param {number} [gate.githubRun] The run's id, for a gate that ran on GitHub.
+ * @returns {{ recorded: true, line: string }} `line` is what the gate prints.
+ */
+function putOnRecord({ tree, mergeBase, worktree, githubRun }) {
+  const commonDir = git(['rev-parse', '--git-common-dir'], process.env).trim();
+  addFullSeal(path.resolve(commonDir), {
+    v: 1,
+    tree,
+    sealedAt: new Date().toISOString(),
+    worktree,
+    // From the sealed tree, not the changed files as they are now: an edit
+    // undone since the seal is in the tree all the same.
+    paths: fullGatePaths(mergeBase, tree),
+    // A local gate's is undefined, which the line leaves out.
+    githubRun,
+  });
+  const where = githubRun === undefined ? '' : ', ran on GitHub';
+  return {
+    recorded: true,
+    line: `review-gate: full gate on record for the push (tree ${tree.slice(0, 9)}${where})`,
+  };
 }
 
 /**
@@ -240,18 +273,24 @@ export async function recordFullGate({ tree, plan, startTree }) {
   if (edited.length > 0) {
     return notOnRecord(`${edited.join(', ')} changed while it ran`);
   }
-  const commonDir = git(['rev-parse', '--git-common-dir'], process.env).trim();
-  addFullSeal(path.resolve(commonDir), {
-    v: 1,
-    tree,
-    sealedAt: new Date().toISOString(),
-    worktree,
-    // From the sealed tree, not the changed files as they are now: an edit
-    // undone since the seal is in the tree all the same.
-    paths: fullGatePaths(changes.mergeBase, tree),
-  });
-  return {
-    recorded: true,
-    line: `review-gate: full gate on record for the push (tree ${tree.slice(0, 9)})`,
-  };
+  return putOnRecord({ tree, mergeBase: changes.mergeBase, worktree });
+}
+
+/**
+ * Put a full gate that passed on GitHub on the record: the line recordFullGate
+ * writes, plus the run's id. Its paths are taken from the merge-base the
+ * snapshot was made from, not from origin/main as it is now, which may have
+ * moved during the run. There is no start-tree check: a snapshot cannot change
+ * while it runs. Runs git in the current directory. Throws when git or the
+ * record file fails, as recordFullGate does.
+ *
+ * @param {object} gate
+ * @param {string} gate.tree The snapshot's tree, which was sealed.
+ * @param {string} gate.mergeBase The commit the snapshot was made on.
+ * @param {number} gate.githubRun The run's id.
+ * @returns {{ recorded: boolean, line: string }} As recordFullGate's.
+ */
+export function recordGithubGate({ tree, mergeBase, githubRun }) {
+  const worktree = git(['rev-parse', '--show-toplevel'], process.env).trim();
+  return putOnRecord({ tree, mergeBase, worktree, githubRun });
 }

@@ -46,6 +46,7 @@ import {
   it,
   vi,
 } from 'vitest';
+import { changedPaths } from './gate-changes.mjs';
 import { buildPlan } from './gate-plan.mjs';
 import { LOCAL_ENV_VARS } from './git-run.mjs';
 import {
@@ -82,6 +83,7 @@ import {
   clearTimeLimits,
   decideCommit,
   decidePlanCoverage,
+  driftedPaths,
   failuresPath,
   needsMarker,
   planFlags,
@@ -92,6 +94,8 @@ import {
   readPlanRecord,
   readTimeLimits,
   seal,
+  sealTree,
+  stagedPaths,
   timeLimitsPath,
   workingTree,
   writeLeaveRequest,
@@ -712,6 +716,15 @@ describe('the gate-runs ledger', () => {
     appendFileSync(current(), '{"v":1,');
 
     expect(readGateRuns(commonDir)).toEqual([runOf(0)]);
+  });
+
+  it('puts a run added after a torn line on a line of its own', () => {
+    appendGateRun(commonDir, runOf(0));
+    appendFileSync(current(), '{"v":1,');
+
+    appendGateRun(commonDir, runOf(3));
+
+    expect(readGateRuns(commonDir)).toEqual([runOf(0), runOf(3)]);
   });
 
   it('moves a ledger at GATE_RUNS_MAX_BYTES to gate-runs.1.jsonl, over the older one, and starts a new one', () => {
@@ -1537,6 +1550,160 @@ describe('the plan record, seal and readMarker', () => {
       seal();
 
       expect(readMarker().plan).toEqual({ full: true, areas: [] });
+    });
+  });
+
+  describe('who may seal', () => {
+    it.each([
+      ['seal', () => seal()],
+      ['sealTree', () => sealTree(workingTree())],
+    ])(
+      '%s refuses unless npm runs it as part of the review script, and writes no marker',
+      (_name, sealing) => {
+        recordFor(null, { full: true });
+
+        for (const event of [undefined, 'test']) {
+          vi.stubEnv('npm_lifecycle_event', event);
+
+          expect(sealing).toThrow('only `npm run review` may seal');
+        }
+        expect(existsSync(markerFile(repo))).toBe(false);
+      },
+    );
+  });
+
+  // A full gate that ran on GitHub: the tree handed in is the snapshot it ran
+  // on, which the working copy may have left behind since.
+  describe('sealTree', () => {
+    it('seals the tree handed in, as a full plan, with no plan on record', () => {
+      write(repo, 'scripts/a.mjs', 'in the snapshot\n');
+      write(repo, 'docs/d.md', 'd\n');
+      const tree = workingTree();
+      write(repo, 'scripts/a.mjs', 'edited since\n');
+
+      const marker = sealTree(tree);
+
+      expect(marker).toStrictEqual({
+        tree,
+        head: git(repo, 'rev-parse', 'HEAD'),
+        sealedAt: expect.any(String),
+        plan: { full: true, areas: ['scripts'] },
+      });
+      expect(JSON.parse(readFileSync(markerFile(repo), 'utf8'))).toEqual(
+        marker,
+      );
+      expect(existsSync(planFile(repo))).toBe(false);
+    });
+
+    it('writes the marker a local full gate writes for the same changes', () => {
+      // One path of each area, and one in none.
+      for (const file of [
+        'package.json',
+        '.github/workflows/ci.yml',
+        'src/new.ts',
+        'scripts/a.mjs',
+        'docs/d.md',
+        '.claude/hooks/a.mjs',
+        'ml/m.py',
+        'LICENSE',
+      ]) {
+        write(repo, file, 'made up\n');
+      }
+      recordFor(changedPaths().paths, { full: true });
+      const local = seal();
+      rmSync(markerFile(repo));
+
+      const handed = sealTree(local.tree);
+
+      expect(local.plan.areas).toEqual([
+        'global',
+        'guarded',
+        'app',
+        'scripts',
+        'tooling',
+      ]);
+      expect(handed).toStrictEqual({
+        ...local,
+        sealedAt: expect.any(String),
+      });
+    });
+
+    it('takes its areas from the sealed tree, not from the working copy as it is now', () => {
+      write(repo, 'scripts/a.mjs', 'a\n');
+      const tree = workingTree();
+      write(repo, 'src/new.ts', 'made during the run\n');
+
+      expect(sealTree(tree).plan).toStrictEqual({
+        full: true,
+        areas: ['scripts'],
+      });
+    });
+
+    it('seals a full plan whatever plan a run left on record, without checking that one', () => {
+      write(repo, 'scripts/a.mjs', 'a\n');
+      recordFor(['scripts/a.mjs']);
+      write(repo, 'scripts/new.mjs', 'made during the run\n');
+      const tree = workingTree();
+
+      expect(sealTree(tree).plan).toStrictEqual({
+        full: true,
+        areas: ['scripts'],
+      });
+    });
+
+    it('seals a full plan with no area when git cannot list the changes, as a local full gate does', () => {
+      write(repo, 'scripts/a.mjs', 'a\n');
+      git(repo, 'update-ref', '-d', 'refs/remotes/origin/main');
+
+      expect(sealTree(workingTree()).plan).toStrictEqual({
+        full: true,
+        areas: [],
+      });
+    });
+
+    it.each([
+      ['nothing', undefined],
+      ['empty', ''],
+      ['a ref name', 'HEAD'],
+      ['a short id', 'a'.repeat(12)],
+      ['an id with a newline', `${'a'.repeat(40)}\n`],
+      ['an option', '--output=x'],
+    ])(
+      'refuses a value that is not a full object id (%s), and writes no marker',
+      (_label, value) => {
+        expect(() => sealTree(value)).toThrow('not a full object id');
+
+        expect(existsSync(markerFile(repo))).toBe(false);
+      },
+    );
+
+    it('throws, and writes no marker, when git does not hold the tree', () => {
+      expect(() => sealTree('1'.repeat(40))).toThrow(/git diff .*bad object/);
+
+      expect(existsSync(markerFile(repo))).toBe(false);
+    });
+
+    it('leaves the commit check to block an edit made since the snapshot', () => {
+      write(repo, 'src/kept.ts', 'in the snapshot\n');
+      write(repo, 'src/edited.ts', 'in the snapshot\n');
+      const tree = workingTree();
+      write(repo, 'src/edited.ts', 'edited during the run\n');
+      sealTree(tree);
+
+      // What the hook's `check` asks, in its order (scripts/review-gate.mjs).
+      const check = () => {
+        const staged = stagedPaths();
+        const marker = readMarker();
+        return (
+          decideCommit({ staged, drifted: driftedPaths(marker.tree) }) ??
+          decidePlanCoverage({ staged, plan: marker.plan })
+        );
+      };
+
+      git(repo, 'add', '--', 'src/kept.ts');
+      expect(check()).toBeNull();
+      git(repo, 'add', '--', 'src/edited.ts');
+      expect(check()).toContain('\n  src/edited.ts\n');
     });
   });
 

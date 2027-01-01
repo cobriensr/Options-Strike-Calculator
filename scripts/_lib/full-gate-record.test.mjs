@@ -2,16 +2,19 @@
 
 /**
  * Tests for scripts/_lib/full-gate-record.mjs: the file of full gates that the
- * push guard reads, and `recordFullGate`, which says whether a sealed full gate
- * goes on it. A record that says a file was tested when it was not is the
- * failure that matters, so most cases change something between the tree the
- * gate started from and the tree it sealed. The trees are taken with
- * `workingTree`, the function `seal` takes its own with.
+ * push guard reads, `recordFullGate`, which says whether a sealed full gate
+ * goes on it, and `recordGithubGate`, which puts one that ran on GitHub there.
+ * A record that says a file was tested when it was not is the failure that
+ * matters, so most cases change something between the tree the gate started
+ * from and the tree it sealed. The trees are taken with `workingTree`, the
+ * function `seal` takes its own with.
  * Spec: docs/superpowers/specs/2026-12-30-gate-reach-and-branch-gates-design.md,
- * 2.3 and Phase 3.
+ * 2.3 and Phase 3, and 2026-12-31-github-full-gates-design.md, "The record's
+ * second writer".
  */
 
 import {
+  appendFileSync,
   copyFileSync,
   linkSync,
   mkdirSync,
@@ -39,6 +42,7 @@ import {
   addFullSeal,
   readFullSeals,
   recordFullGate,
+  recordGithubGate,
 } from './full-gate-record.mjs';
 import { LOCAL_ENV_VARS } from './git-run.mjs';
 import { walkImports } from './import-closure.mjs';
@@ -51,15 +55,22 @@ import {
   run,
   write,
 } from './review-gate.fixtures.mjs';
-import { workingTree } from './review-gate.mjs';
+import { GATE_RUNS_MAX_BYTES, workingTree } from './review-gate.mjs';
 import { makeTempDir, setupScratchGit } from './scratch-git.fixtures.mjs';
 
-// Wraps the real renameSync, so every test renames for real but the one that
-// queues a failure (mockImplementationOnce): a file another process holds open
-// cannot be renamed over on Windows, which a disk won't do on demand.
+// Wraps the real appendFileSync, readFileSync and renameSync, so every test
+// reads and writes for real but the one that queues a call
+// (mockImplementationOnce): to put a writer in the middle of another's write or
+// of a read, or to fail as a full disk or a file another process holds open
+// does, which a disk won't do on demand.
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal();
-  return { ...actual, renameSync: vi.fn(actual.renameSync) };
+  return {
+    ...actual,
+    appendFileSync: vi.fn(actual.appendFileSync),
+    readFileSync: vi.fn(actual.readFileSync),
+    renameSync: vi.fn(actual.renameSync),
+  };
 });
 
 setupScratchGit();
@@ -89,7 +100,22 @@ describe('readFullSeals and addFullSeal', () => {
     dir = makeTempDir('full-seals-');
   });
 
+  afterEach(() => {
+    // Back to the wrapped real functions, whatever a test left queued.
+    vi.mocked(appendFileSync).mockReset();
+    vi.mocked(readFileSync).mockReset();
+    vi.mocked(renameSync).mockReset();
+  });
+
   const file = () => path.join(dir, FULL_SEALS_FILE);
+  const older = () => path.join(dir, 'gate-full-seals.1.jsonl');
+
+  /** `count` made-up lines, the first one `from`. */
+  const entries = (from, count) =>
+    Array.from({ length: count }, (_, at) => entry(from + at));
+
+  /** A line so long that the file holding it is due for rotation. */
+  const full = () => entry(1, { worktree: 'w'.repeat(GATE_RUNS_MAX_BYTES) });
 
   it('reads none when there is no file', () => {
     expect(readFullSeals(dir)).toEqual([]);
@@ -103,22 +129,54 @@ describe('readFullSeals and addFullSeal', () => {
     expect(readdirSync(dir)).toEqual([FULL_SEALS_FILE]);
   });
 
-  it('keeps the last 100 lines: the oldest goes, and the new one is last', () => {
-    writeFileSync(
-      file(),
-      Array.from({ length: 100 }, (_, n) => lineOf(entry(n))).join(''),
-    );
+  it('gives the last 100 lines: the oldest goes, and the new one is last', () => {
+    writeFileSync(file(), entries(0, 100).map(lineOf).join(''));
 
     addFullSeal(dir, entry(100));
 
     expect(MAX_FULL_SEALS).toBe(100);
-    expect(readFileSync(file(), 'utf8').trimEnd().split('\n')).toHaveLength(
-      100,
+    expect(readFullSeals(dir)).toEqual(entries(1, 100));
+  });
+
+  it('reads the older file, then the current one', () => {
+    writeFileSync(older(), entries(1, 2).map(lineOf).join(''));
+    expect(readFullSeals(dir)).toEqual(entries(1, 2));
+
+    writeFileSync(file(), lineOf(entry(3)));
+
+    expect(readFullSeals(dir)).toEqual(entries(1, 3));
+  });
+
+  it('gives each line once, and loses none, when the record is rotated between its two reads', () => {
+    const held = [full(), entry(2)];
+    writeFileSync(older(), lineOf(entry(7)));
+    writeFileSync(file(), held.map(lineOf).join(''));
+    // A writer runs whole right after the reader's first read: its line finds
+    // the file full, so the file becomes the older one.
+    vi.mocked(readFileSync).mockImplementationOnce((target, options) => {
+      const text = readFileSync(target, options);
+      addFullSeal(dir, entry(3));
+      return text;
+    });
+
+    expect(readFullSeals(dir)).toEqual(held);
+  });
+
+  it('cuts to 100 only after the lines that are not one are gone, so they take no place', () => {
+    writeFileSync(older(), entries(0, 60).map(lineOf).join(''));
+    writeFileSync(
+      file(),
+      `${entries(60, 50).map(lineOf).join('')}not JSON\n{}\n{"v":1,`,
     );
-    const seals = readFullSeals(dir);
-    expect(seals[0]).toEqual(entry(1));
-    expect(seals.at(-1)).toEqual(entry(100));
-    expect(readdirSync(dir)).toEqual([FULL_SEALS_FILE]);
+
+    expect(readFullSeals(dir)).toEqual(entries(10, 100));
+  });
+
+  it('gives a line that names a GitHub run, and one that does not', () => {
+    const ran = entry(1, { githubRun: 123456789 });
+    writeFileSync(file(), lineOf(ran) + lineOf(entry(2)));
+
+    expect(readFullSeals(dir)).toEqual([ran, entry(2)]);
   });
 
   it.each([
@@ -149,20 +207,53 @@ describe('readFullSeals and addFullSeal', () => {
     expect(readFullSeals(dir)).toEqual([entry(1), entry(2)]);
   });
 
-  it('writes the new file beside the old one and renames it over, so no reader sees half a file', () => {
+  it('adds its line to the file that is there, and writes no new one', () => {
     addFullSeal(dir, entry(1));
-    // A second name for the file as it is: writing into it would show here.
+    // A second name for the file as it is: a replaced file would not show the
+    // new line under it.
     const before = path.join(dir, 'before');
     linkSync(file(), before);
 
     addFullSeal(dir, entry(2));
 
-    expect(readFileSync(before, 'utf8')).toBe(lineOf(entry(1)));
-    expect(readFullSeals(dir)).toEqual([entry(1), entry(2)]);
+    expect(readFileSync(before, 'utf8')).toBe(
+      lineOf(entry(1)) + lineOf(entry(2)),
+    );
   });
 
-  it('throws when the rename fails, keeps the record as it was and leaves no temp file', () => {
-    addFullSeal(dir, entry(1));
+  it.each([
+    ['a file that ends in a whole line', lineOf(entry(1))],
+    ['a torn last line', `${lineOf(entry(1))}{"v":1,"tree":"ab`],
+  ])(
+    'keeps both lines of two writers at the same moment, after %s',
+    (_what, before) => {
+      writeFileSync(file(), before);
+      // The second writer runs whole between what the first one reads of the
+      // file and the first one's own write.
+      vi.mocked(appendFileSync).mockImplementationOnce((target, data) => {
+        addFullSeal(dir, entry(3));
+        appendFileSync(target, data);
+      });
+
+      addFullSeal(dir, entry(2));
+
+      expect(readFullSeals(dir)).toEqual([entry(1), entry(3), entry(2)]);
+    },
+  );
+
+  it('moves a file at GATE_RUNS_MAX_BYTES to gate-full-seals.1.jsonl, over the older one, and reads both', () => {
+    writeFileSync(older(), lineOf(entry(7)));
+    writeFileSync(file(), lineOf(full()));
+
+    addFullSeal(dir, entry(2));
+
+    expect(readFileSync(older(), 'utf8')).toBe(lineOf(full()));
+    expect(readFileSync(file(), 'utf8')).toBe(lineOf(entry(2)));
+    expect(readFullSeals(dir)).toEqual([full(), entry(2)]);
+  });
+
+  it('throws when the rotation fails, and keeps the record as it was', () => {
+    writeFileSync(file(), lineOf(full()));
     vi.mocked(renameSync).mockImplementationOnce(() => {
       throw Object.assign(new Error('EPERM: operation not permitted, rename'), {
         code: 'EPERM',
@@ -171,8 +262,24 @@ describe('readFullSeals and addFullSeal', () => {
 
     expect(() => addFullSeal(dir, entry(2))).toThrow(/EPERM/);
 
-    expect(readFullSeals(dir)).toEqual([entry(1)]);
+    expect(readFileSync(file(), 'utf8')).toBe(lineOf(full()));
     expect(readdirSync(dir)).toEqual([FULL_SEALS_FILE]);
+  });
+
+  it('throws when the append fails part way: the earlier lines stay readable, and the next one stands on a line of its own', () => {
+    addFullSeal(dir, entry(1));
+    vi.mocked(appendFileSync).mockImplementationOnce((target, data) => {
+      writeFileSync(target, String(data).slice(0, 10), { flag: 'a' });
+      throw Object.assign(new Error('ENOSPC: no space left on device, write'), {
+        code: 'ENOSPC',
+      });
+    });
+
+    expect(() => addFullSeal(dir, entry(2))).toThrow(/ENOSPC/);
+
+    expect(readFullSeals(dir)).toEqual([entry(1)]);
+    addFullSeal(dir, entry(3));
+    expect(readFullSeals(dir)).toEqual([entry(1), entry(3)]);
   });
 
   it('throws when the file cannot be read, as a folder cannot, and adds nothing', () => {
@@ -182,6 +289,13 @@ describe('readFullSeals and addFullSeal', () => {
     expect(() => addFullSeal(dir, entry(1))).toThrow(/EISDIR/);
     expect(readdirSync(dir)).toEqual([FULL_SEALS_FILE]);
     expect(readdirSync(file())).toEqual([]);
+  });
+
+  it('throws when the older file cannot be read', () => {
+    writeFileSync(file(), lineOf(entry(1)));
+    mkdirSync(older());
+
+    expect(() => readFullSeals(dir)).toThrow(/EISDIR/);
   });
 
   it('is one file for every worktree of a repository', () => {
@@ -220,24 +334,31 @@ const notRecorded = (why) => ({
     'Run `npm run review -- --full` again before you push a file that needs one.',
 });
 
+/**
+ * A repo level with origin/main, then: package.json (a `global` path) and
+ * notes.txt (in no area) differ from it, and so does docs/a.md, which needs no
+ * full gate. The test moves into it, as a gate runs in its worktree.
+ */
+function changedRepo() {
+  const repo = initRepo(makeTempDir('full-record-'));
+  write(repo, '.prettierrc.json', `${JSON.stringify(PRETTIER_CONFIG)}\n`);
+  write(repo, '.prettierignore', 'ignored.mjs\n');
+  write(repo, 'package.json', ORIGIN_PACKAGE);
+  write(repo, 'vite.config.ts', ORIGIN_CONFIG);
+  write(repo, 'docs/a.md', 'a doc\n');
+  levelWithOrigin(repo);
+  write(repo, 'package.json', '{ "name": "scratch", "private": true }\n');
+  write(repo, 'notes.txt', 'a note\n');
+  write(repo, 'docs/a.md', 'a doc, changed\n');
+  process.chdir(repo);
+  return repo;
+}
+
 describe('recordFullGate', () => {
-  // A repo level with origin/main, then: package.json (a `global` path) and
-  // notes.txt (in no area) differ from it, and so does docs/a.md, which needs
-  // no full gate. The tests move into it, as `seal` runs in its worktree.
   let repo = '';
 
   beforeEach(() => {
-    repo = initRepo(makeTempDir('full-record-'));
-    write(repo, '.prettierrc.json', `${JSON.stringify(PRETTIER_CONFIG)}\n`);
-    write(repo, '.prettierignore', 'ignored.mjs\n');
-    write(repo, 'package.json', ORIGIN_PACKAGE);
-    write(repo, 'vite.config.ts', ORIGIN_CONFIG);
-    write(repo, 'docs/a.md', 'a doc\n');
-    levelWithOrigin(repo);
-    write(repo, 'package.json', '{ "name": "scratch", "private": true }\n');
-    write(repo, 'notes.txt', 'a note\n');
-    write(repo, 'docs/a.md', 'a doc, changed\n');
-    process.chdir(repo);
+    repo = changedRepo();
   });
 
   afterEach(() => {
@@ -521,5 +642,91 @@ describe('recordFullGate', () => {
     const code = child('vite.config.ts');
     expect(code.status).toBe(1);
     expect(code.stderr).toContain("Cannot find package 'prettier'");
+  });
+});
+
+describe('recordGithubGate', () => {
+  let repo = '';
+  /** The commit a snapshot of `repo` would be made on. */
+  let mergeBase = '';
+
+  beforeEach(() => {
+    repo = changedRepo();
+    mergeBase = git(repo, 'rev-parse', 'origin/main');
+  });
+
+  afterEach(() => {
+    process.chdir(ROOT);
+    vi.mocked(appendFileSync).mockReset();
+  });
+
+  const seals = () => readFullSeals(path.join(repo, '.git'));
+  const record = (tree, base = mergeBase) =>
+    recordGithubGate({ tree, mergeBase: base, githubRun: 123456789 });
+
+  it("puts the line a local gate puts, plus the run's id, and says it ran on GitHub", () => {
+    const tree = workingTree();
+
+    const result = record(tree);
+
+    expect(result).toEqual({
+      recorded: true,
+      line: `review-gate: full gate on record for the push (tree ${tree.slice(0, 9)}, ran on GitHub)`,
+    });
+    expect(seals()).toStrictEqual([
+      {
+        v: 1,
+        tree,
+        sealedAt: expect.stringMatching(ISO),
+        worktree: git(repo, 'rev-parse', '--show-toplevel'),
+        paths: ['notes.txt', 'package.json'],
+        githubRun: 123456789,
+      },
+    ]);
+  });
+
+  it('lists its paths from the merge-base it is given, though origin/main has moved', () => {
+    const tree = workingTree();
+    // As a push during the run would leave it: origin/main holds all of it.
+    git(repo, 'add', '--all');
+    git(repo, 'commit', '-q', '-m', 'on origin/main meanwhile');
+    git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+
+    record(tree);
+
+    expect(seals()).toEqual([
+      expect.objectContaining({ paths: ['notes.txt', 'package.json'] }),
+    ]);
+  });
+
+  it('records the tree whatever the working copy holds by now: a snapshot cannot change while it runs', () => {
+    const tree = workingTree();
+    write(repo, 'package.json', ORIGIN_PACKAGE);
+
+    expect(record(tree).recorded).toBe(true);
+    expect(seals()).toEqual([
+      expect.objectContaining({
+        tree,
+        paths: ['notes.txt', 'package.json'],
+      }),
+    ]);
+  });
+
+  it('throws, and records nothing, when git cannot compare the tree with the merge-base', () => {
+    const tree = workingTree();
+
+    expect(() => record(tree, '0'.repeat(40))).toThrow(/git diff .*bad object/);
+    expect(seals()).toEqual([]);
+  });
+
+  it('throws when the record cannot be written', () => {
+    vi.mocked(appendFileSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error('EPERM: operation not permitted, open'), {
+        code: 'EPERM',
+      });
+    });
+
+    expect(() => record(workingTree())).toThrow(/EPERM/);
+    expect(seals()).toEqual([]);
   });
 });

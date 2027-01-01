@@ -2,7 +2,8 @@
  * Commit gate: Claude can't commit content that the last passing
  * `npm run review` didn't see. The CLI is scripts/review-gate.mjs:
  * `npm run review` runs `clear` first and `seal` last, and
- * .githooks/pre-commit runs `check`.
+ * .githooks/pre-commit runs `check`. A full gate that runs on GitHub seals the
+ * tree it was sent instead (`sealTree`).
  *
  * The marker is `$(git rev-parse --git-path review-gate.json)`: per worktree
  * and inside the git dir, so it never shows in `git status`. It records the
@@ -60,6 +61,7 @@ import {
   AREAS,
   FULL_ONLY_AREAS,
   SEALED_AREAS,
+  buildPlan,
   classifyPath,
 } from './gate-plan.mjs';
 import { git } from './git-run.mjs';
@@ -192,32 +194,76 @@ export const GATE_RUNS_FILE = 'gate-runs.jsonl';
 /** The one older ledger kept: what the file becomes when it is full. */
 const OLD_GATE_RUNS_FILE = 'gate-runs.1.jsonl';
 
-/** A ledger this long, or longer, is rotated before the next line. */
+/**
+ * A ledger this long, or longer, is rotated before the next line; so is the
+ * record of full gates.
+ */
 export const GATE_RUNS_MAX_BYTES = 1_000_000;
 
 /**
- * Append one run to the ledger, as one `appendFileSync`, so two gates that
- * append at the same moment leave whole lines. A full file is renamed over
- * the older one first. Throws on any failure but one: a rename that finds
- * nothing means another gate rotated the file just now, and the line is
- * appended all the same. The caller reports what is thrown.
+ * Append `entry` to the file of JSON lines `file`, as one `appendFileSync`, so
+ * two writers that append at the same moment leave whole lines. A file of
+ * GATE_RUNS_MAX_BYTES or more is renamed over `oldFile`, the one older file,
+ * first. After a torn last line (a file that does not end in a newline) the
+ * entry starts a line of its own. Throws on any failure but one: a rename that
+ * finds nothing means another writer rotated the file just now, and the line
+ * is appended all the same.
  *
- * @param {string} commonDir `git rev-parse --git-common-dir`'s folder.
- * @param {GateRun} entry
+ * The rotation takes no lock, and one loss is accepted. Two writers that both
+ * see a full file can rename one after the other, the first appending its line
+ * in between: the second then puts that one-line file over the older one, and
+ * the older lines are gone. The gate-runs ledger loses those lines, and for the
+ * record of full gates a push that relied on one needs its full gate again.
+ *
+ * @param {string} file
+ * @param {string} oldFile
+ * @param {unknown} entry
  */
-export function appendGateRun(commonDir, entry) {
-  const file = path.join(commonDir, GATE_RUNS_FILE);
+export function appendJsonLine(file, oldFile, entry) {
   const size = statSync(file, { throwIfNoEntry: false })?.size ?? 0;
   if (size >= GATE_RUNS_MAX_BYTES) {
     try {
-      renameSync(file, path.join(commonDir, OLD_GATE_RUNS_FILE));
+      renameSync(file, oldFile);
     } catch (err) {
       if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'ENOENT') {
         throw err;
       }
     }
   }
-  appendFileSync(file, `${JSON.stringify(entry)}\n`);
+  const text = textOf(file);
+  const torn = text !== '' && !text.endsWith('\n');
+  appendFileSync(file, `${torn ? '\n' : ''}${JSON.stringify(entry)}\n`);
+}
+
+/**
+ * Append one run to the ledger (appendJsonLine). The caller reports what is
+ * thrown.
+ *
+ * @param {string} commonDir `git rev-parse --git-common-dir`'s folder.
+ * @param {GateRun} entry
+ */
+export function appendGateRun(commonDir, entry) {
+  appendJsonLine(
+    path.join(commonDir, GATE_RUNS_FILE),
+    path.join(commonDir, OLD_GATE_RUNS_FILE),
+    entry,
+  );
+}
+
+/**
+ * The text of `file`, '' when there is none. Throws on any other failure to
+ * read.
+ *
+ * @param {string} file
+ * @returns {string}
+ */
+function textOf(file) {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch (err) {
+    if (/** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') return '';
+    throw err;
+  }
 }
 
 /**
@@ -229,20 +275,15 @@ export function appendGateRun(commonDir, entry) {
  * @returns {any[]}
  */
 export function jsonLinesIn(file) {
-  let text;
-  try {
-    text = readFileSync(file, 'utf8');
-  } catch (err) {
-    if (/** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') return [];
-    throw err;
-  }
-  return text.split('\n').flatMap((line) => {
-    try {
-      return [JSON.parse(line)];
-    } catch {
-      return [];
-    }
-  });
+  return textOf(file)
+    .split('\n')
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line)];
+      } catch {
+        return [];
+      }
+    });
 }
 
 /**
@@ -373,6 +414,32 @@ function gitPath(name) {
  */
 function nulSeparated(text) {
   return text.split('\0').filter((entry) => entry !== '');
+}
+
+/**
+ * The paths that differ between `from` and `to`, each a commit or a tree,
+ * relative to the top of the work tree; a rename is both of its paths.
+ *
+ * @param {string} from
+ * @param {string} to
+ * @returns {string[]}
+ */
+export function pathsBetween(from, to) {
+  return nulSeparated(
+    git(
+      [
+        'diff',
+        '--name-only',
+        '--no-renames',
+        '--no-relative',
+        '-z',
+        from,
+        to,
+        '--',
+      ],
+      process.env,
+    ),
+  );
 }
 
 /** @returns {string} Absolute path of this worktree's marker. */
@@ -690,21 +757,10 @@ export function workingTree() {
 }
 
 /**
- * Record the working tree that `npm run review` just passed on (`workingTree`),
- * and the plan it ran.
- *
- * Refuses unless npm runs it as part of the `review` script, so an agent
- * can't write the marker without running the review, and unless `run` left a
- * plan on record. A plan that is not full is also checked against the changed
- * paths as they are now, after the tree is taken (assertPlanStillHolds): a
- * new path in one of the plan's sealed areas that the plan did not have is
- * refused, so no file in those areas is sealed with checks that never ran on
- * it. That is all it refuses. A new path in an area the plan did not run is
- * left to the commit hook's area check, using the plan the marker holds.
- *
- * @returns {Marker}
+ * Throw unless npm runs this as part of the `review` script, so an agent can't
+ * write the marker without running the review.
  */
-export function seal() {
+function assertRunByReview() {
   const event = process.env.npm_lifecycle_event;
   if (event !== 'review') {
     const got = event === undefined ? 'unset' : JSON.stringify(event);
@@ -714,15 +770,16 @@ export function seal() {
         'Run `npm run review`.',
     );
   }
-  const record = readPlanRecord();
-  if (record === null) {
-    throw new Error('no plan on record for this run; run npm run review');
-  }
-  const { plan } = record;
+}
 
-  const tree = workingTree();
-  if (!plan.full) assertPlanStillHolds(plan);
-
+/**
+ * Write this worktree's marker: `tree`, and what `plan` checked on it.
+ *
+ * @param {string} tree
+ * @param {Plan} plan
+ * @returns {Marker}
+ */
+function writeMarker(tree, plan) {
   /** @type {Marker} */
   const marker = {
     tree,
@@ -736,6 +793,60 @@ export function seal() {
   };
   writeFileSync(markerPath(), `${JSON.stringify(marker, null, 2)}\n`);
   return marker;
+}
+
+/**
+ * Record the working tree that `npm run review` just passed on (`workingTree`),
+ * and the plan it ran.
+ *
+ * Refuses unless npm runs it as part of the `review` script
+ * (assertRunByReview) and `run` left a plan on record. A plan that is not full
+ * is also checked against the changed paths as they are now, after the tree is
+ * taken (assertPlanStillHolds): a new path in one of the plan's sealed areas
+ * that the plan did not have is refused, so no file in those areas is sealed
+ * with checks that never ran on it. That is all it refuses. A new path in an
+ * area the plan did not run is left to the commit hook's area check, using the
+ * plan the marker holds.
+ *
+ * @returns {Marker}
+ */
+export function seal() {
+  assertRunByReview();
+  const record = readPlanRecord();
+  if (record === null) {
+    throw new Error('no plan on record for this run; run npm run review');
+  }
+  const { plan } = record;
+
+  const tree = workingTree();
+  if (!plan.full) assertPlanStillHolds(plan);
+  return writeMarker(tree, plan);
+}
+
+/**
+ * Seal `tree` with a full plan: the tree a full gate that ran on GitHub passed
+ * on, which the working copy may have left behind since. An edit made meanwhile
+ * is not in it, so the commit check blocks that edit.
+ *
+ * The marker is the one a local full gate writes. Its areas are those of the
+ * paths the tree changes from the merge-base with origin/main, and none when
+ * git can't name one. Such a gate has no plan on record, and a full plan has
+ * nothing to check against the changed paths. Refuses unless npm runs it as
+ * part of the `review` script (assertRunByReview).
+ *
+ * @param {string} tree A full object id.
+ * @returns {Marker}
+ */
+export function sealTree(tree) {
+  assertRunByReview();
+  if (!OBJECT_ID.test(tree)) {
+    throw new Error(
+      `cannot seal ${JSON.stringify(tree)}: it is not a full object id`,
+    );
+  }
+  const changes = changedPaths();
+  const paths = changes === null ? null : pathsBetween(changes.mergeBase, tree);
+  return writeMarker(tree, buildPlan({ paths, full: true, ci: false }));
 }
 
 /**
