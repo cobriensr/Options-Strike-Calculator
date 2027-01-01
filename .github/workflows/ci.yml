@@ -372,8 +372,8 @@ jobs:
               - '.github/workflows/ci.yml'
               - '.github/workflows/e2e-nightly.yml'
             # The hook tests (.claude/hooks/tests/) and what they read or start
-            # outside .claude/hooks/: settings.json (six test files read the
-            # hook wiring from it), .claude/agents/implementer.md
+            # outside .claude/hooks/: settings.json (hook tests read their hook's
+            # wiring from it), .claude/agents/implementer.md
             # (claim-gate.test.mjs checks its deny text against the example
             # bullet there), .claude/scripts/watch-agent.mjs (the agent watch
             # tests run it), .claude/scripts/weekly-review/lib/
@@ -1147,7 +1147,7 @@ jobs:
     # hooks filter above matches.
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || needs.changes.outputs.hooks == 'true'
     runs-on: ubuntu-latest
-    # Expected about 3 min (the thirteen files run in about 2.5 min, in a Linux
+    # Expected about 3 min (the test files run in about 2.5 min, in a Linux
     # container); the limit is about 3x that.
     timeout-minutes: 10
     env:

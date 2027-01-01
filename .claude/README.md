@@ -25,7 +25,7 @@ Run every command below from the repo root.
 
 ## On a fresh clone
 
-Run `mkdir .claude/state` first, from your own terminal: the spec-review guard denies a Claude shell command that names that folder. Git ignores it. The spec-review hooks keep their review log in it, and until it exists they write nothing and say `spec-review gate: no state folder at <dir>` on stderr. A git worktree doesn't get one from the checkout either; the spec `docs/superpowers/specs/2026-11-21-spec-review-gate-design.md`, "Known limits", says what that means for a session started in one. The tests below ran in a worktree that has no `.claude/state/`, and none failed for want of it.
+Run `mkdir .claude/state` first, from your own terminal: the spec-review guard denies a Claude shell command that names that folder. Git ignores it. The spec-review hooks keep their review log in it, and until it exists they write nothing and say `spec-review gate: no state folder at <dir>` on stderr. `question-prompt.sh` keeps its log there too: without the folder it never blocks either, and says so only on stderr. A git worktree doesn't get one from the checkout either; the spec `docs/superpowers/specs/2026-11-21-spec-review-gate-design.md`, "Known limits", says what that means for a session started in one. The tests below ran in a worktree that has no `.claude/state/`, and none failed for want of it.
 
 ## Running the tests
 

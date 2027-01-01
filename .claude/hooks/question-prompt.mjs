@@ -6,8 +6,8 @@
 //
 // A sentence is sent back once per turn (the payload's prompt_id), and a turn is blocked at most twice. The
 // hook's only memory is <.claude>/state/question-prompt.tsv, found from this file's location: one line per
-// block, holding the time, the session id, the prompt_id and a hash of each sentence found. It never makes
-// that folder, so a session started in a git worktree, which has none, isn't checked.
+// block, holding the time, the session id, the prompt_id and a hash of each sentence the reason quoted. It
+// never makes that folder, so a session started in a git worktree, which has none, isn't checked.
 //
 // It fails open: a payload it can't use, a log it can't read or write, or any error lets the turn end. It
 // exits 0 in every case. Importing it (a test, a replay over transcripts) runs nothing.
@@ -20,33 +20,38 @@ const NEEDS =
   /\bneeds? your (?:yes|no|go|ok|okay|answers?|approval|decisions?|read|reply|choice|pick)\b/i;
 // Nothing waits, or the need is only a possibility. Tested on one clause.
 const NOT_NOW =
-  /\b(?:nothing|nobody|none|neither)\b|\bno (?:\w+ ){1,2}(?:(?:is|are) )?(?:wait|need)|(?:n['’]t|\bnot|\bwithout) (?:\w+ )?(?:wait|need)|\b(?:something|anything|whatever|any|findings?|ones?|points?|questions?) (?:that )?needs? your\b|\b(?:was|were) waiting\b/i;
-const WAIVER = /`?waive review (?:[^\s`]*\/)?(?:specs|plans)\/[^\s`]+`?/gi;
+  /^\W*(?:if|once|when|until)\b|\b(?:nothing|nobody|none|neither)\b|\bno (?:\w+ ){1,2}(?:(?:is|are) )?(?:wait|need)|(?:n['’]t|\bnot|\bwithout) (?:\w+ )?(?:wait|need)|\b(?:something|anything|whatever|any|findings?|ones?|points?|questions?) (?:that )?needs? your\b|\b(?:was|were) waiting\b/i;
+const WAIVER = /waive review (?:[^\s`]*\/)?(?:specs|plans)\/[^\s`]/i;
 
 /** The sentences of `message` that ask the owner for something, in order. */
 export function findAsks(message) {
-  if (message.includes('APPROVAL NEEDED')) return [];
-  const sentences = message
+  if (message.includes('APPROVAL NEEDED') || WAIVER.test(message)) return [];
+  // Code, quoted text and links can't ask. Each becomes ⟦n⟧ until the end.
+  const taken = [];
+  const take = (text) => `⟦${taken.push(text) - 1}⟧`;
+  const putBack = (text, below = taken.length) =>
+    text.replace(/⟦(\d+)⟧/g, (mark, n) =>
+      Number(n) < below ? putBack(taken[n], Number(n)) : mark,
+    );
+  return message
     .replace(/```[\s\S]*?(?:```|$)/g, '')
-    .replace(WAIVER, '⟦waiver⟧')
-    .replace(/`[^`\n]*`/g, '…')
-    .replace(/^\s*(?:>|\||#+ ).*$/gm, '')
-    .replace(/"[^"\n]{0,400}"|“[^”\n]{0,400}”/g, '…')
-    .replace(/https?:\/\/\S+/g, '…')
+    .replace(/`[^`\n]*`/g, take)
+    .replace(/^[ \t]*(?:>|\||#+ ).*$/gm, '')
+    .replace(/"[^"\n]{0,400}"|“[^”\n]{0,400}”/g, take)
+    .replace(/https?:\/\/\S*[^\s?!.,;:)*_]/g, take)
     .split(/\n+|(?<=[.!?:][*_)]*)\s+/)
     .map((sentence) => sentence.trim())
-    .filter(Boolean);
-  const asksForWaiver = (sentence) => sentence?.includes('⟦waiver⟧') ?? false;
-  return sentences.filter((sentence, i) => {
-    if (asksForWaiver(sentence) || asksForWaiver(sentences[i + 1]))
-      return false;
-    if (/[\w)*'’…]\?[*_)]*$/.test(sentence)) return true;
-    return sentence
-      .split(/[,;:]\s|\s(?:but|and|so|because)\s/i)
-      .some(
-        (part) => (WAITS.test(part) || NEEDS.test(part)) && !NOT_NOW.test(part),
-      );
-  });
+    .filter(
+      (sentence) =>
+        /[^\s?!]!*\?[?!]*[*_)]*$/.test(sentence) ||
+        sentence
+          .split(/[,;:]\s|\s(?:but|and|so|because)\s/i)
+          .some(
+            (part) =>
+              (WAITS.test(part) || NEEDS.test(part)) && !NOT_NOW.test(part),
+          ),
+    )
+    .map((sentence) => putBack(sentence));
 }
 
 const LOG = new URL('../state/question-prompt.tsv', import.meta.url);
@@ -74,11 +79,8 @@ function earlierBlocks(session, turn) {
 
 /** What Claude is told. A one-time wake is named, because an open prompt would hold it up. */
 function reasonFor(asks, crons) {
-  const quotes = asks
-    .slice(0, QUOTE_LIMIT)
-    .map((sentence) => `"${sentence}"`)
-    .join(', ');
-  const reason = `Your message asks the owner for something in text: ${quotes}. They miss questions in text. Ask each one with AskUserQuestion now, in plain words that make sense on their own, with your recommendation first. If there is work you can finish in this turn without the answer, do that first. A running agent or build is no reason to leave a question in text. If a sentence isn't a question for the owner, leave it as it is and end your turn again.`;
+  const quotes = asks.map((sentence) => `"${sentence}"`).join(', ');
+  const reason = `Your message asks the owner for something in text: ${quotes}. They miss questions in text. Ask each one with AskUserQuestion now, in plain words that make sense on their own, with your recommendation first. If there is work you can finish in this turn without the answer, do that first. A running agent or build is no reason to leave a question in text. If a sentence isn't a question for the owner, or they have already answered it or put it off in a prompt, don't ask it again: leave it as it is and end your turn.`;
   const wakes = Array.isArray(crons)
     ? crons.filter((cron) => cron?.recurring === false)
     : [];
@@ -106,15 +108,17 @@ function check() {
   const sentBack = new Set(blocks.flat());
   const fresh = asks.filter((sentence) => !sentBack.has(hashOf(sentence)));
   if (fresh.length === 0) return;
+  // Only a quoted sentence counts as sent back: one past the limit is new at the next stop.
+  const quoted = fresh.slice(0, QUOTE_LIMIT);
 
   // The line goes first: a block that left none would come again at every stop.
   const now = Math.floor(Date.now() / 1000);
   appendFileSync(
     LOG,
-    `${now}\t${session}\t${turn}\t${asks.map(hashOf).join(',')}\n`,
+    `${now}\t${session}\t${turn}\t${quoted.map(hashOf).join(',')}\n`,
   );
   process.stdout.write(
-    `${JSON.stringify({ decision: 'block', reason: reasonFor(fresh, crons) })}\n`,
+    `${JSON.stringify({ decision: 'block', reason: reasonFor(quoted, crons) })}\n`,
   );
 }
 

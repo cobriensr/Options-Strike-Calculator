@@ -162,7 +162,10 @@ function quoted(reason) {
 }
 
 const AFTER_QUOTES =
-  ". They miss questions in text. Ask each one with AskUserQuestion now, in plain words that make sense on their own, with your recommendation first. If there is work you can finish in this turn without the answer, do that first. A running agent or build is no reason to leave a question in text. If a sentence isn't a question for the owner, leave it as it is and end your turn again.";
+  ". They miss questions in text. Ask each one with AskUserQuestion now, in plain words that make sense on their own, with your recommendation first. If there is work you can finish in this turn without the answer, do that first. A running agent or build is no reason to leave a question in text. If a sentence isn't a question for the owner, or they have already answered it or put it off in a prompt, don't ask it again: leave it as it is and end your turn.";
+/** The whole reason for a block that quotes `sentences`. */
+const reasonFor = (...sentences) =>
+  `${REASON_START}${sentences.map((s) => `"${s}"`).join(', ')}${AFTER_QUOTES}`;
 
 /** A fresh project, one stop with `message`. */
 const once = async (message, extra, env) => {
@@ -192,7 +195,7 @@ describe('a question blocks the turn end', { concurrency: true }, () => {
     assert.equal(existsSync(lay.log), false, 'no log before the first block');
     const before = Math.floor(Date.now() / 1000);
     const reason = blocked(await run(lay, stop(`Built. ${ASK}`)), 'first');
-    assert.equal(reason, `${REASON_START}"${ASK}"${AFTER_QUOTES}`);
+    assert.equal(reason, reasonFor(ASK));
     const lines = logLines(lay);
     assert.equal(lines.length, 1);
     const [time, session, turn, hashes] = lines[0];
@@ -204,19 +207,47 @@ describe('a question blocks the turn end', { concurrency: true }, () => {
     assert.match(hashes, /^[0-9a-f]{16}$/);
   });
 
-  test('two questions are both in the reason', async () => {
-    const { r } = await once(`${ASK} Or should it wait for Monday?`);
-    assert.deepEqual(quoted(blocked(r, 'two')), [
-      ASK,
-      'Or should it wait for Monday?',
-    ]);
+  test('two questions are both in the reason, as they were written', async () => {
+    const first = 'Should I delete `old.sql`?';
+    // Code inside a quoted phrase, and a link: all of it comes back.
+    const second =
+      'Is "the `live` row" at https://example.com/row/2 the one to keep?';
+    const { r } = await once(`${first} ${second}`);
+    assert.equal(blocked(r, 'two'), reasonFor(first, second));
   });
 
-  test('the reason quotes up to 5 sentences, and the same sentence once', async () => {
+  test('the reason quotes 5 sentences, each once, and the sixth is new at the next stop', async () => {
     const six = [1, 2, 3, 4, 5, 6].map((n) => `Is number ${n} right?`);
-    const { r } = await once([six[0], ...six].join('\n'));
-    assert.deepEqual(quoted(blocked(r, 'six')), six.slice(0, 5));
+    const lay = project();
+    const message = [six[0], ...six].join('\n');
+    const first = await run(lay, stop(message));
+    assert.deepEqual(quoted(blocked(first, 'six')), six.slice(0, 5));
+    assert.equal(logLines(lay)[0][3].split(',').length, 5);
+
+    const second = await run(lay, stop(message));
+    assert.deepEqual(quoted(blocked(second, 'the sixth')), [six[5]]);
+
+    passed(await run(lay, stop(message)), 'after 2 blocks');
   });
+});
+
+describe('the ways a question can end', { concurrency: true }, () => {
+  for (const [message, sentence = message] of [
+    ['Should the floor be 50%?'],
+    ['Should I keep the [draft]?'],
+    ['Should I merge https://example.com/pull/1?'],
+    ['Is it the café?'],
+    ['Push it now?!'],
+    ['Ship it today!?'],
+    ['Is it done??'],
+    ['Lint, types, etc.?'],
+    [`${ASK}\r\nThe tests pass.`, ASK],
+  ]) {
+    test(`blocked: ${JSON.stringify(message)}`, async () => {
+      const { r } = await once(message);
+      assert.deepEqual(quoted(blocked(r, message)), [sentence]);
+    });
+  }
 });
 
 describe(
@@ -237,7 +268,7 @@ describe(
       ],
       ['a table row', `| Text | Kept |\n| --- | --- |\n| ${ASK} | yes |`],
       ['a heading', '## Why did it fail?\n\nIt was a path bug.'],
-      ['a URL', 'Read https://example.com/is-it-done? for the details.'],
+      ['a URL', 'Read https://example.com/search?q=hooks. It has the details.'],
     ]) {
       test(where, async () => {
         const { r } = await once(message);
@@ -269,6 +300,10 @@ describe(
       // The quick test in bash reads the same words in any case.
       ['THE PUSH NEEDS YOUR GO.'],
       ['The push WAITS FOR YOUR go.'],
+      // "if", "when" and the like excuse a clause only at its start.
+      ['The push needs your go when the tests pass.'],
+      // A word in a link excuses nothing.
+      ['The page at https://example.com/nothing-left needs your approval.'],
     ]) {
       test(`blocked: ${message}`, async () => {
         const { r } = await once(message);
@@ -283,6 +318,10 @@ describe(
       'I will bring you anything that needs your decision.',
       'I will write then, unless something needs your decision.',
       'No findings need your decision so far.',
+      'If it needs your decision, I will ask.',
+      'Once it needs your approval, I will open a prompt.',
+      'When it needs your approval, I will open a prompt.',
+      '- Until it needs your go, I keep building.',
     ]) {
       test(`not blocked: ${message}`, async () => {
         const { r } = await once(message);
@@ -300,39 +339,33 @@ describe('what does not count', { concurrency: true }, () => {
     passed(r, 'banner');
   });
 
+  // The whole message goes: a block here would use up the one turn the review gate lets end for it.
   const WAIVE = '`waive review specs/a.md`';
   for (const [name, message] of [
-    ['one paragraph', `Should we skip the review? If so, type ${WAIVE}.`],
-    ['two paragraphs', `Should we skip the review?\n\nIf so, type ${WAIVE}.`],
+    [
+      'after the question it answers',
+      `Should we skip the review? It is a one-line change. If so, type ${WAIVE}.`,
+    ],
+    [
+      'beside another question',
+      `To skip the review, type ${WAIVE}. Separately, should I push it tonight?`,
+    ],
+    [
+      'in capitals, for a plan by its full path',
+      'Should I start? Waive review docs/superpowers/plans/b.md first if you like.',
+    ],
   ]) {
-    test(`a request for a review waiver, and the sentence before it, over ${name}`, async () => {
+    test(`a request for a review waiver, ${name}`, async () => {
       const { r } = await once(message);
       passed(r, name);
     });
   }
 
-  test('a request for a review waiver that is itself a question', async () => {
-    const { r } = await once(
-      `The plan is written. Will you type ${WAIVE} to skip the review?`,
-    );
-    passed(r, 'asked as a question');
+  test('the words without a path are no request for a waiver', async () => {
+    const sentence = 'Should I push the approved changes now?';
+    const { r } = await once(`You don't need to waive review. ${sentence}`);
+    assert.deepEqual(quoted(blocked(r, 'no path')), [sentence]);
   });
-
-  for (const [message, sentence] of [
-    [
-      `To skip the review, type ${WAIVE}. Separately, should I push it tonight?`,
-      'Separately, should I push it tonight?',
-    ],
-    [
-      "You don't need to waive review. Should I push the approved changes now?",
-      'Should I push the approved changes now?',
-    ],
-  ]) {
-    test(`any other question beside it counts: ${sentence}`, async () => {
-      const { r } = await once(message);
-      assert.deepEqual(quoted(blocked(r, message)), [sentence]);
-    });
-  }
 });
 
 // --- scheduled wakes ----------------------------------------------------------------------------------------------------
@@ -344,7 +377,7 @@ describe('scheduled wakes', { concurrency: true }, () => {
     recurring,
     prompt: 'check the run',
   });
-  const plain = `${REASON_START}"${ASK}"${AFTER_QUOTES}`;
+  const plain = reasonFor(ASK);
   const note = (schedules) =>
     ` You have a wake scheduled (${schedules}), and an open prompt would hold it up. If it is due before the owner is likely to answer, leave the question in text for now, and open the prompt right after the wake has run.`;
 
@@ -406,6 +439,15 @@ describe('a sentence is sent back once per turn', { concurrency: true }, () => {
       );
     });
   }
+
+  test('two questions that differ only in their code are two sentences', async () => {
+    const lay = project();
+    for (const file of ['old', 'live']) {
+      const sentence = `Should I delete \`${file}.sql\`?`;
+      const r = await run(lay, stop(sentence));
+      assert.deepEqual(quoted(blocked(r, file)), [sentence]);
+    }
+  });
 
   test('stop_hook_active from another Stop hook does not exempt the turn', async () => {
     const { r } = await once(ASK, { stop_hook_active: true });
@@ -543,6 +585,13 @@ describe('a message of 300 KB', () => {
     // The "?" in the code block takes it past the quick test, to Node.
     const { r } = await once(`${big}\n\`\`\`\nok?\n\`\`\``);
     passed(r, 'big');
+    assert.ok(r.ms < 5000, `${r.ms} ms`);
+  });
+
+  // A search that starts over at each line would take minutes on this one.
+  test('of blank lines, with a question at the end: blocked within 5 seconds', async () => {
+    const { r } = await once(`${'\n'.repeat(300_000)}${ASK}`);
+    assert.deepEqual(quoted(blocked(r, 'blank lines')), [ASK]);
     assert.ok(r.ms < 5000, `${r.ms} ms`);
   });
 });
