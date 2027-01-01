@@ -1,13 +1,24 @@
 # Futures-silence alert in uw-stream
 
-**Status:** APPROVED by the owner 2026-12-31 ~22:25 CT, with Open question 1 = reconnect
-and Open question 2 = the owner presses "Send Test Notification". Phase 1 building. Drafted
-2026-12-31 ~21:10 CT. The owner asked for it at ~20:30 CT (AskUserQuestion
-"Build it": a short spec first, then code, tests and review, shipped in a futures break).
-Reviews 1 (21:09 CT), 2 (21:29 CT) and 3 (21:47 CT), all by spec-reviewer, all revise.
-Every `author` finding is settled. Astra, the second reader, then found six real problems,
-fixed at ~22:15 CT. They weren't reviewed again: three reviews is the rule's limit. Every
-change is listed under "Review log". Open questions 1 and 2 wait on the owner.
+**Status:** LIVE. Pushed 2026-12-31 ~23:53 CT (`a993ebe26..fd59d33f3`), Railway deployment
+`417ccfea` (SUCCESS, clean boot). The owner chose at ~23:40 CT to push tonight, before
+Phase 0, with the uw-stream window override for that one push. CME is shut for New Year's,
+so the first watched session opens Sun 01-03 17:00 CT.
+
+- Phase 1 as built: `8c470680f` (the module, the stamp and their tests), `107f1e81a`
+  (`main.py`, `_shutdown` step 0, README), `fd59d33f3` (Full review's two minor fixes). The
+  Full review (code-reviewer, opus) agreed with all 12 of the implementer's interpretations.
+- Still open: Phase 0 (follow-up from 05:00 CT 01-01; a limit rise ships in the Fri–Sun
+  break), the verify-after (follow-up from Mon 01-04 08:00 CT), and Open question 2.
+- APPROVED by the owner 2026-12-31 ~22:25 CT, with Open question 1 = reconnect and Open
+  question 2 = the owner presses "Send Test Notification".
+- History: the owner asked for it at ~20:30 CT (AskUserQuestion "Build it": a short spec
+  first, then code, tests and review, shipped in a futures break).
+  - It was drafted at ~21:10 CT. Reviews 1 (21:09 CT), 2 (21:29 CT) and 3 (21:47 CT), all by
+    spec-reviewer, came back revise, and every `author` finding is settled.
+  - Astra, the second reader, then found six real problems. They were fixed at ~22:15 CT and
+    not reviewed again, since three reviews is the rule's limit.
+  - Every change is listed under "Review log".
 
 **Goal:** email the owner when uw-stream stops getting futures trades for one of the six roots
 (ES, NQ, RTY, ZN, CL, GC) for longer than that root's normal quiet, while the CME session is
@@ -344,8 +355,10 @@ on 01-01; the blocker until then is no Neon SQL from 18:00 to 05:00 CT.
 
 **Phase 2: ship and verify.**
 
-- Push in a futures break: Fri 01-01 16:00 CT to Sun 01-03 16:45 CT.
-- The verify-after is a follow-up file, from Mon 01-04 08:00 CT. That leaves the first
+- Push in a futures break: Fri 01-01 16:00 CT to Sun 01-03 16:45 CT. (As built: pushed 12-31
+  ~23:53 CT instead, by the owner's choice, while CME was shut for New Year's.)
+- The verify-after is a follow-up file, from Mon 01-04 08:00 CT
+  (`docs/tmp/follow-ups/2027-01-04-futures-silence-verify.md`). That leaves the first
   session a whole night, long past ZN's 30 minutes after the open. It checks:
   - the Sunday "every root seen" line in the Railway logs, with seconds after the open per
     root;
