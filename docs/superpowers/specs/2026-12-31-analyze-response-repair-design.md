@@ -6,6 +6,7 @@
 
 - "Repair on the server + tolerant history" was picked over "Browser only" and "Components guard themselves". Rejecting a malformed answer stays off the table: the comment on the fallback in `api/analyze.ts` says a 502 would force a retry mid-market.
 - Open questions A, B and C below were answered the same evening; D on 2027-01-01.
+- 2027-01-01 ~17:00 CT (AskUserQuestion), after Phase 0's run 1: no fourth review; go on to the plan. The build still waits for the previous-recommendation branch to be on `main`.
 
 **Order and blockers:**
 
