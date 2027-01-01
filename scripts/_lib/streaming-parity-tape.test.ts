@@ -9,8 +9,18 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import * as finder from '../../api/_lib/lottery-finder.js';
 import { chainFires, readTape, tapeSession } from './streaming-parity-tape.js';
+
+// The real detector, unless a test wraps it for one chain.
+vi.mock('../../api/_lib/lottery-finder.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof finder>();
+  return {
+    ...actual,
+    createChainDetector: vi.fn(actual.createChainDetector),
+  };
+});
 
 type FixturePrint = [
   execMs: number,
@@ -186,6 +196,35 @@ describe('chainFires over readTape', () => {
       expect(fires.map((fire) => fire.entryPrice)).toEqual([first]);
     },
   );
+
+  it("gives no row for the detector's `entry` event", async () => {
+    // `chainFires` never calls `expire`, so its detector makes no `entry`
+    // event. This one is expired after every print: the fire comes out with its
+    // trigger print as its entry, and the next print re-makes it in an `entry`.
+    const actual = await vi.importActual<typeof finder>(
+      '../../api/_lib/lottery-finder.js',
+    );
+    vi.mocked(finder.createChainDetector).mockImplementationOnce((config) => {
+      const detector = actual.createChainDetector(config);
+      return {
+        ...detector,
+        push: (tick) => [
+          ...detector.push(tick),
+          ...detector.expire(tick.executedAt.getTime() + actual.ENTRY_WAIT_MS),
+        ],
+      };
+    });
+    const lines = [
+      ...[0, 1, 2, 3, 4].map((k) => row({ execMs: TEN_CT + k * 10_000 })),
+      row({ execMs: TEN_CT + 50_000, price: 1.2 }),
+    ];
+
+    const fires = await firesOf(writeTape(lines), DAY);
+
+    expect(fires.map((fire) => [fire.triggerMs, fire.entryPrice])).toEqual([
+      [TEN_CT + 40_000, 1],
+    ]);
+  });
 });
 
 describe('readTape', () => {

@@ -218,7 +218,7 @@ export function chainFires(chain: TapeChain, scanEndsMs: readonly number[]) {
   const events = starts.flatMap((start) => detector.push(tickAt(chain, start)));
   events.push(...detector.finish());
 
-  return events.flatMap(({ fire }) => {
+  return events.flatMap(({ kind, fire }) => {
     const mode = classifyMode(
       chain.ticker,
       chain.dte,
@@ -226,7 +226,7 @@ export function chainFires(chain: TapeChain, scanEndsMs: readonly number[]) {
       chain.strike,
       fire.spotAtFirst,
     );
-    if (mode === 'OUT_OF_UNIVERSE') return [];
+    if (kind !== 'fire' || mode === 'OUT_OF_UNIVERSE') return [];
     return [
       {
         chain: chain.chain,
