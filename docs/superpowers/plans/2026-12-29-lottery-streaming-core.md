@@ -27,7 +27,7 @@
 - **Push and apply.**
   - A push that changes `api/cron/detect-lottery-fires.ts` or the modules it calls goes out after 15:10 CT or before 08:00 CT on a session day.
   - Migration 220 is applied after the close, by the path in `docs/LOCAL_DEV.md`, and only when no other session's migration is waiting (memory `others-migrations`).
-- **No live change.** The cron's inserts, logs, Sentry events and counters stay identical. Nothing under `uw-stream/`, `src/`, `nightly/`, `sidecar/` or `vercel.json` changes. `detectChainFires` keeps its signature and output.
+- **No live change.** The cron's inserts, logs, Sentry events and counters stay identical. Nothing under `uw-stream/`, `src/`, `nightly/`, `sidecar/` or `vercel.json` changes, with one exception (as built, Task 11): `nightly/src/stored_values_tables.py` lists the shadow table and the new columns. It is a `nightly` watch path, so the push that carries it redeploys nightly and goes after 15:00 CT and outside 07:15–12:30 UTC. `detectChainFires` keeps its signature and output.
 - **Gate.** Run `npm run review` in the worktree before every commit; the commit gate enforces it. Python runs on `F:/dev/strike-calculator/ml/.venv/Scripts/python`, written `PY` below (so `PY -m pytest <files> -q`).
 - **Coverage.** Code moving from `api/cron/**` (floors 93 branches / 96 lines) into `api/_lib/**` (95 / 98, `vite.config.ts`) must meet the `api/_lib` floors. Add unit tests until it does; never lower a floor.
 - **Imports.** `.js` extensions on relative imports. The new modules and `api/_lib/uw-stock-candles.ts` never import `api/_lib/api-helpers.ts`, `@vercel/functions` or `api/_lib/cron-instrumentation.ts`, so the Plan B service can bundle them.
