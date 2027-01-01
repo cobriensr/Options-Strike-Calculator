@@ -22,7 +22,10 @@ it ends `error` unless the code it loaded by the finish was still that commit's
 (`_locked_code_problem`) and its daily rows cover every variant and holdout
 session a verdict needs. With `forward=True` too it is a `forward` run: it passes
 the same checks, needs the plan's counted confirmatory run, and records only the
-candidates picked from that run and the plan's rivals.
+candidates picked from that run and the plan's rivals. Its rows must cover each of
+them for every eligible session, and it ends `incomplete`, which never counts,
+while a candidate's set is still growing or a session of a set is not settled
+(`_check_forward`).
 
 Reports and results go in as files under the run's own key prefix. `Run.attach`
 reads a report's bytes at the call and scans a text file's bytes, and every file's
@@ -1451,6 +1454,10 @@ class Run:
         self._daily: list[Any] = []  # the tables `add_daily` accepted
         self._daily_days: dict[str, set[int]] = {}  # variant -> days with a row
         self._attachments: dict[str, _Attachment] = {}
+        # A forward run's finish only (`_check_forward`).
+        self._forward_block: dict[str, JsonValue] | None = None  # finish.json's
+        self._incomplete = False
+        self._interrupt: BaseException | None = None  # of the fill check
 
     @property
     def _key_prefix(self) -> str:
@@ -1850,6 +1857,8 @@ class Run:
         never the first `ok` run that a verdict reads."""
         confirmation = self._confirmation
         assert confirmation is not None
+        if confirmation.forward is not None:
+            return self._forward_gap(confirmation.plan, confirmation.forward)
         if not self._daily:
             return "MissingDaily", "a confirmatory run needs add_daily rows"
         rivals = dict(confirmation.plan.rivals)
@@ -1870,9 +1879,107 @@ class Run:
             return _DAILY_INCOMPLETE, f"{part} among the variants with daily rows"
         return None
 
+    def _trade_counts(self, name: str) -> dict[date, int]:
+        """Variant `name`'s daily rows as `n_trades` by date. `to_pylist` gives
+        Python's own `date` and `int`, which `forward.select_set` asks for."""
+        counts: dict[date, int] = {}
+        for table in self._daily:  # one `add_daily` call each, so of one variant
+            if table.column("variant")[0].as_py() == name:
+                dates = table.column("date").to_pylist()
+                trades = table.column("n_trades").to_pylist()
+                counts.update(zip(dates, trades, strict=True))
+        return counts
+
+    def _forward_gap(
+        self, plan: Plan, started: _ForwardStart
+    ) -> tuple[str, str] | None:
+        """`_daily_gap` for a forward run: every candidate and rival is recorded
+        and has a row, with or without a trade, for every eligible session."""
+        for name in (*started.candidates, *dict(plan.rivals)):
+            have = self._trade_counts(name)
+            for session in started.eligible:
+                if session not in have:
+                    return _DAILY_INCOMPLETE, (
+                        f"variant {name!r} has no daily row for the eligible session "
+                        f"{session.isoformat()}"
+                    )
+            if name not in self._variants:
+                why = f"variant {name!r} is not among the run's variants"
+                return _DAILY_INCOMPLETE, why
+        return None
+
+    def _check_forward(
+        self, error: BaseException | None, plan: Plan, started: _ForwardStart
+    ) -> None:
+        """For a forward run with no daily gap: walk each candidate's set, ask the
+        fill check once, and keep what finish.json shows in `forward`.
+
+        The run is `incomplete` while a set is growing, while a session of a set
+        is pending, or when the fill check could not run (`FillsUnavailable`). Any
+        other failure of the check marks the run, and nothing it raises may cost
+        the finish: an interrupt is kept, to be raised once the record is written.
+        """
+        from . import fills, forward
+
+        sets = {}
+        for name in started.candidates:
+            counts = self._trade_counts(name)
+            sets[name] = forward.select_set(
+                [(session, counts[session]) for session in started.eligible],
+                n_sessions=plan.n_sessions,
+                min_trades=plan.min_trades,
+            )
+        pending: frozenset[date] = frozenset()
+        fill_error = None
+        try:
+            pending = fills.pending_sessions(plan.fill_check, started.eligible)
+        except BaseException as failure:
+            fill_error = type(failure).__name__
+            if not isinstance(failure, fills.FillsUnavailable):
+                # The type only: a driver's own text can hold the database URL.
+                why = f"the fill check could not run: {fill_error}"
+                self._mark_late(error, fill_error, why)
+                if not isinstance(failure, Exception):
+                    self._interrupt = failure
+        # A set's sessions are the eligible ones up to its end, so a pending
+        # session past the furthest end changes nothing.
+        self._incomplete = fill_error is not None or any(
+            chosen.state == "growing" or not pending.isdisjoint(chosen.sessions)
+            for chosen in sets.values()
+        )
+        stuck = forward.stuck(pending, started.eligible)
+        for session in stuck:
+            after = sum(later > session for later in started.eligible)
+            with suppress(Exception):  # the line must not cost the finish
+                _say(
+                    f"{session.isoformat()} has fires not settled {after} sessions "
+                    "after it closed (stuck)"
+                )
+        eligible = started.eligible
+        self._forward_block = {
+            "eligible_through": eligible[-1].isoformat() if eligible else None,
+            "fill_check": plan.fill_check,
+            "candidates": [
+                {
+                    "name": name,
+                    "state": chosen.state,
+                    "with_trades": chosen.with_trades,
+                    "trades": chosen.trades,
+                    "last_session": chosen.sessions[-1].isoformat()
+                    if chosen.sessions
+                    else None,
+                }
+                for name, chosen in sets.items()
+            ],
+            "pending": [session.isoformat() for session in sorted(pending)],
+            "stuck": [session.isoformat() for session in stuck],
+            "fill_error": fill_error,
+        }
+
     def _mark_unconfirmed(self, error: BaseException | None, code_check: str) -> None:
         """Mark the causes only a run under a plan has: first the code it loaded,
-        then its daily rows. The run's first cause still wins."""
+        then its daily rows, then, for a forward run with no gap in them, its fill
+        check (`_check_forward`). The run's first cause still wins."""
         if code_check != "passed":
             self._mark_late(
                 error,
@@ -1880,9 +1987,13 @@ class Run:
                 f"the code this run loaded is not shown to be the locked code, so "
                 f"{constants.DAILY_NAME} was not uploaded ({code_check})",
             )
+        confirmation = self._confirmation
+        assert confirmation is not None
         gap = self._daily_gap()
         if gap is not None:
             self._mark_late(error, *gap)
+        elif confirmation.forward is not None:
+            self._check_forward(error, confirmation.plan, confirmation.forward)
 
     def _files_to_store(
         self,
@@ -1968,8 +2079,11 @@ class Run:
         try:
             self._write_finish(error, code_check)
         finally:
-            if stopped is not None:
-                raise stopped  # a Ctrl+C during the check still stops the process
+            # A Ctrl+C during the code check or the fill check still stops the
+            # process.
+            interrupt = stopped or self._interrupt
+            if interrupt is not None:
+                raise interrupt
 
     def _write_finish(
         self, error: BaseException | None, code_check: str | None
@@ -2003,6 +2117,8 @@ class Run:
             )
             landed, upload_failure = self._upload(ledger_store, files, error)
             status, cause = self._outcome(error)
+            if status == "ok" and self._incomplete:
+                status = "incomplete"
             record: dict[str, JsonValue] = {
                 "schema": constants.SCHEMA_VERSION,
                 "run_id": self.run_id,
@@ -2030,6 +2146,8 @@ class Run:
                 record["code_check"] = str(redact.redact(code_check, known))[
                     :_MESSAGE_LIMIT
                 ]
+            if self._forward_block is not None:
+                record["forward"] = self._forward_block
             put_record(ledger_store, f"{self._key_prefix}finish.json", record, known)
         except Exception as failure:
             problems: list[tuple[str, Exception]] = [
@@ -2320,7 +2438,9 @@ def research_run(
     passes the same checks, except that its window starts at the plan's tune start
     and ends on or before the last session that has closed, and the plan needs a
     counted confirmatory run, from which its candidates are picked
-    (`_forward_start`).
+    (`_forward_start`). At its finish the candidates and rivals need a daily row for
+    every eligible session (else `error`), and it ends `incomplete`, which never
+    counts, while its sets or their fills are not all in (`_check_forward`).
 
     1. Validate the slug and check it is in `registry.STUDIES`, then validate the
        window and the params and read the seed; any failure raises here, before

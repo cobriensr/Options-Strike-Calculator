@@ -1,23 +1,29 @@
-"""Forward runs, the start: `research_run(..., plan=<id>, forward=True)`.
+"""Forward runs: `research_run(..., plan=<id>, forward=True)`, start and finish.
 
 The stand-in checkout, the made-up plan and the signer are the confirmatory
 tests'. Each forward test first makes the plan's counted confirmatory run with
 the real `research_run`, then sets the ledger's clock and the store's to one
-made-up moment. Nothing reaches R2 or runs git.
+made-up moment. The fill check is replaced in every test, and the ones that run
+the real one replace its connection, so nothing reaches R2, git or a database.
 """
 
 from __future__ import annotations
 
 import io
 import json
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
 
+import pandas as pd
+import psycopg2
 import pyarrow.parquet as pq
 import pytest
 import test_research_ledger_confirmatory as confirmatory
 from ledger_fakes import FakeS3, client_error, runs
 from test_research_ledger_confirmatory import (
+    FINISH_FIELDS,
     HOLDOUT,
     MOVED,
     PARAMS,
@@ -30,18 +36,22 @@ from test_research_ledger_confirmatory import (
     UNPINNED,
     Checkout,
     confirm,
+    from_the_finish,
     plan_text,
     record_days,
     refused,
     windows,
 )
+from test_research_ledger_fills import FakeConnection, replace_connect
 
 from research_ledger import (
     constants,
     current_mode,
     family,
+    fills,
     ledger,
     records,
+    report,
     research_run,
     signing,
 )
@@ -69,6 +79,30 @@ ELIGIBLE += [date(2027, 2, day) for day in (1, 2, 3, 4, 5, 8, 9, 10)]
 # both are below the rule's minimum n, so the tie goes by name and `a` is picked.
 RECORDED = (RIVAL, "b", "a")
 CANDIDATE, UNPICKED = "a", "b"
+FILL_CHECK = "lottery-eod-settled"  # the default plan's
+REAL_PENDING = fills.pending_sessions  # every test replaces it
+
+
+@dataclass
+class FillStub:
+    """What `fills.pending_sessions` is replaced with: it records each call."""
+
+    pending: tuple[date, ...] = ()
+    error: BaseException | None = None
+    calls: list[tuple[str, tuple[date, ...]]] = field(default_factory=list)
+
+    def __call__(self, fill_check: str, sessions: Sequence[date]) -> frozenset[date]:
+        self.calls.append((fill_check, tuple(sessions)))
+        if self.error is not None:
+            raise self.error
+        return frozenset(self.pending)
+
+
+@pytest.fixture(autouse=True)
+def fill_stub(monkeypatch: pytest.MonkeyPatch) -> FillStub:
+    stub = FillStub()
+    monkeypatch.setattr("research_ledger.fills.pending_sessions", stub)
+    return stub
 
 
 def lock_plan(
@@ -275,6 +309,11 @@ def test_a_row_before_the_lock_is_recorded_but_is_no_eligible_session(counted, p
     assert before_lock not in eligible
     assert HOLDOUT[1] not in eligible and LOCKED_AT.date() not in eligible
     assert eligible == (ELIGIBLE[0],)
+    # Two rows each of one trade, and only the one after the lock is in a set.
+    assert finish["forward"]["eligible_through"] == "2027-01-12"
+    assert finish["forward"]["candidates"] == [
+        block(CANDIDATE, "growing", 1, 1, "2027-01-12")
+    ]
 
 
 # 16:00 New York is 21:00 UTC in winter, and 20:00 UTC from 2027-03-14.
@@ -558,3 +597,523 @@ def test_forward_refuses_a_variant_outside_the_candidates_and_rivals(
     finish = the_forward_records(planned.fake)[1]
     assert finish["status"] == "error"  # caught, and still marked
     assert [entry["name"] for entry in finish["variants"]] == [RIVAL, CANDIDATE]
+
+
+# ── the finish ──────────────────────────────────────────────────────────────
+
+
+def short_plan(n_sessions: int = 3, min_trades: int = 3, **changes: Any) -> str:
+    """The default plan with forward floors small enough for a few sessions: by
+    default a set takes three sessions with trades, and starves after six. A seeded
+    plan is never held to the policy's floors."""
+    terms = {
+        "n_sessions": n_sessions,
+        "min_trades": min_trades,
+        "fill_check": FILL_CHECK,
+    }
+    return plan_text(windows={**windows(), "forward": terms}, **changes)
+
+
+@pytest.fixture
+def short(locked: Checkout, monkeypatch: pytest.MonkeyPatch) -> Checkout:
+    """`short_plan` locked, with its counted run; the clock is NOW."""
+    lock_plan(locked, short_plan())
+    run_confirmatory()
+    set_clock(monkeypatch, locked.fake)
+    return locked
+
+
+def rows_for(
+    days: Sequence[date], trades: dict[date, int] | None = None
+) -> dict[str, list[Any]]:
+    """Daily rows for `days`: each day's count is `trades`' (0 where it has none),
+    or 1 when `trades` is not given."""
+    counts = [1 if trades is None else trades.get(day, 0) for day in days]
+    return {
+        "date": list(days),
+        "n_trades": counts,
+        "sum_return_pct": [1.5 if count else 0.0 for count in counts],
+        "n_wins": [min(count, 1) for count in counts],
+    }
+
+
+def record(
+    run: Any,
+    name: str,
+    trades: dict[date, int] | None = None,
+    days: Sequence[date] = ELIGIBLE,
+) -> None:
+    run.variant(name)
+    run.add_daily(name, rows_for(days, trades))
+
+
+def record_both(run: Any, trades: dict[date, int] | None = None) -> None:
+    """The rival, trading every eligible session, and the candidate."""
+    record(run, RIVAL)
+    record(run, CANDIDATE, trades)
+
+
+def block(
+    name: str, state: str, with_trades: int, trades: int, last: str | None
+) -> dict[str, Any]:
+    """One entry of the finish record's `forward.candidates`."""
+    return {
+        "name": name,
+        "state": state,
+        "with_trades": with_trades,
+        "trades": trades,
+        "last_session": last,
+    }
+
+
+def finish_of(checkout: Checkout) -> dict[str, Any]:
+    return the_forward_records(checkout.fake)[1]
+
+
+def daily_key(run: Any) -> str:
+    return records.run_key(STUDY, run.run_id, f"files/{constants.DAILY_NAME}")
+
+
+def test_forward_run_with_complete_sets_and_settled_fills_ends_ok(short, fill_stub):
+    with forward_run() as run:
+        record_both(run, {ELIGIBLE[0]: 2, ELIGIBLE[2]: 1, ELIGIBLE[3]: 4})
+
+    finish = finish_of(short)
+    assert (finish["status"], finish["error"]) == ("ok", None)
+    assert finish["code_check"] == "passed"
+    assert set(finish) == FINISH_FIELDS | {"code_check", "forward"}
+    assert finish["forward"] == {
+        "eligible_through": "2027-02-10",
+        "fill_check": FILL_CHECK,
+        "candidates": [block(CANDIDATE, "complete", 3, 7, "2027-01-15")],
+        "pending": [],
+        "stuck": [],
+        "fill_error": None,
+    }
+    # Once, over every eligible session, not only the set's.
+    assert fill_stub.calls == [(FILL_CHECK, tuple(ELIGIBLE))]
+    assert daily_key(run) in short.fake.objects
+
+
+def test_a_growing_set_ends_incomplete_and_needs_no_note(counted, planned):
+    # 21 sessions with trades, of the 40 the default plan asks for.
+    with forward_run() as run:
+        record_both(run)
+
+    finish = finish_of(planned)
+    assert (finish["status"], finish["error"]) == ("incomplete", None)
+    assert finish["forward"]["candidates"] == [
+        block(CANDIDATE, "growing", 21, 21, "2027-02-10")
+    ]
+    assert "incomplete" not in report._NEEDS_A_NOTE
+
+
+def test_a_pending_session_inside_the_set_ends_incomplete(short, fill_stub):
+    fill_stub.pending = (ELIGIBLE[2],)  # the set's last session
+
+    with forward_run() as run:
+        record_both(run)
+
+    finish = finish_of(short)
+    assert (finish["status"], finish["error"]) == ("incomplete", None)
+    assert finish["forward"]["candidates"][0]["state"] == "complete"
+    assert finish["forward"]["pending"] == ["2027-01-14"]
+
+
+def test_a_pending_session_after_every_set_ended_changes_nothing(short, fill_stub):
+    fill_stub.pending = (ELIGIBLE[-1], ELIGIBLE[3])  # the set ends at ELIGIBLE[2]
+
+    with forward_run() as run:
+        record_both(run)
+
+    finish = finish_of(short)
+    assert (finish["status"], finish["error"]) == ("ok", None)
+    assert finish["forward"]["pending"] == ["2027-01-15", "2027-02-10"]
+
+
+# `a` completes at its third session and `b` at its sixth.
+@pytest.mark.parametrize(
+    ("pending", "status"),
+    [
+        pytest.param(4, "incomplete", id="past-a-inside-b"),
+        pytest.param(5, "incomplete", id="b-last"),
+        pytest.param(6, "ok", id="past-both"),
+    ],
+)
+def test_a_pending_session_counts_up_to_the_furthest_set_end(
+    locked, monkeypatch, fill_stub, pending, status
+):
+    lock_plan(locked, short_plan(forward_candidates=2))
+    run_confirmatory()
+    set_clock(monkeypatch, locked.fake)
+    fill_stub.pending = (ELIGIBLE[pending],)
+
+    with forward_run() as run:
+        record_both(run)
+        record(run, "b", {ELIGIBLE[0]: 1, ELIGIBLE[3]: 1, ELIGIBLE[5]: 1})
+
+    finish = finish_of(locked)
+    assert finish["status"] == status
+    assert finish["forward"]["candidates"] == [
+        block(CANDIDATE, "complete", 3, 3, "2027-01-14"),
+        block("b", "complete", 3, 3, "2027-01-20"),
+    ]
+
+
+def test_a_starved_set_with_settled_fills_ends_ok(short):
+    with forward_run() as run:
+        record_both(run, {ELIGIBLE[0]: 1})  # one session with trades in the six
+
+    finish = finish_of(short)
+    assert (finish["status"], finish["error"]) == ("ok", None)
+    assert finish["forward"]["candidates"] == [
+        block(CANDIDATE, "starved", 1, 1, "2027-01-20")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("pending", "status"),
+    [
+        pytest.param(5, "incomplete", id="its-last"),
+        pytest.param(6, "ok", id="past-it"),
+    ],
+)
+def test_a_pending_session_counts_for_a_starved_set_too(
+    short, fill_stub, pending, status
+):
+    fill_stub.pending = (ELIGIBLE[pending],)
+
+    with forward_run() as run:
+        record_both(run, {ELIGIBLE[0]: 1})
+
+    assert finish_of(short)["status"] == status
+
+
+def test_a_set_takes_each_floor_from_the_plan(locked, monkeypatch):
+    lock_plan(locked, short_plan(n_sessions=2, min_trades=5))
+    run_confirmatory()
+    set_clock(monkeypatch, locked.fake)
+
+    with forward_run() as run:
+        record_both(run, dict.fromkeys(ELIGIBLE, 2))
+
+    # Two sessions with trades are there at once, five trades only at the third.
+    assert finish_of(locked)["forward"]["candidates"] == [
+        block(CANDIDATE, "complete", 3, 6, "2027-01-14")
+    ]
+
+
+def test_eligible_through_is_the_last_session_not_the_declared_end(short):
+    saturday = date(2027, 1, 30)
+    days = [day for day in ELIGIBLE if day < saturday]
+
+    with forward_run(declared_window=(TUNE[0], saturday)) as run:
+        record(run, RIVAL, days=days)
+        record(run, CANDIDATE, days=days)
+
+    assert finish_of(short)["forward"]["eligible_through"] == "2027-01-29"
+
+
+def test_a_set_is_read_by_date_whatever_order_the_rows_came_in(short):
+    trades = {ELIGIBLE[0]: 1, ELIGIBLE[4]: 1, ELIGIBLE[5]: 1}
+    later, sooner = ELIGIBLE[:4:-1], ELIGIBLE[4::-1]  # each newest first
+    frame = pd.DataFrame(rows_for(later, trades)).astype({"n_trades": "int32"})
+
+    with forward_run() as run:
+        record(run, RIVAL)
+        run.variant(CANDIDATE)
+        run.add_daily(CANDIDATE, frame)
+        run.add_daily(CANDIDATE, rows_for(sooner, trades))
+
+    finish = finish_of(short)
+    assert finish["status"] == "ok"
+    assert finish["forward"]["candidates"] == [
+        block(CANDIDATE, "complete", 3, 3, "2027-01-20")
+    ]
+
+
+# ── the finish: the fill check ──────────────────────────────────────────────
+
+
+def test_a_fill_check_outage_ends_incomplete_with_its_type(short, fill_stub):
+    fill_stub.error = fills.FillsUnavailable("the fill check could not run: made up")
+
+    with forward_run() as run:
+        record_both(run)
+
+    finish = finish_of(short)
+    assert (finish["status"], finish["error"]) == ("incomplete", None)
+    assert finish["forward"]["fill_error"] == "FillsUnavailable"
+    assert (finish["forward"]["pending"], finish["forward"]["stuck"]) == ([], [])
+    assert daily_key(run) in short.fake.objects
+
+
+def test_any_other_fill_check_error_ends_error_not_abandoned(short, fill_stub):
+    fill_stub.error = RuntimeError("made-up words")
+
+    with forward_run() as run:
+        record_both(run)
+
+    finish = finish_of(short)
+    assert finish["status"] == "error"
+    assert finish["error"] == {
+        "type": "RuntimeError",
+        "message": "the fill check could not run: RuntimeError",
+    }
+    assert finish["forward"]["fill_error"] == "RuntimeError"
+    assert daily_key(run) in short.fake.objects
+
+
+@pytest.mark.parametrize(
+    ("raised", "status", "fill_error"),
+    [
+        pytest.param(
+            psycopg2.ProgrammingError("made-up: no such column"),
+            "error",
+            "ProgrammingError",
+            id="a-renamed-column",
+        ),
+        pytest.param(
+            psycopg2.OperationalError("made-up: connection lost"),
+            "incomplete",
+            "FillsUnavailable",
+            id="a-lost-connection",
+        ),
+    ],
+)
+def test_the_real_fill_check_tells_an_outage_from_a_broken_query(
+    short, monkeypatch, raised, status, fill_error
+):
+    connection = FakeConnection(fails_with=raised)
+    monkeypatch.setattr(fills, "pending_sessions", REAL_PENDING)
+    replace_connect(monkeypatch, connection)
+
+    with forward_run() as run:
+        record_both(run)
+
+    finish = finish_of(short)
+    assert finish["status"] == status
+    assert finish["forward"]["fill_error"] == fill_error
+    assert "made-up" not in json.dumps(finish)  # a driver's text is never kept
+    assert len(connection.executed) == 1 and connection.closes == 1
+    if status == "error":
+        assert finish["error"]["type"] == "ProgrammingError"
+
+
+def test_an_interrupted_fill_check_writes_the_record_then_raises(short, fill_stub):
+    fill_stub.error = KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+        with forward_run() as run:
+            record_both(run)
+
+    finish = finish_of(short)
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "KeyboardInterrupt"
+    assert current_mode() is None
+
+
+def test_stuck_sessions_are_listed_and_printed(short, fill_stub, capsys):
+    # 20, 10 and 9 sessions closed after these: the last is not stuck yet.
+    fill_stub.pending = (ELIGIBLE[11], ELIGIBLE[0], ELIGIBLE[10])
+
+    with forward_run() as run:
+        record_both(run)
+
+    finish = finish_of(short)
+    assert finish["forward"]["pending"] == ["2027-01-12", "2027-01-27", "2027-01-28"]
+    assert finish["forward"]["stuck"] == ["2027-01-12", "2027-01-27"]
+    said = [line for line in capsys.readouterr().err.splitlines() if "stuck" in line]
+    assert said == [
+        "research-ledger: 2027-01-12 has fires not settled 20 sessions after it "
+        "closed (stuck)",
+        "research-ledger: 2027-01-27 has fires not settled 10 sessions after it "
+        "closed (stuck)",
+    ]
+
+
+def test_a_stuck_line_that_cannot_print_does_not_cost_the_record(
+    short, fill_stub, monkeypatch
+):
+    fill_stub.pending = (ELIGIBLE[0],)
+    say = ledger._say
+
+    def broken(text: str) -> None:
+        if "(stuck)" in text:
+            raise OSError("made-up")
+        say(text)
+
+    monkeypatch.setattr(ledger, "_say", broken)
+
+    with forward_run() as run:
+        record_both(run)
+
+    finish = finish_of(short)
+    assert finish["status"] == "incomplete"
+    assert finish["forward"]["stuck"] == ["2027-01-12"]
+
+
+# ── the finish: gaps ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("name", "missing"),
+    [
+        pytest.param(CANDIDATE, (3, 7), id="candidate"),
+        pytest.param(RIVAL, (20,), id="rival-past-the-set"),
+    ],
+)
+def test_a_missing_session_row_ends_error_daily_incomplete(
+    short, fill_stub, name, missing
+):
+    days = [day for index, day in enumerate(ELIGIBLE) if index not in missing]
+
+    with forward_run() as run:
+        record(run, RIVAL, days=days if name == RIVAL else ELIGIBLE)
+        record(run, CANDIDATE, days=days if name == CANDIDATE else ELIGIBLE)
+
+    finish = finish_of(short)
+    assert finish["status"] == "error"
+    assert finish["error"] == {
+        "type": "DailyIncomplete",
+        "message": f"variant {name!r} has no daily row for the eligible session "
+        f"{ELIGIBLE[missing[0]]}",
+    }
+    # No set can be walked over a gap, so no fill check is asked either.
+    assert "forward" not in finish and fill_stub.calls == []
+
+
+@pytest.mark.parametrize(
+    ("recorded", "lacking"),
+    [
+        pytest.param(CANDIDATE, RIVAL, id="rival"),
+        pytest.param(RIVAL, CANDIDATE, id="candidate"),
+    ],
+)
+def test_a_missing_rival_ends_error(short, recorded, lacking):
+    with forward_run() as run:
+        record(run, recorded)
+
+    finish = finish_of(short)
+    assert finish["status"] == "error"
+    assert finish["error"] == {
+        "type": "DailyIncomplete",
+        "message": f"variant {lacking!r} has no daily row for the eligible session "
+        "2027-01-12",
+    }
+
+
+def test_a_forward_run_with_no_daily_rows_ends_error_daily_incomplete(short):
+    with forward_run() as run:
+        run.variant(RIVAL)
+        run.variant(CANDIDATE)
+
+    finish = finish_of(short)
+    assert finish["error"] == {
+        "type": "DailyIncomplete",
+        "message": f"variant {CANDIDATE!r} has no daily row for the eligible "
+        "session 2027-01-12",
+    }
+
+
+def test_a_forward_run_before_any_eligible_session_ends_incomplete(short, fill_stub):
+    with forward_run(declared_window=(TUNE[0], HOLDOUT[1])) as run:
+        run.variant(RIVAL)
+        run.variant(CANDIDATE)
+
+    finish = finish_of(short)
+    assert (finish["status"], finish["error"]) == ("incomplete", None)
+    assert finish["forward"] == {
+        "eligible_through": None,
+        "fill_check": FILL_CHECK,
+        "candidates": [block(CANDIDATE, "growing", 0, 0, None)],
+        "pending": [],
+        "stuck": [],
+        "fill_error": None,
+    }
+    assert fill_stub.calls == [(FILL_CHECK, ())]
+
+
+def test_a_variant_must_be_recorded_with_no_eligible_session_too(short):
+    with forward_run(declared_window=(TUNE[0], HOLDOUT[1])) as run:
+        run.variant(RIVAL)
+
+    finish = finish_of(short)
+    assert finish["status"] == "error"
+    assert finish["error"] == {
+        "type": "DailyIncomplete",
+        "message": f"variant {CANDIDATE!r} is not among the run's variants",
+    }
+
+
+# ── the finish: earlier causes win ──────────────────────────────────────────
+
+
+# Every row is in and the set is still growing, so `incomplete` must not win.
+@pytest.mark.parametrize(
+    ("raised", "status"),
+    [
+        pytest.param(ValueError("made-up"), "error", id="error"),
+        pytest.param(KeyboardInterrupt(), "interrupted", id="interrupt"),
+    ],
+)
+def test_a_body_error_still_ends_error(counted, planned, raised, status):
+    with pytest.raises(type(raised)):
+        with forward_run() as run:
+            record_both(run)
+            raise raised
+
+    finish = finish_of(planned)
+    assert finish["status"] == status
+    assert finish["error"]["type"] == type(raised).__name__
+    assert finish["forward"]["candidates"][0]["state"] == "growing"
+
+
+def test_a_cause_marked_earlier_still_ends_error(counted, planned, fill_stub):
+    fill_stub.error = RuntimeError("made-up")
+
+    with forward_run() as run:
+        record_both(run)
+        run.mark_error("MadeUpCause", "made up")
+
+    finish = finish_of(planned)
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "MadeUpCause"
+
+
+def test_a_failed_code_check_ends_error_with_no_daily_upload(short, monkeypatch):
+    from_the_finish(monkeypatch, lambda sha: "made-up reason")
+
+    with forward_run() as run:
+        record_both(run)
+
+    finish = finish_of(short)
+    assert finish["status"] == "error"
+    assert finish["error"]["type"] == "CodeNotLocked"
+    assert finish["code_check"] == "failed: made-up reason"
+    assert finish["attachments"] == []
+    assert daily_key(run) not in short.fake.objects
+
+
+def test_incomplete_uploads_the_daily_file(counted, planned):
+    with forward_run() as run:
+        record_both(run)
+
+    finish = finish_of(planned)
+    assert finish["status"] == "incomplete"
+    assert [entry["name"] for entry in finish["attachments"]] == [constants.DAILY_NAME]
+    stored = pq.read_table(io.BytesIO(planned.fake.objects[daily_key(run)].body))
+    assert stored.num_rows == 2 * len(ELIGIBLE)
+
+
+def test_the_forward_block_is_redacted_like_every_record(short, monkeypatch):
+    with forward_run() as run:
+        record_both(run)
+        # A value that turns secret mid-run, which only the block would carry.
+        # Secrets map a value to its variable's name.
+        monkeypatch.setattr(
+            "research_ledger.redact.secret_values",
+            lambda: {FILL_CHECK: "MADE_UP_TOKEN"},
+        )
+
+    assert finish_of(short)["forward"]["fill_check"] == "[redacted:MADE_UP_TOKEN]"
