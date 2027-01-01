@@ -5,19 +5,20 @@
 **Owner decisions (2026-12-31):**
 
 - "Repair on the server + tolerant history" was picked over "Browser only" and "Components guard themselves". Rejecting a malformed answer stays off the table: the comment on the fallback in `api/analyze.ts` says a 502 would force a retry mid-market.
-- Open questions A, B and C below were answered the same evening.
+- Open questions A, B and C below were answered the same evening; D on 2027-01-01.
 
-**Order and blocker:** build this after the previous-recommendation branch (`fix/prev-rec-time-bound`, spec `2026-12-31-previous-recommendation-time-bound-design.md`) is on `main`.
+**Order and blockers:**
 
-- Both change `api/_lib/db-analyses.ts` and `api/__tests__/analyze.test.ts`, and one implementer stream runs at a time.
-- That branch's push waits on the read-only counts in `docs/tmp/follow-ups/2027-01-01-analyses-mode-and-shape-counts.md` (Neon is asleep until 05:00 CT) and on the owner's go.
-- The phases ship in number order. Phase 1 makes every reader take the `null`s the repair produces, so it ships before Phase 2 can send one.
+- Build this after the previous-recommendation branch (`fix/prev-rec-time-bound`, spec `2026-12-31-previous-recommendation-time-bound-design.md`) is on `main`. Both change `api/_lib/db-analyses.ts` and `api/__tests__/analyze.test.ts`, and one implementer stream runs at a time. That branch's push waits only on the owner's go.
+- Phase 0 (the measurement) runs first. Its data, the stored `full_response` rows, is in production Neon, not on disk, and Neon is read only from 05:00 to 18:00 CT. Its result can change the rules, so the next spec review and every later phase wait on it.
+- The phases then ship in number order. Phase 1 makes every reader take the `null`s the repair produces, so it ships before Phase 2 can send one.
 
 ## What happens today
 
 - **The server keeps the parsed answer as it came.** In `api/analyze.ts`, after `JSON.parse`, `analysisResponseSchema.safeParse(parsed)` (`api/_lib/validation/snapshot.ts`) runs. On failure it increments `analyze.schema_mismatch`, logs the first 5 issues ("Analysis response schema mismatch — persisting raw parsed output"), and sets `analysis = parsed as AnalysisResponse`.
 - **That copy is saved and sent.** `saveAnalysis` writes it to `analyses.full_response` (JSONB, `CHECK (jsonb_typeof(full_response) = 'object')`). The NDJSON line `{ analysis, raw: text, model }` carries it to the browser.
-- **An answer that follows the prompt fails the strict parse** (by reading). The prompt's response format in `api/_lib/analyze-prompts.ts` gives `entryPlan.entry1` a `timing` and no `condition`, and `entry2`/`entry3` a `condition` and no `timing`, while `entryStep` in the strict schema requires both. The entry and midday examples in `api/_lib/analyze-calibration.ts` have the same shape. So the fallback above may run on most live answers. How many stored rows have this shape is a pre-build count.
+- **An answer that follows the prompt fails the strict parse** (by reading). The prompt's response format in `api/_lib/analyze-prompts.ts` gives `entryPlan.entry1` a `timing` and no `condition`, and `entry2`/`entry3` a `condition` and no `timing`, while `entryStep` in the strict schema requires both. The entry and midday examples in `api/_lib/analyze-calibration.ts` have the same shape. So the fallback above may run on most live answers. How many stored rows have this shape is measured in Phase 0.
+  - The end of `<response_format>` also says "If any field is not applicable, set it to null rather than omitting it." So a prompt-following answer can hold `null` in a field the strict schema requires as a string, such as an entry step's `condition` or a `NO HEDGE` hedge's `estimatedCost`. Those fields were nullable until `980681eaa` (2026-03-26), under structured outputs, which `f188b3846` removed the same day.
 - **An answer that isn't an object** (by reading):
   - a JSON `null` reaches the `!analysis` branch and gets its error line;
   - an array, string or number is cast like an object. Its INSERT fails the `CHECK` on each attempt, and the browser is sent it as `analysis`.
@@ -32,7 +33,9 @@
   - `EndOfDayReview.tsx` shows a falsy `wasCorrect` as the red "Recommendation was incorrect";
   - `AnalysisResults.tsx` titles the hedge section `Hedge: ${recommendation}`, and `SummaryCard.tsx` shows a caution chip whenever `recommendation !== 'NO HEDGE'`;
   - `confidenceColor` (`analysis-helpers.ts`) and the direction color in `DirectionalOpportunity.tsx` fall to red for anything unrecognized;
-  - `SummaryCard.tsx`, `EntryPlan.tsx`, `buildPreviousRecommendation` (`src/utils/analysis.ts`) and `getPreviousRecommendation` (`api/_lib/db-analyses.ts`) print an entry step's `delta` and `sizePercent` unguarded. `getPreviousRecommendation` drops the Entry 1 line when `sizePercent` is falsy.
+  - `SummaryCard.tsx`, `EntryPlan.tsx` and `getPreviousRecommendation` (`api/_lib/db-analyses.ts`) print an entry step's `delta` and `sizePercent` unguarded; `buildPreviousRecommendation` (`src/utils/analysis.ts`) prints its `delta`. `getPreviousRecommendation` drops the Entry 1 line when `sizePercent` is falsy.
+  - `buildPreviousRecommendation` also prints `Delta: ${suggestedDelta}` and `Hedge: ${recommendation} — ${description}` unguarded. `getPreviousRecommendation` prints the `hedge` column, which holds only `hedge.recommendation`, as `Hedge: … ?? 'N/A'`.
+  - `SummaryCard.tsx` prints `suggestedDelta` in its "Δ" chip, and gates both the hedge chip and the "Hedge: {description}" line on the same `recommendation !== 'NO HEDGE'`.
 - **History fails a whole date.** `AnalysisHistory` parses `GET /api/analyses?date=` with `analysesResponseSchema` (`src/components/ChartAnalysis/analyses-schema.ts`), which is `z.object({ analyses: z.array(analysisEntrySchema) })`.
   - One row whose `analysis` fails `analysisResultSchema` (not exported today) fails the reply, and the panel captures "analyses response failed schema validation" and shows its error for the date.
   - `analysisResultSchema` checks every key of `chartConfidence`, while the strict schema ignores keys it doesn't name. So a row can pass the strict parse and still fail history.
@@ -57,22 +60,29 @@
   - Issues, last 90 days: none match "is not a function", "Cannot read properties of undefined" or "failed schema validation" (the history panel's capture).
   - Logs, last 30 days: no "schema mismatch" or "exhausted all retries" line, though 54 lines matching "analyze" arrived. If the prompt's shape fails the strict parse, this suggests few or no analyze calls in that window; the log doesn't say which.
   - Metrics, last 90 days: `analyze.schema_mismatch` counts 0. So do `analyze.request` and `db.save` for `analyses`, so the metric is no evidence either way.
-  - The production counts are a pre-build step (Data dependencies).
+  - The stored rows are measured in Phase 0.
 - **History of the problem:** `boundary-validation-spec-2026-04-09.md` ("Claude response") predicted these crashes. `api-folder-review-2026-04-27.md` records a try at a 502 that was reverted because the `SAMPLE_ANALYSIS` fixture in `api/__tests__/analyze.test.ts` was out of date.
 
 ## The repair
 
-`repairAnalysis(parsed, mode)` in a new module, `api/_lib/validation/analysis-repair.ts`, takes a plain object and returns `{ analysis, repairedFields, saveable }`. `analysis` carries the same list at its top level.
+`repairAnalysis(parsed, mode)` in a new module, `api/_lib/validation/analysis-repair.ts`, takes a plain object and returns `{ analysis, repairedFields, saveable }`. `analysis` carries the same list at its top level, always, `[]` included.
+
+- **`repairedFields` is a merge, done inside the repair.** The output list is the input's own `repairedFields` (its string items, if it's an array) plus the paths this call replaced, without repeats, in that order.
+- **The save path strips two keys first.** Before it repairs, `api/analyze.ts` deletes any `repairedFields` and `notSaved` the model wrote. They carry meaning only when the server sets them, so a model-written one would put a false note on the card or in history. A stored row keeps its list, and the read merges onto it.
+- **Absent and `[]` mean the same to readers:** no note.
 
 **When it runs:**
 
-- **On the save path** (Phase 2), only when the strict parse fails. A valid answer is saved and sent exactly as today, with no `repairedFields` key.
+- **On the save path** (Phase 2), only when the strict parse fails. A valid answer is saved and sent exactly as today, with no `repairedFields` key (absent).
 - **On the history read** (Phase 3a), only for a stored row that fails the strict parse.
   - A row that passes is sent as stored. That means the stored object, not the parse's output, because the strict `z.object` strips unknown keys, `repairedFields` among them.
-  - A row that fails is repaired. Its `repairedFields` is the stored list, if any, plus the paths this read replaced, without repeats.
-  - So a stored malformed row, such as one with a string `stopConditions`, gets its note. A row that only lacks later `chartConfidence` keys, or entry-step fields the prompt leaves out, lists nothing (rules 4 and 5).
-- **Repairing twice changes nothing.** A repaired answer can still fail the strict parse (`wasCorrect: null`, for one), so the read repairs it again on every load. A test pins that a second repair returns the same `analysis` and lists no new path.
-- **An answer that follows the prompt lists nothing.** A test feeds the calibration examples (`parseAnalysis` in `analyze-calibration.ts`) and the prompt's `entryPlan` example to the repair and expects `repairedFields: []`. If a field other than those the rules name keeps that from holding, the builder stops and reports it, because the note would show on ordinary answers.
+  - A row that fails is sent as the repair returns it, its list merged as above.
+  - So a stored malformed row, such as one with a string `stopConditions`, gets its note. A row that only lacks later `chartConfidence` keys, or carries the prompt's own entry-step shape, comes back with `repairedFields: []` (rules 4 and 5).
+- **Repairing twice changes nothing.** A repaired answer can still fail the strict parse (`wasCorrect: null`, for one), so the read repairs it again on every load. Because the merge is inside the repair, a test can pin that `repairAnalysis(repairAnalysis(x).analysis)` returns the same `analysis`, `repairedFields` included.
+- **An answer that follows the prompt lists nothing.** A test feeds the three calibration examples and the prompt's `entryPlan` example to the repair and expects `repairedFields: []`.
+  - The test takes each example's JSON from the text `getCalibrationExample(mode)` returns, after its "Correct output:" line, so `analyze-calibration.ts` doesn't change.
+  - It also feeds the same examples with the entry-step `timing` or `condition` each leaves out, and a `NO HEDGE` hedge's `description` and `estimatedCost`, written as `null`, because the prompt asks for `null` over a missing field.
+  - If a field the rules don't name keeps that from holding, the builder stops and reports it, because the note would show on ordinary answers. Phase 0's run on the stored rows is the wider check of the same thing.
 
 **What counts as what:**
 
@@ -99,33 +109,38 @@ Rules, by the field's type in `analysisResponseSchema`:
    - a non-object becomes `{}`;
    - every key, named in the schema or not, gets the entry rule. An entry that isn't an object becomes `null`. One that is keeps its fields, each repaired: `signal` and `note` become `''` when they aren't strings, and `confidence` follows rule 8;
    - a named key that's missing stays missing and isn't listed. Rows saved before the key existed lack it, and the grid skips it.
-5. **A string:** a non-string becomes `null` where the schema allows it, else `''`. One exception: an entry step's missing `timing` or `condition` stays missing and isn't listed, because the prompt's own format leaves one of them out of each step.
+5. **A string:** a non-string becomes `null` where the schema allows it, else `''`. Two exceptions, both the prompt's own shapes, and neither is listed:
+   - an entry step's missing `timing` or `condition` stays missing, because the prompt's format leaves one of them out of each step;
+   - a `null` where the schema requires a string becomes `''`, because the prompt asks for `null` when a field doesn't apply (What happens today). Author's call, which Phase 0 tests on the stored rows: a `null` there means "not applicable", not malformed.
 6. **A number** (`suggestedDelta`, `straddleCone.upper`/`lower`, `sizePercent` and `delta` in an entry step):
-   - a string that is exactly a decimal numeral (`"8"`, `"8.5"`, `"-3"`) becomes that number. Today `"8"` saves as `8` and shows as "8Δ", and reading an exact numeral is no guess;
-   - any other string, such as `"8Δ"` or `"8-10"`, and any other non-number, becomes `null`;
+   - a string that matches `^\s*[+-]?\d+(\.\d+)?\s*$` becomes `Number()` of it: `"8"`, `" 8"`, `"+8"`, `"8.5"`, `"-3"`. The pattern takes surrounding spaces and a sign because Postgres integer input does, so a value that saves today, such as `" 8"` or `"+8"`, still saves. Reading an exact numeral is no guess;
+   - any other string, such as `"8Δ"`, `"8-10"`, `".5"` or `"1e3"`, and any other non-number, becomes `null`;
    - a fraction is kept. The columns round it (Phase 0a); the answer shows what the model wrote.
 7. **A boolean** (`review.wasCorrect`): a non-boolean becomes `null`.
 8. **An enum:**
    - `mode` outside `entry`/`midday`/`review` becomes the call's mode when that is one of the three, else `'entry'`;
    - any other enum keeps a string that isn't one of its values, so the card shows what the model wrote. That is what's saved today;
-   - a non-string becomes `null`, except `structure` and `confidence`, which become `'UNKNOWN'` (owner answer B).
-9. **Keys the schema doesn't name** are kept as they came, except inside `chartConfidence` (rule 4). The repair sets `repairedFields` itself on the save path; the read path merges as above.
+   - a non-string becomes `null`, except the top-level `structure` and `confidence`, which become `'UNKNOWN'` (owner answer B);
+   - "top-level" matters: four nested enums share those names, `directionalOpportunity.confidence`, each `chartConfidence` entry's `confidence`, and `recommendationChain.entry`/`.midday`'s `structure`. A non-string in one of those becomes `null`, like any other enum, and doesn't touch `saveable`. Nothing in `src/` reads `recommendationChain`, and the history schema doesn't name it.
+9. **Keys the schema doesn't name** are kept as they came, except inside `chartConfidence` (rule 4) and the two server keys, `repairedFields` (merged, above) and `notSaved` (which the save path strips and the repair never sets).
 
 **`saveable` is false**, and the answer is sent but not saved (Phase 2), when either holds:
 
-- `structure` or `confidence` became `'UNKNOWN'` (owner answer B);
+- the top-level `structure` or `confidence` became `'UNKNOWN'` (owner answer B);
 - a `suggestedDelta` that was present and not `null` became `null`. Author's call: such a save fails today, and saving it as `0` would tell the next call "Delta: 0Δ" as if the model had said so. A numeral string such as `"8"` becomes `8` and saves.
+- A missing or `null` `suggestedDelta` is different: the schema allows `null` (a SIT OUT), so it stays `null`, isn't listed, and saves as `0` through `saveAnalysis`'s `?? 0`. That's today's behavior, kept.
 
 **What `repairedFields` lists:** the dotted path of each field the repair replaced, with no list indexes, such as `managementRules.stopConditions`, `chartConfidence.zeroGamma` or `imageIssues`. It lists:
 
 - a present value it replaced, and a list it changed (an item dropped or turned into text);
-- a required field that was missing and got filled (`''`, `[]`, `{}`, `null`, `'UNKNOWN'`, the call's `mode`).
+- a required field that was missing and got filled (`''`, `[]`, `{}`, `null`, `'UNKNOWN'`, the call's `mode`);
+- `(wrapper)`, first, when `api/analyze.ts` took the answer out of a one-item list (owner answer D, Phase 2). The note shows it as "the answer came wrapped in a list".
 
 It doesn't list:
 
 - an optional key that's absent (`directionalOpportunity`, `pressureAnalysis`, `chartConfidence.deltaPressure` and `.charmPressure`, `review.recommendationChain`). It stays absent;
 - a missing field the schema allows to be `null`, such as `hedge` or `periscopeNotes`. It becomes `null`, which the card already shows as no block;
-- a named `chartConfidence` key that's missing (rule 4), or an entry step's missing `timing` or `condition` (rule 5);
+- a named `chartConfidence` key that's missing (rule 4), an entry step's missing `timing` or `condition`, or a `null` in a required string (rule 5);
 - a value the repair left as it was, `null` included.
 
 The repaired object carries `repairedFields` at its top level. It's saved in `full_response`, so history shows the same note later. Readers that don't know the key ignore it: `z.object` strips it, and the SQL readers name their fields.
@@ -145,11 +160,26 @@ The repaired object carries `repairedFields` at its top level. It's saved in `fu
 
 ## Phases
 
+### Phase 0: measure the rules on the stored rows (read-only, no code shipped)
+
+The rules above pick which values to replace and which to list. Under the owner rule of 2027-01-01 they run on the data before the next review, and the doc records what they took, what they missed and their near misses. The data isn't on disk yet, so this phase fetches it.
+
+- **Export.** Between 05:00 and 18:00 CT, a read-only script selects `id, date, entry_time, mode, created_at, full_response` from every `analyses` row and writes them to `docs/tmp/analyze-repair-2027-01-01/rows.json`. It's untracked, and it's real trading data, so no test may copy from it.
+- **Run 1, before the next review:** for every row, `analysisResponseSchema.safeParse` and history's `analysisResultSchema.safeParse`, tallied by path (indexes dropped), issue code and received JSON type, with each row's date range per path. Then the doc records, per tallied path, which rule acts on it and whether the rule lists it. It also records:
+  - every row that follows the prompt's shape but would still be listed, the case that puts the note on ordinary answers;
+  - every `null` in a required string, by path, since rule 5 reads those as "not applicable";
+  - every value rules 6 and 8 would turn into `null` or `'UNKNOWN'`, with the values themselves, since those decide `saveable`;
+  - the rows the history read would repair, and the rows open question 2's Phase 5 would rewrite.
+- **Run 2, during Phase 2:** the built `repairAnalysis` runs on the same export, and its `repairedFields` and `saveable` per row must match run 1's record. A row where they differ stops the build until the doc or the code is fixed.
+- **Re-runs (owner rule, 2027-01-01):** any change to a rule after a run means a new run, and the last one comes right before the review, and right before the build when a fix came after the review. The doc's numbers come from its final text.
+- The script lives with its output in `docs/tmp/`, not in `scripts/`: it's a one-off measurement, not shipped code. It reads `DATABASE_URL` from `.env.local` and runs only `SELECT`.
+- This replaces the SQL counts planned in `docs/tmp/follow-ups/2027-01-01-analyses-mode-and-shape-counts.md` for this spec, because `jsonb_typeof` and `?` can't see several shapes the rules act on (an array of non-strings, a numeral string, a `null` in a required string, an off-list `mode`). That file keeps its counts for the previous-recommendation spec.
+
 ### Phase 0a: the columns take a fractional delta (4 files)
 
-- `api/_lib/db-analyses.ts`: `saveAnalysis` binds `Math.round(suggestedDelta)` to `suggested_delta`, still `0` for `null`, so `8.5` saves as `9`.
-- `api/_lib/build-features-labels.ts`: `extractLabelsForDate` rounds `suggested_delta` the same way, still `null` for `null`.
-- Tests in `api/__tests__/db-analyses.test.ts` and `api/__tests__/build-features-labels.test.ts`: `8.5` binds `9`, `8` binds `8`, `null` binds `0` and `null` respectively.
+- `api/_lib/db-analyses.ts`: `saveAnalysis` binds `Math.round(suggestedDelta)` to `suggested_delta` only when it's a finite number, so `8.5` saves as `9`. Anything else binds as today: `null` and missing as `0`, and any other value as it is, so a save that fails today still fails. That matters between Phase 0a and Phase 2, when the value isn't repaired yet: `Math.round(true)` is `1` and `Math.round("")` is `0`, so rounding everything would start saving values that fail today.
+- `api/_lib/build-features-labels.ts`: `extractLabelsForDate` rounds `suggested_delta` the same way, only for a finite number, still `null` for `null`.
+- Tests in `api/__tests__/db-analyses.test.ts` and `api/__tests__/build-features-labels.test.ts`: `8.5` binds `9`, `8` binds `8`, `null` binds `0` and `null` respectively, and `true` and `""` bind as they are.
 - Author's calls:
   - round to nearest, not down. The columns are summaries, read by history's list, the journal, the previous-recommendation line, the embeddings and the ML labels;
   - `full_response` keeps `8.5`, and the card, which reads `full_response`, shows it. History's header (`AnalysisHistoryItem.tsx`) reads the column, so the same run shows 9Δ in the header and 8.5Δ in the card. The live embedding says 8.5 and the settlement cron's re-embedding says 9. That's accepted: no fractional delta has been seen.
@@ -171,15 +201,23 @@ The repaired object carries `repairedFields` at its top level. It's saved in `fu
 
 - `src/components/ChartAnalysis/AnalysisResults.tsx`: a `null` `hedge.recommendation` titles the section "Hedge", not "Hedge: null".
 - `src/components/ChartAnalysis/SummaryCard.tsx`:
-  - a `null` `hedge.recommendation` shows no hedge chip;
+  - the hedge chip shows only when `hedge.recommendation` is a string other than `'NO HEDGE'`, so a `null` one shows no chip;
+  - the "Hedge: {description}" line gets its own condition, a non-empty `description` with a recommendation other than `'NO HEDGE'`. Today it shares the chip's condition, and for a string hedge (rule 3) the description is all that's left, so sharing it would hide the text owner answer A keeps;
+  - a `null` `suggestedDelta` hides the "Δ" chip, instead of showing a lone "Δ";
+  - a `null` straddle-cone bound shows "—" in its place, and the line hides when both are `null`;
   - a `null` entry-1 `delta` or `sizePercent` shows "—" in its place, and the line stays.
 - `src/components/ChartAnalysis/EntryPlan.tsx`: the same "—" for each entry step's `delta` and `sizePercent`.
 - Their test: each case above.
 
-### Phase 1c: the previous-recommendation text takes `null` entry figures (4 files)
+### Phase 1c: the previous-recommendation text takes the repair's `null`s (4 files)
 
-- `getPreviousRecommendation` in `api/_lib/db-analyses.ts`: the Entry 1 line stays when `sizePercent` is `null`, and a `null` `delta` or `sizePercent` reads "—", not "nullΔ".
-- `buildPreviousRecommendation` in `src/utils/analysis.ts`: the same.
+- `getPreviousRecommendation` in `api/_lib/db-analyses.ts`:
+  - the Entry 1 line stays when `sizePercent` is `null`, and a `null` `delta` or `sizePercent` reads "—", not "nullΔ";
+  - when the `hedge` column is `null` and `full_response.hedge.description` is a non-empty string, the line reads `Hedge: <description>`, not `Hedge: N/A`, because a string hedge (rule 3) keeps only its description.
+- `buildPreviousRecommendation` in `src/utils/analysis.ts`:
+  - a `null` entry-1 `delta` reads "—";
+  - a `null` `suggestedDelta` reads `Delta: —`, not `Delta: null`;
+  - a `null` `hedge.recommendation` reads `Hedge: <description>`, not `Hedge: null — …`.
 - Tests in `api/__tests__/db-analyses.test.ts` and `src/__tests__/utils/analysis.test.ts`.
 - Its output goes into the prompt outside the cached block, so the `analyze-prompt-reviewer` agent reviews it too.
 
@@ -190,17 +228,21 @@ The repaired object carries `repairedFields` at its top level. It's saved in `fu
 - `api/__tests__/validation/analysis-repair.test.ts` (new, written first):
   - the table;
   - the listing rules, including what isn't listed;
-  - repairing twice changes nothing;
-  - an answer that follows the prompt lists nothing;
+  - repairing twice changes nothing, the merged `repairedFields` included;
+  - an input that already carries `repairedFields` comes back with that list first and this call's paths after it, without repeats;
+  - an answer that follows the prompt lists nothing, with the prompt's `null`s and without;
   - the no-drift test;
   - a valid answer comes back unchanged with `repairedFields: []`, though `analyze.ts` never calls the repair for one.
 - `api/analyze.ts`:
-  - after `JSON.parse`, a value that isn't a plain object takes the parse-failure path: its metric, its Sentry capture and the error line, so the browser's retry fires;
+  - after `JSON.parse`, a one-item array whose item is a plain object is unwrapped (owner answer D). The object always goes through the repair, even when it passes the strict parse, and `(wrapper)` goes first in its `repairedFields`, so the card says why;
+  - any other value that isn't a plain object (a longer array, an array of a non-object, a string, number, boolean or `null`) gets its own path: a metric `analyze.not_object`, a Sentry capture naming the JSON type, and the error line with its own text, "The analysis came back in an unreadable shape. Try again.", so the browser's retry fires. Today's parse-failure path says the stream was "corrupted in transit" and counts `analyze.stream_corruption`, which would mislabel it;
+  - before the strict parse, any `repairedFields` or `notSaved` the model wrote is deleted (The repair);
   - on a failed strict parse, `analysis = repairAnalysis(parsed, mode).analysis`, with the metric and the warning kept. The warning also logs `repairedFields`;
   - when `saveable` is false, the answer isn't saved:
     - no save attempt, so no `metrics.dbSave`. A metric `analyze.save_skipped` and a warning instead;
     - the embedding is skipped too, because it updates the saved row;
-    - the dark-pool snapshot is still saved: `saveDarkPoolSnapshot` doesn't depend on the analysis row;
+    - the dark-pool snapshot is still saved. `saveDarkPoolSnapshot` doesn't depend on the analysis row, but it takes the `snapshotId` that the save loop reads from `market_snapshots`. So on a skipped save that same `SELECT id FROM market_snapshots …` runs once, outside the loop, then the snapshot is saved, with its own try and warning as in the loop;
+    - an exhausted save keeps today's behavior: no dark-pool row, because the loop's failure may be the database itself;
     - the browser's `onAnalysisSaved` and `onModeCompleted` run as today, because the answer was shown;
   - an answer that wasn't saved, skipped or exhausted, is sent with `notSaved: true` inside `analysis`. It's set only on the reply, after the save, so it's never stored, and history never shows it;
   - the NDJSON line is otherwise unchanged; the flags travel inside `analysis`.
@@ -209,7 +251,9 @@ The repaired object carries `repairedFields` at its top level. It's saved in `fu
   - an answer with a numeric `structure` is sent with `'UNKNOWN'` and `notSaved: true`, `saveAnalysis` isn't called, and the dark-pool snapshot is still saved;
   - an answer with `suggestedDelta: "8-10"` is sent with `null` and `notSaved: true`, and not saved; one with `"8"` is saved with `8`;
   - an exhausted save is sent with `notSaved: true`;
-  - an answer that parses to an array gets the error line;
+  - an answer wrapped in a one-item array is saved and sent unwrapped, with `(wrapper)` first in `repairedFields`, including one whose object is valid;
+  - a two-item array, a string and a number each get the "unreadable shape" error line and `analyze.not_object`, not `analyze.stream_corruption`;
+  - a model-written `repairedFields: ['x']` or `notSaved: true` is neither stored nor sent;
   - a valid answer is saved and sent unchanged.
   - Fixtures that fail the strict schema today now come back repaired, so assertions on them may change. Update those assertions, not the rules. This is the fixture debt that sank the April try.
 
@@ -220,7 +264,7 @@ The repaired object carries `repairedFields` at its top level. It's saved in `fu
   - a date holding one malformed row and one valid row returns both;
   - the malformed one comes back repaired, its `repairedFields` the stored list plus this read's paths;
   - the valid one comes back as stored, unknown keys included;
-  - a row that only lacks a later `chartConfidence` key comes back with no `repairedFields`.
+  - a row that only lacks a later `chartConfidence` key comes back with `repairedFields: []`.
 
 ### Phase 3b: the card notes a repaired or unsaved answer (3 files)
 
@@ -230,7 +274,7 @@ The repaired object carries `repairedFields` at its top level. It's saved in `fu
   - When `notSaved` is set: "This answer wasn't saved, so it won't appear in history."
 - Its test: each line shows only when its flag is set; the cap.
 
-### Phase 3c: history drops one bad row, not the date (4 files)
+### Phase 3c: history drops one bad row, not the date (5 files)
 
 - `src/components/ChartAnalysis/analyses-schema.ts`:
   - export `analysisResultSchema`;
@@ -244,23 +288,22 @@ The repaired object carries `repairedFields` at its top level. It's saved in `fu
 - `src/__tests__/components/analyses-schema.test.ts`: one malformed row among good ones leaves the good ones, a repaired row passes, and an unknown `chartConfidence` key with a bad entry doesn't fail its row. Add the `AnalysisHistory` test for the line and the capture.
 - `src/__tests__/components/analysis-repair-contract.test.tsx` (new): the second contract over the fixture table. A src test may import from `api/`; `src/__tests__/session-quality.test.ts` already imports `api/_lib/lottery-finder`.
 
-### Phase 4: the analysis view has its own boundary (open question 3)
+### Phase 4: each analysis view has its own boundary (open question 3; 5–6 files)
 
-- `src/components/ChartAnalysis/index.tsx` wraps `<AnalysisDisplay>` in its own `ErrorBoundary`, with a `label` such as "This analysis".
+- **The live answer.** `src/components/ChartAnalysis/index.tsx` wraps `<AnalysisDisplay>` in its own `ErrorBoundary`, with a `label` such as "This analysis".
   - It's keyed so it remounts when a new analysis arrives: `ErrorBoundary` has no reset, and a new `key` is how React resets one.
-  - The builder picks the key, for example a counter that `useChartAnalysis` bumps on each `setAnalysis`.
-- A crash from a future bug then costs that answer's view. The screenshots, the controls, history and the previous recommendation stay, and the next answer clears it.
-- The "Chart Analysis" boundary in `src/App.tsx` stays as the outer backstop.
-- Test: a child that throws shows the fallback inside the section, and a new analysis clears it.
+  - The key is a counter that `useChartAnalysis` (`src/hooks/useChartAnalysis.ts`) bumps on each `setAnalysis`. That's a hook state change, so its test is written first.
+- **A stored answer.** `src/components/ChartAnalysis/AnalysisHistory.tsx` wraps each history item's expanded view in its own `ErrorBoundary`, keyed by the row's `id`. Today a render bug in one stored answer takes down the whole "Analysis History" section, whose boundary has no reset, until a reload.
+- A crash from a future bug then costs one answer's view. The screenshots, the controls, the other history rows and the previous recommendation stay, and the next answer or the next date clears it.
+- The `LazySection` boundaries around "Chart Analysis" and "Analysis History" in `src/App.tsx` (`src/components/LazySection.tsx` wraps each panel in an `ErrorBoundary`) stay as the outer backstops.
+- Files: `index.tsx`, `useChartAnalysis.ts` and its test, `AnalysisHistory.tsx`, and the component test. The builder names the existing test files it extends.
+- Test: a live child that throws shows the fallback inside the section, and a new analysis clears it. A history item that throws shows its fallback in place, and the other items still render.
 
 ## Data dependencies
 
 - **No migration, env var or endpoint.** `repairedFields` lives inside the existing `full_response` JSONB, and `notSaved` is never stored.
-- **Pre-build read-only counts** (Neon only 05:00–18:00 CT), in the follow-up file `docs/tmp/follow-ups/2027-01-01-analyses-mode-and-shape-counts.md`:
-  - rows whose `full_response` has a wrong-typed list, a missing `risks`, or a non-boolean `review.wasCorrect`, by `jsonb_typeof` on each path the card reads unguarded;
-  - rows missing a required top-level key or a required `chartConfidence` key (`?&`), roughly the rows the history read will repair;
-  - rows whose entry steps lack `timing` or `condition`, the prompt's own shape.
-- The counts size open question 2. The phases wait on them only through the Order line: the previous-recommendation push waits on the same counts.
+- **The stored rows, measured in Phase 0** (Neon read only 05:00–18:00 CT). Its run 1 sizes open question 2 and tests rules 5, 6 and 8 and the listing rules before the next review. Its run 2 checks the built repair against run 1.
+- **The data isn't on disk** until Phase 0's export lands in `docs/tmp/analyze-repair-2027-01-01/`. It's untracked production data, so a fixture never copies from it.
 
 ## Not in scope
 
@@ -271,7 +314,7 @@ The repaired object carries `repairedFields` at its top level. It's saved in `fu
 
 ## Open questions
 
-**Answered by the owner (2026-12-31):**
+**Answered by the owner (A–C 2026-12-31, D 2027-01-01):**
 
 - **A. Non-string exit items and a string hedge:** keep them as text (rules 1 and 3), not dropped. The author added two details: a `null` item is dropped, and a string hedge that names a recommendation becomes that recommendation.
 - **B. A `structure` or `confidence` that isn't a string:** send the answer with `'UNKNOWN'` and don't save it (rule 8, `saveable`). The owner confirmed this after a correction: the first question said that save fails today, which holds only for a missing or `null` value.
@@ -281,6 +324,7 @@ The repaired object carries `repairedFields` at its top level. It's saved in `fu
     - for a number, boolean, object or array, a save that works today, as its text, is dropped;
     - with the previous-recommendation fix, the browser's copy is used only when the database read fails. So an unsaved entry isn't the previous recommendation for that day's midday or review call.
 - **C. Owner read:** yes. The repair, the `saveable` rule and the Phase 0a rounding don't compute a number, but they decide what delta, size and exit text the card shows and what's saved.
+- **D. An answer wrapped in a one-item list** (2027-01-01): unwrap it and repair it, with `(wrapper)` listed, rather than treat it as unreadable and retry the whole call (Phase 2). Any other non-object still gets the error line and the retry.
 
 **Settled by the author (default picks):**
 
@@ -288,9 +332,9 @@ The repaired object carries `repairedFields` at its top level. It's saved in `fu
    - Default: don't keep it. The warning logs the first 5 schema issues and `repairedFields`.
    - Alternative: save it under a key in `full_response`. That puts unchecked data back inside the object every reader opens.
 2. **Stored malformed rows.** Phase 3a repairs them on the history read. The server readers still see them as stored.
-   - Default: if the pre-build count finds any with a wrong-typed value, add a Phase 5. A one-off script rewrites each with its repaired version, with `--dry-run` first and one or two rows checked by hand before `--apply`, per the owner's backfill rule.
+   - Default: if Phase 0 finds any with a wrong-typed value, add a Phase 5. A one-off script rewrites each with its repaired version, with `--dry-run` first and one or two rows checked by hand before `--apply`, per the owner's backfill rule.
    - Rows that only lack a later `chartConfidence` key, or entry-step fields the prompt leaves out, aren't rewritten. Nor is a row whose repair isn't `saveable`: writing `'UNKNOWN'` into it is what answer B rules out.
-   - If the count is 0, no Phase 5.
+   - If it finds none, no Phase 5.
 3. **The inner boundary (Phase 4).** Default: build it. With the repair in place it's a backstop for crashes nobody has found yet.
 
 ## Review
@@ -299,3 +343,4 @@ The repaired object carries `repairedFields` at its top level. It's saved in `fu
 - **Phases 1a, 1b and 3a to 4:** Full tier, `code-reviewer`. They change what the card and history show, not what's saved.
 - **Deploys:** every phase deploys Vercel. None touches a Railway watch path.
 - **Second readers:** Astra run `20261231-222347-8547` on commit `1f628051c`: 12 claims, 7 real (fixed in this revision), 1 the same as another, 2 minor, 1 wrong, 1 real in code this spec doesn't change (the `COALESCE` pairing above).
+- **Spec reviews:** two on 2026-12-31, and a third on 2027-01-01 at the owner's ask (the design changed after the second). The third's verdict was "revise": 15 findings, all settled in this revision. One, the wrapped answer, went to the owner as D. Whether a fourth review runs is the owner's call; it comes after Phase 0's run 1, so the review reads the measured rules.
