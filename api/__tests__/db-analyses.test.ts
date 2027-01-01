@@ -12,13 +12,18 @@ vi.mock('../_lib/db.js', () => ({
   getDb: vi.fn(),
   withDbRetry: <T>(fn: () => Promise<T>): Promise<T> => fn(),
 }));
+vi.mock('../_lib/logger.js', () => ({
+  default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}));
 
+import { parseEntryTimeAsUtc } from '../_lib/analyze-context-helpers.js';
 import {
   getPreviousRecommendation,
   getPriorSettlement,
   saveAnalysis,
 } from '../_lib/db-analyses.js';
 import { getDb } from '../_lib/db.js';
+import logger from '../_lib/logger.js';
 
 function mockSqlReturning(rows: unknown[]) {
   const tag = vi.fn().mockResolvedValueOnce(rows);
@@ -107,6 +112,56 @@ describe('saveAnalysis', () => {
       JSON.stringify(analysis),
       'hash-1',
     ]);
+  });
+
+  // The previous-recommendation lookup trusts the stored mode, so it is the
+  // mode the call asked for. `context.mode` is unchecked request input, so
+  // anything but the three modes keeps the model's label.
+  it.each<[string, unknown, string | undefined, string]>([
+    ['the call asked for midday', 'midday', 'entry', 'midday'],
+    ['the call asked for review', 'review', 'midday', 'review'],
+    ['the call asked for entry', 'entry', 'midday', 'entry'],
+    ['the call names no mode', undefined, 'midday', 'midday'],
+    ['the call mode is not one of the three', 'intraday', 'midday', 'midday'],
+    ['the call mode is not a string', 3, 'review', 'review'],
+    ['neither names a mode', undefined, undefined, 'entry'],
+    ['the call mode is unknown and unlabelled', 'MIDDAY', undefined, 'entry'],
+  ])(
+    'stores the right mode when %s',
+    async (_name, callMode, label, stored) => {
+      const tag = mockSqlReturning([]);
+      const analysis = {
+        mode: label,
+        structure: 'IRON CONDOR',
+        confidence: 'HIGH',
+        suggestedDelta: 10,
+      };
+
+      await saveAnalysis(
+        { selectedDate: '2026-06-07', entryTime: '9:35 AM CT', mode: callMode },
+        analysis,
+      );
+
+      const values = tag.mock.calls[0]!.slice(1);
+      expect(values[3]).toBe(stored);
+      // full_response keeps the model's own label.
+      expect(values[11]).toBe(JSON.stringify(analysis));
+    },
+  );
+
+  it('rejects when the insert rejects', async () => {
+    const failure = new Error('analyses unreachable');
+    const tag = vi.fn().mockRejectedValueOnce(failure);
+    vi.mocked(getDb).mockReturnValue(
+      tag as unknown as ReturnType<typeof getDb>,
+    );
+
+    await expect(
+      saveAnalysis(
+        { selectedDate: '2026-06-07', mode: 'midday' },
+        { structure: 'SIT OUT', confidence: 'LOW', suggestedDelta: 0 },
+      ),
+    ).rejects.toBe(failure);
   });
 });
 
@@ -238,6 +293,278 @@ describe('getPreviousRecommendation', () => {
     );
     expect(out).not.toContain('undefined');
   });
+
+  it('rejects when the read rejects, so the caller can tell it from no row', async () => {
+    const failure = new Error('analyses unreachable');
+    const tag = vi.fn().mockRejectedValueOnce(failure);
+    vi.mocked(getDb).mockReturnValue(
+      tag as unknown as ReturnType<typeof getDb>,
+    );
+
+    await expect(
+      getPreviousRecommendation('2026-06-07', 'midday'),
+    ).rejects.toBe(failure);
+  });
+});
+
+describe('getPreviousRecommendation: only what came earlier in the day', () => {
+  const DATE = '2026-06-08';
+
+  beforeEach(() => {
+    vi.mocked(getDb).mockReset();
+    vi.mocked(logger.warn).mockReset();
+  });
+
+  /** A stored row. `structure` names it, so the output shows which was picked. */
+  function storedRow(
+    structure: string,
+    mode: string,
+    entryTime: string,
+    createdAt: string | Date,
+  ) {
+    return {
+      mode,
+      entry_time: entryTime,
+      structure,
+      confidence: 'HIGH',
+      suggested_delta: 10,
+      hedge: null,
+      spx: 6900,
+      vix: 14.2,
+      vix1d: 11,
+      full_response: {},
+      created_at: createdAt,
+    };
+  }
+
+  /** The name of the row the lookup picked for this call, or null. */
+  async function picked(
+    rows: unknown[],
+    mode: 'midday' | 'review',
+    entryTime?: string,
+  ): Promise<string | null> {
+    mockSqlReturning(rows);
+    const asOf =
+      entryTime === undefined
+        ? undefined
+        : parseEntryTimeAsUtc(entryTime, DATE);
+    const out = await getPreviousRecommendation(DATE, mode, asOf);
+    return /Structure: (\S+)/.exec(out ?? '')?.[1] ?? null;
+  }
+
+  it('picks the latest earlier entry time over a newer created_at', async () => {
+    const rows = [
+      storedRow('saved-late', 'midday', '9:30 AM CT', '2026-06-08T20:00:00Z'),
+      storedRow('latest', 'midday', '10:00 AM CT', '2026-06-08T15:00:00Z'),
+    ];
+
+    expect(await picked(rows, 'midday', '11:00 AM CT')).toBe('latest');
+  });
+
+  it('skips a row after the entry time of the call', async () => {
+    const later = storedRow(
+      'after',
+      'midday',
+      '1:00 PM CT',
+      '2026-06-08T20:00:00Z',
+    );
+    const rows = [
+      later,
+      storedRow('before', 'entry', '9:05 AM CT', '2026-06-08T15:00:00Z'),
+    ];
+
+    expect(await picked(rows, 'midday', '11:00 AM CT')).toBe('before');
+    expect(await picked([later], 'midday', '11:00 AM CT')).toBeNull();
+  });
+
+  describe('at the same minute as the call', () => {
+    const sameEntry = storedRow(
+      'same-entry',
+      'entry',
+      '10:30 AM CT',
+      '2026-06-08T15:31:00Z',
+    );
+    const sameMidday = storedRow(
+      'same-midday',
+      'midday',
+      '10:30 AM CT',
+      '2026-06-08T15:35:00Z',
+    );
+
+    it('a midday call skips an earlier midday but reads an entry', async () => {
+      expect(
+        await picked([sameMidday, sameEntry], 'midday', '10:30 AM CT'),
+      ).toBe('same-entry');
+      expect(await picked([sameMidday], 'midday', '10:30 AM CT')).toBeNull();
+    });
+
+    it('a review call reads a midday', async () => {
+      expect(await picked([sameMidday], 'review', '10:30 AM CT')).toBe(
+        'same-midday',
+      );
+    });
+  });
+
+  // The older row's created_at is a Date and the newer one's a string: compared
+  // as text a Date sorts above any ISO string, so only a time compare passes.
+  it.each([
+    ['older first', false],
+    ['newer first', true],
+  ])(
+    'breaks a tie at the same entry time by the newer created_at (%s)',
+    async (_order, newerFirst) => {
+      const older = storedRow(
+        'tie-older',
+        'midday',
+        '10:30 AM CT',
+        new Date('2026-06-08T15:31:00Z'),
+      );
+      const newer = storedRow(
+        'tie-newer',
+        'midday',
+        '10:30 AM CT',
+        '2026-06-08T15:40:00.000Z',
+      );
+      const rows = newerFirst ? [newer, older] : [older, newer];
+
+      expect(await picked(rows, 'midday', '11:00 AM CT')).toBe('tie-newer');
+    },
+  );
+
+  it.each([
+    ['its pattern rejects', '09:35'],
+    ['makes the parser throw', '13:00 PM CT'],
+  ])(
+    'skips a row whose entry time %s, and keeps the good row',
+    async (_label, entryTime) => {
+      const bad = storedRow('bad', 'midday', entryTime, '2026-06-08T20:00:00Z');
+      const good = storedRow(
+        'good',
+        'entry',
+        '9:05 AM CT',
+        '2026-06-08T14:00:00Z',
+      );
+
+      expect(await picked([bad, good], 'midday', '11:00 AM CT')).toBe('good');
+      expect(await picked([bad], 'midday', '11:00 AM CT')).toBeNull();
+    },
+  );
+
+  it('compares a row stored in ET with a call in CT', async () => {
+    // 11:15 AM ET is 10:15 CT, before the call. 11:45 AM ET is 10:45 CT.
+    const rows = [
+      storedRow('in-ct', 'entry', '10:00 AM CT', '2026-06-08T15:00:00Z'),
+      storedRow('in-et', 'midday', '11:15 AM ET', '2026-06-08T15:16:00Z'),
+      storedRow('in-et-later', 'midday', '11:45 AM ET', '2026-06-08T15:46:00Z'),
+    ];
+
+    expect(await picked(rows, 'midday', '10:30 AM CT')).toBe('in-et');
+  });
+
+  it.each<['midday' | 'review', string | undefined]>([
+    ['midday', '11:00 AM CT'],
+    ['midday', undefined],
+    ['review', '3:00 PM CT'],
+    ['review', undefined],
+  ])('never picks a review row (%s call at %s)', async (mode, entryTime) => {
+    const review = storedRow(
+      'a-review',
+      'review',
+      '9:00 AM CT',
+      '2026-06-08T21:00:00Z',
+    );
+    const entry = storedRow(
+      'an-entry',
+      'entry',
+      '8:45 AM CT',
+      '2026-06-08T14:00:00Z',
+    );
+
+    expect(await picked([review, entry], mode, entryTime)).toBe('an-entry');
+    expect(await picked([review], mode, entryTime)).toBeNull();
+  });
+
+  it('prefers a bounded midday in review mode, else an entry', async () => {
+    const rows = [
+      storedRow('entry-1100', 'entry', '11:00 AM CT', '2026-06-08T20:00:00Z'),
+      storedRow('midday-1000', 'midday', '10:00 AM CT', '2026-06-08T15:00:00Z'),
+    ];
+
+    expect(await picked(rows, 'review', '3:00 PM CT')).toBe('midday-1000');
+    expect(await picked(rows, 'midday', '3:00 PM CT')).toBe('entry-1100');
+
+    const onlyLaterMidday = [
+      storedRow('entry-0905', 'entry', '9:05 AM CT', '2026-06-08T14:05:00Z'),
+      storedRow('midday-1300', 'midday', '1:00 PM CT', '2026-06-08T18:00:00Z'),
+    ];
+
+    expect(await picked(onlyLaterMidday, 'review', '12:00 PM CT')).toBe(
+      'entry-0905',
+    );
+  });
+
+  describe('with no entry time for the call', () => {
+    const laterTime = storedRow(
+      'later-time',
+      'midday',
+      '1:00 PM CT',
+      '2026-06-08T15:00:00Z',
+    );
+    const newerSave = storedRow(
+      'newer-save',
+      'entry',
+      '9:05 AM CT',
+      '2026-06-08T20:00:00Z',
+    );
+
+    it('a midday call reads the newest created_at', async () => {
+      expect(await picked([laterTime, newerSave], 'midday')).toBe('newer-save');
+    });
+
+    it('a review call reads the newest midday, else the newest entry', async () => {
+      const olderMidday = storedRow(
+        'older-midday',
+        'midday',
+        '2:00 PM CT',
+        '2026-06-08T14:00:00Z',
+      );
+      const olderEntry = storedRow(
+        'older-entry',
+        'entry',
+        '9:00 AM CT',
+        '2026-06-08T14:00:00Z',
+      );
+
+      expect(await picked([olderMidday, newerSave, laterTime], 'review')).toBe(
+        'later-time',
+      );
+      expect(await picked([olderEntry, newerSave], 'review')).toBe(
+        'newer-save',
+      );
+    });
+  });
+
+  it.each([
+    [49, 0],
+    [50, 1],
+  ])(
+    'with %i rows back, warns about the row limit %i time(s)',
+    async (count, warnings) => {
+      const rows = Array.from({ length: count }, (_, i) =>
+        storedRow(`r${i}`, 'entry', '9:05 AM CT', '2026-06-08T14:00:00Z'),
+      );
+
+      await picked(rows, 'midday', '11:00 AM CT');
+
+      expect(logger.warn).toHaveBeenCalledTimes(warnings);
+      if (warnings > 0) {
+        expect(logger.warn).toHaveBeenCalledWith(
+          { date: DATE, limit: 50 },
+          'previous recommendation read hit its row limit',
+        );
+      }
+    },
+  );
 });
 
 describe('getPriorSettlement', () => {

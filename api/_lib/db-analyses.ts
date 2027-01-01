@@ -7,20 +7,35 @@
  */
 
 import { getDb, withDbRetry } from './db.js';
+import { parseEntryTimeAsUtc } from './analyze-context-helpers.js';
+import logger from './logger.js';
 import { priorTradingDay } from '../../src/data/marketHours.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
+import type { AnalysisMode } from '../../src/types/analysis.js';
 
 // ============================================================
 // ANALYSIS
 // ============================================================
 
+/** Whether a value is one of the modes a call can ask for. */
+function isAnalysisMode(value: unknown): value is AnalysisMode {
+  return value === 'entry' || value === 'midday' || value === 'review';
+}
+
 /**
  * Save a Claude analysis response, linked to a snapshot if available.
+ *
+ * The `mode` column holds the mode the call asked for (`context.mode`), not
+ * the model's label: `getPreviousRecommendation` trusts the column, and a
+ * midday stored as 'entry' would be shown to its own re-run. `context.mode` is
+ * unchecked request input, so any other value keeps the label. `full_response`
+ * always holds the label.
  */
 export async function saveAnalysis(
   context: {
     selectedDate?: string;
     entryTime?: string;
+    mode?: unknown;
     spx?: number;
     vix?: number;
     vix1d?: number;
@@ -40,7 +55,9 @@ export async function saveAnalysis(
 
   const date = context.selectedDate ?? getETDateStr(new Date());
   const entryTime = context.entryTime ?? 'unknown';
-  const mode = analysis.mode ?? 'entry';
+  const mode = isAnalysisMode(context.mode)
+    ? context.mode
+    : (analysis.mode ?? 'entry');
 
   await withDbRetry(
     () => sql`
@@ -217,65 +234,117 @@ export async function getPriorSettlement(
 // ============================================================
 
 /**
- * Fetch the previous recommendation for a given date based on the current mode.
+ * A bound on the read, not a tuning knob: no date held more than 9 entry and
+ * midday rows (checked 2026-12-31). The cut is by `created_at`, so on a fuller
+ * date it could drop the only row that qualifies. A read that fills it is
+ * logged.
+ */
+const PREVIOUS_REC_ROW_LIMIT = 50;
+
+interface PreviousRecRow {
+  mode: string;
+  entry_time: string;
+  created_at: string | Date;
+  [column: string]: unknown;
+}
+
+/**
+ * A stored row's entry time as epoch ms, or null when it doesn't parse. The
+ * parser also throws on an out-of-range time ("13:00 PM CT"), and one bad row
+ * must not fail the whole read.
+ */
+function rowEntryMs(entryTime: string, date: string): number | null {
+  try {
+    const iso = parseEntryTimeAsUtc(entryTime, date);
+    return iso === undefined ? null : Date.parse(iso);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The row a midday or review call is shown, from the date's stored rows. A
+ * `review` is never one.
  *
- * Logic:
- *   - "entry" mode: No previous recommendation needed (returns null)
- *   - "midday" mode: Get the most recent analysis for this date
- *     (could be an entry or a previous midday — whatever came last)
- *   - "review" mode: Get the most recent midday analysis for this date,
- *     falling back to the most recent entry if no midday exists
+ * With `asOf` (the call's entry time), only a row from earlier in the day
+ * counts: an earlier entry time, or the same minute under another mode, so a
+ * re-run is never shown the run it repeats. The latest entry time wins, then
+ * the newest `created_at`. Without `asOf`, the newest `created_at` wins. A
+ * review call prefers a midday over an entry.
+ */
+function pickPreviousRow(
+  rows: PreviousRecRow[],
+  date: string,
+  currentMode: 'midday' | 'review',
+  asOf: string | undefined,
+): PreviousRecRow | undefined {
+  // The driver may hand `created_at` back as a Date or a string.
+  const savedMs = (row: PreviousRecRow) => new Date(row.created_at).getTime();
+  let candidates = rows
+    .filter((row) => row.mode === 'entry' || row.mode === 'midday')
+    .sort((a, b) => savedMs(b) - savedMs(a));
+
+  if (asOf !== undefined) {
+    const cutoffMs = Date.parse(asOf);
+    candidates = candidates
+      .flatMap((row) => {
+        const entryMs = rowEntryMs(row.entry_time, date);
+        if (entryMs === null) return [];
+        const earlier =
+          entryMs < cutoffMs ||
+          (entryMs === cutoffMs && row.mode !== currentMode);
+        return earlier ? [{ row, entryMs }] : [];
+      })
+      // The sort is stable, so equal entry times stay newest save first.
+      .sort((a, b) => b.entryMs - a.entryMs)
+      .map(({ row }) => row);
+  }
+
+  if (currentMode === 'midday') return candidates[0];
+  return candidates.find((row) => row.mode === 'midday') ?? candidates[0];
+}
+
+/**
+ * Fetch the previous recommendation of a date for a midday or review call:
+ * an `entry` or `midday` analysis, picked by `pickPreviousRow`. `asOf` is the
+ * call's entry time as `parseEntryTimeAsUtc` returns it.
  *
- * Returns a formatted string for Claude prompt context, or null if nothing found.
+ * Returns a formatted string for Claude prompt context, or null when no row
+ * qualifies (and for any other mode). A failed read rejects, so the caller can
+ * tell it from "nothing found".
  */
 export async function getPreviousRecommendation(
   date: string,
   currentMode: string,
+  asOf?: string,
 ): Promise<string | null> {
-  if (currentMode === 'entry') return null;
+  if (currentMode !== 'midday' && currentMode !== 'review') return null;
 
   const sql = getDb();
+  const rows = (await withDbRetry(
+    () => sql`
+    SELECT mode, entry_time, structure, confidence, suggested_delta, hedge,
+           spx, vix, vix1d, full_response, created_at
+    FROM analyses
+    WHERE date = ${date}
+      AND mode IN ('entry', 'midday')
+    ORDER BY created_at DESC
+    LIMIT ${PREVIOUS_REC_ROW_LIMIT}
+  `,
+    2,
+    10_000,
+  )) as PreviousRecRow[];
 
-  let rows;
-
-  if (currentMode === 'midday') {
-    // Get the most recent analysis for this date (any mode)
-    rows = await withDbRetry(
-      () => sql`
-      SELECT mode, entry_time, structure, confidence, suggested_delta, hedge,
-             spx, vix, vix1d, full_response, created_at
-      FROM analyses
-      WHERE date = ${date}
-      ORDER BY created_at DESC
-      LIMIT 1
-    `,
-      2,
-      10_000,
+  if (rows.length === PREVIOUS_REC_ROW_LIMIT) {
+    logger.warn(
+      { date, limit: PREVIOUS_REC_ROW_LIMIT },
+      'previous recommendation read hit its row limit',
     );
-  } else if (currentMode === 'review') {
-    // Prefer the most recent midday, fall back to most recent entry
-    rows = await withDbRetry(
-      () => sql`
-      SELECT mode, entry_time, structure, confidence, suggested_delta, hedge,
-             spx, vix, vix1d, full_response, created_at
-      FROM analyses
-      WHERE date = ${date}
-        AND mode IN ('midday', 'entry')
-      ORDER BY
-        CASE WHEN mode = 'midday' THEN 0 ELSE 1 END,
-        created_at DESC
-      LIMIT 1
-    `,
-      2,
-      10_000,
-    );
-  } else {
-    return null;
   }
 
-  if (!rows || rows.length === 0) return null;
+  const row = pickPreviousRow(rows, date, currentMode, asOf);
+  if (!row) return null;
 
-  const row = rows[0]!;
   const fullResponse = (
     typeof row.full_response === 'string'
       ? JSON.parse(row.full_response)
@@ -284,7 +353,7 @@ export async function getPreviousRecommendation(
 
   // Build a concise summary of the previous recommendation
   const lines: string[] = [
-    `=== Previous ${(row.mode as string).toUpperCase()} Analysis (${row.entry_time}) ===`,
+    `=== Previous ${row.mode.toUpperCase()} Analysis (${row.entry_time}) ===`,
     `Structure: ${row.structure} | Confidence: ${row.confidence} | Delta: ${row.suggested_delta}Δ`,
     `SPX at analysis: ${row.spx} | VIX: ${row.vix} | VIX1D: ${row.vix1d}`,
     `Hedge: ${row.hedge ?? 'N/A'}`,
