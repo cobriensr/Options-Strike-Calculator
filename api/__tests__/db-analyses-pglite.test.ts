@@ -216,14 +216,16 @@ describe('getPreviousRecommendation against Postgres (pglite)', () => {
     expect(await picked('review', '3:00 PM CT')).toBe('midday-1300');
   });
 
-  // 50 re-runs saved after the seeded rows: the limit has to drop the oldest
-  // saves, not these.
+  // 50 re-runs of a 10:00 midday, saved after the seeded rows, fill the row
+  // limit. It keeps the newest saves, so the 11:05 midday falls outside it even
+  // though its entry time is later: a trade-off the spec accepts. Without the
+  // limit, or keeping the oldest saves, the 11:05 one would be read.
   it('keeps the newest saves when the row limit cuts', async () => {
     for (let i = 0; i < 50; i++) {
       await seedAnalysis(
         `rerun-${i}`,
         'midday',
-        '11:30 AM CT',
+        '10:00 AM CT',
         new Date(Date.UTC(2026, 5, 8, 21, i)).toISOString(),
       );
     }
