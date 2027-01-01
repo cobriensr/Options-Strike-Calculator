@@ -269,6 +269,30 @@ def counted_run(
     )
 
 
+def daily_file_of(
+    ledger_store: store.LedgerStore,
+    *,
+    study: str,
+    run_id: str,
+    daily_sha256: str | None,
+) -> bytes:
+    """The daily file of run `run_id` of `study`, checked against the sha256 its
+    finish record lists (None = it lists none). What stops it is a `LedgerError`;
+    `LedgerUnavailable` means R2 failed.
+
+    `head` goes first, because `get` answers a missing key as it answers an outage.
+    """
+    key = records.run_key(study, run_id, f"files/{constants.DAILY_NAME}")
+    if ledger_store.head(key) is None:
+        raise store.LedgerError("daily file missing")
+    body = ledger_store.get(key)
+    if daily_sha256 is None:
+        raise store.LedgerError("its finish record lists no daily.parquet")
+    if hashlib.sha256(body).hexdigest() != daily_sha256:
+        raise store.LedgerError("daily.parquet is not the file its finish record lists")
+    return body
+
+
 def historical_verdict_of(
     ledger_store: store.LedgerStore,
     plan: Plan,
@@ -284,17 +308,10 @@ def historical_verdict_of(
     and `variants`, each None when the record does not give it. With no holdout
     the label is `n/a`, after the same checks. What stops it is a `LedgerError`;
     `LedgerUnavailable` means R2 failed.
-
-    `head` goes first, because `get` answers a missing key as it answers an outage.
     """
-    key = records.run_key(study, run_id, f"files/{constants.DAILY_NAME}")
-    if ledger_store.head(key) is None:
-        raise store.LedgerError("daily file missing")
-    body = ledger_store.get(key)
-    if daily_sha256 is None:
-        raise store.LedgerError("its finish record lists no daily.parquet")
-    if hashlib.sha256(body).hexdigest() != daily_sha256:
-        raise store.LedgerError("daily.parquet is not the file its finish record lists")
+    body = daily_file_of(
+        ledger_store, study=study, run_id=run_id, daily_sha256=daily_sha256
+    )
     if variants is None:
         raise store.LedgerError("the variants of its finish record cannot be read")
     rule = verdict.RULES.get(plan.rule)  # an unknown rule is the verdict's to name

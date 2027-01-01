@@ -246,8 +246,9 @@ def test_the_report_prints_every_part_of_a_run(
             f"{HEAD[:12]}.",
             "",
             "## Summary",
-            "- Runs: 1 (exploratory 1, scheduled 0, confirmatory 0); ok 1, error 0, "
-            "interrupted 0, running 0, abandoned 0, unreadable 0",
+            "- Runs: 1 (exploratory 1, scheduled 0, confirmatory 0, forward 0); ok 1, "
+            "error 0, interrupted 0, running 0, abandoned 0, incomplete 0, "
+            "unreadable 0",
             "- Candidates tried: 2 distinct variant names, across the 1 runs that "
             "recorded any",
             "- Runs that need a note: 0 (error, interrupted or abandoned, and no note)",
@@ -300,7 +301,10 @@ def test_a_scheduled_run_shows_its_mode_and_no_window(seeded, fake, tmp_path, ca
     code, out, _ = run_report(capsys)
 
     assert code == 0
-    assert "(exploratory 0, scheduled 1, confirmatory 0)" in summary_of(out)[0]
+    assert (
+        "(exploratory 0, scheduled 1, confirmatory 0, forward 0)"
+        in (summary_of(out)[0])
+    )
     section = section_of(out, run_id)
     assert "- mode: scheduled" in section
     assert "- argv: python nightly/report.py" in section
@@ -808,7 +812,8 @@ def test_a_run_whose_mode_is_unreadable_is_still_counted(seeded, fake, capsys):
 
     assert code == 1
     assert summary_of(out)[0].startswith(
-        "- Runs: 1 (exploratory 0, scheduled 0, confirmatory 0, unreadable 1); ok 1,"
+        "- Runs: 1 (exploratory 0, scheduled 0, confirmatory 0, forward 0, "
+        "unreadable 1); ok 1,"
     )
 
 
@@ -821,7 +826,10 @@ def test_a_confirmatory_run_is_counted_before_the_helper_can_write_one(
     code, out, _ = run_report(capsys)
 
     assert code == 1  # it names no plan object, so the report cannot account for it
-    assert "(exploratory 0, scheduled 0, confirmatory 1)" in summary_of(out)[0]
+    assert (
+        "(exploratory 0, scheduled 0, confirmatory 1, forward 0)"
+        in (summary_of(out)[0])
+    )
     assert "- mode: confirmatory" in section_of(out, run_id)
     assert "## Confirmatory runs with no plan" in out.splitlines()
 
@@ -1428,10 +1436,15 @@ def seed_run(
     variants: tuple[str, ...] = ("v1",),
     modules: tuple[str, ...] = (),
     code_check: str | None = "passed",
+    declared_end: date | None = None,
+    forward_block: Any = None,
 ) -> str:
-    """Put a confirmatory run's records and daily file, its start stamped `at`."""
+    """Put a run's records and daily file, its start stamped `at`: a confirmatory
+    run unless `mode` says not. A forward run declares `declared_end`, and its
+    finish holds `forward_block` when one is given."""
     run_id = run_id or ledger.mint_run_id(at)
     body = daily() if body is None else body
+    end = None if declared_end is None else declared_end.isoformat()
     start = {
         "schema": constants.SCHEMA_VERSION,
         "run_id": run_id,
@@ -1439,7 +1452,7 @@ def seed_run(
         "mode": mode,
         "argv": ["src/eda.py"],
         "params": {},
-        "declared_window": {"start": None, "end": None},
+        "declared_window": {"start": None, "end": end},
         "seeds": None,
         "git": {"head": head, "modified": list(modified), "untracked": []},
         "lock_verified": True,
@@ -1471,6 +1484,8 @@ def seed_run(
     }
     if code_check is not None:
         finish["code_check"] = code_check
+    if forward_block is not None:
+        finish["forward"] = forward_block
     fake.now = at
     fake.seed(run_key(run_id, "start.json", study), canonical(start))
     fake.seed(run_key(run_id, "files/daily.parquet", study), body)
@@ -1761,10 +1776,13 @@ def test_the_verdict_takes_the_plans_first_seed_and_leaves_rivals_out(
 
     block = plan_block(study_report_now().text)
 
-    [kwargs] = asked
-    assert kwargs["seed"] == 7
-    assert list(kwargs["candidates"]) == ["v1"]
-    assert list(kwargs["rivals"]) == ["base"]
+    # Once for the historical verdict, once to pick the forward candidates (ruling
+    # R9): both with the plan's first seed and without the rival.
+    assert len(asked) == 2
+    for kwargs in asked:
+        assert kwargs["seed"] == 7
+        assert list(kwargs["candidates"]) == ["v1"]
+        assert list(kwargs["rivals"]) == ["base"]
     assert any(line.startswith("- candidates corrected over: 1 ") for line in block)
 
 
@@ -2050,7 +2068,12 @@ def test_a_plan_with_no_holdout_has_no_historical_verdict(fake, verifies):
 
     assert "- holdout: n/a" in block
     assert "- historical verdict: n/a (the plan has no holdout)" in block
-    assert not any(key.endswith("daily.parquet") for _, key, _ in fake.calls)
+    # The historical verdict reads nothing. The one read of the daily file is the
+    # Forward part's: picking the candidates checks it (ruling R9).
+    assert [op for op, key, _ in fake.calls if key.endswith("daily.parquet")] == [
+        "head_object",
+        "get_object",
+    ]
 
 
 def test_a_run_without_a_readable_finish_is_a_holdout_look(seeded, fake, verifies):
@@ -2509,7 +2532,11 @@ def test_a_family_report_reads_each_run_once(fake, verifies):
         and key.endswith(".json")
     )
     assert sum(key.endswith("/finish.json") for key in reads) == 4
-    assert set(reads.values()) == {1}
+    # Picking a counted plan's forward candidates reads its study's runs a second
+    # time (ruling R9). Only `STUDY` has such a plan among the studies reported.
+    second = {key for key, count in reads.items() if count != 1}
+    assert second == {key for key in reads if f"/{STUDY}/" in key}
+    assert {reads[key] for key in second} == {2}
 
 
 def test_a_family_report_takes_code_links_from_every_planned_studys_runs(
@@ -2540,3 +2567,785 @@ def test_a_family_report_lists_holdout_looks_oldest_first(fake, verifies):
     block = plan_block(result.text)
     named = [line.split("`")[1] for line in block if line.startswith("  - run `")]
     assert named == [older, newer]
+
+
+# ── forward runs ────────────────────────────────────────────────────────────
+#
+# A forward plan here has one rival, `current`, and floors of a few sessions (a
+# seeded plan is never held to the policy's floors). It is locked at 10:00 New
+# York on 01-11, after that day's open, so the first eligible session is 01-12;
+# 01-18 is a holiday. Its forward runs are record bodies seeded by hand, and one
+# test in test_research_ledger_forward_run.py reports a run the ledger wrote.
+
+# The sessions after the lock, as far as a test goes.
+ELIGIBLE = tuple(
+    date(2027, 1, day) for day in (12, 13, 14, 15, 19, 20, 21, 22, 25, 26, 27)
+)
+THROUGH = date(2027, 1, 20)  # six eligible sessions
+FORWARD_AT = datetime(2027, 1, 21, 15, 0, tzinfo=UTC)  # after THROUGH's close
+LATER_THROUGH = date(2027, 1, 27)  # eleven
+LATER_AT = datetime(2027, 1, 28, 15, 0, tzinfo=UTC)
+NO_TRADE = None
+
+
+def sessions_to(end: date) -> tuple[date, ...]:
+    return tuple(day for day in ELIGIBLE if day <= end)
+
+
+def forward_daily(
+    end: date = THROUGH,
+    *,
+    names: tuple[str, ...] = ("current", "v1"),
+    changed: dict[tuple[str, date], float | None] | None = None,
+    missing: tuple[tuple[str, date], ...] = (),
+) -> bytes:
+    """A daily file with one row for each of `names` on each eligible session to
+    `end`: one trade returning 1 percent, unless `changed` gives that row another
+    return, or NO_TRADE. A row in `missing` is left out."""
+    changed = changed or {}
+    tables = []
+    for name in names:
+        days = [day for day in sessions_to(end) if (name, day) not in missing]
+        values = [changed.get((name, day), 1.0) for day in days]
+        frame = {
+            "date": days,
+            "n_trades": [int(value is not NO_TRADE) for value in values],
+            "sum_return_pct": [0.0 if value is NO_TRADE else value for value in values],
+            "n_wins": [int(value is not None and value > 0) for value in values],
+        }
+        added = ledger._daily_table(name, frame, (None, None))
+        assert added is not None
+        tables.append(added[0])
+    return ledger._daily_parquet(tables)
+
+
+def forward_plan(
+    study: str = STUDY,
+    plan_id: str = PLAN_ID,
+    *,
+    candidates: tuple[str, ...] = ("v1",),
+    n_sessions: int = 5,
+    **changes: Any,
+) -> str:
+    """A plan whose forward set takes `n_sessions` sessions with trades, and as
+    many trades, and starves after twice that many sessions."""
+    terms = windows(HOLDOUT[0], HOLDOUT[-1])
+    terms["forward"] |= {"n_sessions": n_sessions, "min_trades": n_sessions}
+    data: dict[str, Any] = {
+        "windows": terms,
+        "variants": {"space": {"k": [1]}, "max_variants": len(candidates) + 1},
+        "rivals": [{"variant": "current", "tuning_budget": 0}],
+        "budget_asymmetry": "The rule in use is not tuned.",
+        "forward_candidates": len(candidates),
+    }
+    if len(candidates) > 1:
+        data["multiple_comparisons"] = {"method": "bonferroni"}
+    return plan_text(study, plan_id, **(data | changes))
+
+
+def counted_plan(
+    fake: FakeS3,
+    *,
+    study: str = STUDY,
+    plan_id: str = PLAN_ID,
+    candidates: tuple[str, ...] = ("v1",),
+    at: datetime = RUN_AT,
+    **changes: Any,
+) -> tuple[str, str]:
+    """A forward plan and its counted confirmatory run: (plan_sha256, run id)."""
+    text = forward_plan(study, plan_id, candidates=candidates, **changes)
+    digest = seed_plan(fake, study=study, plan_id=plan_id, text=text)
+    names = ("current", *candidates)
+    run_id = seed_run(
+        fake,
+        digest,
+        at=at,
+        study=study,
+        plan_id=plan_id,
+        variants=names,
+        body=daily(variants=names),
+    )
+    return digest, run_id
+
+
+def seed_forward(
+    fake: FakeS3,
+    plan_sha: str,
+    *,
+    at: datetime = FORWARD_AT,
+    end: date | None = THROUGH,
+    names: tuple[str, ...] = ("current", "v1"),
+    body: bytes | None = None,
+    **changes: Any,
+) -> str:
+    """A forward run that ended `ok` with its code check passed, unless `changes`
+    say not, with a daily file of `names` through `end`."""
+    if body is None:
+        # A file needs a row, even for a run that declares an end before any session.
+        body = forward_daily(max(end or THROUGH, ELIGIBLE[0]), names=names)
+    return seed_run(
+        fake,
+        plan_sha,
+        at=at,
+        mode="forward",
+        declared_end=end,
+        variants=names,
+        body=body,
+        **changes,
+    )
+
+
+def forward_part(text: str, study: str = STUDY, plan_id: str = PLAN_ID) -> list[str]:
+    """The Forward part of a counted plan's section."""
+    block = plan_block(text, study, plan_id)
+    part = block[block.index("#### Forward") :]
+    return part[: part.index("")] if "" in part else part
+
+
+def listed(part: list[str], run_id: str) -> str:
+    """The one line of a Forward part that lists the run."""
+    [line] = [line for line in part if line.startswith(f"  - run `{run_id}`")]
+    return line
+
+
+def computed_line() -> str:
+    return (
+        f"- computed by this checkout's verdict.py at `{HEAD}`; the plan locked "
+        f"`{LOCKED_SHA}`; the gate recomputes at the locked commit"
+    )
+
+
+def test_a_forward_run_and_incomplete_status_are_not_problems(fake, verifies):
+    digest, _ = counted_plan(fake)
+    run_id = seed_forward(fake, digest, status="incomplete")
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    summary = summary_of(result.text)
+    assert summary[0] == (
+        "- Runs: 2 (exploratory 0, scheduled 0, confirmatory 1, forward 1); ok 1, "
+        "error 0, interrupted 0, running 0, abandoned 0, incomplete 1, unreadable 0"
+    )
+    # It needs no note, unlike an error.
+    assert (
+        "- Runs that need a note: 0 (error, interrupted or abandoned, and no note)"
+        in summary
+    )
+    section = section_of(result.text, run_id)
+    assert "- mode: forward" in section
+    assert "- status: incomplete" in section
+    assert not any(line.startswith("- forward") for line in section)  # no block
+    part = forward_part(result.text)
+    assert listed(part, run_id).endswith(", status incomplete")
+    assert "- forward verdict: none yet: no forward run counts" in part
+
+
+def written_block(**changes: Any) -> dict[str, Any]:
+    """A finish record's `forward` block, as the ledger writes one."""
+    block: dict[str, Any] = {
+        "eligible_through": "2027-01-20",
+        "fill_check": "lottery-eod-settled",
+        "candidates": [
+            {
+                "name": "v1",
+                "state": "complete",
+                "with_trades": 5,
+                "trades": 7,
+                "last_session": "2027-01-19",
+            }
+        ],
+        "pending": ["2027-01-13", "2027-01-14"],
+        "stuck": ["2027-01-13"],
+        "fill_error": None,
+    }
+    return block | changes
+
+
+def test_a_run_section_shows_its_forward_block(fake, verifies):
+    digest, _ = counted_plan(fake)
+    run_id = seed_forward(
+        fake, digest, status="incomplete", forward_block=written_block()
+    )
+
+    section = section_of(study_report_now().text, run_id)
+
+    at = section.index("- forward:")
+    assert section[at + 1 : at + 5] == [
+        "  - candidate v1: complete, 5 sessions with trades, 7 trades",
+        "  - pending sessions: 2027-01-13, 2027-01-14",
+        "  - stuck sessions: 2027-01-13",
+        "  - fill error: none",
+    ]
+
+
+def test_forward_block_text_is_escaped(fake, verifies):
+    digest, _ = counted_plan(fake)
+    candidate = {
+        "name": "v1\u202eevil",
+        "state": "complete\n- status: ok",
+        "with_trades": 0,
+        "trades": 0,
+        "last_session": None,
+    }
+    run_id = seed_forward(
+        fake,
+        digest,
+        status="error",
+        forward_block=written_block(
+            candidates=[candidate],
+            pending=["a\u2028b"],
+            stuck=[],
+            fill_error="Boom\x1b[2K",
+        ),
+    )
+
+    result = study_report_now()
+
+    section = section_of(result.text, run_id)
+    assert (
+        "  - candidate v1\\u202eevil: complete\\x0a- status: ok, "
+        "0 sessions with trades, 0 trades" in section
+    )
+    assert "  - pending sessions: a\\u2028b" in section
+    assert "  - stuck sessions: none" in section
+    assert "  - fill error: Boom\\x1b[2K" in section
+    for raw in ("\u202e", "\u2028", "\x1b"):
+        assert raw not in result.text
+    assert result.problems == 0  # escaped text is still text
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "a string",
+        {},
+        written_block(candidates="v1"),
+        written_block(candidates=["v1"]),
+        written_block(candidates=[{**written_block()["candidates"][0], "name": 1}]),
+        written_block(candidates=[{**written_block()["candidates"][0], "state": 1}]),
+        written_block(candidates=[{**written_block()["candidates"][0], "trades": "7"}]),
+        written_block(
+            candidates=[{**written_block()["candidates"][0], "with_trades": True}]
+        ),
+        written_block(pending="2027-01-13"),
+        written_block(stuck=[1]),
+        written_block(fill_error=7),
+        {k: v for k, v in written_block().items() if k != "fill_error"},
+    ],
+    ids=[
+        "not-a-mapping",
+        "empty",
+        "candidates-not-a-list",
+        "candidate-not-a-mapping",
+        "name-not-text",
+        "state-not-text",
+        "trades-not-a-number",
+        "with-trades-a-bool",
+        "pending-not-a-list",
+        "stuck-not-text",
+        "fill-error-not-text",
+        "no-fill-error",
+    ],
+)
+def test_a_forward_block_the_helper_never_writes_is_unreadable(block, fake, verifies):
+    digest, _ = counted_plan(fake)
+    run_id = seed_forward(fake, digest, status="incomplete", forward_block=block)
+
+    result = study_report_now()
+
+    assert "- forward: unreadable" in section_of(result.text, run_id)
+    assert result.problems == 1
+
+
+def test_a_plan_with_no_forward_run_says_so(fake, verifies):
+    _, counted = counted_plan(fake)
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    assert forward_part(result.text) == [
+        "#### Forward",
+        f"- forward candidates, from confirmatory run `{counted}`: v1",
+        "- no forward run yet",
+    ]
+
+
+def test_forward_runs_with_no_counted_confirmatory_run_are_unaccountable(
+    fake, verifies
+):
+    digest = seed_plan(fake, text=forward_plan())
+    run_id = seed_forward(fake, digest)
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    part = forward_part(result.text)
+    assert (
+        "- forward candidates: none yet: the plan has no counted confirmatory run"
+        in part
+    )
+    assert listed(part, run_id).endswith(
+        ": cannot be accounted for: the plan has no counted confirmatory run"
+    )
+    assert "- forward verdict: none yet: no forward run counts" in part
+
+
+def test_the_forward_part_shows_each_candidates_verdict_at_the_family_threshold(
+    fake, verifies
+):
+    # Two plans of one study are one family: m = 2, so alpha = 0.025. Five hits
+    # in five give p = 0.03125, which passes at 0.05 and not at 0.025. Six in six
+    # give 0.015625.
+    five, five_counted = counted_plan(fake, plan_id="five-v1")
+    six, _ = counted_plan(fake, plan_id="six-v1", n_sessions=6)
+    five_run = seed_forward(fake, five, plan_id="five-v1")
+    six_run = seed_forward(fake, six, plan_id="six-v1")
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    assert forward_part(result.text, plan_id="five-v1") == [
+        "#### Forward",
+        f"- forward candidates, from confirmatory run `{five_counted}`: v1",
+        "- forward runs:",
+        f"  - run `{five_run}`, started 2027-01-21 09:00 CT, status ok: "
+        "the verdict's run",
+        f"- forward verdict from run `{five_run}`, eligible sessions through "
+        "2027-01-20",
+        computed_line(),
+        "- candidate v1: fail, set 2027-01-12 to 2027-01-19 (5 sessions, 5 with "
+        "trades), n = 5, enough n: yes, p = 0.03125",
+        "- 0 of 1 forward candidates passed at p ≤ 0.025",
+    ]
+    part = forward_part(result.text, plan_id="six-v1")
+    assert listed(part, six_run).endswith(": the verdict's run")
+    assert (
+        "- candidate v1: pass, set 2027-01-12 to 2027-01-20 (6 sessions, 6 with "
+        "trades), n = 6, enough n: yes, p = 0.015625" in part
+    )
+    assert "- 1 of 1 forward candidates passed at p ≤ 0.025" in part
+    # The study's tally adds its two plans up.
+    assert (
+        "- 1 of 2 of this study's forward candidates passed; m = 2 across the family"
+        in plan_block(result.text, plan_id="five-v1")
+    )
+
+
+def test_the_family_line_counts_this_studys_passed_candidates(fake, verifies):
+    # Three candidates in the family, two of them this study's: alpha is 0.05 / 3.
+    digest, _ = counted_plan(fake, candidates=("v1", "v2"), n_sessions=6)
+    theirs = forward_plan(OTHER, related_studies=[STUDY])
+    seed_plan(fake, study=OTHER, text=theirs, at=LOCKED_AT + timedelta(hours=1))
+    names = ("current", "v1", "v2")
+    losing: dict[tuple[str, date], float | None] = {("v2", date(2027, 1, 13)): -1.0}
+    seed_forward(
+        fake, digest, names=names, body=forward_daily(names=names, changed=losing)
+    )
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    block = plan_block(result.text)
+    at = block.index("- m = 3, forward p ≤ 0.0166667")
+    assert block[at - 1] == (
+        "- 1 of 2 of this study's forward candidates passed; m = 3 across the family"
+    )
+    assert "- 1 of 2 forward candidates passed at p ≤ 0.0166667" in block
+    assert any(line.startswith("- candidate v1: pass, ") for line in block)
+    assert any(line.startswith("- candidate v2: fail, ") for line in block)
+    # A family report counts each study's passes under its own plans.
+    together = report.family_report(store.open_store(), STUDY, now=PLANS_BUILT)
+    assert (
+        "- 0 of 1 of this study's forward candidates passed; m = 3 across the family"
+        in plan_block(together.text, OTHER)
+    )
+
+
+def test_the_family_line_adds_up_the_passes_of_this_studys_plans(fake, verifies):
+    # Two plans, m = 2, alpha 0.025: six hits in six pass under each.
+    for plan_id in ("one-v1", "two-v1"):
+        digest, _ = counted_plan(fake, plan_id=plan_id, n_sessions=6)
+        seed_forward(fake, digest, plan_id=plan_id)
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    assert (
+        "- 2 of 2 of this study's forward candidates passed; m = 2 across the family"
+        in plan_block(result.text, plan_id="one-v1")
+    )
+
+
+def test_a_study_with_no_verdict_yet_counts_no_passed_candidate(fake, verifies):
+    counted_plan(fake)
+
+    block = plan_block(study_report_now().text)
+
+    assert (
+        "- 0 of 1 of this study's forward candidates passed; m = 1 across the family"
+        in block
+    )
+
+
+def test_a_starved_set_is_inconclusive_and_counts_its_sessions_with_trades(
+    fake, verifies
+):
+    digest, _ = counted_plan(fake)
+    quiet: dict[tuple[str, date], float | None] = {
+        ("v1", day): NO_TRADE for day in ELIGIBLE[2:]
+    }
+    seed_forward(
+        fake,
+        digest,
+        at=LATER_AT,
+        end=LATER_THROUGH,
+        body=forward_daily(LATER_THROUGH, changed=quiet),
+    )
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    part = forward_part(result.text)
+    # Ten sessions of twice five, two of them with trades. No rule runs.
+    assert (
+        "- candidate v1: inconclusive, set 2027-01-12 to 2027-01-26 (10 sessions, "
+        "2 with trades), starved: no rule run" in part
+    )
+    assert "- 0 of 1 forward candidates passed at p ≤ 0.05" in part
+
+
+@pytest.mark.parametrize(
+    "changes, why",
+    [
+        (
+            {"at": RUN_AT - timedelta(hours=1), "end": date(2027, 1, 11)},
+            "started before the plan's counted confirmatory run",
+        ),
+        (
+            {"at": datetime(2027, 1, 20, 15, 0, tzinfo=UTC)},
+            "its declared end had not closed when it started",
+        ),
+        ({"end": None}, "its declared end had not closed when it started"),
+        ({"head": "d" * 40}, "a head other than the locked SHA"),
+        ({"modified": ("ml/src/demo_study/load.py",)}, "a dirty or unknown tree"),
+    ],
+    ids=["before-counted", "end-not-closed", "no-end", "another-head", "dirty"],
+)
+def test_an_unaccountable_forward_run_is_a_problem_with_its_reason(
+    changes, why, fake, verifies
+):
+    digest, _ = counted_plan(fake)
+    run_id = seed_forward(fake, digest, **changes)
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    part = forward_part(result.text)
+    assert listed(part, run_id).endswith(f": cannot be accounted for: {why}")
+    # Never the verdict's run.
+    assert "- forward verdict: none yet: no forward run counts" in part
+
+
+@pytest.mark.parametrize(
+    "names, problems, shown",
+    [
+        (("current", "v1", "x"), 1, "current, v1, x"),
+        (("v1",), 2, "v1"),
+        (("current",), 2, "current"),
+    ],
+    ids=["another-variant", "no-rival", "no-candidate"],
+)
+def test_a_forward_run_recording_another_variant_is_a_problem(
+    names, problems, shown, fake, verifies
+):
+    digest, _ = counted_plan(fake)
+    run_id = seed_forward(fake, digest, names=names)
+
+    result = study_report_now()
+
+    # One for the run; where its file lacks a row the verdict needs, one for that.
+    assert result.problems == problems
+    part = forward_part(result.text)
+    assert listed(part, run_id).endswith(
+        f": it records the variants {shown}, not the candidates and rivals; "
+        "the verdict's run"
+    )
+    judged = [line for line in part if line.startswith("- candidate v1: ")]
+    assert len(judged) == (1 if problems == 1 else 0)
+
+
+def test_a_forward_run_with_no_finish_records_no_variant_to_judge(fake, verifies):
+    digest, _ = counted_plan(fake)
+    run_id = seed_forward(fake, digest)
+    del fake.objects[run_key(run_id, "finish.json")]
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    assert listed(forward_part(result.text), run_id).endswith(", status running")
+
+
+@pytest.mark.parametrize(
+    "changed, same",
+    [
+        ({}, True),
+        ({("v1", date(2027, 1, 20)): -1.0}, True),
+        ({("current", date(2027, 1, 22)): -1.0}, True),
+        ({("v1", date(2027, 1, 14)): -1.0}, False),
+        ({("v1", date(2027, 1, 12)): NO_TRADE}, False),
+        ({("current", date(2027, 1, 19)): 2.0}, False),
+    ],
+    ids=[
+        "more-sessions",
+        "candidate-past-the-set",
+        "rival-past-the-set",
+        "candidate-on-the-set",
+        "a-trade-gone",
+        "rival-on-the-set",
+    ],
+)
+def test_a_later_ok_forward_run_is_flagged_only_when_rows_under_the_verdict_differ(
+    changed, same, fake, verifies
+):
+    digest, _ = counted_plan(fake)
+    first = seed_forward(fake, digest)  # the set is 01-12 to 01-19
+    later = seed_forward(
+        fake,
+        digest,
+        at=LATER_AT,
+        end=LATER_THROUGH,
+        body=forward_daily(LATER_THROUGH, changed=changed),
+    )
+
+    result = study_report_now()
+
+    assert result.problems == 0  # a flag is a fact, not a broken record
+    part = forward_part(result.text)
+    assert listed(part, first).endswith(": the verdict's run")
+    flag = (
+        "same rows under the verdict"
+        if same
+        else "rows under the verdict differ from the verdict's run"
+    )
+    assert listed(part, later).endswith(f": {flag}")
+    assert f"- forward verdict from run `{first}`, eligible sessions through " in (
+        "\n".join(part)
+    )
+
+
+def test_an_ok_run_before_the_verdicts_run_is_not_compared(fake, verifies):
+    digest, _ = counted_plan(fake)
+    # `ok` with a failed code check: not the verdict's run, and not a later one.
+    failed = seed_forward(
+        fake, digest, at=FORWARD_AT - timedelta(hours=1), code_check="failed"
+    )
+    first = seed_forward(fake, digest)
+
+    part = forward_part(study_report_now().text)
+
+    assert listed(part, failed).endswith(", status ok")
+    assert listed(part, first).endswith(": the verdict's run")
+
+
+def test_a_later_forward_run_that_did_not_end_ok_is_not_compared(fake, verifies):
+    digest, _ = counted_plan(fake)
+    seed_forward(fake, digest)
+    later = seed_forward(
+        fake, digest, at=LATER_AT, end=LATER_THROUGH, status="incomplete"
+    )
+
+    part = forward_part(study_report_now().text)
+
+    assert listed(part, later).endswith(", status incomplete")
+
+
+@pytest.mark.parametrize(
+    "broken, why",
+    [
+        ("body", "daily.parquet is not the file its finish record lists"),
+        ("gone", "daily file missing"),
+    ],
+)
+def test_a_later_forward_run_whose_daily_file_fails_is_a_problem(
+    broken, why, fake, verifies
+):
+    digest, _ = counted_plan(fake)
+    seed_forward(fake, digest)
+    later = seed_forward(fake, digest, at=LATER_AT, end=LATER_THROUGH)
+    key = run_key(later, "files/daily.parquet")
+    if broken == "gone":
+        del fake.objects[key]
+    else:
+        fake.seed(key, forward_daily())
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    part = forward_part(result.text)
+    assert listed(part, later).endswith(f": rows not compared: {why}")
+    assert any(line.startswith("- candidate v1: ") for line in part)
+
+
+@pytest.mark.parametrize(
+    "changes, why",
+    [
+        ({"end": date(2027, 1, 15)}, "the forward set is not complete"),
+        (
+            {"body": forward_daily(missing=(("v1", date(2027, 1, 14)),))},
+            "variant 'v1' has no row for the session 2027-01-14",
+        ),
+        ({"end": date(2029, 1, 2)}, "2029-01-02: "),
+    ],
+    ids=["growing-set", "missing-row", "calendar-past-it"],
+)
+def test_a_forward_verdict_that_cannot_be_computed_is_a_problem(
+    changes, why, fake, verifies
+):
+    digest, _ = counted_plan(fake)
+    # Started late enough that every end above had closed.
+    at = datetime(2029, 1, 4, 15, 0, tzinfo=UTC)
+    run_id = seed_forward(fake, digest, at=at, **changes)
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    part = forward_part(result.text)
+    failed = f"- forward verdict: not computed from run `{run_id}`: {why}"
+    assert any(line.startswith(failed) for line in part), part
+    assert not any("forward candidates passed" in line for line in part)
+    block = plan_block(result.text)
+    assert (
+        "- 0 of 1 of this study's forward candidates passed; m = 1 across the family"
+        in block
+    )
+
+
+def test_a_declared_end_with_no_session_after_the_lock_gets_no_verdict(fake, verifies):
+    # The confirmatory run recorded the rival alone, so there is no candidate
+    # whose missing rows would stop the verdict first. The lock day opened
+    # before the lock, so it is not eligible.
+    digest = seed_plan(fake, text=forward_plan(windows=windows(None, None)))
+    rival = ("current",)
+    seed_run(fake, digest, variants=rival, body=daily(variants=rival))
+    run_id = seed_forward(fake, digest, names=rival, end=date(2027, 1, 11))
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    assert (
+        f"- forward verdict: not computed from run `{run_id}`: no session after the "
+        "lock by its declared end" in forward_part(result.text)
+    )
+
+
+def test_a_tampered_forward_daily_file_is_a_problem(fake, verifies):
+    digest, _ = counted_plan(fake)
+    run_id = seed_forward(fake, digest)
+    fake.seed(run_key(run_id, "files/daily.parquet"), forward_daily(LATER_THROUGH))
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    assert (
+        f"- forward verdict: not computed from run `{run_id}`: daily.parquet is not "
+        "the file its finish record lists" in forward_part(result.text)
+    )
+
+
+def test_candidates_that_cannot_be_picked_are_a_problem(fake, verifies):
+    # No holdout, so no historical verdict: only the Forward part reads the file.
+    text = forward_plan(windows=windows(None, None))
+    digest = seed_plan(fake, text=text)
+    names = ("current", "v1")
+    counted = seed_run(fake, digest, variants=names, body=daily(variants=names))
+    fake.seed(run_key(counted, "files/daily.parquet"), daily(-1.0, variants=names))
+    run_id = seed_forward(fake, digest)
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    part = forward_part(result.text)
+    assert (
+        f"- forward candidates: not known from confirmatory run `{counted}`: "
+        "daily.parquet is not the file its finish record lists" in part
+    )
+    assert listed(part, run_id).endswith(", status ok: the verdict's run")
+    assert "- forward verdict: not computed: the candidates are not known" in part
+
+
+def test_candidates_that_fail_with_the_historical_verdict_are_one_problem(
+    fake, verifies
+):
+    _, counted = counted_plan(fake)
+    fake.seed(run_key(counted, "files/daily.parquet"), daily(-1.0))
+
+    result = study_report_now()
+
+    assert result.problems == 1  # one broken file, shown in both places
+    assert any(
+        line.startswith("- forward candidates: not known from confirmatory run")
+        for line in forward_part(result.text)
+    )
+
+
+def test_a_forward_run_under_a_plan_that_does_not_count_is_a_problem(fake, verifies):
+    digest = seed_plan(fake, text=forward_plan(), signature=BAD_SIGNATURE)
+    run_id = seed_forward(fake, digest)
+
+    result = study_report_now()
+
+    assert result.problems == 2  # the plan object and the run
+    block = object_block(result.text)
+    at = block.index("- forward runs this report cannot account for:")
+    assert block[at + 1] == (
+        f"  - run `{run_id}`, started 2027-01-21 09:00 CT, status ok: "
+        "its plan object does not count"
+    )
+
+
+def test_a_forward_run_with_no_plan_object_is_a_problem(fake, capsys):
+    run_id = seed_forward(fake, "c" * 64, plan_id="gone-v1")
+
+    code, out, _ = run_report(capsys)
+
+    assert code == 1
+    at = out.split("\n").index("## Forward runs with no plan")
+    assert out.split("\n")[at + 2] == (
+        f"- run `{run_id}`, started 2027-01-21 09:00 CT, status ok, "
+        "plan_id gone-v1: no plan object"
+    )
+
+
+@pytest.mark.parametrize("which", ["the-verdicts-run", "a-later-run"])
+def test_an_outage_while_reading_a_forward_daily_file_exits_2(
+    which, fake, verifies, capsys
+):
+    digest, _ = counted_plan(fake)
+    first = seed_forward(fake, digest)
+    later = seed_forward(fake, digest, at=LATER_AT, end=LATER_THROUGH)
+    run_id = first if which == "the-verdicts-run" else later
+    key = run_key(run_id, "files/daily.parquet")
+    error = client_error(500, "InternalError", "get_object")
+    fake.fail_next("get_object", error, key=key)
+
+    code, out, err = run_report(capsys)
+
+    assert (code, out) == (2, "")
+    assert "InternalError" in err
+
+
+def test_an_outage_while_picking_candidates_exits_2(
+    fake, verifies, capsys, monkeypatch
+):
+    counted_plan(fake)
+
+    def down(*args: Any) -> None:
+        raise store.LedgerUnavailable("R2 is down")
+
+    monkeypatch.setattr("research_ledger.family.forward_candidates", down)
+
+    code, out, err = run_report(capsys)
+
+    assert (code, out) == (2, "")
+    assert "R2 is down" in err

@@ -418,8 +418,9 @@ def _study_report(args: argparse.Namespace) -> int:
             f"research-ledger: the report found {result.problems} problem(s): runs "
             "with a record or field that could not be read (shown as "
             f"{records.UNREADABLE}), objects the helper never writes (counted, their "
-            "keys not shown), plan objects that do not count, confirmatory runs the "
-            "report cannot account for and historical verdicts it could not compute",
+            "keys not shown), plan objects that do not count, confirmatory and forward "
+            "runs the report cannot account for, forward runs that record other "
+            "variants and historical and forward verdicts it could not compute",
             file=sys.stderr,
         )
     return 1 if result.problems else 0

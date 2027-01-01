@@ -20,6 +20,16 @@ run that ended `ok` with `code_check` passed), which also cuts the holdout (ruli
 R11 and R12). A confirmatory run the report cannot account for is listed with why,
 is never the verdict's run, and is a problem.
 
+A counted plan also has a Forward part: the candidates and the confirmatory run
+they came from (`family.forward_candidates`), every forward run that names the
+plan, and the forward verdict. The verdict's run is the first accountable forward
+run that ended `ok` with `code_check` passed. Each candidate's set is recomputed
+from the plan's lock time, the calendar and that run's daily file, and judged at
+the family's threshold (`verdict.forward_verdict`). A later `ok` forward run is
+flagged when its rows under the verdict differ. A forward run the report cannot
+account for, or one that records other variants than the candidates and rivals, is
+a problem.
+
 This is the owner's check before a finding is traded: it shows every run behind a
 study and how many candidates they tried. The text is markdown-shaped and is
 pasted raw, so it must read the same whoever held the R2 key. Every string a
@@ -38,9 +48,9 @@ record holds is untrusted:
 A field the report cannot read (the record failed its integrity check, is not
 JSON, or the field is not what the helper writes) is printed as `unreadable`, and
 the run counts toward `problems`, as do every object the helper never writes, every
-plan object that does not count, every confirmatory run the report cannot account
-for and every historical verdict it cannot compute. A run with an unreadable record
-still gets its section.
+plan object that does not count, every confirmatory or forward run the report cannot
+account for and every historical or forward verdict it cannot compute. A run with an
+unreadable record still gets its section.
 """
 
 from __future__ import annotations
@@ -49,17 +59,18 @@ import json
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from . import constants, family, ledger, records, store, verdict
+from . import constants, family, forward, ledger, records, sessions, store, verdict
 from . import plan as plan_module
 
-_MODES = ("exploratory", "scheduled", "confirmatory")
-_STATUSES = ("ok", "error", "interrupted", "running", "abandoned")
+_MODES = ("exploratory", "scheduled", "confirmatory", "forward")
+_STATUSES = ("ok", "error", "interrupted", "running", "abandoned", "incomplete")
 _NEEDS_A_NOTE = ("error", "interrupted", "abandoned")
 _NO_FINISH = "no finish record"
 _METRICS_LABEL = "metrics (display only: no verdict reads these)"
@@ -74,8 +85,8 @@ _UNSAFE = frozenset({"Cc", "Cf", "Zl", "Zp"})
 class Report:
     text: str
     # Runs with an unreadable record or field, objects the helper never writes,
-    # plan objects that do not count, confirmatory runs the report cannot account
-    # for and historical verdicts it could not compute.
+    # plan objects that do not count, confirmatory and forward runs the report
+    # cannot account for and historical and forward verdicts it could not compute.
     problems: int
 
 
@@ -277,6 +288,54 @@ def _error_of(
     return kind, message
 
 
+def _joined(texts: Sequence[str]) -> str:
+    return ", ".join(inline(text) for text in texts) or "none"
+
+
+def _texts_of(value: Any) -> list[str] | None:
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return value
+    return None
+
+
+def _forward_block_of(block: Any) -> list[str] | None:
+    """The lines of a finish record's `forward` block: each candidate's state and
+    counts, then the pending and stuck sessions and the fill error; None when it
+    is not what the helper writes."""
+    if not isinstance(block, dict) or "fill_error" not in block:
+        return None
+    candidates, failed = block.get("candidates"), block["fill_error"]
+    pending = _texts_of(block.get("pending"))
+    stuck = _texts_of(block.get("stuck"))
+    if (
+        not isinstance(candidates, list)
+        or pending is None
+        or stuck is None
+        or not (failed is None or isinstance(failed, str))
+    ):
+        return None
+    lines: list[str] = []
+    for one in candidates:
+        if not isinstance(one, dict):
+            return None
+        name, state = one.get("name"), one.get("state")
+        with_trades, trades = one.get("with_trades"), one.get("trades")
+        if not (isinstance(name, str) and isinstance(state, str)):
+            return None
+        if type(with_trades) is not int or type(trades) is not int:  # not a bool
+            return None
+        lines.append(
+            f"  - candidate {inline(name)}: {inline(state)}, "
+            f"{with_trades} sessions with trades, {trades} trades"
+        )
+    return [
+        *lines,
+        f"  - pending sessions: {_joined(pending)}",
+        f"  - stuck sessions: {_joined(stuck)}",
+        f"  - fill error: {'none' if failed is None else inline(failed)}",
+    ]
+
+
 # ── what the runs add up to ─────────────────────────────────────────────────
 
 
@@ -313,12 +372,12 @@ class _Tally:
 
 
 @dataclass(frozen=True)
-class _Confirmatory:
-    """A confirmatory run as its own section read it: what a plan's section needs
-    of it, and no record body."""
+class _PlanRun:
+    """A confirmatory or forward run as its own section read it: what a plan's
+    section needs of it, and no record body."""
 
     facts: family.RunFacts
-    variants: tuple[str, ...] | None  # the finish's variant names; None = unreadable
+    variants: tuple[str, ...] | None  # the finish's variant names; None = none read
     daily_sha256: str | None  # of the finish's daily file entry; None = no entry
 
 
@@ -330,7 +389,8 @@ class _Runs:
     tally: _Tally = field(default_factory=_Tally)
     sections: list[list[str]] = field(default_factory=list)
     facts: list[family.RunFacts] = field(default_factory=list)
-    confirmatory: list[_Confirmatory] = field(default_factory=list)  # oldest first
+    confirmatory: list[_PlanRun] = field(default_factory=list)  # oldest first
+    forward: list[_PlanRun] = field(default_factory=list)  # oldest first
 
 
 # ── one run's section ───────────────────────────────────────────────────────
@@ -421,6 +481,14 @@ def _render_run(
         section.lines.append("- error message:")
         section.lines.extend(_block(error[1]))
 
+    if finish is not None and "forward" in finish:
+        shown = _forward_block_of(finish["forward"])
+        if shown is None:
+            section.add("forward", None)
+        else:
+            section.lines.append("- forward:")
+            section.lines.extend(shown)
+
     if view.notes:
         section.add("notes", str(len(view.notes)))
     else:
@@ -448,10 +516,11 @@ def _render_run(
     facts = family.run_facts(view, now=now)
     if facts is not None:  # the listing showed a start, so there are facts
         runs.facts.append(facts)
-        if facts.mode == "confirmatory":
+        if facts.mode in ("confirmatory", "forward"):
             names = records.variant_names(found)
             digest = records.daily_sha256_of(finish)
-            runs.confirmatory.append(_Confirmatory(facts, names, digest))
+            kept = runs.confirmatory if facts.mode == "confirmatory" else runs.forward
+            kept.append(_PlanRun(facts, names, digest))
     return section.lines
 
 
@@ -516,8 +585,10 @@ def understated_lines(scan: records.PlanScan) -> list[str]:
     ]
 
 
-def _family_lines(one: family.Family, book: _Book) -> list[str]:
-    """The family's plans in lock order, then m and the forward threshold."""
+def _family_lines(one: family.Family, book: _Book, study: tuple[int, int]) -> list[str]:
+    """The family's plans in lock order, how many of the study's forward
+    candidates passed (`study`: passed, of how many), then m and the forward
+    threshold."""
     views = {(view.study, view.plan_id): view for view in book.scan.plans}
     rows = [
         f"| {_cell(plan.study)} | {_cell(plan.plan_id)} | {_central_time(locked_at)} "
@@ -526,6 +597,7 @@ def _family_lines(one: family.Family, book: _Book) -> list[str]:
         for plan, locked_at in one.plans
     ]
     m, bar = family.threshold(one)
+    passed, tried = study
     return [
         "- family plans, in lock order:",
         "",
@@ -533,6 +605,8 @@ def _family_lines(one: family.Family, book: _Book) -> list[str]:
         "| --- | --- | --- | --- | --- |",
         *rows,
         "",
+        f"- {passed} of {tried} of this study's forward candidates passed; m = {m} "
+        "across the family",
         f"- m = {m}, forward p ≤ {bar:.6g}",
         *understated_lines(book.scan),
     ]
@@ -544,16 +618,18 @@ def _run_label(run: family.RunFacts) -> str:
     )
 
 
-def _unaccounted_lines(found: list[tuple[family.RunFacts, str]]) -> list[str]:
+def _unaccounted_lines(
+    found: list[tuple[family.RunFacts, str]], kind: str = "confirmatory"
+) -> list[str]:
     if not found:
         return []
     return [
-        "- confirmatory runs this report cannot account for:",
+        f"- {kind} runs this report cannot account for:",
         *(f"  - {_run_label(run)}: {why}" for run, why in found),
     ]
 
 
-def _later_lines(first: _Confirmatory, later: list[_Confirmatory]) -> list[str]:
+def _later_lines(first: _PlanRun, later: list[_PlanRun]) -> list[str]:
     """The accountable runs after the verdict's run, each flagged when its daily
     file is not the same."""
     if not later:
@@ -601,11 +677,22 @@ def _result_lines(result: verdict.HistoricalVerdict) -> list[str]:
     return lines
 
 
+def _computed_by(head: str | None, locked_sha: str) -> str:
+    """Which verdict.py computed a verdict, beside the commit the plan locked."""
+    computed = (
+        f"- computed by this checkout's verdict.py at `{head or 'unknown'}`; "
+        f"the plan locked `{locked_sha}`"
+    )
+    if head != locked_sha:
+        computed += "; the gate recomputes at the locked commit"
+    return computed
+
+
 def _verdict_lines(
     ledger_store: store.LedgerStore,
     locked: plan_module.LockedPlan,
-    first: _Confirmatory | None,
-    later: list[_Confirmatory],
+    first: _PlanRun | None,
+    later: list[_PlanRun],
     *,
     seen: bool,
     head: str | None,
@@ -637,31 +724,290 @@ def _verdict_lines(
             f"{inline(str(error))}"
         )
         return [failed, *after], 1
-    computed = (
-        f"- computed by this checkout's verdict.py at `{head or 'unknown'}`; "
-        f"the plan locked `{locked.locked_sha}`"
-    )
-    if head != locked.locked_sha:
-        computed += "; the gate recomputes at the locked commit"
     lines = [
         f"- historical verdict: {result.label}",
         f"- verdict from run `{run_id}`, started {_central_time(first.facts.started)}",
-        computed,
+        _computed_by(head, locked.locked_sha),
         *_result_lines(result),
         *after,
     ]
     return lines, 0
 
 
-def _counted_section(
+# ── a plan's forward test ───────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class _Judged:
+    """The forward verdicts from one run, and the rows they stand on."""
+
+    # Each candidate's verdict, with how many sessions of its set had a trade.
+    verdicts: tuple[tuple[verdict.ForwardVerdict, int], ...]
+    # The candidates' and rivals' rows on each candidate's set, by (variant, day).
+    rows: dict[tuple[str, date], verdict.Day]
+    through: date  # the last eligible session
+
+    @property
+    def passed(self) -> int:
+        return sum(one.label == "pass" for one, _ in self.verdicts)
+
+
+@dataclass(frozen=True)
+class _Forward:
+    """A counted plan's Forward part."""
+
+    lines: list[str]
+    problems: int
+    passed: int  # candidates that passed on the verdict's run
+
+
+def _daily_of(
+    ledger_store: store.LedgerStore, run: _PlanRun
+) -> dict[str, tuple[verdict.Day, ...]]:
+    body = family.daily_file_of(
+        ledger_store,
+        study=run.facts.study,
+        run_id=run.facts.run_id,
+        daily_sha256=run.daily_sha256,
+    )
+    return verdict.read_daily(body)
+
+
+def _rows_at(
+    days: Mapping[str, Sequence[verdict.Day]], keys: Collection[tuple[str, date]]
+) -> dict[tuple[str, date], verdict.Day]:
+    """The rows of `days` at `keys`, (variant, session), as far as they are there."""
+    return {
+        (name, day.date): day
+        for name, own in days.items()
+        for day in own
+        if (name, day.date) in keys
+    }
+
+
+def _judge_forward(
+    ledger_store: store.LedgerStore,
+    plan: plan_module.Plan,
+    locked_at: datetime,
+    run: _PlanRun,
+    candidates: Sequence[str],
+    alpha: float,
+) -> _Judged:
+    """Each candidate's forward verdict from `run`, over the sessions that opened
+    after the lock (`locked_at`, R2's time) up to the end the run declared. The set
+    and its rows are recomputed from the daily file. What stops it is a
+    `LedgerError`."""
+    end = run.facts.declared_end
+    assert end is not None  # an accountable forward run declared one
+    # From the lock's day, not the tune start: the holiday table is short.
+    after_lock = sessions.trading_days(forward.lock_day(locked_at), end)
+    eligible = forward.eligible_sessions(locked_at, after_lock)
+    if not eligible:
+        raise store.LedgerError("no session after the lock by its declared end")
+    days = _daily_of(ledger_store, run)
+    rivals = [name for name, _ in plan.rivals]
+    verdicts: list[tuple[verdict.ForwardVerdict, int]] = []
+    under: set[tuple[str, date]] = set()
+    for name in candidates:
+        result = verdict.forward_verdict(
+            days,
+            rule=plan.rule,
+            thresholds=plan.thresholds,
+            hit_threshold_pct=plan_module.hit_threshold_pct(plan),
+            candidate=name,
+            rivals=rivals,
+            eligible=eligible,
+            n_sessions=plan.n_sessions,
+            min_trades=plan.min_trades,
+            alpha=alpha,
+            seed=plan.seeds[0] if plan.seeds else 0,
+        )
+        # A starved verdict says nothing of the sessions with trades: walk it again.
+        counts = [
+            (day.date, day.n_trades) for day in days[name] if day.date in eligible
+        ]
+        chosen = forward.select_set(
+            counts, n_sessions=plan.n_sessions, min_trades=plan.min_trades
+        )
+        verdicts.append((result, chosen.with_trades))
+        under |= {(who, on) for who in (name, *rivals) for on in result.sessions}
+    return _Judged(tuple(verdicts), _rows_at(days, under), eligible[-1])
+
+
+def _forward_result_line(result: verdict.ForwardVerdict, with_trades: int) -> str:
+    first, last = result.sessions[0], result.sessions[-1]
+    line = (
+        f"- candidate {inline(result.variant)}: {result.label}, set {first} to {last} "
+        f"({len(result.sessions)} sessions, {with_trades} with trades)"
+    )
+    one = result.result
+    if one is None:
+        return f"{line}, {result.state}: no rule run"
+    return (
+        f"{line}, n = {one.n}, enough n: {'yes' if one.enough_n else 'no'}, "
+        f"p = {one.p_value}"
+    )
+
+
+def _judged_lines(
+    judged: _Judged, run: _PlanRun, head: str | None, locked_sha: str, alpha: float
+) -> list[str]:
+    return [
+        f"- forward verdict from run `{run.facts.run_id}`, eligible sessions through "
+        f"{judged.through}",
+        _computed_by(head, locked_sha),
+        *(_forward_result_line(one, count) for one, count in judged.verdicts),
+        f"- {judged.passed} of {len(judged.verdicts)} forward candidates passed at "
+        f"p ≤ {alpha:.6g}",
+    ]
+
+
+def _compared(
+    ledger_store: store.LedgerStore, run: _PlanRun, judged: _Judged
+) -> tuple[str, bool]:
+    """What to say of a later `ok` run's rows under the verdict, and whether they
+    could not be read, which is a problem. A later run declares a later end, so its
+    whole file differs: only the rows the verdict stands on are compared."""
+    try:
+        days = _daily_of(ledger_store, run)
+    except store.LedgerUnavailable:
+        raise
+    except store.LedgerError as error:
+        return f"rows not compared: {inline(str(error))}", True
+    if _rows_at(days, judged.rows) == judged.rows:
+        return "same rows under the verdict", False
+    return "rows under the verdict differ from the verdict's run", False
+
+
+def _forward_part(
     ledger_store: store.LedgerStore,
     view: records.PlanView,
     locked: plan_module.LockedPlan,
-    runs: list[_Confirmatory],
+    runs: list[_PlanRun],
+    confirmed: _PlanRun | None,
+    *,
+    alpha: float,
+    head: str | None,
+    history_failed: bool,
+) -> _Forward:
+    """The forward test of a plan that counts: its candidates, every forward run
+    that names it (`runs`, oldest first) and the verdicts from the first that
+    counts. `confirmed` is the plan's counted confirmatory run. With
+    `history_failed`, its historical verdict could not be computed: the candidates
+    then fail for the same cause, which is one problem, not two."""
+    locked_at = view.last_modified
+    lines = ["#### Forward"]
+    problems = 0
+    found: family.Candidates | None = None
+    if confirmed is None:
+        lines.append(
+            "- forward candidates: none yet: the plan has no counted confirmatory run"
+        )
+    else:
+        try:
+            found = family.forward_candidates(ledger_store, locked, locked_at)
+        except store.LedgerUnavailable:
+            raise
+        except store.LedgerError as error:
+            lines.append(
+                "- forward candidates: not known from confirmatory run "
+                f"`{confirmed.facts.run_id}`: {inline(str(error))}"
+            )
+            problems += not history_failed
+        else:
+            lines.append(
+                f"- forward candidates, from confirmatory run `{found.run.run_id}`: "
+                f"{_joined(found.names)}"
+            )
+    if not runs:
+        return _Forward([*lines, "- no forward run yet"], problems, 0)
+
+    after = None if confirmed is None else confirmed.facts.started
+    named = (view.study, view.plan_id, locked, locked_at)
+    counted = family.counted_run(
+        [run.facts for run in runs], *named, mode="forward", after=after
+    )
+    first = next((run for run in runs if run.facts is counted), None)
+    judged: _Judged | None = None
+    if first is None:
+        outcome = ["- forward verdict: none yet: no forward run counts"]
+    elif found is None:
+        outcome = ["- forward verdict: not computed: the candidates are not known"]
+    else:
+        try:
+            judged = _judge_forward(
+                ledger_store, locked.plan, locked_at, first, found.names, alpha
+            )
+        except store.LedgerUnavailable:
+            raise
+        except store.LedgerError as error:
+            outcome = [
+                f"- forward verdict: not computed from run `{first.facts.run_id}`: "
+                f"{inline(str(error))}"
+            ]
+            problems += 1
+        else:
+            outcome = _judged_lines(judged, first, head, locked.locked_sha, alpha)
+
+    expected = None
+    if found is not None:
+        expected = {*found.names, *(name for name, _ in locked.plan.rivals)}
+    lines.append("- forward runs:")
+    after_first = False
+    for run in runs:
+        why = family.unaccountable_reasons(
+            run.facts, *named, mode="forward", after=after
+        )
+        notes = [f"cannot be accounted for: {'; '.join(why)}"] if why else []
+        other = (
+            expected is not None
+            and run.variants is not None
+            and set(run.variants) != expected
+        )
+        if other:
+            notes.append(
+                f"it records the variants {_joined(run.variants or ())}, not the "
+                "candidates and rivals"
+            )
+        problems += bool(why or other)
+        if run is first:
+            notes.append("the verdict's run")
+            after_first = True
+        elif after_first and judged and not why and run.facts.status == "ok":
+            note, failed = _compared(ledger_store, run, judged)
+            notes.append(note)
+            problems += failed
+        label = f"  - {_run_label(run.facts)}"
+        lines.append(f"{label}: {'; '.join(notes)}" if notes else label)
+    passed = 0 if judged is None else judged.passed
+    return _Forward([*lines, *outcome], problems, passed)
+
+
+@dataclass(frozen=True)
+class _CountedPlan:
+    """What one counted plan's runs add up to, worked out before any plan is
+    printed: the family line counts the study's passes across its plans."""
+
+    view: records.PlanView
+    locked: plan_module.LockedPlan
+    mine: family.Family
+    holdout: family.HoldoutStatus
+    history: list[str]  # the historical verdict and the later confirmatory runs
+    odd: list[tuple[family.RunFacts, str]]  # confirmatory runs not accounted for
+    forward: _Forward
+    problems: int
+
+
+def _counted_plan(
+    ledger_store: store.LedgerStore,
+    view: records.PlanView,
+    locked: plan_module.LockedPlan,
+    runs: list[_PlanRun],
+    forward_runs: list[_PlanRun],
     book: _Book,
-) -> tuple[list[str], int]:
-    """One plan that counts, and the problems it adds. `runs` are the study's
-    confirmatory runs that name it, oldest first."""
+) -> _CountedPlan:
+    """One plan that counts. `runs` and `forward_runs` are the study's runs that
+    name it, oldest first."""
     locked_at = view.last_modified
     [mine] = [
         one
@@ -679,7 +1025,7 @@ def _counted_section(
         book.facts,
         epoch=constants.LEDGER_EPOCH,
     )
-    accounted: list[_Confirmatory] = []
+    accounted: list[_PlanRun] = []
     odd: list[tuple[family.RunFacts, str]] = []
     for run in runs:
         why = family.unaccountable_reasons(
@@ -695,7 +1041,7 @@ def _counted_section(
     first = next((run for run in accounted if run.facts is counted), None)
     # `accounted` is in start order, so the later runs are the ones after it.
     later = [] if first is None else accounted[accounted.index(first) + 1 :]
-    judged, failed = _verdict_lines(
+    history, failed = _verdict_lines(
         ledger_store,
         locked,
         first,
@@ -703,35 +1049,66 @@ def _counted_section(
         seen=holdout.state == "seen",
         head=book.head,
     )
-    lines = [
+    _, alpha = family.threshold(mine)
+    ahead = _forward_part(
+        ledger_store,
+        view,
+        locked,
+        forward_runs,
+        first,
+        alpha=alpha,
+        head=book.head,
+        history_failed=failed > 0,
+    )
+    problems = failed + len(odd) + ahead.problems
+    return _CountedPlan(view, locked, mine, holdout, history, odd, ahead, problems)
+
+
+def _counted_section(
+    one: _CountedPlan, book: _Book, study: tuple[int, int]
+) -> list[str]:
+    """One counted plan's section. `study` is as in `_family_lines`."""
+    view, locked, holdout = one.view, one.locked, one.holdout
+    return [
         f"### Plan {view.study} / {view.plan_id}",
-        f"- locked: {_central_time(locked_at)}",
+        f"- locked: {_central_time(view.last_modified)}",
         f"- locked SHA: {locked.locked_sha}",
         f"- signature: {_signature_text(view)}",
         *_plan_text(view),
-        *_family_lines(mine, book),
+        *_family_lines(one.mine, book, study),
         f"- holdout: {holdout.state}",
         *(f"  - {inline(reason)}" for reason in holdout.reasons),
-        *judged,
-        *_unaccounted_lines(odd),
+        *one.history,
+        *_unaccounted_lines(one.odd),
+        *one.forward.lines,
     ]
-    return lines, failed + len(odd)
 
 
 def _uncounted_section(
-    view: records.PlanView, runs: list[_Confirmatory]
+    view: records.PlanView, runs: list[_PlanRun], forward_runs: list[_PlanRun]
 ) -> tuple[list[str], int]:
     """One plan object that does not count: its key, state and text. It is one
-    problem, whatever is wrong with it, and each confirmatory run of it another."""
+    problem, whatever is wrong with it, and each confirmatory or forward run of it
+    another."""
     lines = [
         f"#### {records.plan_key(view.study, view.plan_id)}",
         f"- signature: {_signature_text(view)}",
     ]
     if view.unreadable_reason is not None:
         lines.append(f"- unreadable: {inline(view.unreadable_reason)}")
-    odd = [(run.facts, "its plan object does not count") for run in runs]
-    lines += [*_plan_text(view), *_unaccounted_lines(odd)]
-    return lines, 1 + len(odd)
+    why = "its plan object does not count"
+    odd = [(run.facts, why) for run in runs]
+    ahead = [(run.facts, why) for run in forward_runs]
+    lines += [
+        *_plan_text(view),
+        *_unaccounted_lines(odd),
+        *_unaccounted_lines(ahead, "forward"),
+    ]
+    return lines, 1 + len(odd) + len(ahead)
+
+
+def _naming(runs: list[_PlanRun], plan_id: str) -> list[_PlanRun]:
+    return [run for run in runs if run.facts.plan_id == plan_id]
 
 
 def _plan_lines(
@@ -741,41 +1118,61 @@ def _plan_lines(
     book: _Book,
     elsewhere: list[records.PlanView],
 ) -> tuple[list[str], int]:
-    """The study's "Plans" section, then its confirmatory runs that name no plan
-    object, and the problems both add. `elsewhere` are other studies' plan objects
-    this report must also list."""
+    """The study's "Plans" section, then its confirmatory and forward runs that
+    name no plan object, and the problems both add. `elsewhere` are other studies'
+    plan objects this report must also list."""
     views = [view for view in book.scan.plans if view.study == study]
     counted = {(view.study, view.plan_id): one for view, one in book.scan.counted()}
+    judged: dict[str, _CountedPlan] = {}
+    for view in views:
+        locked = counted.get((view.study, view.plan_id))
+        if locked is not None:
+            judged[view.plan_id] = _counted_plan(
+                ledger_store,
+                view,
+                locked,
+                _naming(runs.confirmatory, view.plan_id),
+                _naming(runs.forward, view.plan_id),
+                book,
+            )
+    # One study's plans are all in one family, so these share its m.
+    passed = sum(one.forward.passed for one in judged.values())
+    tried = sum(one.locked.plan.forward_candidates for one in judged.values())
     sections: list[str] = []
     uncounted: list[str] = []
     problems = 0
     for view in views:
-        of_it = [run for run in runs.confirmatory if run.facts.plan_id == view.plan_id]
-        locked = counted.get((view.study, view.plan_id))
-        if locked is None:
-            section, found = _uncounted_section(view, of_it)
+        one = judged.get(view.plan_id)
+        if one is None:
+            section, found = _uncounted_section(
+                view,
+                _naming(runs.confirmatory, view.plan_id),
+                _naming(runs.forward, view.plan_id),
+            )
             uncounted += ["", *section]
+            problems += found
         else:
-            section, found = _counted_section(ledger_store, view, locked, of_it, book)
-            sections += ["", *section]
-        problems += found
-    for view in elsewhere:  # its confirmatory runs are its own study's to report
-        section, found = _uncounted_section(view, [])
+            sections += ["", *_counted_section(one, book, (passed, tried))]
+            problems += one.problems
+    for view in elsewhere:  # its runs are its own study's to report
+        section, found = _uncounted_section(view, [], [])
         uncounted += ["", *section]
         problems += found
     lines = ["", "## Plans", *sections] if views or elsewhere else []
     if uncounted:
         lines += ["", "### Plan objects that do not count", *uncounted]
     named = {view.plan_id for view in views}
-    orphans = [run.facts for run in runs.confirmatory if run.facts.plan_id not in named]
-    if orphans:
-        lines += ["", "## Confirmatory runs with no plan", ""]
-        lines += [
-            f"- {_run_label(run)}, plan_id {inline(run.plan_id or 'none')}: "
-            "no plan object"
-            for run in orphans
-        ]
-    return lines, problems + len(orphans)
+    for mode, kept in (("Confirmatory", runs.confirmatory), ("Forward", runs.forward)):
+        orphans = [run.facts for run in kept if run.facts.plan_id not in named]
+        if orphans:
+            lines += ["", f"## {mode} runs with no plan", ""]
+            lines += [
+                f"- {_run_label(run)}, plan_id {inline(run.plan_id or 'none')}: "
+                "no plan object"
+                for run in orphans
+            ]
+        problems += len(orphans)
+    return lines, problems
 
 
 def facts_of(
@@ -976,7 +1373,7 @@ def family_report(
     if elsewhere:
         lines += ["", "## Plan objects that do not count"]
         for view in elsewhere:
-            section, found = _uncounted_section(view, [])
+            section, found = _uncounted_section(view, [], [])
             lines += ["", *section]
             problems += found
     for one in studies:

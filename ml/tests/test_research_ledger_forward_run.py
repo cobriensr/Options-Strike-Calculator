@@ -54,6 +54,7 @@ from research_ledger import (
     report,
     research_run,
     signing,
+    store,
 )
 from research_ledger import plan as plan_module
 from research_ledger.store import LedgerError, LedgerUnavailable
@@ -705,7 +706,35 @@ def test_a_growing_set_ends_incomplete_and_needs_no_note(counted, planned):
     assert finish["forward"]["candidates"] == [
         block(CANDIDATE, "growing", 21, 21, "2027-02-10")
     ]
-    assert "incomplete" not in report._NEEDS_A_NOTE
+    written = report.study_report(store.open_store(), STUDY, now=NOW)
+    assert written.problems == 0
+    lines = written.text.split("\n")
+    assert "- status: incomplete" in lines
+    assert (
+        "- Runs that need a note: 0 (error, interrupted or abandoned, and no note)"
+        in lines
+    )
+
+
+def test_the_report_judges_a_forward_run_as_the_ledger_wrote_it(short):
+    with forward_run() as run:
+        record_both(run, {ELIGIBLE[0]: 2, ELIGIBLE[2]: 1, ELIGIBLE[3]: 4})
+
+    written = report.study_report(store.open_store(), STUDY, now=NOW)
+
+    assert written.problems == 0
+    lines = written.text.split("\n")
+    # The run's own block, as the ledger wrote it.
+    assert "  - candidate a: complete, 3 sessions with trades, 7 trades" in lines
+    # The same set, recomputed from the lock time, the calendar and the daily file.
+    assert (
+        f"- forward verdict from run `{run.run_id}`, eligible sessions through "
+        "2027-02-10" in lines
+    )
+    assert (
+        "- candidate a: fail, set 2027-01-12 to 2027-01-15 (4 sessions, 3 with "
+        "trades), n = 4, enough n: no, p = 1.0" in lines
+    )
 
 
 def test_a_pending_session_inside_the_set_ends_incomplete(short, fill_stub):
