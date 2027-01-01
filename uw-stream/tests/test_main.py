@@ -120,6 +120,7 @@ async def test_shutdown_cancels_producers_before_draining(_reset_notify_state):
         receive_queue=asyncio.Queue(),
         lease_renewal=None,
         stuck_watchdog=None,
+        futures_silence_watch=None,
     )
 
     # Producers cancelled strictly before the handler drain ran.
@@ -163,6 +164,7 @@ async def test_shutdown_logs_but_survives_a_drain_failure(_reset_notify_state, m
         receive_queue=asyncio.Queue(),
         lease_renewal=None,
         stuck_watchdog=None,
+        futures_silence_watch=None,
     )
 
     # The good handler still drained despite the boom handler raising.
@@ -193,8 +195,10 @@ def _stub_pipeline(monkeypatch) -> None:
     Every test that drives ``main._run`` past the lease step starts from this,
     and overrides only what it needs. The lease is off, so the only things that
     can wake _run are the stop Event and a background task finishing. The
-    pipeline stats task, the rollups task and the stuck-socket watchdog are
-    stubbed like the other background tasks, and the socket registry and twin map
+    pipeline stats task, the rollups task, the stuck-socket watchdog and the
+    futures-silence watch (started only with a ``futures_trades`` handler, which
+    the stubbed ``_build_handlers`` leaves out) are stubbed like the other
+    background tasks, and the socket registry and twin map
     are swapped for empty ones so ``_run``'s ``configure`` call leaves no
     ``conn{i}`` entries behind in the module for a later test.
     ``_pipeline_leak_guard`` fails a test that skips it.
@@ -238,6 +242,9 @@ def _stub_pipeline(monkeypatch) -> None:
     async def _forever_watchdog(_connectors) -> None:
         await asyncio.sleep(3600)
 
+    async def _forever_futures_watch(_handler, _connector) -> None:
+        await asyncio.sleep(3600)
+
     monkeypatch.setattr(main, "Connector", _ForeverConnector)
     monkeypatch.setattr(main, "Router", _ForeverRouter)
     monkeypatch.setattr(main, "run_server", _forever_bg)
@@ -245,12 +252,14 @@ def _stub_pipeline(monkeypatch) -> None:
     monkeypatch.setattr(main, "run_pipeline_stats", _forever_bg)
     monkeypatch.setattr(main, "run_rollups", lambda *_a, **_k: _forever_bg())
     monkeypatch.setattr(main, "run_stuck_socket_watchdog", _forever_watchdog)
+    monkeypatch.setattr(main, "run_futures_silence_watch", _forever_futures_watch)
 
 
 @pytest.fixture(autouse=True)
 def _pipeline_leak_guard(monkeypatch):
     """Fail any test in this module that runs the real pipeline-stats task,
-    rollups task or stuck-socket watchdog, or fills the socket registry or twin map.
+    rollups task, stuck-socket watchdog or futures-silence watch, or fills the
+    socket registry or twin map.
 
     A test that drives ``main._run`` past the lease step reaches
     ``socket_stats.configure`` and starts ``run_pipeline_stats``, ``run_rollups``
@@ -267,9 +276,11 @@ def _pipeline_leak_guard(monkeypatch):
     real_stats = main.run_pipeline_stats
     real_rollups = main.run_rollups
     real_watchdog = main.run_stuck_socket_watchdog
+    real_futures_watch = main.run_futures_silence_watch
     stats_started: list[str] = []
     rollups_started: list[str] = []
     watchdog_started: list[str] = []
+    futures_watch_started: list[str] = []
 
     async def _tracking_stats() -> None:
         stats_started.append("run_pipeline_stats")
@@ -283,16 +294,24 @@ def _pipeline_leak_guard(monkeypatch):
         watchdog_started.append("run_stuck_socket_watchdog")
         await real_watchdog(connectors)
 
+    async def _tracking_futures_watch(handler, connector) -> None:
+        futures_watch_started.append("run_futures_silence_watch")
+        await real_futures_watch(handler, connector)
+
     monkeypatch.setattr(socket_stats, "_registry", registry)
     monkeypatch.setattr(socket_stats, "_twins", twins)
     monkeypatch.setattr(main, "run_pipeline_stats", _tracking_stats)
     monkeypatch.setattr(main, "run_rollups", _tracking_rollups)
     monkeypatch.setattr(main, "run_stuck_socket_watchdog", _tracking_watchdog)
+    monkeypatch.setattr(main, "run_futures_silence_watch", _tracking_futures_watch)
     yield
     assert stats_started == [], "the test started the real run_pipeline_stats: use _stub_pipeline"
     assert rollups_started == [], "the test started the real run_rollups: use _stub_pipeline"
     assert watchdog_started == [], (
         "the test started the real run_stuck_socket_watchdog: use _stub_pipeline"
+    )
+    assert futures_watch_started == [], (
+        "the test started the real run_futures_silence_watch: use _stub_pipeline"
     )
     assert not registry, (
         f"the test registered {sorted(registry)} in socket_stats: use _stub_pipeline"
@@ -727,6 +746,7 @@ async def test_shutdown_releases_lease_after_producers_then_closes_session(
         receive_queue=asyncio.Queue(),
         lease_renewal=None,
         stuck_watchdog=None,
+        futures_silence_watch=None,
         lease=lease,
         lease_session=session,
     )
@@ -755,6 +775,7 @@ async def test_shutdown_without_lease_is_unchanged(_reset_notify_state):
         receive_queue=asyncio.Queue(),
         lease_renewal=None,
         stuck_watchdog=None,
+        futures_silence_watch=None,
     )
 
     assert producer.cancelled()
@@ -804,6 +825,7 @@ async def test_shutdown_stops_the_stuck_socket_watchdog_before_it_cancels_the_co
         receive_queue=asyncio.Queue(),
         lease_renewal=None,
         stuck_watchdog=watchdog,
+        futures_silence_watch=None,
     )
 
     assert events == [
@@ -836,9 +858,115 @@ async def test_shutdown_survives_a_watchdog_that_already_died(_reset_notify_stat
         receive_queue=asyncio.Queue(),
         lease_renewal=None,
         stuck_watchdog=watchdog,
+        futures_silence_watch=None,
     )
 
     assert events == ["cancelled:connector", "abort:conn0"]
+
+
+def _slow_to_stop(events: list[str], label: str):
+    """A task body that parks, then takes a moment to unwind after a cancel."""
+
+    async def _body() -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            events.append(f"{label}:cancelling")
+            await asyncio.sleep(0.05)  # still unwinding when the producers' turn comes
+            events.append(f"{label}:stopped")
+            raise
+
+    return _body()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_stops_the_futures_silence_watch_at_step_0_before_the_producers(
+    _reset_notify_state,
+):
+    """Once the producers stop, the futures handler's frame stamps freeze, and the drain can
+    run for up to ``DRAIN_DEADLINE_S``: a root already near its limit would cross it and
+    email during the shutdown. The watch is cancelled and awaited first, as the stuck-socket
+    watchdog is: fully stopped before the producers are even cancelled.
+    """
+    events: list[str] = []
+    futures_watch = asyncio.create_task(_slow_to_stop(events, "futures_watch"))
+    connector = asyncio.create_task(_forever(events, "connector"))
+    await asyncio.sleep(0.02)  # let both reach their await point
+
+    await main._shutdown(
+        producer_tasks=[connector],
+        handlers=[],
+        other_tasks=[futures_watch],  # _run also lists it here, so step 4 cancels it again
+        connectors=[_AbortRecorder("conn1", events)],
+        receive_queue=asyncio.Queue(),
+        lease_renewal=None,
+        stuck_watchdog=None,
+        futures_silence_watch=futures_watch,
+    )
+
+    assert events == [
+        "futures_watch:cancelling",
+        "futures_watch:stopped",
+        "cancelled:connector",
+        "abort:conn1",
+    ]
+    assert futures_watch.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_stops_both_watchers_at_step_0(_reset_notify_state):
+    events: list[str] = []
+    watchdog = asyncio.create_task(_slow_to_stop(events, "watchdog"))
+    futures_watch = asyncio.create_task(_slow_to_stop(events, "futures_watch"))
+    connector = asyncio.create_task(_forever(events, "connector"))
+    await asyncio.sleep(0.02)
+
+    await main._shutdown(
+        producer_tasks=[connector],
+        handlers=[],
+        other_tasks=[watchdog, futures_watch],
+        connectors=[_AbortRecorder("conn1", events)],
+        receive_queue=asyncio.Queue(),
+        lease_renewal=None,
+        stuck_watchdog=watchdog,
+        futures_silence_watch=futures_watch,
+    )
+
+    # Both stopped, in either order, before the producers' step began.
+    assert sorted(events[:4]) == [
+        "futures_watch:cancelling",
+        "futures_watch:stopped",
+        "watchdog:cancelling",
+        "watchdog:stopped",
+    ]
+    assert events[4:] == ["cancelled:connector", "abort:conn1"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_survives_a_futures_silence_watch_that_already_died(_reset_notify_state):
+    """The watch's own death is what ``_run`` reports; ``_shutdown`` must still run."""
+    events: list[str] = []
+
+    async def _dies() -> None:
+        raise RuntimeError("futures watch boom")
+
+    futures_watch = asyncio.create_task(_dies())
+    connector = asyncio.create_task(_forever(events, "connector"))
+    await asyncio.sleep(0.02)
+    assert futures_watch.done()
+
+    await main._shutdown(
+        producer_tasks=[connector],
+        handlers=[],
+        other_tasks=[],
+        connectors=[_AbortRecorder("conn1", events)],
+        receive_queue=asyncio.Queue(),
+        lease_renewal=None,
+        stuck_watchdog=None,
+        futures_silence_watch=futures_watch,
+    )
+
+    assert events == ["cancelled:connector", "abort:conn1"]
 
 
 @pytest.mark.asyncio
@@ -960,6 +1088,7 @@ async def test_a_hung_shutdown_step_is_abandoned_and_the_later_steps_still_run(
             receive_queue=asyncio.Queue(),
             lease_renewal=None,
             stuck_watchdog=None,
+            futures_silence_watch=None,
             lease=_Lease(),
             lease_session=_FakeLeaseSession(),
         )
@@ -990,9 +1119,17 @@ async def test_a_hung_shutdown_step_is_abandoned_and_the_later_steps_still_run(
 def test_shutdown_arguments_whose_omission_brings_a_bug_back_are_required():
     # A caller that forgot connectors= would release the lease with sockets still
     # open; one that forgot lease_renewal= would read its own release as a lost
-    # lease. A default would let either compile and run.
+    # lease; one that forgot stuck_watchdog= or futures_silence_watch= would leave
+    # that watcher running through the shutdown, to alert on frozen clocks. A
+    # default would let any of them compile and run.
     params = inspect.signature(main._shutdown).parameters
-    for name in ("connectors", "receive_queue", "lease_renewal"):
+    for name in (
+        "connectors",
+        "receive_queue",
+        "lease_renewal",
+        "stuck_watchdog",
+        "futures_silence_watch",
+    ):
         assert params[name].kind is inspect.Parameter.KEYWORD_ONLY
         assert params[name].default is inspect.Parameter.empty, name
 
@@ -1018,6 +1155,7 @@ async def test_shutdown_step_timeout_is_reported_with_its_bound(monkeypatch):
             receive_queue=asyncio.Queue(),
             lease_renewal=None,
             stuck_watchdog=None,
+            futures_silence_watch=None,
         ),
         timeout=5.0,
     )
@@ -1073,6 +1211,7 @@ async def test_shutdown_aborts_connector_sockets_before_the_lease_is_released(
             receive_queue=asyncio.Queue(),
             lease_renewal=None,
             stuck_watchdog=None,
+            futures_silence_watch=None,
             lease=_Lease(),
             lease_session=_FakeLeaseSession(),
         )
@@ -1124,6 +1263,7 @@ async def test_a_connector_abort_failure_is_reported_and_the_shutdown_goes_on(mo
         receive_queue=asyncio.Queue(),
         lease_renewal=None,
         stuck_watchdog=None,
+        futures_silence_watch=None,
     )
 
     assert events == ["abort:c1", "drain"]
@@ -1162,6 +1302,7 @@ async def test_shutdown_counts_frames_left_in_the_receive_queue_as_dropped(monke
         receive_queue=queue,
         lease_renewal=None,
         stuck_watchdog=None,
+        futures_silence_watch=None,
     )
 
     assert main.state.receive_queue_drops == 5 + 2
@@ -1631,6 +1772,151 @@ async def test_run_exits_nonzero_when_the_stuck_socket_watchdog_dies(
     assert [(str(e), kw["tags"]["task"]) for e, kw in captured] == [
         ("watchdog boom", "stuck_sockets")
     ]
+
+
+def _futures_run(monkeypatch) -> tuple[_QuietHandler, list, list[str]]:
+    """``_run`` with ``futures_trades`` and one option channel, joined on two sockets.
+
+    Returns the stand-in futures handler, the connectors ``_run`` built, and a list that
+    records each connector's cancel and abort.
+    """
+    _stub_pipeline(monkeypatch)
+    monkeypatch.setattr(main.settings, "ws_channels", "option_trades:SPY,futures_trades")
+    monkeypatch.setattr(main.settings, "ws_redundant_option_trades", True)
+    # Built here, not in the lambda: a handler makes asyncio Events, and
+    # ``_sigterm_once_run_is_waiting`` sets the last Event made, which must be _run's stop.
+    futures = _QuietHandler(name="futures_trades")
+    handlers = {"option_trades:SPY": _QuietHandler(name="other"), "futures_trades": futures}
+    monkeypatch.setattr(main, "_build_handlers", lambda _channels: handlers)
+    built: list = []
+    events: list[str] = []
+
+    class _RecordingConnector:
+        def __init__(self, *_a, **kwargs) -> None:
+            self.name = kwargs["name"]
+            self.channels = kwargs["channels"]
+            built.append(self)
+
+        def abort(self) -> None:
+            events.append(f"abort:{self.name}")
+
+        def force_reconnect(self, reason: str) -> bool:
+            return True
+
+        async def run(self) -> None:
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                events.append(f"connector cancelled:{self.name}")
+                raise
+
+    monkeypatch.setattr(main, "Connector", _RecordingConnector)
+    _sigterm_once_run_is_waiting(monkeypatch)
+    return futures, built, events
+
+
+@pytest.mark.asyncio
+async def test_run_starts_the_futures_silence_watch_with_the_handler_and_the_futures_socket(
+    _reset_notify_state, monkeypatch
+):
+    futures, built, _events = _futures_run(monkeypatch)
+    received: list[tuple] = []
+    events: list[str] = []
+
+    async def _recording_watch(handler, connector) -> None:
+        received.append((handler, connector))
+        events.append("started")
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            events.append("cancelled")
+            raise
+
+    monkeypatch.setattr(main, "run_futures_silence_watch", _recording_watch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    # Two sockets, one of which joins futures_trades: that one is the watch's.
+    assert len(built) == 2
+    (futures_socket,) = [c for c in built if "futures_trades" in c.channels]
+    assert received == [(futures, futures_socket)]
+    assert events == ["started", "cancelled"]
+
+
+@pytest.mark.asyncio
+async def test_run_starts_no_futures_silence_watch_without_a_futures_trades_channel(
+    _reset_notify_state, monkeypatch
+):
+    _stub_pipeline(monkeypatch)  # no handlers at all
+    started: list[str] = []
+
+    async def _recording_watch(handler, connector) -> None:
+        started.append("started")
+
+    monkeypatch.setattr(main, "run_futures_silence_watch", _recording_watch)
+    _sigterm_once_run_is_waiting(monkeypatch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert started == []
+
+
+@pytest.mark.asyncio
+async def test_run_stops_the_futures_silence_watch_before_the_first_connector_abort(
+    _reset_notify_state, monkeypatch
+):
+    _futures, _built, events = _futures_run(monkeypatch)
+
+    async def _recording_watch(_handler, _connector) -> None:
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            events.append("futures watch cancelled")
+            raise
+
+    monkeypatch.setattr(main, "run_futures_silence_watch", _recording_watch)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert events[0] == "futures watch cancelled"
+    for name in ("conn0", "conn1"):
+        assert events.index("futures watch cancelled") < events.index(f"connector cancelled:{name}")
+        assert events.index("futures watch cancelled") < events.index(f"abort:{name}")
+
+
+@pytest.mark.asyncio
+async def test_run_exits_nonzero_when_the_futures_silence_watch_dies(
+    _reset_notify_state, monkeypatch
+):
+    # Its own pass guard keeps it alive, so a death is a bug that must restart the service.
+    _futures_run(monkeypatch)
+
+    async def _crashing_watch(_handler, _connector) -> None:
+        raise RuntimeError("futures watch boom")
+
+    monkeypatch.setattr(main, "run_futures_silence_watch", _crashing_watch)
+    captured: list[tuple[BaseException, dict]] = []
+    monkeypatch.setattr(main, "capture_exception", lambda exc, **kw: captured.append((exc, kw)))
+
+    with pytest.raises(SystemExit) as exc_info:
+        await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert exc_info.value.code == 1
+    assert [(str(e), kw["tags"]["task"]) for e, kw in captured] == [
+        ("futures watch boom", "futures_silence")
+    ]
+
+
+def test_the_futures_socket_is_the_connector_that_joins_futures_trades():
+    sockets = [
+        SimpleNamespace(name="conn0", channels=["option_trades:SPY"]),
+        SimpleNamespace(name="conn1", channels=["option_trades:QQQ", "futures_trades"]),
+    ]
+
+    assert main._futures_socket(sockets) is sockets[1]
+    # Every channel lands on a shard, so this can't happen; if it did, boot says why.
+    with pytest.raises(RuntimeError, match="futures_trades"):
+        main._futures_socket(sockets[:1])
 
 
 @pytest.mark.asyncio
@@ -2359,6 +2645,7 @@ async def test_shutdown_stops_the_archive_after_the_drains(monkeypatch):
         receive_queue=asyncio.Queue(),
         lease_renewal=None,
         stuck_watchdog=None,
+        futures_silence_watch=None,
         archive=_StopRecorder(events),  # type: ignore[arg-type]
     )
 
@@ -2380,6 +2667,7 @@ async def test_shutdown_without_an_archive_is_unchanged(_reset_notify_state):
         receive_queue=asyncio.Queue(),
         lease_renewal=None,
         stuck_watchdog=None,
+        futures_silence_watch=None,
     )
 
     assert events == ["drain:a"]
@@ -2405,6 +2693,7 @@ async def test_a_failing_archive_stop_is_reported_and_the_shutdown_goes_on(
         receive_queue=asyncio.Queue(),
         lease_renewal=None,
         stuck_watchdog=None,
+        futures_silence_watch=None,
         archive=_StopRecorder(events, RuntimeError("stop blew up")),  # type: ignore[arg-type]
     )
 

@@ -33,6 +33,7 @@ from config import settings
 from connector import Connector
 from db import close_pool, init_pool
 from drop_reporter import run_drop_reporter
+from futures_silence import run_futures_silence_watch
 from handlers.base import DRAIN_DEADLINE_S, Handler
 from handlers.flow_alerts import FlowAlertsHandler
 from handlers.gex_strike_expiry import GexStrikeExpiryHandler
@@ -98,6 +99,10 @@ RECEIVE_QUEUE_SIZE = 10_000
 # ``shadow``). A full queue drops the new frame and counts it
 # (``mirror_frames_dropped``).
 _NET_FLOW_SHADOW_QUEUE_SIZE = 10_000
+
+# The global futures channel: its handler's frame stamps and the socket that joins it are
+# what the futures-silence watch reads.
+_FUTURES_CHANNEL = "futures_trades"
 
 
 def _receive_queue_size() -> int:
@@ -325,6 +330,22 @@ def _start_archive(handlers: dict[str, Handler]) -> PeriscopeArchive | None:
             with contextlib.suppress(Exception):
                 archive.stop()
         return None
+
+
+def _futures_socket(connectors: Sequence[Connector]) -> Connector:
+    """The connector whose shard joins ``futures_trades``: the futures-silence watch's socket.
+
+    Every configured channel lands on exactly one shard (``Settings.channel_shards``), so one
+    always exists when the channel has a handler. If none did, boot fails here and says why,
+    as ``_build_handlers`` does for a channel with no handler.
+    """
+    for connector in connectors:
+        if _FUTURES_CHANNEL in connector.channels:
+            return connector
+    raise RuntimeError(
+        f"{_FUTURES_CHANNEL} has a handler but no connector joins it. Every channel should "
+        "land on a shard (Settings.channel_shards): file a bug."
+    )
 
 
 def _report_net_flow_mirror() -> None:
@@ -575,6 +596,17 @@ async def _run() -> None:
             run_stuck_socket_watchdog({c.name: c for c in connectors}),
             name="stuck_sockets",
         )
+        # Emails when a futures root stops getting frames in the CME session, and reconnects
+        # the futures socket when the whole feed goes quiet. Only when futures_trades is
+        # joined. Kept apart like the watchdog above: ``_shutdown`` stops it first, because
+        # the frame stamps it reads freeze once the producers stop.
+        futures_handler = handlers.get(_FUTURES_CHANNEL)
+        futures_watch: asyncio.Task | None = None
+        if futures_handler is not None:
+            futures_watch = asyncio.create_task(
+                run_futures_silence_watch(futures_handler, _futures_socket(connectors)),
+                name="futures_silence",
+            )
         # Background services that aren't part of the data pipeline. They sit
         # in the same wait set as the pipeline, so an unexpected death of any
         # of them exits non-zero, and _shutdown cancels them via other_tasks.
@@ -593,6 +625,8 @@ async def _run() -> None:
             ),
             stuck_watchdog,
         ]
+        if futures_watch is not None:
+            background_tasks.append(futures_watch)
         # Spawn one drain task per UNIQUE handler instance — many channels
         # can share one handler (e.g. every option_trades:<TICKER> entry
         # points at the same OptionTradesHandler) so iterating over
@@ -666,6 +700,7 @@ async def _run() -> None:
             lease_session=lease_session,
             lease_renewal=lease_renewal,
             stuck_watchdog=stuck_watchdog,
+            futures_silence_watch=futures_watch,
             archive=archive,
         )
         log.info("uw-stream stopped")
@@ -758,30 +793,33 @@ async def _shutdown(
     receive_queue: asyncio.Queue,
     lease_renewal: asyncio.Task | None,
     stuck_watchdog: asyncio.Task | None,
+    futures_silence_watch: asyncio.Task | None,
     lease: WsLease | None = None,
     lease_session: aiohttp.ClientSession | None = None,
     archive: PeriscopeArchive | None = None,
 ) -> None:
     """Graceful shutdown sequence — ORDER MATTERS.
 
-    ``connectors``, ``receive_queue``, ``lease_renewal`` and ``stuck_watchdog``
-    have no defaults on purpose. A caller that left out ``connectors`` would
-    release the lease with sockets still open, one that left out
-    ``lease_renewal`` would read its own lease release as a lost lease, and one
-    that left out ``stuck_watchdog`` would leave it running through the shutdown
-    (see step 0). ``lease_renewal`` is None when there is no lease; a caller with
-    no watchdog passes None.
+    ``connectors``, ``receive_queue``, ``lease_renewal``, ``stuck_watchdog`` and
+    ``futures_silence_watch`` have no defaults on purpose. A caller that left out
+    ``connectors`` would release the lease with sockets still open, one that left
+    out ``lease_renewal`` would read its own lease release as a lost lease, and one
+    that left out either watcher would leave it running through the shutdown (see
+    step 0). ``lease_renewal`` is None when there is no lease; a caller with no
+    watchdog, or no ``futures_trades`` channel to watch, passes None.
 
-    0. Stop the stuck-socket watchdog, and wait until it has stopped, before
-       anything else. A cancelled connector leaves ``state.connections`` true
-       and its last trade frame frozen, so a watchdog still running through the
-       next steps (up to about 35 s) would find a quiet socket "stuck" while its
-       twin's ring still looked busy: a Sentry warning, and a forced reconnect
-       logged for a socket that is already closed. The wait is not bounded
-       like the steps below: the watchdog's only await is its sleep, so a
-       cancel ends it within one turn of the loop, and a bound would take its
-       seconds from the budget ``test_drain_deadline_fits_railway_draining_seconds``
-       pins.
+    0. Stop the stuck-socket watchdog and the futures-silence watch, and wait until
+       both have stopped, before anything else. A cancelled connector leaves
+       ``state.connections`` true and its last trade frame frozen, so a watchdog
+       still running through the next steps (up to about 35 s) would find a quiet
+       socket "stuck" while its twin's ring still looked busy: a Sentry warning,
+       and a forced reconnect logged for a socket that is already closed. The same
+       goes for the futures watch: once the producers stop, the futures handler's
+       frame stamps freeze, and a root already near its limit would cross it during
+       the drain and email. The wait is not bounded like the steps below: each
+       watcher's only await is its sleep, so a cancel ends it within one turn of
+       the loop, and a bound would take its seconds from the budget
+       ``test_drain_deadline_fits_railway_draining_seconds`` pins.
     1. Cancel the producers (connector + router) first so no new payloads
        can reach a handler queue. Draining the consumers while the router
        is still alive races it: the router could ``enqueue`` a payload
@@ -814,7 +852,7 @@ async def _shutdown(
        down, then close the shared HTTP session.
     4. Cancel the remaining background tasks (handler drain loops, health
        server, subscription watchdog, drop reporter, pipeline stats, rollups,
-       signal waiter, lease renewal).
+       signal waiter, lease renewal; the two watchers again, a no-op by now).
 
     Railway SIGKILLs us ``RAILWAY_DEPLOYMENT_DRAINING_SECONDS`` (a Railway
     service variable) after SIGTERM, so every step runs inside its bound from
@@ -823,10 +861,11 @@ async def _shutdown(
     the next one runs: a connector stuck in its close handshake still lets the
     handlers drain.
     """
-    # 0. Stop the stuck-socket watchdog, and wait for it, before the connectors go.
-    if stuck_watchdog is not None:
-        stuck_watchdog.cancel()
-        await asyncio.gather(stuck_watchdog, return_exceptions=True)
+    # 0. Stop both watchers, and wait for them, before the connectors go.
+    watchers = [t for t in (stuck_watchdog, futures_silence_watch) if t is not None]
+    for t in watchers:
+        t.cancel()
+    await asyncio.gather(*watchers, return_exceptions=True)
 
     # 1. Stop inflow.
     for t in producer_tasks:

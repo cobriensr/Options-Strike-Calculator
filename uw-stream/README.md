@@ -655,6 +655,12 @@ Single asyncio process:
     `is_active` raises counts as inactive. One whose `next_wake` raises still
     runs at each minute boundary and is still watched, and only loses its early
     wake. The passes after either still run.
+12. **Futures-silence watch** (`src/futures_silence.py`): every 30 s while the
+    CME session is open, emails the owner when one of the six futures roots has
+    had no frame past its limit (5 minutes for ES and NQ, up to 30 for ZN), and
+    forces one reconnect of the futures socket when ES and NQ go quiet together.
+    Started only when `futures_trades` is joined. See Futures roots silent, under
+    Stuck trade sockets.
 
 ## Schema
 
@@ -909,6 +915,12 @@ Design notes worth knowing before touching the handler:
   rate. Judge it by `handlers.futures_trades.write_count` (at night it
   steps once an hour; see `held_rows`) and
   `channels.futures_trades.last_message_ts`.
+- **The frame stamp.** `enqueue` records, per root, the monotonic time of its
+  last frame (`last_frame_at`, at most six keys), for every frame of a target
+  root: outrights of any month, spreads and blocks. It is taken before the
+  queue, so a slow flush to Neon can't make a root look silent. The
+  futures-silence watch reads it (see Futures roots silent, under Stuck trade
+  sockets).
 
 **Sole live writer.** The sidecar's Databento bar writer (which
 upserted with `ON CONFLICT DO UPDATE` and would have won every
@@ -2447,7 +2459,8 @@ non-trade socket alerts `socket_silent` and `socket_down`, the IV handlers'
 `iv_move_missing`, the subscription watchdog's `iv_feed_silent`, the
 `net_flow` mirror's `net_flow_mirror_mismatch` (see Architecture),
 `net_flow_mirror_skipped` and `net_flow_mirror_bad_setting` (see the
-`WS_REDUNDANT_NET_FLOW` row under Environment), and the `check failed` errors
+`WS_REDUNDANT_NET_FLOW` row under Environment), the futures-silence watch's
+`futures_silent` (see Futures roots silent, below), and the `check failed` errors
 of the stuck-socket watchdog and of the IV feed check) emails the owner
 through Sentry Alert 6345235, at most once per issue per 5 minutes. The
 project's high-priority rule
@@ -2455,10 +2468,12 @@ project's high-priority rule
 already open.
 
 The `forced` field on the disconnect line (`WS connection unavailable`, `WS
-transport error` and the clean-close line) is the reason the watchdog gave for a
-drop it asked for, and `null` for every other drop. It has three values:
+transport error` and the clean-close line) is the reason the watchdog, or the
+futures-silence watch, gave for a drop it asked for, and `null` for every other
+drop. It has four values:
 `stuck_trade_socket` (the stuck-shard rule above), `silent_trade_feed` (the
-silent-feed rule below) and `silent_shard` (the non-trade socket rule below). Leave
+silent-feed rule below), `silent_shard` (the non-trade socket rule below) and
+`futures_silent` (the futures-silence watch's whole-feed rule, below). Leave
 the lines with any non-null `forced` out of any statistic on genuine drops, such as
 the RST and FIN counts.
 
@@ -2467,10 +2482,11 @@ A pass is skipped when its own sleep overran by 1 s or more
 backlog before its twin's task runs, so the twin can look stuck for one pass.
 The minute line's `loop_lag_max_s` shows the stall.
 
-On shutdown `main._shutdown` cancels the watchdog, and waits for it to stop,
-before it cancels the connectors. A cancelled connector leaves its shard marked
-connected with its last trade frame frozen, so a watchdog still running would
-find a quiet socket stuck while the service is closing it.
+On shutdown `main._shutdown` cancels the watchdog and the futures-silence watch
+(below), and waits for both to stop, before it cancels the connectors. A
+cancelled connector leaves its shard marked connected with its last trade frame
+frozen, so a watchdog still running would find a quiet socket stuck while the
+service is closing it.
 
 Each stuck shard's handling, each trade group's check (below), each non-trade
 socket's check and each pass is guarded on its own: a failure logs
@@ -2763,6 +2779,131 @@ column NULL with nothing said. The subscription watchdog sends `iv_feed_silent`
   `component=stuck_sockets`, at most once an hour for as long as it fails (it
   has a rate limiter of its own). The subscription check carries on.
 
+#### Futures roots silent
+
+None of the rules above sees the futures feed. The futures socket (`conn1` in
+production) also holds `option_trades` channels, so the trade rules judge it by
+its option frames, which are quiet outside the cash session, and the shard rule
+leaves every trade socket out. Rows can't be the signal either: from 18:00 to
+05:00 CT the bars are held and written once an hour (Night mode (futures)). So
+the futures handler stamps each root's last frame (see The frame stamp, under
+Futures bars), and the futures-silence watch (`run_futures_silence_watch`,
+`src/futures_silence.py`) compares each root's silence with its limit every
+30 s. It reads no database, so Neon stays asleep overnight. `main._run` starts it
+only when `futures_trades` is joined, with the connector whose channels hold
+`futures_trades`: its name is the socket in the email, and it is the socket the
+whole-feed rule reconnects. Design:
+`docs/superpowers/specs/2026-12-31-futures-silence-alert-design.md`.
+
+| Constant                               | Value                                                             | Meaning                                                                              |
+| -------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `FUTURES_SILENCE_LIMIT_S`              | ES 300 s, NQ 300 s, GC 600 s, CL 900 s, RTY 1,200 s, ZN 1,800 s   | A root is silent when its silence is at its limit or past it.                        |
+| `FUTURES_SILENCE_CHECK_S`              | 30 s                                                              | The check period, and the whole-feed rule's margin.                                  |
+| `FUTURES_SILENCE_HALF_DAY_STOP_CT`     | 12:00 CT                                                          | On a half day the watch ends here, on the trade date itself.                         |
+| `FUTURES_SILENCE_EMAIL_COOLDOWN_S`     | 1,800 s                                                           | At most one email per key (the whole-feed rule, or one root) in this time.           |
+| `FUTURES_SILENCE_RECONNECT_COOLDOWN_S` | 1,800 s                                                           | At most one forced reconnect in this time.                                           |
+
+Each limit is at least 1.5 x (the root's longest run of empty minutes + 2
+minutes), rounded up to 5 minutes, from the front-month bars of 75 sessions
+(07-29 to 11-11-2026). ES and NQ share one limit: the whole-feed rule's margin
+compares each with its own, so with two limits the lower one would cross first
+and send a lone email. A test holds the limits' keys equal to the handler's six
+roots, and ES's limit equal to NQ's. They are code constants, not env vars.
+
+- **When it watches.** While `market_calendar.feed_window_start` gives an open:
+  17:00 CT on the evening before a trade date up to 16:00 CT on it, or 12:15 CT on
+  a date in `EARLY_CLOSE_DATES`. On such a half day the watch ends at 12:00 CT on
+  the trade date; the evening before is watched as on any day. Nothing is watched
+  in the daily break, at the weekend or on a NYSE closure.
+- **The silence** of a root is the time since the latest of its last frame, the
+  window's open, the watch's start and the root's floor (set when the whole-feed
+  rule ends, below). So the 17:00 open and a redeploy each give every root its
+  full limit. The stamps, the watch's start and the floors are monotonic seconds,
+  and the open is a UTC time: each pass reads both clocks once and moves the open
+  onto the monotonic clock by the seconds since it.
+- **Rule 1, the whole feed.** ES and NQ print every minute, so both quiet means
+  the whole feed is down, or CME halted equities. It starts at the first pass at
+  which one of the two is silent and the other is within one check (30 s) of its
+  limit, with one email, `uw-stream futures feed silent: ES and NQ (whole feed or
+  exchange halt)`, whose `silent_s` gives all six roots. While it lasts, rule 2 is
+  off for every root with no frame since it started: this email covers them. A
+  root that trades on, such as CL in an equity-only halt, stays under rule 2. It
+  ends at the first pass at which ES or NQ has had a frame since it started, and
+  logs `futures silence feed rule ended` with `duration_s` and `fresh_roots`: each
+  root with no frame since the start begins fresh, with its floor at that pass,
+  its alarm armed and any email held for it dropped. A root that traded through
+  keeps its own clock and alarm.
+- **The reconnect.** At rule 1's start, if the socket is connected
+  (`state.connections`) and no reconnect was tried in the last 30 minutes, the
+  watch calls `Connector.force_reconnect("futures_silent")` once. Nothing else
+  heals a futures channel that UW acknowledged and then stopped sending on. It
+  costs about 2 s without `conn1`'s other channels that no other socket carries
+  (`flow-alerts`, `off_lit_trades`, `futures_blocks`); its `option_trades`
+  channels are mirrored on `conn8`. The email's `reconnect` field gives the
+  outcome: `forced`, `not acted` (the receive loop was not running, so the
+  connector is already reconnecting), `raised`, `cooldown` or `not connected`. A
+  call that forced or raised starts the cooldown, one that did not act doesn't.
+  A call that raises logs `futures silence reconnect failed` at error level and
+  the email still goes. The reconnect is tried only at rule 1's start, even when
+  the email is held, and a held email reports the outcome from the start. The
+  cooldown is the watch's own, not the stuck-socket watchdog's 300 s one, so in
+  cash hours each of them can reconnect `conn1` once within a few minutes.
+- **Rule 2, one root.** Each root's alarm is armed or fired. An armed root that
+  is silent fires. Roots that fire at one pass share one email, named by the
+  sorted roots: `uw-stream futures feed silent: CL, GC`. A fired root is armed
+  again by its first frame after it fired, and sends nothing more while it stays
+  quiet. Rule 2 never reconnects: one root's silence is most likely on UW's side.
+- **The cooldown.** Each key emails at most once per 30 minutes. A fire inside
+  it is held, not dropped, and logs `futures silence email held by the cooldown`
+  with `key` and `since_last_email_s`; the rule moves on as usual. A held key
+  emails at the first pass after its cooldown lifts if its fire still stands, in
+  one email with any roots firing then. One whose fire ended first is dropped and
+  logs `futures silence held email dropped` with `key` and `reason`: `feed rule
+  ended`, `root printed` or `started fresh`. So a feed that trickles a burst every
+  few minutes emails about once every 30 minutes, and one that then dies for good
+  still emails, at most 30 minutes after the last email.
+- **The email** is a Sentry error tagged `component=stuck_sockets` and
+  `alert=futures_silent`, so rule 6345235 emails it. Its context has `rule`
+  (`feed` or `root`), `silent_s` and `limits_s` (all six roots for rule 1, the
+  roots named for rule 2), `socket`, `connected` (at the time it is sent),
+  `window_open`, `uptime_s` (since the watch started), `note` and, for rule 1,
+  `reconnect`. Silence can be on the exchange's side: a CME outage or a
+  circuit-breaker halt fires it too, and the `note` says so. A down socket still
+  emails, with `connected` false. Each root set is its own Sentry issue, so rule
+  3176627 may send a second email for a new one.
+- **For example,** an equity-only halt at 08:00 CT: ES and NQ stop, CL keeps
+  trading. Rule 1 emails at 08:05. CL stops at 08:20 while the halt goes on, and,
+  having printed after rule 1 started, emails on its own at 08:35.
+- **When the watch ends** (the window closes, or the half-day stop comes), it logs
+  `futures silence watch: session summary`, with `window_open`, each root's
+  longest silence in the session (`longest_silence_s`), its fires (`fires`) and
+  whether rule 1 started (`feed_rule_started`). Every alarm, floor and held email
+  is then reset. The email and reconnect cooldowns carry over.
+- **Every root seen.** Once a session, when each root has had a frame since the
+  open, it logs `futures silence watch: every root seen`, with `window_open`,
+  `seen_after_open_s` (per root, the seconds from the open to its latest frame at
+  the first pass that saw one, so within 30 s of its first frame) and
+  `watcher_started_after_open_s`.
+- **A pass that raises** logs `futures silence check failed` at error level, one
+  Sentry event a minute, tagged `component=futures_silence`, and the loop goes
+  on. That tag is not `stuck_sockets`, so a broken watch does not email every
+  minute through rule 6345235; a new issue still emails once through rule
+  3176627. No pass is skipped after loop lag: the limits are minutes, and a skip
+  would blind the watch while the lag lasts.
+- **On shutdown** `main._shutdown` stops the watch at step 0, with the stuck-socket
+  watchdog. Once the producers stop, the stamps freeze, and the drain can run for
+  up to 30 s, so a root near its limit would otherwise email during a shutdown.
+
+Read the lines with:
+
+```bash
+railway logs -s uw-stream --filter '"futures silence"' --json
+railway logs -s uw-stream --filter '"futures feed silent"' --json
+```
+
+The first catches the watch's own lines, its two error lines included; the
+second the email lines (`uw-stream futures feed silent: ...`).
+
 **Not covered:**
 
 - A single channel going quiet while the other channels of its socket keep
@@ -2781,6 +2922,14 @@ column NULL with nothing said. The subscription watchdog sends `iv_feed_silent`
 - A non-trade socket that goes quiet or drops outside the shard rule's window
   (09:45 ET to the close).
 - A feed that stops outside the trade window.
+- For the futures-silence watch: a UW wire-format change under which every frame
+  of a root is rejected later (a new `sym` shape, say), since the stamp is taken
+  before the queue and stays fresh while the bars stop (those rejections log at
+  warning only); a missing front month while other months or spreads of the root
+  still trade, since every frame counts; a receive-queue backlog, which delays the
+  stamps by its length (the pipeline stats report that queue); CME's short
+  sessions on NYSE holidays, which are not watched; and the last 15 minutes of a
+  half day, after 12:00 CT, when CL and GC still trade.
 - A holiday that is in neither calendar. The window reads it as a trading day,
   so the alert fires once per trade group (two events with twins), with
   `connected` true on both sockets, and then the escalation, and the trade
