@@ -764,6 +764,7 @@ async def test_metrics_reports_handler_counters_under_handlers(
             "lost_rows": 2,
             "dupes_dropped": 0,
             "single_copy": 0,
+            "mirror_frames_dropped": 0,
             "filtered": 0,
             "bad_stamps": 0,
             "shape_rejects": 0,
@@ -814,6 +815,21 @@ async def test_metrics_reports_the_redundant_socket_dedupe_counters(
     assert row["single_copy"] == 7
     assert row["queue_depth"] == 1
     assert row["drop_count"] == 0
+
+
+async def test_metrics_reports_the_shadow_comparisons_dropped_frames(
+    _restore_metrics_token, _isolated_channel_handler_state
+):
+    """The mirror's frames that a full shadow queue dropped, on ``net_flow``'s row."""
+    settings.internal_metrics_token = _TOKEN
+    state.handler("net_flow").mirror_frames_dropped = 3  # as the mirror's connector would
+
+    body = await _read_json(
+        await metrics(_StubRequest({"X-Metrics-Token": _TOKEN}))  # type: ignore[arg-type]
+    )
+
+    assert body["handlers"]["net_flow"]["mirror_frames_dropped"] == 3
+    assert body["handlers"]["net_flow"]["drop_count"] == 0
 
 
 async def test_metrics_reports_filtered_beside_the_drop_counters(
@@ -1027,6 +1043,7 @@ async def test_metrics_lists_constructed_handler_with_zeroed_counters(
             "lost_rows": 0,
             "dupes_dropped": 0,
             "single_copy": 0,
+            "mirror_frames_dropped": 0,
             "filtered": 0,
             "bad_stamps": 0,
             "shape_rejects": 0,

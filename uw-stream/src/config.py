@@ -228,7 +228,7 @@ class Settings(BaseSettings):
     # setting a Railway variable with no code change, if UW handles a net_flow channel
     # joined on two sockets differently from an option_trades one. Spec §2 of
     # docs/superpowers/specs/2026-12-29-net-flow-mirror-socket-design.md.
-    ws_redundant_net_flow: str = "off"
+    ws_redundant_net_flow: str = "shadow"
 
     # Backpressure tuning.
     ws_queue_size: int = 50_000

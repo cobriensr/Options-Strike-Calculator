@@ -228,6 +228,8 @@ async def metrics(request: web.Request) -> web.Response:
                 "lost_rows": h.lost_rows,
                 "dupes_dropped": h.dupes_dropped,
                 "single_copy": h.single_copy,
+                # ``net_flow``'s mirror frames a full shadow queue dropped; 0 for every other.
+                "mirror_frames_dropped": h.mirror_frames_dropped,
                 "filtered": h.filtered,
                 "bad_stamps": h.bad_stamps,
                 "shape_rejects": h.shape_rejects,

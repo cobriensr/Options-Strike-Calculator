@@ -3076,3 +3076,158 @@ async def test_a_reconnect_looks_up_again_and_the_old_lookup_ends_with_its_sessi
     await _end(task)
 
     assert _egress_tasks() == []
+
+
+# --- the net_flow mirror's shadow channels ----------------------------------
+# In WS_REDUNDANT_NET_FLOW=shadow the mirror shard's connector hands its copies of
+# the net_flow channels to their own queue, which only compares them, and leaves
+# those channels' ``subscribed`` flags to the shard that writes them.
+
+
+def _shadowing(
+    receive_queue: asyncio.Queue, shadow_queue: asyncio.Queue, name: str = "conn8"
+) -> Connector:
+    """A mirror shard: one trade channel of its own, and ``net_flow:SPY`` in shadow."""
+    return Connector(
+        channels=["option_trades:SPY", "net_flow:SPY"],
+        receive_queue=receive_queue,
+        name=name,
+        shadow_channels=frozenset({"net_flow:SPY"}),
+        shadow_queue=shadow_queue,
+    )
+
+
+async def _receive(monkeypatch, connector: Connector, frames: list[str | bytes]) -> None:
+    """Run one session of ``connector`` that delivers ``frames`` and then ends."""
+    import connector as connector_mod
+
+    async def _noop_subscribe(_ws):
+        return None
+
+    ws = _SessionWS(frames)
+    monkeypatch.setattr(connector, "_subscribe_all", _noop_subscribe)
+    monkeypatch.setattr(connector_mod.websockets, "connect", lambda *_a, **_k: _ConnectCtx(ws))
+    await connector._connect_once()
+
+
+def _drain(queue: asyncio.Queue) -> list:
+    taken = []
+    while not queue.empty():
+        taken.append(queue.get_nowait())
+    return taken
+
+
+@pytest.mark.parametrize("kind", ["str", "bytes"])
+@pytest.mark.asyncio
+async def test_shadow_channel_frame_goes_to_the_shadow_queue_only(monkeypatch, kind) -> None:
+    """A tick, a join ack and an error frame of the shadow channel all stay off the router."""
+    frames = [
+        '["net_flow:SPY",{"ticker":"SPY"}]',
+        '["net_flow:SPY",{"response":{},"status":"ok"}]',
+        '["net_flow:SPY",{"error":"no access"}]',
+    ]
+    raws = frames if kind == "str" else [f.encode() for f in frames]
+    receive_queue, shadow_queue = asyncio.Queue(maxsize=10), asyncio.Queue(maxsize=10)
+
+    await _receive(monkeypatch, _shadowing(receive_queue, shadow_queue), raws)
+
+    assert _drain(shadow_queue) == raws
+    assert _drain(receive_queue) == []
+    # The socket's frame counters see them as any frame.
+    assert socket_stats.get("conn8").frames == 3
+    assert state.receive_queue_drops == 0
+
+
+@pytest.mark.asyncio
+async def test_other_frames_still_go_to_the_receive_queue(monkeypatch) -> None:
+    """A longer ticker, another ticker and the shard's own channels are not diverted."""
+    frames = [
+        '["net_flow:SPYX",{"ticker":"SPYX"}]',
+        '["net_flow:ORCL",{"ticker":"ORCL"}]',
+        '["option_trades:SPY",{"id":"a"}]',
+        b'["net_flow:SPYX",{"ticker":"SPYX"}]',
+    ]
+    receive_queue, shadow_queue = asyncio.Queue(maxsize=10), asyncio.Queue(maxsize=10)
+
+    await _receive(monkeypatch, _shadowing(receive_queue, shadow_queue), frames)
+
+    assert _drain(receive_queue) == frames
+    assert _drain(shadow_queue) == []
+
+
+@pytest.mark.asyncio
+async def test_full_shadow_queue_drops_and_counts(monkeypatch) -> None:
+    """A comparison that falls behind loses the new frame and counts it: the mismatch
+    alarm skips the interval. Nothing spills into the receive queue or its drop count."""
+    monkeypatch.setattr(state, "handlers", {})
+    frames = [f'["net_flow:SPY",{{"n":{i}}}]' for i in range(3)]
+    receive_queue, shadow_queue = asyncio.Queue(maxsize=10), asyncio.Queue(maxsize=1)
+
+    await _receive(monkeypatch, _shadowing(receive_queue, shadow_queue), frames)
+
+    assert _drain(shadow_queue) == frames[:1]
+    assert state.handler("net_flow").mirror_frames_dropped == 2
+    assert _drain(receive_queue) == []
+    assert state.receive_queue_drops == 0
+    assert socket_stats.get("conn8").frames == 3
+
+
+@pytest.mark.asyncio
+async def test_no_shadow_channels_changes_nothing(monkeypatch) -> None:
+    frames = [
+        '["net_flow:SPY",{"n":1}]',
+        b'["net_flow:SPY",{"n":2}]',
+        '["net_flow:SPY",{"response":{},"status":"ok"}]',
+    ]
+    receive_queue: asyncio.Queue = asyncio.Queue(maxsize=10)
+    connector = Connector(channels=["net_flow:SPY"], receive_queue=receive_queue, name="conn5")
+
+    await _receive(monkeypatch, connector, frames)
+
+    assert _drain(receive_queue) == frames
+
+
+@pytest.mark.asyncio
+async def test_shadow_channels_keep_their_flags_and_are_never_rejoined() -> None:
+    """``net_flow:SPY``'s flag is the writing shard's: the mirror joins the channel
+    but never resets the flag, and never re-sends the join a lost ack would ask for."""
+    connector = _shadowing(asyncio.Queue(maxsize=10), asyncio.Queue(maxsize=10))
+    ws = FakeWebSocket()
+    state.channel("net_flow:SPY").subscribed = True  # acked on the writing shard
+    state.channel("option_trades:SPY").subscribed = True
+
+    await connector._subscribe_all(ws)
+
+    assert [json.loads(f)["channel"] for f in ws.sent] == ["option_trades:SPY", "net_flow:SPY"]
+    assert state.channel("net_flow:SPY").subscribed is True
+    assert state.channel("option_trades:SPY").subscribed is False
+
+    state.channel("net_flow:SPY").subscribed = False  # the writing shard lost its join
+    ws.sent.clear()
+
+    assert await connector._reconcile_once(ws) == ["option_trades:SPY"]
+    assert [json.loads(f)["channel"] for f in ws.sent] == ["option_trades:SPY"]
+
+
+@pytest.mark.asyncio
+async def test_join_report_leaves_shadow_channels_out(service_log_records) -> None:
+    """The shard reports its own joins: an unacked shadow channel is neither counted
+    nor named. ``started_at`` is a wait ago, so neither call waits."""
+    import connector as connector_mod
+
+    connector = _shadowing(asyncio.Queue(maxsize=10), asyncio.Queue(maxsize=10))
+    waited_out = asyncio.get_running_loop().time() - connector_mod._RESUBSCRIBE_INITIAL_DELAY_S
+    state.channel("net_flow:SPY").subscribed = False
+
+    state.channel("option_trades:SPY").subscribed = True
+    await connector._report_join(waited_out)
+    state.channel("option_trades:SPY").subscribed = False
+    await connector._report_join(waited_out)
+
+    assert [
+        (line.getMessage(), line.channels, line.acked, getattr(line, "unacked", None))
+        for line in _join_lines(service_log_records, "conn8")
+    ] == [
+        ("shard joined", 1, 1, None),
+        ("shard join incomplete", 1, 0, ["option_trades:SPY"]),
+    ]

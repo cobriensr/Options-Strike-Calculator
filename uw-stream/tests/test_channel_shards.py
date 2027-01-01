@@ -360,16 +360,17 @@ class TestNetFlowMirror:
         # a new flow_data source can't be added without its mirror.
         assert set(NET_FLOW_MIRROR_TICKERS) == set().union(*rollups.NET_FLOW_SOURCES.values())
 
-    def test_default_is_off(self, monkeypatch):
+    def test_switch_defaults_to_shadow(self, monkeypatch):
         monkeypatch.delenv("WS_REDUNDANT_NET_FLOW", raising=False)
         s = Settings(database_url="postgresql://test", uw_api_key="test")
-        assert s.ws_redundant_net_flow == "off"
-        assert s.net_flow_mirror_mode == "off"
+        assert s.ws_redundant_net_flow == "shadow"
+        assert s.net_flow_mirror_mode == "shadow"
 
     def test_env_var_sets_the_switch(self, monkeypatch):
-        monkeypatch.setenv("WS_REDUNDANT_NET_FLOW", "shadow")
+        # Not the default, so the variable is what set it.
+        monkeypatch.setenv("WS_REDUNDANT_NET_FLOW", "live")
         s = Settings(database_url="postgresql://test", uw_api_key="test")
-        assert s.net_flow_mirror_mode == "shadow"
+        assert s.net_flow_mirror_mode == "live"
 
     def test_off_mirrors_nothing(self):
         off = _settings(FULL_PRODUCTION, mirrors=True)

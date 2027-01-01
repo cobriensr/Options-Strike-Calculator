@@ -5,9 +5,10 @@ backs off then reconnects and **resubscribes** every channel — the UW
 server forgets joins on disconnect (this is the most common operational
 footgun, called out in the unusual-whales-websocket skill).
 
-Every successfully parsed frame is forwarded to the router. The router
-is the only thing that decides what to do with a payload; the connector
-is a pure transport.
+Every frame is handed on unparsed: to the router's queue, or, on the
+net_flow mirror's shard in ``shadow``, the frames of its
+``shadow_channels`` to the queue that only compares them. The router
+decides what to do with a payload; the connector is a pure transport.
 """
 
 from __future__ import annotations
@@ -250,8 +251,20 @@ class Connector:
         channels: list[str],
         receive_queue: asyncio.Queue,
         name: str = "ws",
+        *,
+        shadow_channels: frozenset[str] = frozenset(),
+        shadow_queue: asyncio.Queue | None = None,
     ) -> None:
         self.channels = channels
+        # Channels this socket joins only to compare their copies (the net_flow
+        # mirror in ``shadow``). Their frames go to ``shadow_queue``, never to the
+        # router, and their ``subscribed`` flags are left to the socket that writes
+        # them. Each frame of one starts with its prefix (``socket_stats`` spots a
+        # trade frame the same way). ``main`` passes both or neither.
+        self._shadow_channels = shadow_channels
+        self._shadow_queue = shadow_queue
+        self._shadow_prefixes = tuple(f'["{ch}"' for ch in shadow_channels)
+        self._shadow_prefixes_bytes = tuple(p.encode() for p in self._shadow_prefixes)
         # Shard label — distinguishes this connection in logs/metrics when
         # the channel set is sharded across multiple connections. Connection
         # health is tracked per-name in ``state.connections``.
@@ -524,6 +537,9 @@ class Connector:
             # A new connection starts no gap: none is measured across a reconnect.
             on_frame = self._stats.on_frame
             self._stats.session_start(session_start)
+            # Empty unless this socket has shadow channels: then no frame matches.
+            shadow_prefixes = self._shadow_prefixes
+            shadow_prefixes_bytes = self._shadow_prefixes_bytes
             try:
                 self._receiving = True
                 async for raw in ws:
@@ -535,29 +551,39 @@ class Connector:
                     # On overflow, drop the oldest frame to make room: under
                     # sustained overload we'd rather lose stale ticks than
                     # back up the OS receive buffer.
-                    try:
-                        self._receive_queue.put_nowait(raw)
-                    except asyncio.QueueFull:
+                    # A shadow channel's frame goes to the comparison instead,
+                    # which loses the new frame when full and counts it.
+                    if raw.startswith(
+                        shadow_prefixes if isinstance(raw, str) else shadow_prefixes_bytes
+                    ):
                         try:
-                            self._receive_queue.get_nowait()
-                        except asyncio.QueueEmpty:
-                            pass
-                        else:
-                            # task_done() balances the get_nowait we just did
-                            # so receive_queue.join() (if anyone calls it)
-                            # stays correct.
-                            self._receive_queue.task_done()
-                        # Should be impossible — we just made room — but
-                        # defensive in case another producer ever exists.
-                        # Log if it ever does happen so we don't drop frames
-                        # silently in an "impossible" branch.
+                            self._shadow_queue.put_nowait(raw)
+                        except asyncio.QueueFull:
+                            state.handler("net_flow").mirror_frames_dropped += 1
+                    else:
                         try:
                             self._receive_queue.put_nowait(raw)
                         except asyncio.QueueFull:
-                            log.warning(
-                                "receive_queue overflow even after eviction — dropping new frame",
-                            )
-                        state.receive_queue_drops += 1
+                            try:
+                                self._receive_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                pass
+                            else:
+                                # task_done() balances the get_nowait we just did
+                                # so receive_queue.join() (if anyone calls it)
+                                # stays correct.
+                                self._receive_queue.task_done()
+                            # Should be impossible — we just made room — but
+                            # defensive in case another producer ever exists.
+                            # Log if it ever does happen so we don't drop frames
+                            # silently in an "impossible" branch.
+                            try:
+                                self._receive_queue.put_nowait(raw)
+                            except asyncio.QueueFull:
+                                log.warning(
+                                    "receive_queue overflow even after eviction — dropping new frame",
+                                )
+                            state.receive_queue_drops += 1
                     # After the handoff, so the diagnostics can never delay a frame.
                     on_frame(raw, now)
             finally:
@@ -600,11 +626,22 @@ class Connector:
                 await asyncio.sleep(_JOIN_PACING_S)
             await self._send_join(ws, ch)
             # Subscription is pending until the server's ok ack arrives;
-            # router flips this flag when it sees the ack.
-            state.channel(ch).subscribed = False
+            # router flips this flag when it sees the ack. A shadow channel's
+            # ack never reaches the router, so its flag stays as it is.
+            if ch not in self._shadow_channels:
+                state.channel(ch).subscribed = False
             # Debug, not info: one per channel, all in about a second (see
             # _JOIN_SUMMARY_POLL_S). ``_report_join`` logs the shard's result.
             log.debug("sent join frame", extra={"channel": ch})
+
+    def _flagged_channels(self) -> list[str]:
+        """This shard's channels whose ``subscribed`` flag it owns: all but the shadow ones.
+
+        The flag is per channel name. A shadow channel's is the writing socket's
+        alone: an ack on this socket would otherwise mark a join that one lost as
+        done, and its ticks would stop until its next reconnect.
+        """
+        return [ch for ch in self.channels if ch not in self._shadow_channels]
 
     async def _report_join(self, started_at: float) -> None:
         """Log this shard's join once: every channel acked, or the wait for acks over.
@@ -625,20 +662,22 @@ class Connector:
 
         The flag is per channel name, not per socket (see the README's mirror
         sockets): an ``option_trades`` channel acked on the twin socket counts as
-        acked here.
+        acked here. Shadow channels are neither counted nor named
+        (``_flagged_channels``).
         """
         loop = asyncio.get_running_loop()
         deadline = started_at + _RESUBSCRIBE_INITIAL_DELAY_S
+        channels = self._flagged_channels()
         while True:
-            unacked = [ch for ch in self.channels if not state.channel(ch).subscribed]
+            unacked = [ch for ch in channels if not state.channel(ch).subscribed]
             now = loop.time()
             if not unacked or now >= deadline:
                 break
             await asyncio.sleep(min(_JOIN_SUMMARY_POLL_S, deadline - now))
         fields = {
             "shard": self.name,
-            "channels": len(self.channels),
-            "acked": len(self.channels) - len(unacked),
+            "channels": len(channels),
+            "acked": len(channels) - len(unacked),
             "elapsed_s": round(now - started_at, 1),
         }
         if unacked:
@@ -719,11 +758,12 @@ class Connector:
 
         Returns the channels re-joined (empty when all are subscribed) so the
         loop / tests can observe what was healed. Only re-joins channels in
-        ``self.channels`` — never another shard's — and never resets the
-        ``subscribed`` flag, so an ack arriving mid-pass still wins. The router
-        flips ``subscribed=True`` when each re-join's ack returns.
+        ``self.channels`` — never another shard's, nor a shadow channel
+        (``_flagged_channels``) — and never resets the ``subscribed`` flag, so an
+        ack arriving mid-pass still wins. The router flips ``subscribed=True``
+        when each re-join's ack returns.
         """
-        stuck = [ch for ch in self.channels if not state.channel(ch).subscribed]
+        stuck = [ch for ch in self._flagged_channels() if not state.channel(ch).subscribed]
         if not stuck:
             return []
         log.warning(

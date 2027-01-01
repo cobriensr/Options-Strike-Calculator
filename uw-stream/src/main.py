@@ -94,6 +94,11 @@ _SHUTDOWN_STEP_TIMEOUTS_S: dict[str, float] = {
 # load testing without a code change.
 RECEIVE_QUEUE_SIZE = 10_000
 
+# The net_flow mirror's frames waiting for their comparison (WS_REDUNDANT_NET_FLOW in
+# ``shadow``). A full queue drops the new frame and counts it
+# (``mirror_frames_dropped``).
+_NET_FLOW_SHADOW_QUEUE_SIZE = 10_000
+
 
 def _receive_queue_size() -> int:
     """Read WS_RECEIVE_QUEUE_SIZE env var or fall back to the default."""
@@ -164,15 +169,22 @@ def _build_handlers(channels: list[str]) -> dict[str, Handler]:
     return selected
 
 
+def _net_flow_handler(handlers: dict[str, Handler]) -> NetFlowHandler | None:
+    """The handler every ``net_flow:`` channel shares; None if there is no such channel.
+
+    ``handlers`` is keyed by channel (``net_flow:SPY``, ...), never by family, so the
+    handler is found by type.
+    """
+    return next((h for h in handlers.values() if isinstance(h, NetFlowHandler)), None)
+
+
 def _net_flow_mark(handlers: dict[str, Handler]) -> Callable[[], datetime | None] | None:
     """How far the net-flow handler has written, as a callable; None if no ``net_flow:`` channel.
 
-    ``handlers`` is keyed by channel (``net_flow:SPY``, ...), never by family, so the
-    handler is found by type. Every ``net_flow:`` channel shares one instance. The
-    callable reads ``flushed_through`` each time it is called: the live value, not one
+    The callable reads ``flushed_through`` each time it is called: the live value, not one
     taken at boot.
     """
-    net_flow = next((h for h in handlers.values() if isinstance(h, NetFlowHandler)), None)
+    net_flow = _net_flow_handler(handlers)
     if net_flow is None:
         return None
     return lambda: net_flow.flushed_through
@@ -499,11 +511,27 @@ async def _run() -> None:
         # two that join the same option_trades channels) before any connector
         # runs, so each can read its twin's ring when it sees a silence.
         socket_stats.configure(shards)
+        # In ``shadow`` the mirror shard's copies of the net_flow channels are only
+        # compared: its connector hands them to their own queue, which run_shadow
+        # reads. Every other connector, and ``live``, feed the router alone.
+        net_flow = _net_flow_handler(handlers)
+        mirror_shard = settings.net_flow_mirror_shard
+        shadow_queue: asyncio.Queue | None = None
+        shadow_channels: frozenset[str] = frozenset()
+        if (
+            net_flow is not None
+            and settings.net_flow_mirror_mode == "shadow"
+            and mirror_shard is not None
+        ):
+            shadow_queue = asyncio.Queue(maxsize=_NET_FLOW_SHADOW_QUEUE_SIZE)
+            shadow_channels = frozenset(f"net_flow:{t}" for t in settings.net_flow_mirror_tickers)
         connectors = [
             Connector(
                 channels=shard,
                 receive_queue=receive_queue,
                 name=socket_stats.shard_name(i),
+                shadow_channels=shadow_channels if i == mirror_shard else frozenset(),
+                shadow_queue=shadow_queue if i == mirror_shard else None,
             )
             for i, shard in enumerate(shards)
         ]
@@ -528,14 +556,19 @@ async def _run() -> None:
         )
 
         # Producers: every connector (WS receive) + the router (parse +
-        # dispatch). These must stop FIRST on shutdown so no new payloads
-        # reach the handler queues while their drain loops are emptying them.
+        # dispatch), plus the net_flow mirror's comparison in ``shadow``. These
+        # must stop FIRST on shutdown so no new payloads reach the handler queues
+        # while their drain loops are emptying them.
         producer_tasks: list[asyncio.Task] = [
             asyncio.create_task(c.run(), name=f"connector:{c.name}") for c in connectors
         ]
         producer_tasks.append(
             asyncio.create_task(router.run(receive_queue), name="router"),
         )
+        if shadow_queue is not None:
+            producer_tasks.append(
+                asyncio.create_task(net_flow.run_shadow(shadow_queue), name="net_flow_shadow"),
+            )
         # Watches the trade sockets: reconnects one that is up but silent while
         # its twin receives, and, when every copy of a trade feed is silent in
         # market hours, alerts and reconnects every connected copy. It needs the

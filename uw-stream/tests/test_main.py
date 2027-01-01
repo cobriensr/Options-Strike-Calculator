@@ -2565,3 +2565,100 @@ async def test_run_reports_a_switch_value_it_does_not_understand(_reset_notify_s
         ),
         "connector:conn0",
     ]
+
+
+def _stub_net_flow_shadow_boot(
+    monkeypatch, *, switch: str, mirrors: bool = True
+) -> tuple[dict[str, dict], NetFlowHandler, list[str], list[asyncio.Queue]]:
+    """Stub a boot with a real net-flow handler whose ``run_shadow`` only records.
+
+    With the trade mirror on, the three shards are ``conn0`` (trades), ``conn1`` (the two
+    net_flow channels) and ``conn2``, the mirror the net_flow group is folded onto. Returns
+    each connector's keyword arguments by name, the handler, the event log and the queues
+    ``run_shadow`` was given.
+    """
+    _stub_pipeline(monkeypatch)
+    monkeypatch.setattr(main.settings, "ws_channels", "option_trades:SPY,net_flow:SPY,net_flow:QQQ")
+    monkeypatch.setattr(main.settings, "ws_redundant_option_trades", mirrors)
+    monkeypatch.setattr(main.settings, "ws_redundant_net_flow", switch)
+    net_flow = NetFlowHandler()
+    monkeypatch.setattr(
+        main,
+        "_build_handlers",
+        lambda _channels: {"net_flow:SPY": net_flow, "net_flow:QQQ": net_flow},
+    )
+    built: dict[str, dict] = {}
+    events: list[str] = []
+    queues: list[asyncio.Queue] = []
+
+    class _RecordingConnector:
+        def __init__(self, *_a, **kwargs) -> None:
+            self.name = kwargs["name"]
+            built[self.name] = kwargs
+
+        def abort(self) -> None: ...
+
+        async def run(self) -> None:
+            await asyncio.sleep(3600)
+
+    async def _run_shadow(shadow_queue: asyncio.Queue) -> None:
+        queues.append(shadow_queue)
+        events.append("shadow_started")
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            events.append("shadow_cancelled")
+            raise
+
+    monkeypatch.setattr(main, "Connector", _RecordingConnector)
+    monkeypatch.setattr(net_flow, "run_shadow", _run_shadow)
+    _sigterm_once_run_is_waiting(monkeypatch)
+    return built, net_flow, events, queues
+
+
+async def test_shadow_wires_only_the_mirror_connector(_reset_notify_state, monkeypatch):
+    built, _, _, queues = _stub_net_flow_shadow_boot(monkeypatch, switch="shadow")
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    (queue,) = queues
+    assert queue.maxsize == 10_000
+    assert {name: (kw["shadow_channels"], kw["shadow_queue"]) for name, kw in built.items()} == {
+        "conn0": (frozenset(), None),
+        "conn1": (frozenset(), None),
+        "conn2": (frozenset({"net_flow:QQQ", "net_flow:SPY"}), queue),
+    }
+
+
+@pytest.mark.parametrize(
+    ("switch", "mirrors"),
+    [("live", True), ("off", True), ("shadow", False)],
+    ids=["live", "off", "shadow with no trade mirror"],
+)
+async def test_live_and_off_wire_no_shadow_queue(_reset_notify_state, monkeypatch, switch, mirrors):
+    built, _, events, _ = _stub_net_flow_shadow_boot(monkeypatch, switch=switch, mirrors=mirrors)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert {(kw["shadow_channels"], kw["shadow_queue"]) for kw in built.values()} == {
+        (frozenset(), None)
+    }
+    assert events == []
+
+
+async def test_shadow_task_is_a_producer_and_is_cancelled_on_shutdown(
+    _reset_notify_state, monkeypatch
+):
+    _, net_flow, events, _ = _stub_net_flow_shadow_boot(monkeypatch, switch="shadow")
+    real_drain = net_flow.drain
+
+    async def _recording_drain(*args) -> int:
+        events.append("drain")
+        return await real_drain(*args)
+
+    monkeypatch.setattr(net_flow, "drain", _recording_drain)
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    # A producer is cancelled before any handler drains; a background task, after.
+    assert events == ["shadow_started", "shadow_cancelled", "drain"]
