@@ -177,7 +177,7 @@ The writer's own failures stay reported by the writer: `fetch-gex-0dte`'s status
 
 ### Docs that change with it
 
-- **`fetchGexTarget`'s docblock.** The "Known gap" section becomes "Closed by checkGexReadingCurrent and the strike rule", with the table above in short form. The "This must be closed before …" paragraph narrows to what stays open: row (d), a backfill re-run over the 2026-12-28 delete span (owner decision 3: a warning not to re-run those days). The un-pause stays an owner decision.
+- **`fetchGexTarget`'s docblock.** The "Known gap" section becomes "Closed by checkGexReadingCurrent and the strike rule", with the table above in short form. The "This must be closed before …" paragraph narrows to what stays open: row (d), a backfill re-run over the 2026-12-28 delete span (owner decision 3: a warning not to re-run those days) or over 2026-09-08 and 09-09 (the 17 September puts of decision 5). The un-pause stays an owner decision.
 - **The note in `src/utils/uw-tuned-pause.ts`** that points to `fetchGexTarget`.
 - **`scripts/refine_spy_qqq_and_oos.py`'s `fetch_gex_target`** is a research copy with neither rule, and stays one. Its docstring gets one line saying so.
 
