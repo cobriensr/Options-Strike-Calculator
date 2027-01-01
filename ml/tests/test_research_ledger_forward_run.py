@@ -703,8 +703,9 @@ def test_forward_refuses_params_other_than_the_counted_runs(with_params, name, p
 
 
 def test_forward_takes_the_counted_params_whatever_their_key_order(with_params):
+    # The record holds the keys sorted, so give them the other way round.
     with forward_run() as run:
-        record(run, "a", params={"grid": (1, 2), "k": 2})
+        record(run, "a", params={"k": 2, "grid": (1, 2)})
         record(run, "b", params=COUNTED_PARAMS["b"])
         record(run, RIVAL, params=COUNTED_PARAMS[RIVAL])
         record(run, OTHER_RIVAL)
