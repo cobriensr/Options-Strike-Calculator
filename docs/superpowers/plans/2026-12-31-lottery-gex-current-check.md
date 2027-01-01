@@ -346,7 +346,7 @@ it('fires that 10:40 slot once a good ladder sits at 10:38 ET (control)', …)
   - Direct imports: `logger` (`./logger.js`, default export) and `{ Sentry }` (`./sentry.js`).
   - Rewrite `fetchGexTarget`'s "Known gap" section:
     - It becomes "Closed by checkGexReadingCurrent and the strike rule", with the spec's gap table in short form, (a) to (f).
-    - The "This must be closed before …" paragraph narrows to row (d): a backfill re-run must not cover 2026-05-01 – 07-17 (owner decision 3, 2026-12-31). Both rules pass there, so the re-run could re-create fires deleted on 2026-12-28 if those days' option trades were ever restored. Today `ws_option_trades` keeps 2 days, so the put filter finds no entry price and no fire is written. The un-pause stays an owner decision.
+    - The "This must be closed before …" paragraph narrows to row (d): a backfill re-run must not cover 2026-05-01 – 07-17 (owner decision 3, 2026-12-31). Both rules pass for 337 of the 341 fires deleted on 2026-12-28 (the other 4 are `good_ladder_too_old`), so the re-run could re-create deleted fires if those days' option trades were ever restored. Today `ws_option_trades` keeps 2 days, so the put filter finds no entry price and no fire is written. The un-pause stays an owner decision.
   - Update the file header's step list (step 4 names the feed check).
   - The gex-zero pglite file's header follows the docblock.
 
