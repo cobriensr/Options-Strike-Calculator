@@ -296,11 +296,16 @@ export interface LotteryFire {
   triggerWindowPrints: number;
   /** Sum of contract sizes in the rolling window. */
   triggerWindowSize: number;
-  /** OI used in vol/OI calculations (max across day; `streaming`: so far). */
+  /**
+   * OI used in vol/OI calculations. `slice`: the caller's OI (the cron: the
+   * largest over its 7-min scan, prints after the trigger included);
+   * `streaming`: the largest up to the trigger.
+   */
   openInterest: number;
   /**
-   * Underlying spot at the chain's first qualifying print. In `streaming`, the
-   * first one in the slice the cron would have read.
+   * Underlying spot. `slice`: that of the batch's first print, not the chain's
+   * (with no spot on it, the batch fires nothing). `streaming`: that of the
+   * first print with one in the slice the cron would have read.
    */
   spotAtFirst: number;
   /** Underlying spot at this fire's trigger tick (matches triggerTimeCt). */
