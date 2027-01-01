@@ -213,15 +213,15 @@ Single asyncio process:
    recorded, the second copy is dropped as a duplicate; that needs the
    overload the drop counters already report to Sentry.
 
-   **The `net_flow` mirror.** The net-flow rollup sums `flow_data`'s
-   `spy_flow`, `qqq_flow` and `spx_flow` rows from the ticks of SPY, QQQ, SPX
-   and SPXW (`NET_FLOW_SOURCES`), and in production those four channels sit
-   on one socket, `conn5`. Each tick is a signed delta and UW replays nothing
-   after a drop, so without a second copy the ticks of a `conn5` drop are
-   lost from `ws_net_flow_per_ticker` for good, and a lost tick can move a
-   minute's sum either way. So unless `WS_REDUNDANT_NET_FLOW` is `off`,
-   `channel_shards` also joins the four channels on a trade mirror shard
-   (`conn8`), and the variable says what happens to `conn8`'s copies:
+   **The `net_flow` mirror.** The rollup builds `flow_data`'s `spy_flow`,
+   `qqq_flow` and `spx_flow` rows by summing the ticks of SPY, QQQ, SPX and
+   SPXW (`NET_FLOW_SOURCES`), and in production those four channels sit on one
+   socket, `conn5`. Each tick is a signed delta and UW replays nothing after a
+   drop, so without a second copy the ticks of a `conn5` drop are lost from
+   `ws_net_flow_per_ticker` for good, and a lost tick can move a minute's sum
+   either way. So unless `WS_REDUNDANT_NET_FLOW` is `off`, `channel_shards`
+   also joins the four channels on a trade mirror shard (`conn8`), and the
+   variable says what happens to `conn8`'s copies:
 
    - `shadow` (the default): they are compared, never written. Their frames
      go to a queue of their own, not to the router, and
@@ -266,22 +266,32 @@ Single asyncio process:
    log line carries as `primary_only_interval` and `mirror_only_interval`.
 
    - Both rising about equally: the copies differ, so don't set `live`.
-   - One side only: a delivery gap, either a lost `conn8` join (not re-sent
-     in `shadow`) or a quiet socket.
+   - `primary_only` alone: `conn8` missed them (a lost join, not re-sent in
+     `shadow`, or a quiet socket).
+   - `mirror_only` alone: `conn5` missed them (a lost join, which it re-sends,
+     or a quiet socket).
 
-   Before `live`, even with no alarm: an interval with no `conn5` or `conn8`
-   reconnect in which both `primary_only_interval` and `mirror_only_interval`
-   are above 0 may hold copies whose amounts differ, and `live` would store
-   each as a second tick (spec §3, "Equal amounts before `live`").
+   Before `live`, even with no alarm: a `judged` interval in which both
+   `primary_only_interval` and `mirror_only_interval` are above 0 may hold
+   copies whose amounts differ, and `live` would store each as a second tick
+   (spec §3, "Equal amounts before `live`").
 
-   In `live` there is no split. First look for a `uw-stream socket silent`
-   event or a reconnect of `conn5` or `conn8` within 6 minutes of the alarm:
-   a quiet stretch on one socket trips it while the mirror is doing its job.
-   A repeat with neither means the copies differ: set
-   `WS_REDUNDANT_NET_FLOW=off` in a uw-stream window. A mismatch that never
-   lets up files only the one event, so read the lines after it too: it is
-   still on while `judged` lines show `single_copy_interval` at 1% of
-   `retired_interval` or more.
+   In `live` there is no split, and no second event goes out while the share
+   stays up, so the alarm alone doesn't show that the copies differ. Read the
+   `net_flow redundant-socket dedupe` lines after it:
+
+   - A short quiet stretch on one socket clears by itself: the `judged` lines
+     that follow have `single_copy_interval` back under 1% of
+     `retired_interval`.
+   - A long one also shows, in the minutes after, as a
+     `uw-stream socket silent` warning that names `conn5` (360 s without
+     data), or as a `uw-stream trade socket stuck` warning whose `shard` is
+     `conn8` (60 s without a trade).
+   - If `judged` lines stay at 1% or more with neither, set
+     `WS_REDUNDANT_NET_FLOW=shadow` in a uw-stream window. `conn8`'s copies of
+     the four are then not written (as before `live`), the restart re-joins
+     every channel, and the split on the `shadow` lines tells differing copies
+     (both sides) from a delivery gap such as a lost join (one side).
 3. **Router** (`src/router.py`): parses `[channel, payload]` frames from
    the shared receive queue, drops join acks, and dispatches to handler
    queues.
@@ -510,13 +520,14 @@ Single asyncio process:
      rotation runs less than 60 s late, and otherwise only at whatever call
      finally retires it, which in a quiet market can be hours later (a later
      copy is matched for at least 60 s and never 180 s or more). Both stay 0
-     on every other handler, on the option-trade ones while
-     `WS_REDUNDANT_OPTION_TRADES` is `false`, and on `net_flow` while its
-     mirror is `off` or left out. In `shadow` `net_flow` drops nothing, so its
-     `dupes_dropped` stays 0. Each handler that counts them logs both, plus
-     their change since its previous line, at info level about every 5
-     minutes under traffic and never per frame. The messages are
-     `option_trades redundant-socket dedupe`, and for `net_flow`
+     on the option-trade handlers while `WS_REDUNDANT_OPTION_TRADES` is
+     `false`, on `net_flow` while its mirror is `off` or left out, and on
+     every other handler except `periscope`'s `dupes_dropped`, which counts
+     the late frames of an old snapshot that it drops. In `shadow` `net_flow`
+     drops nothing, so its `dupes_dropped` stays 0. The option-trade handlers
+     and `net_flow` log both, plus their change since the previous line, at
+     info level about every 5 minutes under traffic and never per frame. The
+     messages are `option_trades redundant-socket dedupe`, and for `net_flow`
      `net_flow redundant-socket dedupe` (`live`) or `net_flow mirror shadow`
      (`shadow`).
      `filtered` counts payloads a handler discarded before its queue
@@ -2430,10 +2441,11 @@ their own 300 s cooldown.
 stuck-shard alert and escalation, the silent-feed alert and escalation, the
 non-trade socket alerts `socket_silent` and `socket_down`, the IV handlers'
 `iv_move_missing`, the subscription watchdog's `iv_feed_silent`, the
-`net_flow` mirror's `net_flow_mirror_mismatch`, `net_flow_mirror_skipped` and
-`net_flow_mirror_bad_setting` (see Architecture), and the `check failed`
-errors of the stuck-socket watchdog and of the IV feed check) emails the
-owner through Sentry Alert 6345235, at most once per issue per 5 minutes. The
+`net_flow` mirror's `net_flow_mirror_mismatch` (see Architecture),
+`net_flow_mirror_skipped` and `net_flow_mirror_bad_setting` (see the
+`WS_REDUNDANT_NET_FLOW` row under Environment), and the `check failed` errors
+of the stuck-socket watchdog and of the IV feed check) emails the owner
+through Sentry Alert 6345235, at most once per issue per 5 minutes. The
 project's high-priority rule
 (3176627) cannot do it alone: it emails nobody for a repeat on an issue that is
 already open.

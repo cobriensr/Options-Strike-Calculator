@@ -135,19 +135,21 @@ class HandlerMetrics:
 
     ``dupes_dropped`` and ``single_copy`` are the redundant-socket counters of
     the option-trade handlers (``option_trades`` and the Interval B/A
-    handlers) and of ``net_flow``; they stay 0 for every other handler, and for
-    these too while their switch (``WS_REDUNDANT_OPTION_TRADES``,
-    ``WS_REDUNDANT_NET_FLOW``) is off. With a channel joined on two sockets,
-    each message arrives twice: ``dupes_dropped`` counts the second copies the
-    handler dropped before its queue (not backpressure, so never in
-    ``drop_count``), and ``single_copy`` counts messages that only one socket
-    delivered; which socket isn't recorded here. ``net_flow`` counts them for
-    the ticks of the mirrored tickers. In ``shadow`` it drops nothing, so its
-    ``dupes_dropped`` stays 0. A single is counted when its key's generation
-    retires, which takes a call (rotation is lazy, see ``mirror_dedupe``): at
-    most about 2 minutes after the message while calls are steady, under 4
-    while each rotation runs less than a minute late, and otherwise only at the
-    call that finally retires it, so a quiet market can hold a count for hours.
+    handlers) and of ``net_flow``, and stay 0 on those while their switch
+    (``WS_REDUNDANT_OPTION_TRADES``, ``WS_REDUNDANT_NET_FLOW``) is off. They
+    stay 0 on every other handler except ``periscope``'s ``dupes_dropped``,
+    which counts the late frames of an old snapshot that it drops. With a
+    channel joined on two sockets, each message arrives twice:
+    ``dupes_dropped`` counts the second copies the handler dropped before its
+    queue (not backpressure, so never in ``drop_count``), and ``single_copy``
+    counts messages that only one socket delivered; which socket isn't
+    recorded here. ``net_flow`` counts them for the ticks of the mirrored
+    tickers. In ``shadow`` it drops nothing, so its ``dupes_dropped`` stays 0.
+    A single is counted when its key's generation retires, which takes a call
+    (rotation is lazy, see ``mirror_dedupe``): at most about 2 minutes after
+    the message while calls are steady, under 4 while each rotation runs less
+    than a minute late, and otherwise only at the call that finally retires it,
+    so a quiet market can hold a count for hours.
 
     ``mirror_frames_dropped`` counts the mirror socket's frames that
     ``net_flow``'s shadow comparison had no room for. They are never written,

@@ -167,10 +167,11 @@ seconds (1% of an interval is about 3 s of one socket's ticks) leaves one-sided 
 retire before `stuck_sockets` judges the socket silent at 360 s. In `live` those singles are the
 ticks the mirror saved. In `shadow` the split tells the cases apart: copies that differ raise
 `conn5`-only and `conn8`-only about equally, while a delivery gap raises one side. In `live` there
-is no split, so the README's triage says to look for a `socket silent` event or a reconnect near
-the alarm before setting `off`; a repeat with neither means the copies differ. _My call:_ the sum
-rule stays in both modes. A false alarm costs a look; a missed double count costs rows that can't
-be cleaned up.
+is no split and one event goes out while the share stays up, so the README's triage reads the
+`judged` dedupe lines after it. If they stay at 1% or more with no `uw-stream socket silent` or
+`uw-stream trade socket stuck` event, it sets `shadow`, whose split tells differing copies from a
+delivery gap. _My call:_ the sum rule stays in both modes. A false alarm costs a look; a missed
+double count costs rows that can't be cleaned up.
 
 _My call:_ 20 keys and 1%. Evidence: on 2026-12-29 the trade mirror's dedupe logged 0 singles
 against 2.6M duplicates across the session with both its sockets up, and the receive queue dropped
