@@ -25,7 +25,7 @@ import { warnUnparseableEntryTimes } from './db-snapshots.js';
 import logger from './logger.js';
 import { Sentry } from './sentry.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
-import { slotMsOf } from './quote-freshness.js';
+import { isoOrNull, slotMsOf } from './quote-freshness.js';
 import { PERISCOPE_GEXBOT_CUTOVER } from '../../src/utils/periscope-source.js';
 import { GEX_TARGET_CONFIG } from '../../src/utils/gex-target/config.js';
 import {
@@ -92,13 +92,6 @@ const toNum = (v: DbNumeric | null | undefined): number =>
   v == null ? Number.NaN : typeof v === 'number' ? v : Number(v);
 
 const toDate = (v: DbTimestamp): Date => (v instanceof Date ? v : new Date(v));
-
-/**
- * A log field for a time: its ISO string, or null when there is no time or it
- * is unreadable (toISOString would throw and turn a refusal into a failed run).
- */
-const isoOrNull = (d: Date | null): string | null =>
-  d == null || Number.isNaN(d.getTime()) ? null : d.toISOString();
 
 /** YYYY-MM-DD in America/Chicago (matches the trading-day boundary the
  * cron observes — 0DTE expiry rolls at 15:00 CT, not UTC midnight). */
@@ -404,7 +397,7 @@ async function readGexForCandidate(
           fireType: step.fireType,
           fireTime: fireTime.toISOString(),
           reason,
-          ladderTs: isoOrNull(ladderTs),
+          ladderTs: isoOrNull(ladderTs?.getTime()),
           ageSec,
         },
         'periscope lottery slot refused: GEX reading not current',
@@ -422,7 +415,7 @@ async function readGexForCandidate(
         fireTime: fireTime.toISOString(),
         reason: 'strike_row_bad_ladder',
         strike,
-        rowTs: isoOrNull(reading.rowTs),
+        rowTs: isoOrNull(reading.rowTs.getTime()),
       },
       'periscope lottery candidate refused: strike row from a bad ladder',
     );
