@@ -28,6 +28,8 @@ import { PGlite } from '@electric-sql/pglite';
 
 import { MIGRATIONS } from '../_lib/db-migrations.js';
 import type { Migration } from '../_lib/db-migrations.js';
+import { lotteryTakeitLookbacks } from '../_lib/lottery-fire-pipeline.js';
+import type { DbClient } from '../_lib/lottery-macro-snapshot.js';
 import {
   applyMigration,
   neonOverPglite,
@@ -167,7 +169,7 @@ const indexesOf = async (table: string): Promise<string[]> =>
     .sort();
 
 /** One made-up fire, naming only the columns that have no default. */
-async function insertFire(table: string): Promise<number> {
+async function insertFire(table: string, symbol = 'ZZZ'): Promise<number> {
   const { rows } = await pg.query<{ id: number }>(
     `INSERT INTO ${table} (
        date, trigger_time_ct, entry_time_ct, option_chain_id,
@@ -177,10 +179,11 @@ async function insertFire(table: string): Promise<number> {
        trigger_window_prints, entry_price, open_interest, spot_at_first,
        alert_seq, flow_quad, tod, mode, reload_tagged, cheap_call_pm_tagged)
      VALUES ('2026-01-05', '2026-01-05 15:00Z', '2026-01-05 15:01Z',
-             'MADEUPCHAIN', 'ZZZ', 'C', 100, '2026-01-05', 0, 1, 1, 0.5, 0.5,
+             'MADEUPCHAIN', $1, 'C', 100, '2026-01-05', 0, 1, 1, 0.5, 0.5,
              0.5, 10, 3, 1.5, 100, 99, 1, 'call_ask', 'MID',
              'A_intraday_0DTE', false, false)
      RETURNING id::int AS id`,
+    [symbol],
   );
   return rows[0]!.id;
 }
@@ -314,4 +317,35 @@ describe('migration #220 (the streaming columns and the shadow table)', () => {
     await applyMigration(pg, 220);
     await expect(applyMigration(pg, 220)).resolves.toBeUndefined();
   });
+});
+
+describe("Take-It's same-type read on the replayed schema", () => {
+  // Each table has its own statement written out, and the mock tests only match
+  // their text. Here both run as SQL.
+  it.each([
+    [LIVE, 'LIV'],
+    [SHADOW, 'SHD'],
+  ] as const)(
+    'gives the fires of %s inside the lookback',
+    async (table, own) => {
+      await insertFire(LIVE, 'LIV');
+      await insertFire(SHADOW, 'SHD');
+      const { fetchRecentSameType } = lotteryTakeitLookbacks(
+        neonOverPglite(pg) as unknown as DbClient,
+        '2026-01-05',
+        '2026-01-05T15:10:00.000Z',
+        table,
+      );
+
+      expect(await fetchRecentSameType(15)).toEqual([
+        {
+          fire_time: new Date('2026-01-05T15:00:00.000Z'),
+          underlying_symbol: own,
+          option_type: 'C',
+        },
+      ]);
+      // The fire is 10 minutes old.
+      expect(await fetchRecentSameType(5)).toEqual([]);
+    },
+  );
 });
