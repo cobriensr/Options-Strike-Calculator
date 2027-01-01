@@ -80,6 +80,15 @@ export interface PeriscopeLotteryFire {
 
 /** Filter thresholds — single source of truth. Mirror in SQL CTEs verbatim. */
 export const PERISCOPE_LOTTERY_THRESHOLDS = {
+  /**
+   * The feed check (checkGexReadingCurrent), for both filters: the most
+   * seconds the newest good GEX ladder may be behind the fire. In session the
+   * 99% and 99.9% points of the gap between ladders are 213 s and 366 s (spec
+   * 2026-12-31-lottery-gex-current-check-design.md, "The feed check"); 300
+   * also leaves room for the live race between the detector cron and the
+   * ladder writer, which run in the same minute.
+   */
+  MAX_LADDER_AGE_SEC: 300,
   // Filter I (call lottery, gamma panel)
   CALL: {
     /** Stage 1: top-N% per-day filter on |gamma_delta| */

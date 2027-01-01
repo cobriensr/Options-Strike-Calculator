@@ -14,6 +14,7 @@ vi.mock('../_lib/logger.js', () => ({
 
 import logger from '../_lib/logger.js';
 import {
+  checkGexReadingCurrent,
   detectCallLottery,
   detectCallLotteryAllForDate,
   detectPutLottery,
@@ -93,6 +94,10 @@ describe('PERISCOPE_LOTTERY_THRESHOLDS — constants are locked', () => {
     expect(t.TRADE_OFFSET_PTS).toBe(50);
     expect(t.HOLD_MINUTES).toBe(180);
     expect(t.ENTRY_PX_MAX).toBe(1.0);
+  });
+
+  it('the feed-check age limit, shared by both filters, is 300 s', () => {
+    expect(PERISCOPE_LOTTERY_THRESHOLDS.MAX_LADDER_AGE_SEC).toBe(300);
   });
 });
 
@@ -198,6 +203,56 @@ describe('fetchGexTarget', () => {
     await expect(fetchGexTarget(7380, new Date())).rejects.toThrow(
       'connection lost',
     );
+  });
+});
+
+describe('checkGexReadingCurrent', () => {
+  const fire = new Date('2026-05-18T18:43:12Z');
+  const ladderTs = new Date('2026-05-18T18:42:12Z');
+  const check = () => checkGexReadingCurrent(fire);
+
+  it.each([
+    ['a Date', ladderTs],
+    ['an ISO string', '2026-05-18T18:42:12Z'],
+  ])('reads the ladder timestamp from %s', async (_label, timestamp) => {
+    mockSql.mockResolvedValueOnce([{ timestamp }]);
+
+    expect(await check()).toEqual({ current: true, ladderTs, ageSec: 60 });
+  });
+
+  it('gives no_good_ladder_today when no ladder comes back', async () => {
+    mockSql.mockResolvedValueOnce([]);
+
+    expect(await check()).toEqual({
+      current: false,
+      reason: 'no_good_ladder_today',
+      ladderTs: null,
+      ageSec: null,
+    });
+  });
+
+  it('is not current on an unreadable ladder timestamp', async () => {
+    mockSql.mockResolvedValueOnce([{ timestamp: 'not a time' }]);
+
+    expect(await check()).toMatchObject({
+      current: false,
+      reason: 'good_ladder_too_old',
+    });
+  });
+
+  it("binds the fire's ET date, the fire time and the good-ladder count", async () => {
+    mockSql.mockResolvedValueOnce([]);
+
+    await check();
+
+    expect(mockSql).toHaveBeenCalledTimes(1);
+    expect(mockSql.mock.calls[0]?.slice(1)).toEqual(['2026-05-18', fire, 10]);
+  });
+
+  it('surfaces a rejected query to the caller', async () => {
+    mockSql.mockRejectedValueOnce(new Error('connection lost'));
+
+    await expect(check()).rejects.toThrow('connection lost');
   });
 });
 

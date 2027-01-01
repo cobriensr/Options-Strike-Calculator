@@ -10,6 +10,10 @@
  * than 10 non-zero oi rows, or when the row is zero. A bad row never hands
  * over to an older one.
  *
+ * The feed check (checkGexReadingCurrent): the newest ladder with at least 10
+ * non-zero oi rows on the fire's ET date, at or before the fire, is at most
+ * 300 s old. Bad ladders after it don't matter.
+ *
  * pglite is real Postgres in WASM. Only the Neon driver is replaced, with a
  * Neon-shaped tagged template. gex_target_features, periscope_snapshots,
  * index_candles_1m and index_price_at come from the real migrations; the other
@@ -32,7 +36,10 @@ const holder = vi.hoisted(() => ({ sql: null as unknown }));
 vi.mock('@neondatabase/serverless', () => ({ neon: () => holder.sql }));
 
 import { _resetDb } from '../_lib/db.js';
-import { fetchGexTarget } from '../_lib/periscope-lottery-finder.js';
+import {
+  checkGexReadingCurrent,
+  fetchGexTarget,
+} from '../_lib/periscope-lottery-finder.js';
 import { seedLadder } from './helpers/gex-ladder-pglite.js';
 import { applyMigration, neonOverPglite } from './pglite-migrations.js';
 
@@ -232,5 +239,129 @@ describe('fetchGexTarget — the strike rule', () => {
     }
 
     expect(await lookup()).toEqual({ kind: 'none' });
+  });
+});
+
+describe("checkGexReadingCurrent — the newest good ladder on the fire's ET date, at most 300 s old", () => {
+  const fire = new Date(FIRE_AT);
+  const check = () => checkGexReadingCurrent(fire);
+  /** The time `sec` seconds before the fire (negative: after it). */
+  const secBefore = (sec: number): string =>
+    new Date(fire.getTime() - sec * 1000).toISOString();
+  /** One oi ladder at `at` with `nonZero` non-zero rows: 10 makes it good. */
+  const ladder = (at: string, nonZero = 10) => seedLadder(pg, { at, nonZero });
+  const noGoodLadderToday = {
+    current: false,
+    reason: 'no_good_ladder_today',
+    ladderTs: null,
+    ageSec: null,
+  };
+
+  it('no_good_ladder_today when only the previous ET day has a good ladder', async () => {
+    await ladder(new Date(fire.getTime() - DAY_MS).toISOString());
+
+    expect(await check()).toEqual(noGoodLadderToday);
+  });
+
+  it.each([
+    [300, true],
+    [301, false],
+  ])('a good ladder %i s old: current is %s', async (age, current) => {
+    const at = secBefore(age);
+    await ladder(at);
+    const reading = { ladderTs: new Date(at), ageSec: age };
+
+    expect(await check()).toEqual(
+      current
+        ? { current: true, ...reading }
+        : { current: false, reason: 'good_ladder_too_old', ...reading },
+    );
+  });
+
+  it('passes over a 9-row ladder 30 s before the fire for a good one 120 s before', async () => {
+    await ladder(secBefore(120));
+    await ladder(secBefore(30), 9);
+
+    expect(await check()).toEqual({
+      current: true,
+      ladderTs: new Date(secBefore(120)),
+      ageSec: 120,
+    });
+  });
+
+  it('no_good_ladder_today when the day has only mostly-zero ladders', async () => {
+    await ladder(secBefore(180), 4);
+    await ladder(secBefore(120), 9);
+    await ladder(secBefore(60), 1);
+
+    expect(await check()).toEqual(noGoodLadderToday);
+  });
+
+  it.each([
+    [9, false],
+    [10, true],
+  ])(
+    '%i non-zero oi rows at one timestamp: good is %s',
+    async (nonZero, good) => {
+      const at = secBefore(60);
+      await ladder(at, nonZero);
+
+      expect(await check()).toEqual(
+        good
+          ? { current: true, ladderTs: new Date(at), ageSec: 60 }
+          : noGoodLadderToday,
+      );
+    },
+  );
+
+  it('counts only oi rows', async () => {
+    const at = secBefore(60);
+    await seedLadder(pg, { at, nonZero: 4 });
+    await seedLadder(pg, { at, nonZero: 10, mode: 'vol' });
+    await seedLadder(pg, { at, nonZero: 10, mode: 'dir' });
+
+    expect(await check()).toEqual(noGoodLadderToday);
+  });
+
+  it('ignores a good ladder after the fire', async () => {
+    await ladder(secBefore(600));
+    await ladder(secBefore(-4 * 3600)); // 15:00 EDT, the same ET date
+
+    expect(await check()).toEqual({
+      current: false,
+      reason: 'good_ladder_too_old',
+      ladderTs: new Date(secBefore(600)),
+      ageSec: 600,
+    });
+  });
+
+  it('is current at age 0 for a ladder stamped exactly at the fire', async () => {
+    await ladder(FIRE_AT);
+
+    expect(await check()).toEqual({
+      current: true,
+      ladderTs: fire,
+      ageSec: 0,
+    });
+  });
+
+  it('does not see a ladder stamped 1 ms after the fire', async () => {
+    await ladder(new Date(fire.getTime() + 1).toISOString());
+
+    expect(await check()).toEqual(noGoodLadderToday);
+  });
+
+  it('does not count a good ladder at 23:59 ET the day before', async () => {
+    // The ladder is 3 minutes before a fire at 00:02 EDT on 07-22, so only its
+    // date can refuse it.
+    await seedLadder(pg, {
+      at: '2026-07-22T03:59:00.000Z',
+      date: '2026-07-21',
+      nonZero: 10,
+    });
+
+    expect(
+      await checkGexReadingCurrent(new Date('2026-07-22T04:02:00.000Z')),
+    ).toEqual(noGoodLadderToday);
   });
 });

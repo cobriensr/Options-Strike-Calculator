@@ -58,6 +58,20 @@ export type GexTargetReading =
   | { kind: 'bad_ladder'; rowTs: Date };
 
 /**
+ * What checkGexReadingCurrent found for a fire. `ladderTs` is the newest good
+ * ladder and `ageSec` its age at the fire in seconds; both are null when the
+ * fire's ET date has none.
+ */
+export type GexReadingCheck =
+  | { current: true; ladderTs: Date; ageSec: number }
+  | {
+      current: false;
+      reason: 'no_good_ladder_today' | 'good_ladder_too_old';
+      ladderTs: Date | null;
+      ageSec: number | null;
+    };
+
+/**
  * The fewest non-zero oi rows a ladder holds before its rows are readings: the
  * pipeline's universe size.
  */
@@ -261,7 +275,7 @@ async function fetchGexTarget(
   const rowTs = toDate(latest.timestamp);
   const gexDollars = toNum(latest.gex_dollars);
   const ladderNonZero = toNum(latest.ladder_nonzero);
-  // A missing or unreadable count (NaN) fails closed: NaN < 10 is false.
+  // NaN < 10 is false, so a missing or unreadable count needs its own test to fail closed.
   if (
     gexDollars === 0 ||
     Number.isNaN(ladderNonZero) ||
@@ -275,6 +289,46 @@ async function fetchGexTarget(
     callRatio: toNum(latest.call_ratio),
     rowTs,
   };
+}
+
+/**
+ * The feed check: the GEX feed is current for a fire when the newest good
+ * ladder on the fire's ET date, at or before the fire, is at most
+ * MAX_LADDER_AGE_SEC old. A good ladder is a timestamp with at least
+ * GOOD_LADDER_MIN_NONZERO_OI_ROWS non-zero oi rows. Bad or missing ladders
+ * after it don't matter, and an earlier day's ladder never counts.
+ */
+async function checkGexReadingCurrent(
+  fireTime: Date,
+): Promise<GexReadingCheck> {
+  const sql = getDb();
+  const rows = (await sql`
+    SELECT timestamp
+    FROM gex_target_features
+    WHERE date = ${getETDateStr(fireTime)}::date
+      AND mode = 'oi'
+      AND timestamp <= ${fireTime}
+    GROUP BY timestamp
+    HAVING COUNT(*) FILTER (WHERE gex_dollars <> 0) >= ${GOOD_LADDER_MIN_NONZERO_OI_ROWS}
+    ORDER BY timestamp DESC
+    LIMIT 1
+  `) as { timestamp: DbTimestamp }[];
+  const newest = rows[0];
+  if (!newest) {
+    return {
+      current: false,
+      reason: 'no_good_ladder_today',
+      ladderTs: null,
+      ageSec: null,
+    };
+  }
+  const ladderTs = toDate(newest.timestamp);
+  const ageSec = (fireTime.getTime() - ladderTs.getTime()) / 1000;
+  // Tested this way round so an unreadable timestamp (NaN age) is refused.
+  if (ageSec <= PERISCOPE_LOTTERY_THRESHOLDS.MAX_LADDER_AGE_SEC) {
+    return { current: true, ladderTs, ageSec };
+  }
+  return { current: false, reason: 'good_ladder_too_old', ladderTs, ageSec };
 }
 
 /**
@@ -733,6 +787,7 @@ export function todayExpiry(): string {
 export {
   fetchCandidates,
   fetchGexTarget,
+  checkGexReadingCurrent,
   fetchQqqNetPremBalance30m,
   fetchEntryPx,
   fetchLatestVix,
