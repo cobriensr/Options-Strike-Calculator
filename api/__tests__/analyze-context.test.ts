@@ -3510,6 +3510,30 @@ describe('buildAnalysisContext: previous recommendation', () => {
     },
   );
 
+  it('reports a failed read in a backtest too', async () => {
+    const failure = new Error('DB timeout');
+    lookup.mockRejectedValueOnce(failure);
+    const { metrics } = await import('../_lib/sentry.js');
+    vi.mocked(metrics.increment).mockClear();
+    vi.mocked(Sentry.captureException).mockClear();
+
+    await buildAnalysisContext([], {
+      mode: 'midday',
+      selectedDate: DATE,
+      entryTime: ENTRY_TIME,
+      isBacktest: true,
+    });
+
+    expect(mockLogger.error).toHaveBeenCalledWith(
+      { err: failure },
+      'Failed to fetch previous recommendation',
+    );
+    expect(vi.mocked(metrics.increment)).toHaveBeenCalledWith(
+      'analyze_context.prev_recommendation_error',
+    );
+    expect(vi.mocked(Sentry.captureException)).toHaveBeenCalledWith(failure);
+  });
+
   it.each([
     ['midday', 'no entry time', undefined],
     ['midday', 'an entry time that does not parse', '10:30'],
