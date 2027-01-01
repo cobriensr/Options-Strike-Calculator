@@ -34,6 +34,10 @@
    - **Why:** decision 5's reason doesn't carry over. A branch gate is aimed at about 10 min (median), so the wait usually costs more than 2–5 min in the lane.
    - **What Phase 8 adds:** it counts branch gates beside app lane gates the same way as full gates, listed apart from them.
    - **The revert rule (owner, 2026-12-31 ~22:55 CT, "Count it"):** a branch gate's spawn time-limit failure that an app lane hold overlapped counts toward Phase 8's rule (two, revert at once) the same as a full gate's. The report lists which gate type each strike came from.
+   - **The same-test check (owner, 2027-01-01 ~17:30 CT, "Same-test check"):** a strike counts toward the automatic revert only if that same test (its file and full test name) has never timed out without an app lane hold beside it. The check covers the gate-runs ledger since it began recording time limits (Task 2b, 2026-12-30). Two such strikes revert at once. A strike from a test that also times out on its own goes to the owner, who decides; it never reverts by itself.
+     - **Why:** the final review found that two old `review-gate.plan.cli.test.mjs` cases reached their 60 s fixture limit under load with no lane gate running. So a strike could come from flakiness that was already there, not from the lane.
+     - **Risk, accepted:** a test that timed out once on its own is excused for the rest of the week, even if the lane makes it fail more often.
+     - **Alert:** the owner also asked, on 2027-01-01, for an alert that reports a strike as it happens instead of on day 8. Its design is its own spec.
 
 ## Facts (code read 2026-12-28 at `cba7e39dc`; logs from 12-24 15:41 to 12-28 00:20 CT)
 
@@ -450,7 +454,7 @@ The lane kind travels in the plan record, and the leave request is a file in the
 ## Open questions for the owner (defaults in bold; all three taken as the default, 2026-12-29)
 
 1. `APP_LANE_HOLD_CAP_MS` 8 min, and `APP_LANE_MAX_FILES` 60 app / 30 scripts: **yes**.
-2. The revert rule for the first week (Phase 8): **revert at once on two overlapped spawn time-limit failures in full gates; otherwise the owner decides from the numbers**.
+2. The revert rule for the first week (Phase 8): **revert at once on two overlapped spawn time-limit failures in full gates; otherwise the owner decides from the numbers**. It was widened to branch gates on 2026-12-31 ("Count it"). On 2027-01-01 it was narrowed by the same-test check: a strike counts only if its test has never timed out without an app lane hold beside it (owner decision 6, "The same-test check").
 3. Normal priority for the lane, as today (Design 10): **yes**.
 
 ## Found along the way
