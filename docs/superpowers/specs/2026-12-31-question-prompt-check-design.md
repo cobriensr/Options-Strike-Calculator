@@ -2,7 +2,7 @@
 
 **Goal:** a session that ends its turn with a question for the owner in plain text is sent back to ask it with the `AskUserQuestion` prompt.
 
-**Status:** approved by the owner on 2026-12-31 ("Yes, build the check"). Not built.
+**Status:** approved by the owner on 2026-12-31 ("Yes, build the check"). Phase 1 was built on 2027-01-01 and passed its third code review. Phase 2, the live check, follows the push, and Phase 3 goes in the follow-up list.
 
 ## Why
 
@@ -38,7 +38,7 @@ A question in text scrolls away when a dozen sessions are open. A prompt stays o
 
 The last two don't count when nothing waits or the need is only a possibility: "nothing is waiting on you", "it doesn't need your yes", "anything that needs your decision", "if it needs your decision, I will ask". That is judged one clause at a time, so "nothing is waiting on you for the build, but the migration needs your approval" still counts.
 
-Use this code as it is. Replayed on 2027-01-01, after the code reviews had changed it, it gives exactly the numbers above. About 30 odd messages of 300 KB took it less than half a second each. It returns each sentence as it was written, code and links included, so that "delete `old.sql`?" and "delete `live.sql`?" aren't taken for the same question.
+Use this code as it is. Replayed on 2027-01-01, after the code reviews had changed it, it gives exactly the numbers above. About 40 odd messages of 300 KB took it half a second each at most. It returns each sentence as it was written, code and links included, so that "delete `old.sql`?" and "delete `live.sql`?" aren't taken for the same question.
 
 ````js
 const WAITS = /\b(?:wait(?:s|ing)? (?:on|for)|on hold for) your?\b/i;
