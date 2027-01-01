@@ -4,7 +4,9 @@
  * REAL-SQL tests for the Periscope lottery's GEX lookup (fetchGexTarget): the
  * latest oi row for the strike at or before the fire, from any day (the rules
  * were tuned on that lookup). When that latest row is a zero row, the lookup
- * gives null and does not fall back to an older row.
+ * gives bad_ladder and does not fall back to an older row. The lookup's count
+ * of the row's ladder is tested in
+ * periscope-lottery-current-check-pglite.test.ts.
  *
  * Why: gex_target_features keeps the top 10 strikes by |gex| per mode per
  * ladder. A ladder with fewer than 10 strikes of non-zero gamma fills the rest
@@ -15,13 +17,13 @@
  * gex_dollars passes the call gate by being under GEX_DOLLARS_MAX, so both
  * gates passed on a row that carried no reading.
  *
- * A zero row is no reading, so the lookup gives null and neither gate fires
- * (owner decision, 2026-12-28). It never reads the strike's last non-zero row
- * instead: on history that would have re-fired 261 of the 341 deleted put
- * fires, on readings 2 to 30+ days old. The zero row stays the strike's latest
- * row, on later days too, until a later ladder ranks that strike in its top 10
- * again. There is no same-session bound: a strike that was not in the day's
- * top 10 reads an earlier day's row, as the thresholds were tuned.
+ * A zero row is no reading, so neither gate fires (owner decision,
+ * 2026-12-28). The lookup never reads the strike's last non-zero row instead:
+ * on history that would have re-fired 261 of the 341 deleted put fires, on
+ * readings 2 to 30+ days old. The zero row stays the strike's latest row, on
+ * later days too, until a later ladder ranks that strike in its top 10 again.
+ * There is no same-session bound: a strike that was not in the day's top 10
+ * reads an earlier day's row, as the thresholds were tuned.
  *
  * Known gap, accepted by the owner on 2026-12-30: apart from that tuned case,
  * whenever no feature rows are written, or none for this strike, the older row
@@ -51,6 +53,7 @@ const holder = vi.hoisted(() => ({ sql: null as unknown }));
 
 vi.mock('@neondatabase/serverless', () => ({ neon: () => holder.sql }));
 
+import { getETDateStr } from '../../src/utils/timezone.js';
 import { _resetDb } from '../_lib/db.js';
 import {
   detectCallLottery,
@@ -59,6 +62,7 @@ import {
   detectPutLotteryAllForDate,
   fetchGexTarget,
 } from '../_lib/periscope-lottery-finder.js';
+import { seedLadder } from './helpers/gex-ladder-pglite.js';
 import { applyMigration, neonOverPglite } from './pglite-migrations.js';
 
 const MINUTE = 60_000;
@@ -121,9 +125,9 @@ interface GexSeed {
 }
 
 /**
- * One gex_target_features row, with the NOT NULL inputs the lookup ignores
- * filled in. The row's `date` is the day of its timestamp: the lookup does not
- * read it.
+ * One gex_target_features row on its own, for a row the lookup must not read,
+ * with the NOT NULL inputs it ignores filled in. The row's `date` is the ET
+ * date of its timestamp, which the lookup's ladder count reads.
  */
 async function gexRow({
   at,
@@ -137,9 +141,26 @@ async function gexRow({
        (date, timestamp, mode, math_version, strike, gex_dollars, call_ratio,
         dist_from_spot, spot_price, minutes_after_noon_ct)
      VALUES ($1, $2, $3, 'v1', $4, $5, $6, 0, 7050, 0)`,
-    [at.slice(0, 10), at, mode, strike, gex, callRatio],
+    [getETDateStr(new Date(at)), at, mode, strike, gex, callRatio],
   );
 }
+
+/** The strike's oi row in a ladder of ten non-zero rows, so it can be read. */
+const rowInGoodLadder = ({
+  at,
+  gex,
+  callRatio = 0.8,
+  strike = STRIKE,
+}: Omit<GexSeed, 'mode'>): Promise<void> =>
+  seedLadder(pg, { at, nonZero: 10, rows: [{ strike, gex, callRatio }] });
+
+/** A zero row as a mostly-zero ladder writes it: among nine non-zero oi rows. */
+const zeroRowInBadLadder = ({
+  at,
+  callRatio = 0,
+  strike = STRIKE,
+}: Omit<GexSeed, 'mode' | 'gex'>): Promise<void> =>
+  seedLadder(pg, { at, nonZero: 9, rows: [{ strike, gex: 0, callRatio }] });
 
 /** The time `offsetMin` minutes from `at`, as an ISO string. */
 const iso = (at: string, offsetMin: number): string =>
@@ -151,50 +172,54 @@ const daysBeforeFire = (days: number, offsetMin = 0): string =>
     Date.parse(FIRE_AT) - days * DAY_MS + offsetMin * MINUTE,
   ).toISOString();
 
-/** What the lookup returned, as numbers (the driver hands NUMERIC back as text). */
-async function lookup(): Promise<{ gex: number; callRatio: number } | null> {
-  const row = await fetchGexTarget(STRIKE, new Date(FIRE_AT));
-  return row
-    ? { gex: Number(row.gex_dollars), callRatio: Number(row.call_ratio) }
-    : null;
+/** What the lookup returned, without the row's timestamp. */
+async function lookup(): Promise<
+  | { kind: 'row'; gex: number; callRatio: number }
+  | { kind: 'bad_ladder' }
+  | { kind: 'none' }
+> {
+  const reading = await fetchGexTarget(STRIKE, new Date(FIRE_AT));
+  return reading.kind === 'row'
+    ? { kind: 'row', gex: reading.gexDollars, callRatio: reading.callRatio }
+    : { kind: reading.kind };
 }
 
 describe('fetchGexTarget — the latest oi row answers from any day, a zero latest row is no reading', () => {
-  it('returns null when the strike has no row at all', async () => {
-    expect(await lookup()).toBeNull();
+  it('gives none when the strike has no row at all', async () => {
+    expect(await lookup()).toEqual({ kind: 'none' });
   });
 
   it('returns the latest oi row at or before the fire', async () => {
-    await gexRow({ at: iso(FIRE_AT, -60), gex: 100 });
-    await gexRow({ at: iso(FIRE_AT, -30), gex: 200, callRatio: 0.7 });
+    await rowInGoodLadder({ at: iso(FIRE_AT, -60), gex: 100 });
+    await rowInGoodLadder({ at: iso(FIRE_AT, -30), gex: 200, callRatio: 0.7 });
     // A row stamped exactly at the fire counts; one after it does not.
-    await gexRow({ at: FIRE_AT, gex: 300, callRatio: 0.6 });
-    await gexRow({ at: iso(FIRE_AT, 1), gex: 900 });
+    await rowInGoodLadder({ at: FIRE_AT, gex: 300, callRatio: 0.6 });
+    await rowInGoodLadder({ at: iso(FIRE_AT, 1), gex: 900 });
 
-    expect(await lookup()).toEqual({ gex: 300, callRatio: 0.6 });
+    expect(await lookup()).toEqual({ kind: 'row', gex: 300, callRatio: 0.6 });
   });
 
   it('lets the latest row win over older ones, whatever the insert order', async () => {
-    await gexRow({ at: iso(FIRE_AT, -10), gex: 500 });
-    await gexRow({ at: iso(FIRE_AT, -40), gex: 100, callRatio: 0.2 });
-    await gexRow({ at: iso(FIRE_AT, -20), gex: -250, callRatio: 0.4 });
+    await rowInGoodLadder({ at: iso(FIRE_AT, -10), gex: 500 });
+    await rowInGoodLadder({ at: iso(FIRE_AT, -40), gex: 100, callRatio: 0.2 });
+    await rowInGoodLadder({ at: iso(FIRE_AT, -20), gex: -250, callRatio: 0.4 });
 
-    expect(await lookup()).toEqual({ gex: 500, callRatio: 0.8 });
+    expect(await lookup()).toEqual({ kind: 'row', gex: 500, callRatio: 0.8 });
   });
 
   it('returns a row whose call_ratio is zero but whose gex is not (no volume yet)', async () => {
     // computeCallRatio gives 0 when neither side has gamma volume, as early in
     // a session, or when the two are equal in size: a real OI reading with a
     // zero ratio. The zero key is gex_dollars alone.
-    await gexRow({ at: iso(FIRE_AT, -30), gex: 700, callRatio: 0 });
+    await rowInGoodLadder({ at: iso(FIRE_AT, -30), gex: 700, callRatio: 0 });
 
-    expect(await lookup()).toEqual({ gex: 700, callRatio: 0 });
+    expect(await lookup()).toEqual({ kind: 'row', gex: 700, callRatio: 0 });
   });
 
   it('returns a negative gex row', async () => {
-    await gexRow({ at: iso(FIRE_AT, -30), gex: -500, callRatio: 0.8 });
+    await rowInGoodLadder({ at: iso(FIRE_AT, -30), gex: -500 });
 
-    expect(await lookup()).toEqual({ gex: -500, callRatio: 0.8 });
+    expect(await lookup()).toEqual({ kind: 'row', gex: -500, callRatio: 0.8 });
   });
 
   it.each([
@@ -204,112 +229,127 @@ describe('fetchGexTarget — the latest oi row answers from any day, a zero late
   ])(
     'returns a non-zero row from %i days earlier (%s) when today has none',
     async (days) => {
-      await gexRow({ at: daysBeforeFire(days), gex: 600, callRatio: 0.5 });
+      await rowInGoodLadder({
+        at: daysBeforeFire(days),
+        gex: 600,
+        callRatio: 0.5,
+      });
 
-      expect(await lookup()).toEqual({ gex: 600, callRatio: 0.5 });
+      expect(await lookup()).toEqual({ kind: 'row', gex: 600, callRatio: 0.5 });
     },
   );
 
-  it('returns null when the latest row is zero with a zero call_ratio', async () => {
-    await gexRow({ at: iso(FIRE_AT, -5), gex: 0, callRatio: 0 });
+  it('gives bad_ladder when the latest row is zero with a zero call_ratio', async () => {
+    await zeroRowInBadLadder({ at: iso(FIRE_AT, -5) });
 
-    expect(await lookup()).toBeNull();
+    expect(await lookup()).toEqual({ kind: 'bad_ladder' });
   });
 
-  it('returns null when the latest row has a zero gex but a non-zero call_ratio', async () => {
-    // The zero key is gex_dollars alone.
-    await gexRow({ at: iso(FIRE_AT, -5), gex: 0, callRatio: 0.6 });
+  it('gives bad_ladder when the latest row has a zero gex but a non-zero call_ratio', async () => {
+    // The zero key is gex_dollars alone. The ladder is good, so only the zero
+    // check can refuse the row.
+    await rowInGoodLadder({ at: iso(FIRE_AT, -5), gex: 0, callRatio: 0.6 });
 
-    expect(await lookup()).toBeNull();
+    expect(await lookup()).toEqual({ kind: 'bad_ladder' });
   });
 
-  it('returns null when the latest row is a zero stored with a scale', async () => {
+  it('gives bad_ladder when the latest row is a zero stored with a scale', async () => {
     // NUMERIC keeps '0.00' as typed, and the driver hands it back as the text
-    // '0.00': the zero test must be numeric, not a string match on '0'.
-    await gexRow({ at: iso(FIRE_AT, -5), gex: '0.00', callRatio: 0 });
+    // '0.00': the zero test must be numeric, not a string match on '0'. The
+    // ladder is good, so only the zero check can refuse the row.
+    await rowInGoodLadder({ at: iso(FIRE_AT, -5), gex: '0.00', callRatio: 0 });
     const stored = await pg.query<{ gex: string }>(
-      'SELECT gex_dollars::text AS gex FROM gex_target_features',
+      'SELECT gex_dollars::text AS gex FROM gex_target_features WHERE strike = $1',
+      [STRIKE],
     );
     expect(stored.rows[0]!.gex).toBe('0.00');
 
-    expect(await lookup()).toBeNull();
+    expect(await lookup()).toEqual({ kind: 'bad_ladder' });
   });
 
-  it('returns null, not the earlier row, when a zero row follows a non-zero row on the fire day', async () => {
-    await gexRow({ at: iso(FIRE_AT, -30), gex: 700, callRatio: 0.8 });
-    await gexRow({ at: iso(FIRE_AT, -5), gex: 0, callRatio: 0 });
+  it('gives bad_ladder, not the earlier row, when a zero row follows a non-zero row on the fire day', async () => {
+    await rowInGoodLadder({ at: iso(FIRE_AT, -30), gex: 700 });
+    await zeroRowInBadLadder({ at: iso(FIRE_AT, -5) });
 
-    expect(await lookup()).toBeNull();
+    expect(await lookup()).toEqual({ kind: 'bad_ladder' });
   });
 
   it.each([
     ['a positive gex', 600],
     ['a negative gex', -800],
   ])(
-    'returns null, not an earlier day row with %s, when the latest row is zero',
+    'gives bad_ladder, not an earlier day row with %s, when the latest row is zero',
     async (_label, gex) => {
       // Zero today, a real reading on prior days: the ladder is broken now, and
       // a reading from another day is not today's.
-      await gexRow({ at: daysBeforeFire(1), gex, callRatio: 0.5 });
-      await gexRow({ at: daysBeforeFire(30), gex: 400, callRatio: 0.2 });
-      await gexRow({ at: iso(FIRE_AT, -5), gex: 0, callRatio: 0 });
+      await rowInGoodLadder({ at: daysBeforeFire(1), gex, callRatio: 0.5 });
+      await rowInGoodLadder({
+        at: daysBeforeFire(30),
+        gex: 400,
+        callRatio: 0.2,
+      });
+      await zeroRowInBadLadder({ at: iso(FIRE_AT, -5) });
 
-      expect(await lookup()).toBeNull();
+      expect(await lookup()).toEqual({ kind: 'bad_ladder' });
     },
   );
 
-  it('returns null when a zero row follows a non-zero row on the same earlier day', async () => {
-    await gexRow({ at: daysBeforeFire(3), gex: 600, callRatio: 0.5 });
-    await gexRow({ at: daysBeforeFire(3, 60), gex: 0, callRatio: 0 });
+  it('gives bad_ladder when a zero row follows a non-zero row on the same earlier day', async () => {
+    await rowInGoodLadder({
+      at: daysBeforeFire(3),
+      gex: 600,
+      callRatio: 0.5,
+    });
+    await zeroRowInBadLadder({ at: daysBeforeFire(3, 60) });
 
-    expect(await lookup()).toBeNull();
+    expect(await lookup()).toEqual({ kind: 'bad_ladder' });
   });
 
-  it('returns null when the strike has only zero rows, on one day or several', async () => {
-    await gexRow({ at: daysBeforeFire(2), gex: 0, callRatio: 0 });
-    await gexRow({ at: daysBeforeFire(1), gex: 0, callRatio: 0 });
-    await gexRow({ at: iso(FIRE_AT, -5), gex: 0, callRatio: 0 });
+  it('gives bad_ladder when the strike has only zero rows, on one day or several', async () => {
+    await zeroRowInBadLadder({ at: daysBeforeFire(2) });
+    await zeroRowInBadLadder({ at: daysBeforeFire(1) });
+    await zeroRowInBadLadder({ at: iso(FIRE_AT, -5) });
 
-    expect(await lookup()).toBeNull();
+    expect(await lookup()).toEqual({ kind: 'bad_ladder' });
   });
 
   it('returns the later non-zero row once the ladder recovers after a zero row', async () => {
-    await gexRow({ at: iso(FIRE_AT, -30), gex: 0, callRatio: 0 });
-    await gexRow({ at: iso(FIRE_AT, -5), gex: 700, callRatio: 0.8 });
+    await zeroRowInBadLadder({ at: iso(FIRE_AT, -30) });
+    await rowInGoodLadder({ at: iso(FIRE_AT, -5), gex: 700 });
 
-    expect(await lookup()).toEqual({ gex: 700, callRatio: 0.8 });
+    expect(await lookup()).toEqual({ kind: 'row', gex: 700, callRatio: 0.8 });
   });
 
   it('returns the later non-zero row when the zero row was a prior day', async () => {
-    await gexRow({ at: daysBeforeFire(1), gex: 0, callRatio: 0 });
-    await gexRow({ at: iso(FIRE_AT, -5), gex: 700, callRatio: 0.8 });
+    await zeroRowInBadLadder({ at: daysBeforeFire(1) });
+    await rowInGoodLadder({ at: iso(FIRE_AT, -5), gex: 700 });
 
-    expect(await lookup()).toEqual({ gex: 700, callRatio: 0.8 });
+    expect(await lookup()).toEqual({ kind: 'row', gex: 700, callRatio: 0.8 });
   });
 
   it('ignores vol and dir rows, zero or not', async () => {
-    await gexRow({ at: iso(FIRE_AT, -60), gex: 100 });
+    await rowInGoodLadder({ at: iso(FIRE_AT, -60), gex: 100 });
     await gexRow({ at: iso(FIRE_AT, -10), gex: 800, mode: 'vol' });
     await gexRow({ at: iso(FIRE_AT, -5), gex: 900, mode: 'dir' });
-    expect(await lookup()).toEqual({ gex: 100, callRatio: 0.8 });
+    expect(await lookup()).toEqual({ kind: 'row', gex: 100, callRatio: 0.8 });
 
     // A zero vol or dir row is not the oi ladder's zero row.
     await gexRow({ at: iso(FIRE_AT, -4), gex: 0, callRatio: 0, mode: 'vol' });
     await gexRow({ at: iso(FIRE_AT, -3), gex: 0, callRatio: 0, mode: 'dir' });
-    expect(await lookup()).toEqual({ gex: 100, callRatio: 0.8 });
+    expect(await lookup()).toEqual({ kind: 'row', gex: 100, callRatio: 0.8 });
   });
 
-  it('returns null when the strike has only vol and dir rows', async () => {
+  it('gives none when the strike has only vol and dir rows', async () => {
     await gexRow({ at: iso(FIRE_AT, -10), gex: 800, mode: 'vol' });
     await gexRow({ at: iso(FIRE_AT, -5), gex: 900, mode: 'dir' });
 
-    expect(await lookup()).toBeNull();
+    expect(await lookup()).toEqual({ kind: 'none' });
   });
 
   it('ignores other strikes', async () => {
     await gexRow({ at: iso(FIRE_AT, -60), gex: 100, strike: 7005 });
 
-    expect(await lookup()).toBeNull();
+    expect(await lookup()).toEqual({ kind: 'none' });
   });
 });
 
@@ -385,6 +425,10 @@ async function seedCallEvent(): Promise<void> {
   await spotBar(DAY, iso(FIRE_AT, -5), 7050);
 }
 
+// Each "rejects" and "does not fire" case below has a real, passing row for the
+// strike in a good ladder two minutes before the fire, and the zero row one
+// minute before it. The feed is current, so only the zero row can stop the
+// fire, and a lookup that stepped back to the older row would fire.
 describe.each([
   ['live detectPutLottery', () => detectPutLottery(DAY)],
   [
@@ -396,7 +440,7 @@ describe.each([
   (_n, detect) => {
     it('fires on a non-zero row (control)', async () => {
       await seedPutEvent();
-      await gexRow({ at: iso(FIRE_AT, -1), gex: 500_000_000, callRatio: 0.8 });
+      await rowInGoodLadder({ at: iso(FIRE_AT, -1), gex: 500_000_000 });
 
       const fires = await detect();
 
@@ -407,7 +451,11 @@ describe.each([
 
     it('fires on a real gex with a zero call_ratio (a zero ratio is a reading)', async () => {
       await seedPutEvent();
-      await gexRow({ at: iso(FIRE_AT, -1), gex: 500_000_000, callRatio: 0 });
+      await rowInGoodLadder({
+        at: iso(FIRE_AT, -1),
+        gex: 500_000_000,
+        callRatio: 0,
+      });
 
       const fires = await detect();
 
@@ -416,9 +464,10 @@ describe.each([
       expect(fires[0]!.callRatio).toBe(0);
     });
 
-    it('rejects a strike whose only row is a zero row', async () => {
+    it('rejects a zero latest row with a zero call_ratio', async () => {
       await seedPutEvent();
-      await gexRow({ at: iso(FIRE_AT, -1), gex: 0, callRatio: 0 });
+      await rowInGoodLadder({ at: iso(FIRE_AT, -2), gex: 500_000_000 });
+      await zeroRowInBadLadder({ at: iso(FIRE_AT, -1) });
 
       expect(await detect()).toEqual([]);
     });
@@ -427,47 +476,46 @@ describe.each([
       // 0.8 is above 1 / CALL_RATIO_MAX, so the put gate passes it: only the
       // zero gex stops this fire.
       await seedPutEvent();
-      await gexRow({ at: iso(FIRE_AT, -1), gex: 0, callRatio: 0.8 });
+      await rowInGoodLadder({ at: iso(FIRE_AT, -2), gex: 500_000_000 });
+      await zeroRowInBadLadder({ at: iso(FIRE_AT, -1), callRatio: 0.8 });
 
       expect(await detect()).toEqual([]);
     });
 
-    it('rejects a strike whose rows are all zero, across days', async () => {
+    it("rejects a zero latest row that follows an earlier day's zero row", async () => {
       await seedPutEvent();
-      await gexRow({ at: daysBeforeFire(1), gex: 0, callRatio: 0 });
-      await gexRow({ at: iso(FIRE_AT, -1), gex: 0, callRatio: 0 });
+      await zeroRowInBadLadder({ at: daysBeforeFire(1) });
+      await rowInGoodLadder({ at: iso(FIRE_AT, -2), gex: 500_000_000 });
+      await zeroRowInBadLadder({ at: iso(FIRE_AT, -1) });
 
       expect(await detect()).toEqual([]);
     });
 
     it('does not fire on an earlier non-zero row of the same day when the latest row is zero', async () => {
       await seedPutEvent();
-      await gexRow({
-        at: iso(FIRE_AT, -20),
+      await rowInGoodLadder({
+        at: iso(FIRE_AT, -2),
         gex: 400_000_000,
         callRatio: 0.9,
       });
-      await gexRow({ at: iso(FIRE_AT, -1), gex: 0, callRatio: 0 });
+      await zeroRowInBadLadder({ at: iso(FIRE_AT, -1) });
 
       expect(await detect()).toEqual([]);
     });
 
     it("does not fire on a prior day's non-zero row when the latest row is zero", async () => {
       await seedPutEvent();
-      await gexRow({
-        at: daysBeforeFire(1),
-        gex: 500_000_000,
-        callRatio: 0.8,
-      });
-      await gexRow({ at: iso(FIRE_AT, -1), gex: 0, callRatio: 0 });
+      await rowInGoodLadder({ at: daysBeforeFire(1), gex: 500_000_000 });
+      await rowInGoodLadder({ at: iso(FIRE_AT, -2), gex: 500_000_000 });
+      await zeroRowInBadLadder({ at: iso(FIRE_AT, -1) });
 
       expect(await detect()).toEqual([]);
     });
 
     it('fires on the later non-zero row once the ladder recovers after a zero row', async () => {
       await seedPutEvent();
-      await gexRow({ at: iso(FIRE_AT, -20), gex: 0, callRatio: 0 });
-      await gexRow({
+      await zeroRowInBadLadder({ at: iso(FIRE_AT, -20) });
+      await rowInGoodLadder({
         at: iso(FIRE_AT, -1),
         gex: 400_000_000,
         callRatio: 0.9,
@@ -495,7 +543,7 @@ describe.each([
 
     it('fires on a non-zero row (control)', async () => {
       await seedCallEvent();
-      await gexRow({
+      await rowInGoodLadder({
         at: iso(FIRE_AT, -1),
         gex: -500_000_000,
         strike: STRIKE_CALL,
@@ -510,7 +558,7 @@ describe.each([
 
     it('fires on a real gex with a zero call_ratio (a zero ratio is a reading)', async () => {
       await seedCallEvent();
-      await gexRow({
+      await rowInGoodLadder({
         at: iso(FIRE_AT, -1),
         gex: -500_000_000,
         callRatio: 0,
@@ -524,79 +572,64 @@ describe.each([
       expect(fires[0]!.callRatio).toBe(0);
     });
 
-    it('rejects a strike whose only row is a zero row', async () => {
+    it('rejects a zero latest row with a zero call_ratio', async () => {
       await seedCallEvent();
-      await gexRow({
-        at: iso(FIRE_AT, -1),
-        gex: 0,
-        callRatio: 0,
+      await rowInGoodLadder({
+        at: iso(FIRE_AT, -2),
+        gex: -500_000_000,
         strike: STRIKE_CALL,
       });
+      await zeroRowInBadLadder({ at: iso(FIRE_AT, -1), strike: STRIKE_CALL });
 
       expect(await detect()).toEqual([]);
     });
 
-    it('rejects a strike whose rows are all zero, across days', async () => {
+    it("rejects a zero latest row that follows an earlier day's zero row", async () => {
       await seedCallEvent();
-      await gexRow({
-        at: daysBeforeFire(1),
-        gex: 0,
-        callRatio: 0,
+      await zeroRowInBadLadder({ at: daysBeforeFire(1), strike: STRIKE_CALL });
+      await rowInGoodLadder({
+        at: iso(FIRE_AT, -2),
+        gex: -500_000_000,
         strike: STRIKE_CALL,
       });
-      await gexRow({
-        at: iso(FIRE_AT, -1),
-        gex: 0,
-        callRatio: 0,
-        strike: STRIKE_CALL,
-      });
+      await zeroRowInBadLadder({ at: iso(FIRE_AT, -1), strike: STRIKE_CALL });
 
       expect(await detect()).toEqual([]);
     });
 
     it('does not fire on an earlier non-zero row of the same day when the latest row is zero', async () => {
       await seedCallEvent();
-      await gexRow({
-        at: iso(FIRE_AT, -20),
+      await rowInGoodLadder({
+        at: iso(FIRE_AT, -2),
         gex: -300_000_000,
         strike: STRIKE_CALL,
       });
-      await gexRow({
-        at: iso(FIRE_AT, -1),
-        gex: 0,
-        callRatio: 0,
-        strike: STRIKE_CALL,
-      });
+      await zeroRowInBadLadder({ at: iso(FIRE_AT, -1), strike: STRIKE_CALL });
 
       expect(await detect()).toEqual([]);
     });
 
     it("does not fire on a prior day's non-zero row when the latest row is zero", async () => {
       await seedCallEvent();
-      await gexRow({
+      await rowInGoodLadder({
         at: daysBeforeFire(1),
         gex: -300_000_000,
         strike: STRIKE_CALL,
       });
-      await gexRow({
-        at: iso(FIRE_AT, -1),
-        gex: 0,
-        callRatio: 0,
+      await rowInGoodLadder({
+        at: iso(FIRE_AT, -2),
+        gex: -300_000_000,
         strike: STRIKE_CALL,
       });
+      await zeroRowInBadLadder({ at: iso(FIRE_AT, -1), strike: STRIKE_CALL });
 
       expect(await detect()).toEqual([]);
     });
 
     it('fires on the later non-zero row once the ladder recovers after a zero row', async () => {
       await seedCallEvent();
-      await gexRow({
-        at: iso(FIRE_AT, -20),
-        gex: 0,
-        callRatio: 0,
-        strike: STRIKE_CALL,
-      });
-      await gexRow({
+      await zeroRowInBadLadder({ at: iso(FIRE_AT, -20), strike: STRIKE_CALL });
+      await rowInGoodLadder({
         at: iso(FIRE_AT, -1),
         gex: -300_000_000,
         strike: STRIKE_CALL,

@@ -25,9 +25,9 @@
  * next date.
  *
  * pglite is real Postgres in WASM. Only the Neon driver is replaced, with a
- * Neon-shaped tagged template. index_candles_1m, index_price_at and
- * periscope_snapshots come from the real migrations; the three tables the
- * downstream lookups read (gex_target_features, ws_option_trades,
+ * Neon-shaped tagged template. index_candles_1m, index_price_at,
+ * periscope_snapshots and gex_target_features come from the real migrations;
+ * the two other tables the downstream lookups read (ws_option_trades,
  * market_snapshots) are minimal fixtures, since those lookups are not under
  * test.
  */
@@ -52,6 +52,7 @@ import {
   detectPutLottery,
   detectPutLotteryAllForDate,
 } from '../_lib/periscope-lottery-finder.js';
+import { seedLadder } from './helpers/gex-ladder-pglite.js';
 import { applyMigration, neonOverPglite } from './pglite-migrations.js';
 
 const MINUTE = 60_000;
@@ -66,15 +67,12 @@ beforeAll(async () => {
   _resetDb();
   // index_candles_1m: #52 creates spx_candles_1m, #54 adds a column the #112
   // compatibility view reads, #112 renames it, #113 and #114 finish it. #218
-  // is index_price_at, the spot lookup under test.
-  for (const id of [52, 54, 112, 113, 114, 140, 218]) {
+  // is index_price_at, the spot lookup under test. #51, #55 and #58 build
+  // gex_target_features as production has it.
+  for (const id of [51, 52, 54, 55, 58, 112, 113, 114, 140, 218]) {
     await applyMigration(pg, id);
   }
   await pg.exec(`
-    CREATE TABLE gex_target_features (
-      strike NUMERIC, mode TEXT, timestamp TIMESTAMPTZ,
-      gex_dollars NUMERIC, call_ratio NUMERIC
-    );
     CREATE TABLE ws_option_trades (
       ticker TEXT, expiry DATE, strike NUMERIC, option_type TEXT,
       executed_at TIMESTAMPTZ, canceled BOOLEAN, price NUMERIC
@@ -118,11 +116,13 @@ async function seedEvent(eventAt: string, expiry: string): Promise<void> {
       [slot, expiry, value],
     );
   }
-  await pg.query(
-    `INSERT INTO gex_target_features (strike, mode, timestamp, gex_dollars, call_ratio)
-     VALUES (7000, 'oi', $1, 500000000, 0.8)`,
-    [iso(-1)],
-  );
+  // `expiry` is the event's ET date in every case here.
+  await seedLadder(pg, {
+    at: iso(-1),
+    nonZero: 10,
+    date: expiry,
+    rows: [{ strike: 7000, gex: 500000000, callRatio: 0.8 }],
+  });
   await pg.query(
     `INSERT INTO ws_option_trades
        (ticker, expiry, strike, option_type, executed_at, canceled, price)

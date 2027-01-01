@@ -22,6 +22,7 @@ import { warnUnparseableEntryTimes } from './db-snapshots.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
 import { slotMsOf } from './quote-freshness.js';
 import { PERISCOPE_GEXBOT_CUTOVER } from '../../src/utils/periscope-source.js';
+import { GEX_TARGET_CONFIG } from '../../src/utils/gex-target/config.js';
 import {
   PERISCOPE_LOTTERY_ENTRY_WINDOW_MINUTES,
   PERISCOPE_LOTTERY_THRESHOLDS,
@@ -45,7 +46,22 @@ interface SliceRow {
 interface GexTargetRow {
   gex_dollars: DbNumeric;
   call_ratio: DbNumeric;
+  timestamp: DbTimestamp;
+  /** Non-zero oi rows in this row's own ladder (same date and timestamp). */
+  ladder_nonzero: DbNumeric;
 }
+
+/** What fetchGexTarget found for a strike; only 'row' is a reading. */
+export type GexTargetReading =
+  | { kind: 'row'; gexDollars: number; callRatio: number; rowTs: Date }
+  | { kind: 'none' }
+  | { kind: 'bad_ladder'; rowTs: Date };
+
+/**
+ * The fewest non-zero oi rows a ladder holds before its rows are readings: the
+ * pipeline's universe size.
+ */
+const GOOD_LADDER_MIN_NONZERO_OI_ROWS = GEX_TARGET_CONFIG.universeSize;
 
 interface FlowRow {
   sum_call: DbNumeric | null;
@@ -148,27 +164,36 @@ async function fetchCandidates(
 }
 
 /**
- * Fetch gex_target_features (mode='oi') for the given strike at-or-before ts:
- * the strike's latest row, from any day. Returns null when the strike has no
- * row, or when that latest row is a zero row.
+ * Fetch the gex_target_features (mode='oi') reading for the given strike
+ * at-or-before ts: the strike's latest row, from any day. Returns
+ *   - 'row' with that row's gex_dollars, call_ratio and timestamp;
+ *   - 'none' when the strike has no row;
+ *   - 'bad_ladder' with the row's timestamp when the row's own ladder (same
+ *     date and timestamp) holds fewer than 10 non-zero oi rows, or when the
+ *     row is zero. Neither is a reading, so neither gate fires.
  *
  * The latest row answers from any day, as the thresholds were tuned: the table
  * keeps only the top 10 strikes by |gex| per mode per ladder, so a strike
  * outside that day's top 10 has its latest row on an earlier day.
  *
- * A zero row (gex_dollars = 0) is written only for a ladder with fewer than 10
- * strikes of non-zero gamma: pickUniverse (src/utils/gex-target/pipeline.ts)
- * then fills its top 10 with zero-gex ties, lowest strike first. Those rows
- * also carry call_ratio = 0 where the strike had no volume gamma either. A
- * zero row is no reading, so the function returns null and neither gate fires
- * (owner decision, 2026-12-28). A zero passes both gates (a zero call_ratio
- * through the put gate's `<= 0` branch, a zero gex_dollars by being under the
- * call gate's GEX_DOLLARS_MAX), so it must not reach them. The function
- * deliberately does not fall back to the strike's last non-zero row: on history
- * that would have re-fired 261 of the 341 deleted put fires, on readings 2 to
- * 30+ days old. The zero row stays the strike's latest row, on later days too,
- * until a later ladder ranks that strike in its top 10 again. Until then the
- * function returns null and the strike does not fire.
+ * The count: a ladder with fewer than 10 strikes of non-zero gamma is broken,
+ * real-looking rows included. pickUniverse (src/utils/gex-target/pipeline.ts)
+ * then fills its top 10 with zero-gex ties, lowest strike first, so only the
+ * non-zero rows are counted.
+ *
+ * A zero row (gex_dollars = 0) is written only for such a ladder, so the count
+ * already refuses it. The explicit zero check stays as a guard: it costs
+ * nothing, and it still holds if a second math_version ever doubles the count.
+ * A zero passes both gates (a zero call_ratio through the put gate's `<= 0`
+ * branch, a zero gex_dollars by being under the call gate's GEX_DOLLARS_MAX),
+ * so it must not reach them (owner decision, 2026-12-28).
+ *
+ * No fallback: a bad latest row gives no fire, and the function never steps
+ * back to the strike's older row (owner decision, 2026-12-31). On history,
+ * stepping back from zero rows would have re-fired 261 of the 341 deleted put
+ * fires, on readings 2 to 30+ days old. The bad row stays the strike's latest
+ * row, on later days too, until a later good ladder ranks that strike in its
+ * top 10.
  *
  * Known gap, accepted by the owner on 2026-12-30: the zero test only sees a
  * zero row. Whenever no feature rows are written, or none for this strike, the
@@ -210,20 +235,43 @@ async function fetchCandidates(
 async function fetchGexTarget(
   strike: number,
   ts: Date,
-): Promise<GexTargetRow | null> {
+): Promise<GexTargetReading> {
   const sql = getDb();
   const rows = (await sql`
-    SELECT gex_dollars, call_ratio
-    FROM gex_target_features
-    WHERE strike = ${strike}
-      AND mode = 'oi'
-      AND timestamp <= ${ts}
-    ORDER BY timestamp DESC
-    LIMIT 1
+    WITH latest AS (
+      SELECT date, timestamp, gex_dollars, call_ratio
+      FROM gex_target_features
+      WHERE strike = ${strike}
+        AND mode = 'oi'
+        AND timestamp <= ${ts}
+      ORDER BY timestamp DESC
+      LIMIT 1
+    )
+    SELECT latest.gex_dollars, latest.call_ratio, latest.timestamp,
+           (SELECT COUNT(*)::int
+              FROM gex_target_features l
+             WHERE l.date = latest.date
+               AND l.timestamp = latest.timestamp
+               AND l.mode = 'oi'
+               AND l.gex_dollars <> 0) AS ladder_nonzero
+    FROM latest
   `) as GexTargetRow[];
   const latest = rows[0];
-  if (!latest || toNum(latest.gex_dollars) === 0) return null;
-  return latest;
+  if (!latest) return { kind: 'none' };
+  const rowTs = toDate(latest.timestamp);
+  const gexDollars = toNum(latest.gex_dollars);
+  if (
+    gexDollars === 0 ||
+    toNum(latest.ladder_nonzero) < GOOD_LADDER_MIN_NONZERO_OI_ROWS
+  ) {
+    return { kind: 'bad_ladder', rowTs };
+  }
+  return {
+    kind: 'row',
+    gexDollars,
+    callRatio: toNum(latest.call_ratio),
+    rowTs,
+  };
 }
 
 /**
@@ -384,11 +432,10 @@ async function applyCallFilter(
   if (strikeDist < t.STRIKE_DIST_MIN_PTS) return null;
 
   const gex = await fetchGexTarget(strike, fireTime);
-  if (!gex) return null;
-  const gexDollars = toNum(gex.gex_dollars);
+  if (gex.kind !== 'row') return null;
+  const { gexDollars, callRatio } = gex;
   if (Number.isNaN(gexDollars) || gexDollars >= t.GEX_DOLLARS_MAX) return null;
 
-  const callRatio = toNum(gex.call_ratio);
   const qqqBalance = await fetchQqqNetPremBalance30m(fireTime);
   const tradeStrike = strike + t.TRADE_OFFSET_PTS;
   const entryPx = await fetchEntryPx(expiry, tradeStrike, 'C', fireTime);
@@ -469,13 +516,12 @@ async function applyPutFilter(
   if (strikeDist < t.STRIKE_DIST_MIN_PTS) return null;
 
   const gex = await fetchGexTarget(strike, fireTime);
-  const gexDollars = gex ? toNum(gex.gex_dollars) : null;
-  const callRatio = gex ? toNum(gex.call_ratio) : null;
-  // No reading: no GEX row, an unreadable value, or one larger than 1 in size,
-  // which can only be a row still on the old scale (gross gamma volume over
-  // net). The tuned rule refused an old 4, and it must not pass as "over 2/3".
-  if (callRatio === null || Number.isNaN(callRatio) || Math.abs(callRatio) > 1)
-    return null;
+  if (gex.kind !== 'row') return null;
+  const { gexDollars, callRatio } = gex;
+  // No reading: an unreadable value, or one larger than 1 in size, which can
+  // only be a row still on the old scale (gross gamma volume over net). The
+  // tuned rule refused an old 4, and it must not pass as "over 2/3".
+  if (Number.isNaN(callRatio) || Math.abs(callRatio) > 1) return null;
   // call_ratio is the call share of gamma volume (-1..+1). The gate passes a
   // strike where puts outweigh calls or the flow is balanced, and one where
   // calls outweigh puts by more than 5 to 1, a band the old cutoff let

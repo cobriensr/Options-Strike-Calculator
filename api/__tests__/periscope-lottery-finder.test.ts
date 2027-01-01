@@ -44,6 +44,21 @@ const vixRow = (vix: string) => ({
   entry_time: '10:00 AM CT',
 });
 
+/** The timestamp of every mocked GEX row. */
+const GEX_ROW_TS = '2026-05-18T18:42:00.000Z';
+
+/**
+ * A fetchGexTarget row as the driver hands it back: NUMERIC as text and
+ * TIMESTAMPTZ as a Date. `nonZero` counts the non-zero oi rows of the row's
+ * ladder.
+ */
+const gexHit = (gex: string, ratio: string | null, nonZero = 10) => ({
+  gex_dollars: gex,
+  call_ratio: ratio,
+  timestamp: new Date(GEX_ROW_TS),
+  ladder_nonzero: nonZero,
+});
+
 /**
  * Helper: enqueue mock SQL responses in the order that detectCallLottery /
  * detectPutLottery will call them.
@@ -82,42 +97,46 @@ describe('PERISCOPE_LOTTERY_THRESHOLDS — constants are locked', () => {
 });
 
 describe('fetchGexTarget', () => {
-  it('returns parsed gex_dollars + call_ratio', async () => {
+  const rowTs = new Date(GEX_ROW_TS);
+  const read = () => fetchGexTarget(7380, new Date('2026-05-18T18:43:12Z'));
+
+  it('returns the parsed reading and its row timestamp', async () => {
+    mockSql.mockResolvedValueOnce([gexHit('-863000000', '1.02')]);
+
+    expect(await read()).toEqual({
+      kind: 'row',
+      gexDollars: -863000000,
+      callRatio: 1.02,
+      rowTs,
+    });
+  });
+
+  it('returns none when no row exists', async () => {
+    mockSql.mockResolvedValueOnce([]);
+
+    expect(await read()).toEqual({ kind: 'none' });
+  });
+
+  // Neon hands a bigint back as text, so the count is compared as a number:
+  // as text, '10' would sort below '9'.
+  it.each([
+    ['9', 'bad_ladder'],
+    ['10', 'row'],
+  ])("gives %s non-zero oi rows in the row's ladder: %s", async (n, kind) => {
     mockSql.mockResolvedValueOnce([
-      { gex_dollars: '-863000000', call_ratio: '1.02' },
+      { ...gexHit('500', '0.8'), ladder_nonzero: n },
     ]);
-    const result = await fetchGexTarget(7380, new Date('2026-05-18T18:43:12Z'));
-    expect(result).toEqual({ gex_dollars: '-863000000', call_ratio: '1.02' });
+
+    expect((await read()).kind).toBe(kind);
   });
 
-  it('returns null when no row exists', async () => {
-    mockSql.mockResolvedValueOnce([]);
-    const result = await fetchGexTarget(9999, new Date());
-    expect(result).toBeNull();
-  });
+  it.each([
+    ['a Date', new Date(GEX_ROW_TS)],
+    ['an ISO string', GEX_ROW_TS],
+  ])('reads the row timestamp from %s', async (_label, timestamp) => {
+    mockSql.mockResolvedValueOnce([{ ...gexHit('500', '0.8'), timestamp }]);
 
-  it('reads the latest oi row at or before the fire from any day, with no zero or date filter', async () => {
-    // Text pin only: the SQL takes the strike's latest oi row and filters
-    // nothing else. A zero filter in the WHERE would make an older row answer
-    // beneath a zero row, and a date bound would drop the any-day lookup the
-    // rules were tuned on. The behavior (a zero latest row gives null, never
-    // an older row; the latest row answers from any day) is proven on real SQL
-    // in periscope-lottery-gex-zero-pglite.test.ts.
-    mockSql.mockResolvedValueOnce([]);
-    const fireAt = new Date('2026-05-18T18:43:12Z');
-    await fetchGexTarget(7380, fireAt);
-
-    const call = mockSql.mock.calls[0]!;
-    const sqlText = (call[0] as string[]).join('?').replace(/\s+/g, ' ');
-    expect(sqlText).toContain("mode = 'oi'");
-    expect(sqlText).toContain('timestamp <= ?');
-    expect(sqlText).toContain('ORDER BY timestamp DESC LIMIT 1');
-    // The SELECT list names gex_dollars; the WHERE clause must not.
-    const whereClause = sqlText.slice(sqlText.indexOf('WHERE'));
-    expect(whereClause).not.toContain('gex_dollars');
-    // No same-session bound: the rules were tuned on the any-day lookup.
-    expect(sqlText).not.toMatch(/\bdate\b/);
-    expect(call.slice(1)).toEqual([7380, fireAt]);
+    expect(await read()).toEqual(expect.objectContaining({ rowTs }));
   });
 
   it.each([
@@ -127,32 +146,38 @@ describe('fetchGexTarget', () => {
     ['0', '0.6'],
     [0, 0],
   ])(
-    'returns null when the latest row has gex_dollars %j (call_ratio %j): a zero row is no reading',
+    'returns bad_ladder when the latest row has gex_dollars %j (call_ratio %j): a zero row is no reading',
     async (gex, ratio) => {
       // NUMERIC arrives as a string, so the zero test is numeric: '0.00' and
       // '-0' are zeros too. The key is gex_dollars alone, so a zero gex beside
       // a non-zero call_ratio is still a zero row.
-      mockSql.mockResolvedValueOnce([{ gex_dollars: gex, call_ratio: ratio }]);
+      mockSql.mockResolvedValueOnce([
+        { ...gexHit('0', '0'), gex_dollars: gex, call_ratio: ratio },
+      ]);
 
-      expect(await fetchGexTarget(7380, new Date())).toBeNull();
+      expect(await read()).toEqual({ kind: 'bad_ladder', rowTs });
     },
   );
 
   it('returns a row with a real gex and a zero call_ratio (no volume yet)', async () => {
-    mockSql.mockResolvedValueOnce([{ gex_dollars: '700', call_ratio: '0' }]);
+    mockSql.mockResolvedValueOnce([gexHit('700', '0')]);
 
-    expect(await fetchGexTarget(7380, new Date())).toEqual({
-      gex_dollars: '700',
-      call_ratio: '0',
+    expect(await read()).toEqual({
+      kind: 'row',
+      gexDollars: 700,
+      callRatio: 0,
+      rowTs,
     });
   });
 
   it('returns a row with a negative gex', async () => {
-    mockSql.mockResolvedValueOnce([{ gex_dollars: '-500', call_ratio: '0.8' }]);
+    mockSql.mockResolvedValueOnce([gexHit('-500', '0.8')]);
 
-    expect(await fetchGexTarget(7380, new Date())).toEqual({
-      gex_dollars: '-500',
-      call_ratio: '0.8',
+    expect(await read()).toEqual({
+      kind: 'row',
+      gexDollars: -500,
+      callRatio: 0.8,
+      rowTs,
     });
   });
 
@@ -303,9 +328,7 @@ describe('detectCallLottery — v3 strict filter cascade', () => {
     // 1. fetchCandidates returns the Wonce slice
     mockSql.mockResolvedValueOnce([WONCE_CANDIDATE]);
     // 2. fetchGexTarget — gex_dollars below 1e9 threshold
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '-974008661', call_ratio: '-3.58' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('-974008661', '-3.58')]);
     // 3. fetchQqqNetPremBalance30m
     mockSql.mockResolvedValueOnce([{ sum_call: '800000', sum_put: '200000' }]);
     // 4. fetchEntryPx
@@ -356,9 +379,7 @@ describe('detectCallLottery — v3 strict filter cascade', () => {
 
   it('rejects when gex_dollars >= 1e9 (mature wall)', async () => {
     mockSql.mockResolvedValueOnce([WONCE_CANDIDATE]);
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '2500000000', call_ratio: '1.0' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('2500000000', '1.0')]);
     const fires = await detectCallLottery('2026-05-18');
     expect(fires).toHaveLength(0);
   });
@@ -380,14 +401,22 @@ describe('detectCallLottery — v3 strict filter cascade', () => {
     expect(mockSql).toHaveBeenCalledTimes(2);
   });
 
+  it('rejects a row a bad ladder wrote, before any later query runs', async () => {
+    mockSql.mockResolvedValueOnce([WONCE_CANDIDATE]);
+    mockSql.mockResolvedValueOnce([gexHit('-974008661', '-3.58', 9)]);
+
+    const fires = await detectCallLottery('2026-05-18');
+
+    expect(fires).toEqual([]);
+    expect(mockSql).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps a Date captured_at as the fire time (Neon returns TIMESTAMPTZ as a Date)', async () => {
     const capturedAt = new Date('2026-05-18T18:43:12Z');
     mockSql.mockResolvedValueOnce([
       { ...WONCE_CANDIDATE, captured_at: capturedAt },
     ]);
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '-974008661', call_ratio: '-3.58' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('-974008661', '-3.58')]);
     mockSql.mockResolvedValueOnce([{ sum_call: '800000', sum_put: '200000' }]);
     mockSql.mockResolvedValueOnce([{ price: '0.10' }]);
     mockSql.mockResolvedValueOnce([vixRow('18.31')]);
@@ -418,9 +447,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
     // gex_target for 7105 — the call_ratio must pass the gate: from -1 to 0,
     // or above 1/1.5 and at most 1
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '500000000', call_ratio: '0.8' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('500000000', '0.8')]);
     // Entry price (cheap)
     mockSql.mockResolvedValueOnce([{ price: '0.42' }]);
     // VIX
@@ -444,9 +471,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
     mockSql.mockResolvedValueOnce([
       { ...APRIL23_CANDIDATE, greek_post: 423000 },
     ]);
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '100000000', call_ratio: '-0.5' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('100000000', '-0.5')]);
     mockSql.mockResolvedValueOnce([{ price: '0.50' }]);
     mockSql.mockResolvedValueOnce([vixRow('20.5')]);
 
@@ -456,9 +481,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
 
   it('rejects when calls outweigh puts by 3 to 1 (call-dominated wing)', async () => {
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '500000000', call_ratio: '0.5' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('500000000', '0.5')]);
     const fires = await detectPutLottery('2026-04-23');
     expect(fires).toHaveLength(0);
   });
@@ -470,9 +493,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
   async function firesWith(callRatio: string | null): Promise<boolean> {
     mockSql.mockReset();
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '500000000', call_ratio: callRatio },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('500000000', callRatio)]);
     mockSql.mockResolvedValueOnce([{ price: '0.42' }]);
     mockSql.mockResolvedValueOnce([vixRow('20.5')]);
     return (await detectPutLottery('2026-04-23')).length === 1;
@@ -551,6 +572,16 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
     expect(mockSql).toHaveBeenCalledTimes(2);
   });
 
+  it('rejects a row a bad ladder wrote, before the entry price is fetched', async () => {
+    mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
+    mockSql.mockResolvedValueOnce([gexHit('500000000', '0.8', 9)]);
+
+    const fires = await detectPutLottery('2026-04-23');
+
+    expect(fires).toEqual([]);
+    expect(mockSql).toHaveBeenCalledTimes(2);
+  });
+
   it('rejects when strike >= spot (above-spot for puts)', async () => {
     mockSql.mockResolvedValueOnce([
       { ...APRIL23_CANDIDATE, strike: 7200, spot_at_event: 7142.45 },
@@ -569,9 +600,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
 
   it('rejects when entry_px > ENTRY_PX_MAX ($1.00 hard filter)', async () => {
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '500000000', call_ratio: '0.8' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('500000000', '0.8')]);
     mockSql.mockResolvedValueOnce([{ price: '2.50' }]); // > $1 → hard reject
 
     const fires = await detectPutLottery('2026-04-23');
@@ -580,9 +609,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
 
   it('rejects when entry_px is null (no trade within 5min of fire)', async () => {
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '500000000', call_ratio: '0.8' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('500000000', '0.8')]);
     mockSql.mockResolvedValueOnce([]); // fetchEntryPx → no row
 
     const fires = await detectPutLottery('2026-04-23');
@@ -618,16 +645,12 @@ describe('detectCallLotteryAllForDate — historical backfill variant', () => {
     // fetchAllCandidatesForExpiry returns both rows
     mockSql.mockResolvedValueOnce([slot1, slot2]);
     // Per-slot augmentation calls (gex, qqq, entry, vix) — slot1 first
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '-500000000', call_ratio: '0.5' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('-500000000', '0.5')]);
     mockSql.mockResolvedValueOnce([{ sum_call: '600000', sum_put: '400000' }]);
     mockSql.mockResolvedValueOnce([{ price: '0.15' }]);
     mockSql.mockResolvedValueOnce([vixRow('17.5')]);
     // slot2
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '-974008661', call_ratio: '-3.58' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('-974008661', '-3.58')]);
     mockSql.mockResolvedValueOnce([{ sum_call: '800000', sum_put: '200000' }]);
     mockSql.mockResolvedValueOnce([{ price: '0.10' }]);
     mockSql.mockResolvedValueOnce([vixRow('18.31')]);
@@ -665,9 +688,7 @@ describe('detectCallLotteryAllForDate — historical backfill variant', () => {
     };
     mockSql.mockResolvedValueOnce([ok, rejected]);
     // Only the ok row should reach augmentation
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '-500000000', call_ratio: '0.7' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('-500000000', '0.7')]);
     mockSql.mockResolvedValueOnce([{ sum_call: '600000', sum_put: '400000' }]);
     mockSql.mockResolvedValueOnce([{ price: '0.20' }]);
     mockSql.mockResolvedValueOnce([vixRow('20.1')]);
@@ -702,15 +723,11 @@ describe('detectPutLotteryAllForDate — historical backfill variant', () => {
     };
     mockSql.mockResolvedValueOnce([slot1, slot2]);
     // slot1 augmentation
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '300000000', call_ratio: '-0.6' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('300000000', '-0.6')]);
     mockSql.mockResolvedValueOnce([{ price: '0.42' }]);
     mockSql.mockResolvedValueOnce([vixRow('20.5')]);
     // slot2 augmentation
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '200000000', call_ratio: '0.8' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('200000000', '0.8')]);
     mockSql.mockResolvedValueOnce([{ price: '0.60' }]);
     mockSql.mockResolvedValueOnce([vixRow('21.0')]);
 
@@ -744,16 +761,12 @@ describe('detectPutLotteryAllForDate — historical backfill variant', () => {
     };
     mockSql.mockResolvedValueOnce([ok, tooCallHeavy]);
     // ok row passes
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '300000000', call_ratio: '0.8' },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('300000000', '0.8')]);
     mockSql.mockResolvedValueOnce([{ price: '0.30' }]);
     mockSql.mockResolvedValueOnce([vixRow('20.0')]);
     // tooCallHeavy row's calls outweigh its puts, but not by more than 5 to 1
     // → filtered before entry_px / vix lookups
-    mockSql.mockResolvedValueOnce([
-      { gex_dollars: '300000000', call_ratio: String(1 / 1.9) },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('300000000', String(1 / 1.9))]);
 
     const fires = await detectPutLotteryAllForDate('2026-04-22');
     expect(fires).toHaveLength(1);
