@@ -16,7 +16,7 @@
  *   3. day-open reference bar (ts >= 9:30 ET)
  *   4. volume baseline: the average over past sessions' same stretch, and how
  *      many sessions counted
- *   5. today's volume
+ *   5. today's volume, and how many cash-session minutes have a bar
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -74,7 +74,10 @@ function queueRows(rows: Rows = {}) {
     )
     .mockResolvedValueOnce(rows.dayOpen ?? [{ close: '5600', ts: DAY_OPEN_TS }])
     .mockResolvedValueOnce(rows.avgVol ?? [{ avg_vol: '100000', sessions: 20 }])
-    .mockResolvedValueOnce(rows.todayVol ?? [{ today_vol: '120000' }]);
+    .mockResolvedValueOnce(
+      // 150 minutes from the open to the default latest bar, none missing.
+      rows.todayVol ?? [{ today_vol: '120000', cash_bars: 150 }],
+    );
 }
 
 /** Assert the result is fresh and return its snapshot. */
@@ -285,7 +288,7 @@ describe('computeSnapshot', () => {
         { close: '5600', ts: '2026-04-02T13:42:00.000Z' },
       ])
       .mockResolvedValueOnce([{ avg_vol: '100000', sessions: 20 }])
-      .mockResolvedValueOnce([{ today_vol: '5000' }]);
+      .mockResolvedValueOnce([{ today_vol: '5000', cash_bars: 10 }]);
 
     const snap = expectFresh(await computeSnapshot('ES', TRADE_DATE, at));
 
@@ -303,7 +306,7 @@ describe('computeSnapshot', () => {
       ])
       .mockResolvedValueOnce([{ close: '5600', ts: DAY_OPEN_TS }])
       .mockResolvedValueOnce([{ avg_vol: null, sessions: 0 }])
-      .mockResolvedValueOnce([{ today_vol: null }]);
+      .mockResolvedValueOnce([{ today_vol: null, cash_bars: 0 }]);
 
     const snap = expectFresh(await computeSnapshot('ES', TRADE_DATE, preOpen));
 
@@ -373,6 +376,14 @@ describe('computeSnapshot', () => {
       expect(snap.volumeRatio).toBeNull();
     },
   );
+
+  it("gives no volume ratio when today's row has no bar count", async () => {
+    queueRows({ todayVol: [{ today_vol: '120000' }] });
+
+    const snap = expectFresh(await computeSnapshot('ES', TRADE_DATE, AT));
+
+    expect(snap.volumeRatio).toBeNull();
+  });
 
   // ── Failure modes (R4) ──────────────────────────────────────
 

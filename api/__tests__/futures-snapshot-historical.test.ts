@@ -220,7 +220,8 @@ function setupHistoricalDispatch(opts: {
       }
 
       if (query.includes('SUM(volume) AS today_vol')) {
-        return Promise.resolve([{ today_vol: data.todayVol }]);
+        // A whole day's bar count: no run here is short of bars.
+        return Promise.resolve([{ today_vol: data.todayVol, cash_bars: 390 }]);
       }
 
       return Promise.resolve([]);

@@ -570,7 +570,7 @@ Counts come from the run logs and reports kept locally under `docs/tmp/` (`futur
 - The CL prices of 07-17 to 07-21 (real CLQ6 prints, fresh).
 - GC rows in scope with a stale price bar outside the band, not in the owner's decision: August 6 (none equal to their bar's close), September 1 (equal).
 
-**Formula note.** `computeSnapshot`'s 20-day volume base averages the sums of UTC days (`api/_lib/futures-derive.ts:273-303`), so a Sunday-evening session and the current partial day each count as a day, and the oldest day of the window is partial too. Not changed here. Fixed on 2026-12-31: the ratio is today's volume from the 9:30 ET open over the average volume of the same stretch in the 20 full cash sessions before the trade date (no early closes), and null when fewer than 10 of them have a bar in it or when the trade date is not a trading day.
+**Formula note.** `computeSnapshot`'s 20-day volume base averages the sums of UTC days (`computeSnapshot` in `api/_lib/futures-derive.ts`), so a Sunday-evening session and the current partial day each count as a day, and the oldest day of the window is partial too. Not changed here. Fixed on 2026-12-31: the ratio is today's volume from the 9:30 ET open through the newest bar used over the average volume of the same stretch in the 20 full cash sessions before the trade date (no early closes), and null when fewer than 10 of them have a bar in it, when today has bars for under 90% of its cash-session minutes so far, or when the trade date is not a trading day.
 
 ## Rollout order
 

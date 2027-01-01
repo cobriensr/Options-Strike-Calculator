@@ -9,10 +9,12 @@
  *
  * Key invariants:
  *   - The volume ratio compares like with like: today's volume from the
- *     9:30 ET cash open, against the average over the same number of minutes
- *     after the open in the full cash sessions before the trade date. A trade
- *     date that is not a trading day (a weekend, a holiday) has no cash open,
- *     so it has no ratio, whatever Globex traded.
+ *     9:30 ET cash open through the newest bar used, against the average over
+ *     the same number of minutes after the open in the full cash sessions
+ *     before the trade date. A trade date that is not a trading day (a
+ *     weekend, a holiday) has no cash open, so it has no ratio, whatever
+ *     Globex traded. Nor is there one when today has bars for under 90% of
+ *     its cash-session minutes so far: a hole would read as light volume.
  *   - "Latest bar" is the most recent bar that has closed by `at`
  *     (`ts <= at - 60 s`), NOT the absolute latest bar for the symbol.
  *     This is what makes the historical picker correct — walking back in
@@ -33,6 +35,7 @@ import { getDb } from './db.js';
 import logger from './logger.js';
 import { getETMarketOpenUtcIso } from '../../src/utils/timezone.js';
 import {
+  cashSessionMinutes,
   getEarlyCloseHourET,
   isTradingDay,
   priorTradingDay,
@@ -102,6 +105,14 @@ const VOLUME_BASELINE_SESSIONS = 20;
  * average of a few days says little.
  */
 const VOLUME_MIN_SESSIONS = 10;
+
+/**
+ * Of today's cash-session minutes so far, the percent that need a bar for a
+ * volume ratio. A bar exists only for a minute with a print, so a quiet minute
+ * counts as missing. A cash session that ends under this has no ratio all
+ * evening.
+ */
+const VOLUME_MIN_TODAY_BARS_PCT = 90;
 
 export type FuturesSymbol = (typeof FUTURES_SYMBOLS)[number];
 
@@ -196,8 +207,10 @@ function fullSessionOpensBefore(tradeDate: string, n: number): string[] {
  * @param at        The "now" moment from the caller's perspective. The
  *                  latest bar is the most recent bar that has closed by
  *                  `at` (`ts <= at - 60 s`). Today's volume runs from the
- *                  open through that same bar, and the baseline covers as
- *                  many minutes after each past open.
+ *                  open through that bar, and the baseline covers as many
+ *                  minutes after each past open, so a late feed shortens both
+ *                  sides alike. Too many missing cash-session minutes today
+ *                  give no ratio (VOLUME_MIN_TODAY_BARS_PCT).
  * @returns         `fresh` with the snapshot, `stale` when the latest closed
  *                  bar is more than MAX_BAR_AGE_MS older than `at`, or
  *                  `missing` when there is no such bar. DB errors reject.
@@ -306,11 +319,13 @@ export async function computeSnapshot(
   );
 
   // Baseline: the same stretch of each past session, from its own 9:30 ET open
-  // to as many minutes after it as today's runs, both ends included. One index
-  // range scan of (symbol, ts) per session. A session with no bar in its
-  // stretch sums to NULL, which AVG and COUNT skip. Before today's open each
-  // stretch ends before it starts, so no session counts.
-  const elapsedMs = closedMs - dayOpenMs;
+  // to as many minutes after it as the newest bar used is after today's, both
+  // ends included. One index range scan of (symbol, ts) per session. A session
+  // with no bar in its stretch sums to NULL, which AVG and COUNT skip. Before
+  // today's open each stretch ends before it starts, so no session counts.
+  // A past session with a hole counts as it is: the gap repair
+  // (backfill-futures-gaps) fills it by the next morning.
+  const elapsedMs = latestMs - dayOpenMs;
   const opens = fullSessionOpensBefore(tradeDate, VOLUME_BASELINE_SESSIONS);
   const ends = opens.map((open) =>
     new Date(new Date(open).getTime() + elapsedMs).toISOString(),
@@ -328,26 +343,38 @@ export async function computeSnapshot(
     ) s
   `;
 
-  // Today's volume, through the last closed bar.
+  // Today's volume through that same bar (one that landed since the first query
+  // would count on this side only), and how many of the cash-session minutes
+  // have a bar.
+  const cashMinutes = cashSessionMinutes(tradeDate);
+  const cashEndTs = new Date(dayOpenMs + cashMinutes * 60_000).toISOString();
   const todayVolRows = await sql`
-    SELECT SUM(volume) AS today_vol
+    SELECT SUM(volume) AS today_vol,
+           COUNT(*) FILTER (WHERE ts < ${cashEndTs})::int AS cash_bars
     FROM futures_bars
     WHERE symbol = ${symbol}
       AND ts >= ${dayOpenTs}
-      AND ts <= ${closedIso}
+      AND ts <= ${latestTs}
   `;
+  // From the open through the newest bar used, both included. Capped at the
+  // cash session: the 16:00-17:00 CT break must not blank the evening.
+  const expectedBars = Math.min(cashMinutes, elapsedMs / 60_000 + 1);
 
   let volumeRatio: number | null = null;
   const baseline = baselineRows[0];
+  const today = todayVolRows[0];
   // A day with no cash session has no open to count from: its overnight volume
   // would be set against stretches that hold whole cash sessions.
   if (
     isTradingDay(tradeDate) &&
     Number(baseline?.sessions) >= VOLUME_MIN_SESSIONS &&
-    todayVolRows[0]?.today_vol
+    // Asked as "enough bars", so a missing count gives no ratio.
+    Number(today?.cash_bars) * 100 >=
+      expectedBars * VOLUME_MIN_TODAY_BARS_PCT &&
+    today?.today_vol
   ) {
     const avgVol = Number.parseFloat(String(baseline!.avg_vol));
-    const todayVol = Number.parseFloat(String(todayVolRows[0].today_vol));
+    const todayVol = Number.parseFloat(String(today.today_vol));
     if (avgVol > 0) {
       volumeRatio = todayVol / avgVol;
     }

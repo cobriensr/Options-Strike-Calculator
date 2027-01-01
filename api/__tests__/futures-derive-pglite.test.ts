@@ -9,9 +9,10 @@
  * the previous minute is used. uw-stream writes a minute's bar only after that
  * minute closes, so this is the set the live cron has always seen.
  *
- * The volume ratio: today's volume from the 9:30 ET open, over the average
- * volume of the same stretch (the same number of minutes after each open) in
- * the 20 full cash sessions before the trade date.
+ * The volume ratio: today's volume from the 9:30 ET open through the newest bar
+ * used, over the average volume of the same stretch (the same number of minutes
+ * after each open) in the 20 full cash sessions before the trade date. It is
+ * null when today has bars for under 90% of its cash-session minutes so far.
  *
  * The session runs in UTC like Neon. Every open is written out here (13:30Z
  * under EDT, 14:30Z under EST), so a wrong open in the code cannot also move
@@ -32,12 +33,23 @@ import { PGlite } from '@electric-sql/pglite';
 
 import { applyMigration, neonOverPglite } from './pglite-migrations';
 
-const holder = vi.hoisted(() => ({ pg: null as PGliteType | null }));
+const holder = vi.hoisted(() => ({
+  pg: null as PGliteType | null,
+  /** Runs once, after the next query has answered. */
+  afterNextQuery: null as (() => Promise<void>) | null,
+}));
 
 vi.mock('../_lib/db.js', () => ({
   getDb: () => {
     if (!holder.pg) throw new Error('pglite not started');
-    return neonOverPglite(holder.pg);
+    const sql = neonOverPglite(holder.pg);
+    return async (strings: TemplateStringsArray, ...params: unknown[]) => {
+      const rows = await sql(strings, ...params);
+      const land = holder.afterNextQuery;
+      holder.afterNextQuery = null;
+      await land?.();
+      return rows;
+    };
   },
 }));
 
@@ -99,6 +111,13 @@ async function session(
   );
 }
 
+/**
+ * A bar of no volume in each minute from `from` to `to`: the minutes are whole,
+ * and no sum changes.
+ */
+const filler = (from: number, to: number): Profile =>
+  Array.from({ length: to - from + 1 }, (_, i) => [from + i, 0] as const);
+
 async function snapshot(tradeDate: string, at: string): Promise<SnapshotRow> {
   const result = await computeSnapshot('ES', tradeDate, new Date(at));
   expect(result.kind).toBe('fresh');
@@ -132,10 +151,12 @@ describe('computeSnapshot on real SQL (pglite): closed bars only', () => {
       await session(`${date}T13:30:00Z`, [
         [0, 50],
         [1, 50],
+        ...filler(2, 59),
         [60, 50],
         [61, 50],
       ]);
     }
+    await session('2026-04-14T13:30:00Z', filler(2, 59));
     await bar('2026-04-14T13:30:00Z', 7000, 100); // day-open bar
     await bar('2026-04-14T13:31:00Z', 7000, 100); // hour-ago reference
     await bar('2026-04-14T14:30:00Z', 7005, 100); // last closed bar at 14:31:30
@@ -261,17 +282,30 @@ const SESSIONS_BEFORE_DEC_3 = [
 const estOpen = (date: string): string => `${date}T14:30:00Z`;
 
 /**
- * A made-up day on a 5-minute grid: thin from 18:00 ET the evening before,
- * busy in the first half hour, quiet through the middle, busy into the close.
+ * A made-up day: thin from 18:00 ET the evening before (a bar every 5 minutes),
+ * then a bar a minute from the open to 16:00 ET, busy in the first half hour,
+ * quiet through the middle, busy into the close.
  */
-const DAY: Profile = Array.from({ length: (390 + 930) / 5 + 1 }, (_, i) => {
-  const minute = -930 + i * 5;
-  let volume = 300;
-  if (minute < 0) volume = 40;
-  else if (minute < 30) volume = 900;
-  else if (minute >= 330) volume = 700;
-  return [minute, volume] as const;
-});
+const DAY: Profile = [
+  ...Array.from({ length: 930 / 5 }, (_, i) => [-930 + i * 5, 40] as const),
+  ...Array.from({ length: 391 }, (_, minute) => {
+    let volume = 300;
+    if (minute < 30) volume = 900;
+    else if (minute >= 330) volume = 700;
+    return [minute, volume] as const;
+  }),
+];
+
+/** DAY's bars from the open through `minute`, without the overnight ones. */
+const cashThrough = (minute: number): Profile =>
+  DAY.filter(([m]) => m >= 0 && m <= minute);
+
+/** DAY's bars through `minute`. */
+const through = (minute: number): Profile => DAY.filter(([m]) => m <= minute);
+
+/** A bar of volume 40 in each minute from `from` to `to`, after the close. */
+const evening = (from: number, to: number): Profile =>
+  Array.from({ length: to - from + 1 }, (_, i) => [from + i, 40] as const);
 
 /** Bars before the open only: nothing in any stretch. */
 const OVERNIGHT_ONLY: Profile = [[-601, 1000]];
@@ -340,17 +374,13 @@ describe('computeSnapshot on real SQL (pglite): volume ratio', () => {
     await seed(SESSIONS_BEFORE_DEC_3, [
       [-1, 500],
       [0, 10],
+      ...filler(1, 59),
       [60, 10],
       [61, 1000],
     ]);
     await seed(
       ['2026-12-03'],
-      [
-        [-1, 500],
-        [0, 10],
-        [60, 30],
-        [61, 1000],
-      ],
+      [[-1, 500], [0, 10], ...filler(1, 59), [60, 30], [61, 1000]],
     );
 
     // 09:31:00 CT: the last closed bar is minute 60 after the open.
@@ -461,5 +491,133 @@ describe('computeSnapshot on real SQL (pglite): volume ratio', () => {
 
     // 08:00 CT, half an hour before the open.
     expect(await ratioAt('2026-12-03T14:00:00Z')).toBeNull();
+  });
+
+  // ── A late feed: both sides end at the newest bar used ──
+
+  it('reads 1.0 with the feed stalled after the 9:31 ET bar', async () => {
+    await seed(SESSIONS_BEFORE_DEC_3);
+    await seed(['2026-12-03'], through(1));
+
+    // 08:45 CT: the newest bar is 14 minutes old, still fresh.
+    expect(await ratioAt('2026-12-03T14:45:00Z')).toBeCloseTo(1, 10);
+  });
+
+  it('reads 1.0 a second after the minute, before that minute has landed', async () => {
+    await seed(SESSIONS_BEFORE_DEC_3);
+    await seed(['2026-12-03'], through(208));
+
+    // The bar of 17:59Z has closed and is not there yet.
+    expect(await ratioAt('2026-12-03T18:00:01Z')).toBeCloseTo(1, 10);
+  });
+
+  it('does not count a bar that lands after the latest one was read', async () => {
+    await seed(SESSIONS_BEFORE_DEC_3);
+    await seed(['2026-12-03'], through(208));
+    holder.afterNextQuery = () => bar('2026-12-03T17:59:00Z', 7000, 1_000_000);
+
+    const snap = await snapshot('2026-12-03', '2026-12-03T18:00:00Z');
+
+    expect(snap.latestTs).toBe('2026-12-03T17:58:00.000Z');
+    expect(snap.volumeRatio).toBeCloseTo(1, 10);
+  });
+
+  // ── A hole in today's bars ──
+
+  it('gives no ratio after a hole from the open, and keeps price and 1h change', async () => {
+    await seed(SESSIONS_BEFORE_DEC_3);
+    // The feed is down from 9:30 to 12:00 ET (minute 150).
+    await seed(
+      ['2026-12-03'],
+      DAY.filter(([m]) => m < 0 || (m >= 150 && m <= 214 && m !== 155)),
+    );
+    await bar('2026-12-03T17:05:00Z', 7010, 300); // 12:05 ET
+    await bar('2026-12-03T18:05:00Z', 7010, 300); // 13:05 ET
+
+    // 12:06 ET: 6 of 156 minutes. The hour before is inside the hole.
+    const back = await snapshot('2026-12-03', '2026-12-03T17:06:00Z');
+    expect(back.volumeRatio).toBeNull();
+    expect(back.price).toBe(7010);
+    expect(back.change1hPct).toBeNull();
+    expect(back.changeDayPct).toBeNull();
+
+    // 13:06 ET: 66 of 216 minutes, and the hour before has bars again.
+    const later = await snapshot('2026-12-03', '2026-12-03T18:06:00Z');
+    expect(later.volumeRatio).toBeNull();
+    expect(later.price).toBe(7010);
+    expect(later.change1hPct).toBeCloseTo((10 / 7000) * 100, 10);
+  });
+
+  it('gives a ratio with bars for 90% of the minutes, and none with one bar fewer', async () => {
+    await seed(SESSIONS_BEFORE_DEC_3);
+    // 100 minutes so far (the newest bar is minute 99), 10 of them missing.
+    await seed(
+      ['2026-12-03'],
+      cashThrough(99).filter(([m]) => m === 0 || m > 10),
+    );
+
+    // Today: 20 bars of 900 and 70 of 300, over 30 of 900 and 70 of 300.
+    expect(await ratioAt('2026-12-03T16:10:00Z')).toBeCloseTo(
+      39_000 / 48_000,
+      10,
+    );
+
+    await pg.query(
+      `DELETE FROM futures_bars WHERE ts = '2026-12-03T14:41:00Z'`,
+    );
+
+    expect(await ratioAt('2026-12-03T16:10:00Z')).toBeNull();
+
+    // The newest bar's own minute is one of the minutes: 90 bars of 101.
+    await bar('2026-12-03T16:10:00Z', 7000, 300);
+
+    expect(await ratioAt('2026-12-03T16:11:00Z')).toBeNull();
+  });
+
+  it('asks only cash-session minutes of an evening run', async () => {
+    await seed(SESSIONS_BEFORE_DEC_3, cashThrough(389));
+    // The whole cash session, then 18:00 to 18:59 ET.
+    await seed(['2026-12-03'], [...cashThrough(389), ...evening(510, 569)]);
+
+    // 18:00 CT: 2,400 contracts on top of the cash session's 159,000.
+    expect(await ratioAt('2026-12-04T00:00:00Z')).toBeCloseTo(
+      161_400 / 159_000,
+      10,
+    );
+  });
+
+  it('asks only the minutes to 13:00 ET of an early close', async () => {
+    const earlier = SESSIONS_BEFORE_DEC_3.filter((date) => date < '2026-11-27');
+    await seed(earlier, cashThrough(389));
+    // 11-27 closes early. Bars run on to 13:44 ET, as a root that trades past
+    // the cash close would have them.
+    await seed(['2026-11-27'], cashThrough(254));
+
+    expect(await ratioAt('2026-11-27T18:45:00Z', '2026-11-27')).toBeCloseTo(
+      1,
+      10,
+    );
+  });
+
+  it('keeps a hole in the cash session a hole after the evening bars arrive', async () => {
+    await seed(SESSIONS_BEFORE_DEC_3, cashThrough(389));
+    // 9:30 to 11:59 ET, then nothing until 18:00: 150 of 390 cash minutes,
+    // and 450 bars in all.
+    await seed(['2026-12-03'], [...cashThrough(149), ...evening(510, 809)]);
+
+    expect(await ratioAt('2026-12-04T04:00:00Z')).toBeNull();
+  });
+
+  // The gap repair fills a past session by the next morning, so no check there.
+  it('still counts a past session with a hole', async () => {
+    await seed(SESSIONS_BEFORE_DEC_3.slice(1));
+    await seed([SESSIONS_BEFORE_DEC_3[0]!], cashThrough(29));
+    await seed(['2026-12-03'], through(209));
+
+    // 12:00 CT: 19 sessions of 81,000 and one of 27,000.
+    expect(await ratioAt('2026-12-03T18:00:00Z')).toBeCloseTo(
+      81_000 / ((19 * 81_000 + 27_000) / 20),
+      10,
+    );
   });
 });
