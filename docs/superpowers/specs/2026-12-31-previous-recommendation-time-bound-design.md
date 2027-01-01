@@ -71,7 +71,7 @@ The output format of `getPreviousRecommendation` doesn't change.
 
 ### Phase 1a: the bounded lookup (3 files)
 
-It ships on its own. The new `asOf` parameter is optional, and nothing passes it until 1b. Until then, the read changes in one way: it never returns a review. On a date with nothing else stored, the browser's copy still fills in, as it does today, until 1b. The save changes too: new rows store the mode the call asked for (open question 6).
+It ships on its own. The new `asOf` parameter is optional, and nothing passes it until 1b. Until then, the read changes in one way: it never returns a review, or any other row not stored as `entry` or `midday`. A response that failed the schema can be stored under an off-list label such as `Midday`, and the old midday read could return it. The review read already excluded both. On a date with nothing else stored, the browser's copy still fills in, as it does today, until 1b. The save changes too: new rows store the mode the call asked for (open question 6).
 
 - `api/_lib/db-analyses.ts`: `getPreviousRecommendation(date, currentMode, asOf?: string)`.
   - The SQL selects the date's `entry` and `midday` rows (columns as today), with `ORDER BY created_at DESC LIMIT 50`. 50 is a bound, not a tuning knob: the most entry and midday rows any one date holds is 9 (checked 2026-12-31).
