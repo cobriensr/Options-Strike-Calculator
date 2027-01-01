@@ -246,7 +246,7 @@ That rule says to show the time saved, from existing numbers, before building.
      - the selection holds a file of the `spawn` or `scripts-spawn` project other than `BUILD_FILE_SET_TEST`;
      - it selected more than `APP_LANE_MAX_FILES` for its stage.
    - **How it asks:** it writes a marker file, `LEAVE_LANE_FILE`, in the git dir beside the plan record, holding `{ stage, reason }`, and exits 1. The chain stops there, since its steps are joined with `&&`.
-   - **How `runPlan` reads it:** after an app lane chain ends by itself, the marker means "leave", and no marker means an ordinary result. After an `'unconfirmed'` cap (Design 8), the marker is ignored: the gate doesn't move.
+   - **How `runPlan` reads it:** after an app lane chain ends by itself with a non-zero exit, the marker means "leave", and no marker means an ordinary result. After exit 0 it isn't read: gate-select exits 1 once it has written one, so a marker there can only be a stale one (final-review fix, 2027-01-01). After an `'unconfirmed'` cap (Design 8), the marker is ignored: the gate doesn't move.
    - **No stale markers:** `runPlan` deletes any marker before it starts a chain. A marker found after any other chain is deleted and ignored.
    - **Why a file, not an exit code:** every small exit code is taken (Facts).
 6. **The gate-runs ledger.** `runPlan` appends one JSON line per gate to `gate-runs.jsonl` in the git common dir, with one `appendFileSync` call per line.
@@ -481,7 +481,8 @@ Built by subagent-driven execution of `docs/superpowers/plans/2026-12-29-app-pla
   - Task 4, gate-select asks to leave: pushed as `f52499cfd..f0a5bfce8`.
   - Task 5, review-summary reads a moved gate: `8fe451d92`.
   - Task 6, app plans take the lane: `239fcacac`, pushed 2027-01-01 00:58 CT. It is the switch-on commit: revert it to switch the lane off for app gates, with the two commits Phase 6's "Ship" names.
-  - Final-review fixes, one commit: `cachesWarm` judges the install Node uses (Design 2), a passing lane chain no longer reads a leave request (a stale one could run the gate again in main), and the ledger's `mainHolder` is `cold` for an app gate with cold caches.
+  - Task 7, the docs (CLAUDE.md, `scripts/README.md`, the agent files and this spec): `870ea1a29`, pushed 2027-01-01 01:49 CT.
+  - Final-review fixes, one commit, `9ad20c61a`: `cachesWarm` judges the install Node uses (Design 2), a passing lane chain no longer reads a leave request (a stale one could run the gate again in main), and the ledger's `mainHolder` is `cold` for an app gate with cold caches.
 - **Task 6's picks where the plan was silent:**
   - two move reasons, `its plan no longer fits the small lane` and `its caches are cold`;
   - the lane's label, `small lane`, for an app gate too;
