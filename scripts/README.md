@@ -46,6 +46,14 @@ Recurring:
   npx tsx scripts/repair-vega-spikes.ts --undo-file docs/tmp/vega-spike-repair/backup.json --apply
   ```
 
+- **Refill of the futures volume ratio**: `refill-futures-volume-ratio.ts` makes `futures_snapshots.volume_ratio` of the rows before `--before` hold what `computeSnapshot` gives for that moment, or NULL; every row of a trade date before 2026-08-25 becomes NULL, and rows of other symbols than the app's six are only counted. A dry run reads the bars once, works the ratios out in memory, asks `computeSnapshot` about a sample (any difference fails the run) and writes a plan file; `--apply` writes `volume_ratio` only, 500 rows a statement, only where a row still holds what the dry run read, and exits 1 unless every planned row then holds its new value; `--undo` puts the old values back from the same plan. Keep the plan in the main checkout: the tool refuses a path inside `.worktrees`. It refuses 08:15–15:30 CT on a trading day and 18:00–05:00 CT. Spec: `docs/superpowers/specs/2026-12-31-futures-volume-ratio-refill-design.md`.
+
+  ```bash
+  npx tsx scripts/refill-futures-volume-ratio.ts --before <ISO instant> --plan-out docs/tmp/futures-volume-ratio-refill/plan.json
+  npx tsx scripts/refill-futures-volume-ratio.ts --apply --plan docs/tmp/futures-volume-ratio-refill/plan.json
+  npx tsx scripts/refill-futures-volume-ratio.ts --undo --plan docs/tmp/futures-volume-ratio-refill/plan.json
+  ```
+
 ### Analysis (`analyze_*`, `analyze-*`)
 
 EDA and statistical analyses (Python `analyze_*`, TypeScript `analyze-*`). Outputs land in `docs/tmp/` or are summarized into specs. Usually one-off: once a finding is captured in a spec, the script can be considered done unless underlying data changes.
