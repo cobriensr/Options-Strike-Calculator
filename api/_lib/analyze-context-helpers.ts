@@ -22,8 +22,15 @@ export function formatOI(n: number): string {
  * Parse an entryTime string ("2:55 PM CT" or "2:55 PM ET") on a given date
  * into a UTC ISO string suitable for DB timestamp comparisons.
  *
- * Returns undefined if parsing fails — callers treat undefined as "no cutoff"
- * and return all rows for the day (safe fallback for live runs).
+ * Returns undefined when the time is null, empty or not in that shape. Throws a
+ * RangeError when it is in that shape but makes no real date and time
+ * ("13:00 PM CT", "9:75 AM CT", or a bad `date`).
+ *
+ * Each caller decides what undefined means. Most context reads then apply no
+ * entry-time cutoff, but `buildAnalysisContext` reads no previous
+ * recommendation for a backtest, and `rowEntryMs` (db-analyses.ts) drops the
+ * stored row. `rowEntryMs` also catches the throw; `buildAnalysisContext` does
+ * not, so such an entry time fails the analyze request.
  */
 export function parseEntryTimeAsUtc(
   entryTime: string | null,
