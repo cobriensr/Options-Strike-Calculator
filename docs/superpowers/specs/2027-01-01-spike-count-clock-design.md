@@ -49,49 +49,43 @@ One helper sorts the readings by time, does 1 and 2 for both functions and gives
 
 **What stays:** a day with no pair counts 0. `pcr_spike_count_10ct` still needs `MIN_PCR_ROWS_10CT` readings, and `iv_spike_count` still needs `coversSession`. `countRatioSpikes`'s guard for fewer than 6 rows goes, because the rule no longer counts rows.
 
-### Measured on production, 2026-12-31 (read-only)
+### Measured on every stored reading, 2027-01-01
 
-These figures are step 2 and step 3 alone, in SQL over all 217 days of `flow_ratio_monitor`, without step 1. Step 1 changes a day only where two readings are less than 30 s apart.
+Task 1, run at 15:57 CT: `docs/tmp/spike-count-clock/measure.ts` (untracked) over `flow_ratio_monitor.json`, `iv_monitor.json` and `stored.json`, exported read-only from production. It runs today's functions and a throwaway copy of this rule.
 
-|                        | By rows (stored) | By the clock | Days that differ |
-| ---------------------- | ---------------- | ------------ | ---------------- |
-| `pcr_spike_count`      | 10,275           | 10,072       | 48 of 217        |
-| `pcr_spike_count_10ct` | 3,848            | 3,838        | 15 of 185        |
+|                                                  | By rows (stored) | This rule | Days that differ | Largest change  |
+| ------------------------------------------------ | ---------------- | --------- | ---------------- | --------------- |
+| `pcr_spike_count`, 217 days                      | 10,275           | 10,025    | 50               | 36 to 9 (08-25) |
+| `pcr_spike_count_10ct`, 185 days                 | 3,848            | 3,835     | 15               | 2               |
+| `iv_spike_count`, 19 days that cover the session | 30               | 30        | 0                | none            |
 
-- The recount by rows equals the stored value on every day, so the SQL reads the column the way the code does.
-- 364 of the 10,275 reached back more than 330 s. 249 of them are on 24 of the 33 outage days (07-22 to 09-04).
-- On the outage days together: 263 stored, 55 by the clock. On 08-25: 36 and 9.
-- On 04-02: 66 stored, 98 by the clock, which still counts both sets. Step 1 is for this.
-- `iv_spike_count`: none of its 30 counted spikes reached back more than 330 s.
-
-**Not measured yet: the rule with step 1.** The raw readings are not on disk, and the owner's rule is no Neon query from 18:00 to 05:00 CT. Task 1 measures it, before any code.
+- Today's functions give the stored value on every day of all three columns.
+- **Complete days:** 106 days have no space over 90 s between readings and no two less than 30 s apart. None of them differs.
+- **Outage days** (33, 07-22 to 09-04): 263 stored, 55 by this rule. They are 24 of the 50 days that differ.
+- **04-02:** 66 stored, 60 by this rule. The 390 backfilled readings run 08:30 to 14:59 CT and the 347 live ones 08:25 to 15:05 CT, with holes. Over the minutes both cover, the backfilled set alone gives 57, the live set alone 38 and the two together 56.
+- **The other 25 days that differ** move by 1 to 4.
+- **Readings less than 30 s apart:** 337 on 04-02; 63 on 41 other days, 1 to 4 a day. In 15 of the 63 the first reading came late, over 70 s after the one before it. In the rest a second reading stands beside a normal one; why it was written was not traced.
+- **Readings with no partner:** 1,232 of 72,572 on the 184 days outside the outage. 920 of them are each day's first five.
+- **Write seconds:** :00 on every backfilled day (to 04-01). Live, the median second of a month runs from :10.7 (July) to :52.4 (September on), and the 99th percentile reaches :56.5.
+- **The last 30 sessions** (from 11-18): one day differs, by 1.
 
 ### Known limits
 
 - **A day with many holes gets a low count.** It counts what was seen, not what happened. The outage days keep their low counts until `summer-gap-rebuild-2026-10-29.md` refills them (phase 3) and rebuilds their features (phase 6). That refill can't run yet: `backfill-flow-ratio.mjs` first needs the changes in `2026-11-05-summer-gap-phase3-retrofits.md`.
 - **One missing minute costs one comparison,** so such a day can lose one minute of a fast move.
 - **A run that writes 30 s or more off its usual second** can lose its comparisons, or drop the reading beside it.
-- **A doubled day whose two sets are about 30 s apart** can switch between the sets. On made-up days that moved the count by 0.3 or less on average. The only doubled day known, 04-02, has them about 12 s apart.
+- **A doubled day whose two sets are about 30 s apart** can switch between the sets. On made-up days that moved the count by 0.3 or less on average. The only doubled day is 04-02, where the live set has a median second of :12 and 5% of it is at :50 or later. There the two together give 56 and the backfilled set alone 57.
 - **The live alerts pair differently.** `detectRatioSurge` and `detectRatioROC` in `api/cron/monitor-flow-ratio.ts` are not part of this change.
 
 ## Tasks
 
-### Task 1: measure the rule on the stored readings (read-only, before any code)
+### Task 1: measure the rule on the stored readings. Done 2027-01-01
 
-The export is the only part that waits for 05:00 CT. It writes `flow_ratio_monitor` (date, timestamp, ratio), `iv_monitor` (date, timestamp, volatility, spx_price) and the three stored columns to `docs/tmp/spike-count-clock/` (untracked).
+Results above. The limits set before the run, and how it came out:
 
-Run today's functions and a throwaway copy of the new ones over the files, IV only where `coversSession` holds, and write into this spec:
-
-- the totals and the days that differ for each column, and the largest change;
-- every **complete day** that differs: one with no space over 90 s between readings and no two less than 30 s apart. There should be none;
-- each day with two readings less than 30 s apart, and how many, for both tables;
-- each month's range of write seconds;
-- 04-02 against each of its two sets alone, over the minutes both cover;
-- how many readings of the 184 days outside the outage have none five minutes before;
-- whether any day's `iv_spike_count` changes;
-- how many of the last 30 sessions change.
-
-**Stop and ask the owner** if more than 60 of the 217 days change, or if any day outside 07-22 to 09-04, other than 04-02, moves by more than 5. Both would contradict what the owner was told. If a complete day changes by more than 1, the rule is wrong: fix it and measure again before Task 2.
+- Stop and ask the owner if more than 60 of the 217 days change: 50 do.
+- Stop and ask the owner if a day outside 07-22 to 09-04, other than 04-02, moves by more than 5: the most is 4.
+- The rule is wrong if a complete day changes by more than 1: none changes.
 
 ### Task 2: the rule (code)
 
@@ -115,14 +109,15 @@ Run today's functions and a throwaway copy of the new ones over the files, IV on
   - `pcr_spike_count` and `pcr_spike_count_10ct`: minutes in which the put/call ratio was 0.7 or more away from its value five minutes earlier, up or down. One jump that holds counts about five times.
   - `iv_spike_count`: minutes in which IV was at least 1 vol point above its value five minutes earlier while SPX moved less than 5 points.
 - `ml/README.md` and `docs/ARCHITECTURE.md` only where their words say otherwise.
-- Run the built functions over Task 1's files. They must give Task 1's numbers.
+- Run the built functions over Task 1's files, IV included. They must give the table under "Measured on every stored reading", day for day.
 
 ### Task 3: the repair tool
 
 `scripts/repair-spike-counts.ts` with `scripts/_lib/spike-counts.ts` and its pglite test, on the template of `repair-iv-single-reading.ts` (`repair-files.ts`, `db-host.ts`): a dry run writes a plan, `--apply --plan` writes a backup and then one UPDATE, `--undo-file` restores.
 
 - It plans `pcr_spike_count` and `pcr_spike_count_10ct` with the exported functions over each date's stored readings, and lists only the dates where a value differs.
-- If Task 1 finds a day whose `iv_spike_count` changes, the tool covers that column too, only on dates that pass `coversSession`. `2026-12-28-uw-iv-capture.md` repairs only the one-reading dates, so nothing else would.
+- It leaves `iv_spike_count` alone: no stored day changes.
+- Its first dry run should list the 50 days and 15 days of Task 1, plus any session since. A different list means the built rule is not the measured one.
 - It changes a number to a number and never fills or clears a null. A date whose stored value is null where the recount gives one is listed, not written.
 - A row is written only while it still holds the old values.
 - It refuses 08:15 to 15:30 CT on a weekday and 18:00 to 05:00 CT, with `refuseWindow` from `scripts/_lib/etf-tide-repair.ts`.
@@ -133,12 +128,12 @@ Why not `repair-morning-features.ts`: it plans 24 columns, so it would mix other
 
 1. A dry run. Three dates are checked by hand against their readings: 04-02, 08-25 and one other day.
 2. `--apply`, then a second dry run that lists no date.
-3. The nightly stored-values check takes normal from a column's last 30 sessions. If Task 1 finds that more than three of those change, each repaired column gets a `Restart` in `nightly/src/stored_values_accepted.py`, in that service's push window. Otherwise it needs none.
+3. No entry in `nightly/src/stored_values_accepted.py`: the nightly check takes normal from a column's last 30 sessions, and one of those changes, by 1.
 
 The repair runs after the deploy. Before it, the daily build, or the rebuild of an earlier day after a net-flow repair (`repairedDaysToRebuild`), could store a count by the old rule again.
 
 ## Open questions
 
 1. **Outage days keep a low count until the refill.** Default: write them. 9 for 08-25 is nearer the truth than 36.
-2. **The two research models.** In the December measurement their input moved by at most 2 on 15 of 185 days; Task 1 restates it. Default: no special rerun. Their next ordinary run reads the repaired values.
+2. **The two research models.** Their input moves by at most 2, on 15 of 185 days. Default: no special rerun. Their next ordinary run reads the repaired values.
 3. **The live IV feed.** Task 11 of `2026-12-28-uw-iv-capture.md` will give the builder one row per minute, where a minute with no new value carries the last one, at most 5 minutes old. So an IV comparison there can span up to 10 minutes. Whether carried rows belong in the count depends on how often the feed sends a value, which is not known before its first session (Monday 01-04). Default: Task 11 decides it from the first five live sessions. If each has a fresh value in at least 90% of its minutes, carried rows are left out, which loses at most about a fifth of the comparisons. If not, they stay in.
