@@ -93,6 +93,13 @@ const toNum = (v: DbNumeric | null | undefined): number =>
 
 const toDate = (v: DbTimestamp): Date => (v instanceof Date ? v : new Date(v));
 
+/**
+ * A log field for a time: its ISO string, or null when there is no time or it
+ * is unreadable (toISOString would throw and turn a refusal into a failed run).
+ */
+const isoOrNull = (d: Date | null): string | null =>
+  d == null || Number.isNaN(d.getTime()) ? null : d.toISOString();
+
 /** YYYY-MM-DD in America/Chicago (matches the trading-day boundary the
  * cron observes — 0DTE expiry rolls at 15:00 CT, not UTC midnight). */
 const isoDate = (d: Date): string =>
@@ -237,11 +244,12 @@ async function fetchCandidates(
  *       real row answers there and both rules pass. Do not re-run the backfill
  *       (scripts/backfill-periscope-lottery-fires.ts) over 2026-05-01 – 07-17
  *       (owner decision 3, 2026-12-31), nor over the September days of the
- *       2026-12-31 cleanup (owner decision 5: 7 of the puts it removes pass
- *       both rules). Either could re-create deleted fires if those days' option
- *       trades were restored; today ws_option_trades keeps 2 days, so the put
- *       filter finds no entry price and writes none of them. No code enforces
- *       this. Record of the 2026-12-28 cleanup: docs/superpowers/specs/
+ *       2026-12-31 cleanup (owner decision 5: 23 of the puts it removes pass
+ *       both rules, 7 of them September fires). Either could re-create deleted
+ *       fires if those days' option trades were restored; today
+ *       ws_option_trades keeps 2 days, so the put filter finds no entry price
+ *       and writes none of them. No code enforces this. Record of the
+ *       2026-12-28 cleanup: docs/superpowers/specs/
  *       live-data-integrity-2026-11-06.md, P2.2's status note, "Widened zero
  *       batch".
  *   (e) A run that stores no ladder at all: judgeLadder's empty, stale and
@@ -359,7 +367,10 @@ function newGexStep(
   return { fireType, live, slotChecks: new Map() };
 }
 
-/** A refusal is a correct no-fire, so it is counted and nothing throws. */
+/**
+ * Counts a refusal, in the live detectors only. A refusal is a correct no-fire,
+ * so nothing throws.
+ */
 function countGexRefusal(
   step: GexStep,
   reason:
@@ -393,7 +404,7 @@ async function readGexForCandidate(
           fireType: step.fireType,
           fireTime: fireTime.toISOString(),
           reason,
-          ladderTs: ladderTs?.toISOString() ?? null,
+          ladderTs: isoOrNull(ladderTs),
           ageSec,
         },
         'periscope lottery slot refused: GEX reading not current',
@@ -411,7 +422,7 @@ async function readGexForCandidate(
         fireTime: fireTime.toISOString(),
         reason: 'strike_row_bad_ladder',
         strike,
-        rowTs: reading.rowTs.toISOString(),
+        rowTs: isoOrNull(reading.rowTs),
       },
       'periscope lottery candidate refused: strike row from a bad ladder',
     );

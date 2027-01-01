@@ -1128,6 +1128,68 @@ describe('the GEX step — feed check, then the strike rule', () => {
     expect(logger.info).toHaveBeenCalledTimes(1);
     expect(Sentry.metrics.count).toHaveBeenCalledTimes(1);
   });
+
+  it.each(FIRE_TYPES)(
+    'a live %s refusal on an unreadable ladder time is a clean no-fire',
+    async (fireType) => {
+      const { candidate, live } = DETECTORS[fireType];
+      mockSql.mockResolvedValueOnce([candidate]);
+      mockSql.mockResolvedValueOnce([{ timestamp: 'not a time' }]);
+
+      await expect(live('2026-05-18')).resolves.toEqual([]);
+
+      expect(logger.info).toHaveBeenCalledWith(
+        {
+          fireType,
+          fireTime: new Date(candidate.captured_at).toISOString(),
+          reason: 'good_ladder_too_old',
+          ladderTs: null,
+          ageSec: Number.NaN,
+        },
+        'periscope lottery slot refused: GEX reading not current',
+      );
+      expect(Sentry.metrics.count).toHaveBeenCalledWith(
+        'periscope_lottery.gex_not_current',
+        1,
+        { attributes: { reason: 'good_ladder_too_old', fire_type: fireType } },
+      );
+    },
+  );
+
+  it.each(FIRE_TYPES)(
+    'a live %s strike refusal on an unreadable row time is a clean no-fire',
+    async (fireType) => {
+      const { candidate, live } = DETECTORS[fireType];
+      mockSql.mockResolvedValueOnce([candidate]);
+      mockSql.mockResolvedValueOnce(currentSlot(candidate.captured_at));
+      mockSql.mockResolvedValueOnce([
+        { ...gexHit('500000000', '0.8', 9), timestamp: 'not a time' },
+      ]);
+
+      await expect(live('2026-05-18')).resolves.toEqual([]);
+
+      expect(logger.info).toHaveBeenCalledWith(
+        {
+          fireType,
+          fireTime: new Date(candidate.captured_at).toISOString(),
+          reason: 'strike_row_bad_ladder',
+          strike: candidate.strike,
+          rowTs: null,
+        },
+        'periscope lottery candidate refused: strike row from a bad ladder',
+      );
+      expect(Sentry.metrics.count).toHaveBeenCalledWith(
+        'periscope_lottery.gex_not_current',
+        1,
+        {
+          attributes: {
+            reason: 'strike_row_bad_ladder',
+            fire_type: fireType,
+          },
+        },
+      );
+    },
+  );
 });
 
 describe('SPX spot lookup — priced by index_price_at on the event ET session date', () => {
