@@ -1,6 +1,6 @@
 # Round-trip backfill for 20 days, May to September 2026
 
-**Status (2026-12-31):** approved by the owner at 19:00 CT (AskUserQuestion). The owner chose the scope at 18:01 CT (AskUserQuestion, "Fridays + 11 days"). Spec review (opus) 18:30 CT: revise, 9 findings for the author, all settled here. Second read (Astra run `20261231-183232-5f14`): 2 real claims, both fixed. Open questions decided: (1) hold 05-26; (2) allow 05-18..05-22 against later references. Phase 0 ran 2027-01-01 16:02–16:16 CT: pass, no tape held, references picked ("Phase 0 results"). Phase 2 ran 16:20–16:35 CT: 15 dates pass every gate, and 05-18, 05-19, 05-20 and 06-10 would be refused, so they are held ("Phase 2 results"). Next: the owner's yes on Phase 3 for the 15, and the owner's call on the four. Nothing is written to production before that yes.
+**Status (2026-12-31):** approved by the owner at 19:00 CT (AskUserQuestion). The owner chose the scope at 18:01 CT (AskUserQuestion, "Fridays + 11 days"). Spec review (opus) 18:30 CT: revise, 9 findings for the author, all settled here. Second read (Astra run `20261231-183232-5f14`): 2 real claims, both fixed. Open questions decided: (1) hold 05-26; (2) allow 05-18..05-22 against later references. Phase 0 ran 2027-01-01 16:02–16:16 CT: pass, no tape held, references picked ("Phase 0 results"). Phase 2 ran 16:20–16:35 CT: 15 dates pass every gate, and 05-18, 05-19, 05-20 and 06-10 would be refused, so they are held ("Phase 2 results"). Owner ~16:53 CT: apply the 15, leave the four empty. Phase 3 ran 16:54–17:01 CT: 29,758 lottery and 939 Silent Boom rows written, none left NULL on the 15 dates ("Phase 3 results"). **Done.**
 
 **Parents:**
 
@@ -292,7 +292,35 @@ Logs: `docs/tmp/round-trip-may-sept-phase0/phase2/` in the main checkout (untrac
 - Both equal the script's values to the last digit.
 - One edge: the tape times prints to the microsecond and the live rows to the millisecond. 933205's trigger print is at .832555 on the tape and its anchor at .832000. Cut to the millisecond, as production stores it, that print sits on the anchor and is left out, which is what the script does. Counted raw, the net would be −0.7269, and the deduct still −3.
 
-**Next:** Phase 3 for the 15 dates, after the owner's yes. The four held dates and 05-26 stay NULL unless the owner picks a way around.
+**Owner, 2027-01-01 ~16:53 CT (AskUserQuestion):** yes to Phase 3 for the 15 dates. The four held dates stay empty ("Leave them empty"), and 05-26 stays held.
+
+## Phase 3 results (2027-01-01, 16:54–17:01 CT)
+
+`--apply` ran one date at a time, in the spec's order (September, then June–July, then late May), with each date's Phase 0 reference pair. Every run exited 0 and wrote its four backup files (`<date>-before.csv`, `-after.csv`, `-silent-boom-before.csv`, `-silent-boom-after.csv`) to the main checkout's untracked `docs/tmp/round-trip-may-sept-phase3/`. Logs are in `logs/` there.
+
+| Target | Lottery written (score changed) | Silent Boom written (score changed) |
+| ------ | ------------------------------- | ----------------------------------- |
+| 09-11  | 580 (104)                       | 34 (1)                              |
+| 09-18  | 759 (124)                       | 54 (1)                              |
+| 09-25  | 607 (163)                       | 49 (2)                              |
+| 06-05  | 1,171 (242)                     | 79 (2)                              |
+| 06-12  | 2,278 (353)                     | 67 (1)                              |
+| 06-18  | 605 (145)                       | 48 (0)                              |
+| 06-26  | 5,376 (997)                     | 112 (4)                             |
+| 06-29  | 4,164 (657)                     | 81 (5)                              |
+| 07-01  | 5,422 (994)                     | 109 (6)                             |
+| 07-02  | 5,823 (1,338)                   | 103 (1)                             |
+| 07-10  | 694 (86)                        | 40 (1)                              |
+| 07-17  | 904 (107)                       | 45 (1)                              |
+| 05-29  | 448 (111)                       | 69 (0)                              |
+| 05-21  | 510 (111)                       | 3 (0)                               |
+| 05-22  | 417 (120)                       | 46 (0)                              |
+
+**Totals:** 29,758 lottery rows written, `combined_score` changed on 5,652; 939 Silent Boom rows written, changed on 25. Both row totals equal Phase 2's targets.
+
+**Neon check (17:02 CT, read-only):** on all 15 dates, no `lottery_finder_fires` or `silent_boom_alerts` row has a NULL `round_trip_net_pct`. The held dates are as Phase 2 left them: 05-18 1,795 + 88, 05-19 744 + 8, 05-20 4,042 + 200, 06-10 3,562 + 83 and 05-26 1,435 + 37 NULL (lottery + Silent Boom).
+
+**Done.** The four refused dates and 05-26 stay NULL, by the owner's decision.
 
 ## Open questions (owner)
 
