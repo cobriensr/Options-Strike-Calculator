@@ -68,14 +68,15 @@ A new block in `ci-split.test.mjs` holds these jobs to `review:steps`, as it doe
 
 `npm run review -- --github`, in a worktree, in place of `npm run review -- --full`. The flag means a full plan. `planFlags` also reads `npm_config_github`, because `npm run review --github`, without the `--`, arrives that way, as `--full` does.
 
-It takes the worktree pipe, so no second gate starts in that worktree, and then a lock of its own: **one GitHub gate at a time.** One gate (7 jobs) beside a push to `main` (12 or more) is already about 20 jobs, and a deploy shouldn't wait for a gate. It never takes the gate lock or the small lane, so local gates run beside it.
+It takes the worktree pipe, so no second gate starts in that worktree, and then a lock of its own: **one GitHub gate at a time.** One gate (7 jobs) beside a push to `main` (12 or more) is already about 20 jobs, and a deploy shouldn't wait for a gate. It never takes the gate lock, so local gates run beside it, and it holds the small lane only while it formats.
 
-1. **Format** with the chain's own `prettier --write` step, because the workflow only checks. If `node_modules` is being replaced by `sync-deps.mjs` at that moment, say so.
+1. **Format** with the chain's own `prettier --write` step, because the workflow only checks. It holds the small lane meanwhile, which `sync-deps.mjs` needs before it replaces `node_modules`. It clears `.cache/` first when a full plan would (`shouldClearCaches`).
 2. **Make the snapshot:** the tree from `workingTree`, in one new commit whose parent is the merge-base with `origin/main` and whose message is always `Gate snapshot`. So only the end state goes out, not the branch's commits or their messages. The commit never lands on a branch.
 3. **Check that snapshot, and refuse** with the reason and what to do instead, when:
    - HEAD is on `main` or detached. The main checkout can hold other sessions' work, and a snapshot would publish it.
-   - The snapshot holds a path that is in neither the index nor HEAD, which is an untracked file. It lists them: stage the ones that belong to the change, and move or ignore the rest. So nothing goes public by accident.
+   - The snapshot holds a path that isn't in the index, which is an untracked file. It lists them: stage the ones that belong to the change, and move or ignore the rest. So nothing goes public by accident.
    - A path that differs between the merge-base and the snapshot is on the local-only list (below).
+   - The push scan isn't set up in this clone, by the same tests `.githooks/pre-commit` makes. There it only warns. Here the scan is the only check before the content is public.
    - Git can't answer one of these questions.
    - `gh` is missing or not logged in, or the snapshot has no `full-gate.yml` (rebase onto `origin/main`).
 
@@ -96,7 +97,7 @@ It takes the worktree pipe, so no second gate starts in that worktree, and then 
 7. **Passed:** seal the snapshot's tree and put it on the record, with the run's id. An edit made while it ran isn't in that tree, so the commit hook blocks it, as it does today.
 8. **Failed:** drop this worktree's older seal, as a local gate does, print the failed steps with the end of their logs, and exit 1.
 9. **No verdict:** keep the older seal, say "no verdict" and why, name the local command, and exit 1. It never starts a local full gate by itself, because that is the load the owner wants gone.
-10. **Clean up:** cancel what is left of the run, then delete the tag. A killed session can't do that, so each GitHub gate also deletes `full-gate/` tags older than a day.
+10. **Clean up:** cancel what is left of the run, then delete the tag. A killed session can't do that. So each GitHub gate, once it holds the lock, first cancels any unfinished run of `full-gate.yml` and deletes every `full-gate/` tag: with one gate at a time, whatever is left belongs to nobody.
 
 It adds its line to `gate-runs.jsonl` with a `github` field (run id, start, end), so the two kinds can be compared.
 
@@ -106,13 +107,14 @@ It adds its line to `gate-runs.jsonl` with a `github` field (run id, start, end)
 
 ### What stays on the PC
 
-| Change                                                                                                                                                                                                                                                                                                                                                                            | Why                                                                   | Enforced by             |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ----------------------- |
-| The gate's own machinery: the `scripts/` files and `.githooks/pre-commit` in `AREA_PATTERNS.global`, except `gate-plan*`; the `scripts` block of `package.json`; and `full-gate.yml`, which would otherwise judge its own change                                                                                                                                                  | A local full gate is also the live test of that code and of the chain | The command refuses     |
-| Files that check a login, token or secret, or keep one out of the logs: `api/auth/`; `schwab.ts`, `auth-*.ts`, `guest-auth.ts`, `secret-*.ts`, `request-scope.ts`, `cron-helpers.ts`, `cron-instrumentation.ts`, `redact-*.ts`, `logger.ts` and `sentry.ts` in `api/_lib/`; `api/ml/analyze-plots.ts`; `api/push/notify.ts`; `src/utils/auth.ts`; `scripts/_lib/schwab-local.mjs` | The snapshot is public before the owner has read the change           | The command refuses     |
-| Any other change that fixes a security hole                                                                                                                                                                                                                                                                                                                                       | The same                                                              | A rule in `CLAUDE.md`   |
-| Ordinary, branch and small-lane gates                                                                                                                                                                                                                                                                                                                                             | Most take 3 min or less here                                          | They don't use the flag |
+| Change                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Why                                                                   | Enforced by             |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ----------------------- |
+| The gate's own machinery: the `scripts/` files and `.githooks/pre-commit` in `AREA_PATTERNS.global`, except `gate-plan*`; the `scripts` block of `package.json`; and everything in `.github/workflows/`, because a pushed tag runs the workflows it carries                                                                                                                                                                                                                                                       | A local full gate is also the live test of that code and of the chain | The command refuses     |
+| Files that check a login, token or secret, or keep one out of the logs: `api/auth/`; `schwab.ts`, `auth-*.ts`, `guest-auth.ts`, `secret-*.ts`, `request-scope.ts`, `cron-helpers.ts`, `cron-instrumentation.ts`, `redact-*.ts`, `logger.ts` and `sentry.ts` in `api/_lib/`; `api/ml/analyze-plots.ts`; `api/push/notify.ts`; `src/utils/auth.ts`; `scripts/_lib/schwab-local.mjs`; `sidecar/src/auth.py`; `uw-stream/src/health.py` and `logger_setup.py`; `sentry_setup.py` in both; `nightly/src/monitoring.py` | The snapshot is public before the owner has read the change           | The command refuses     |
+| Any other change that fixes a security hole                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | The same                                                              | A rule in `CLAUDE.md`   |
+| Ordinary, branch and small-lane gates                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Most take 3 min or less here                                          | They don't use the flag |
 
+- The list is a file of its own, `scripts/_lib/full-gate-paths.mjs`, and the command is `scripts/_lib/full-gate-github.mjs`. The `full-gate` prefix already makes both part of the gate's machinery, so a branch that changes the list can't use its own version of it.
 - `gate-plan*` can move because most edits to it add a path or a test rule, which its own tests cover.
 - The third row can't be checked by code, and an implementer may not know that its change is a security fix. So an implementer uses `--github` only when its brief says so, and the main session decides.
 
@@ -120,7 +122,7 @@ It adds its line to `gate-runs.jsonl` with a `github` field (run id, start, end)
 
 The repo is public. A snapshot can be read by anyone who finds its tag or its commit id, and GitHub's docs say that removed commits can stay reachable by id. Treat it as public for good. Today the same code goes public when it lands on `main`. What is new:
 
-- it goes out before the last review round, and, for trade math and migrations, before the owner's yes. Nothing deploys from it;
+- it goes out before the last review round, and, for trade math, migrations and the research ledger's code, before the owner's yes. Nothing deploys from it;
 - work that is later changed or dropped stays readable.
 
 ## Phases
@@ -137,22 +139,21 @@ The repo is public. A snapshot can be read by anyone who finds its tag or its co
    - Vercel builds the tag: stop, and go back to the owner. CodeQL scans it: count its jobs with the gate's.
    - A push's jobs wait more than 2 min because of a gate: use fewer, longer jobs. If that isn't enough, stop, and go back to the owner.
 
-2. **The workflow lands on `main`,** with its block in `scripts/_lib/ci-split.test.mjs`. Until Phase 4 nothing uses it.
+2. **The workflow lands on `main`,** with its block in `scripts/_lib/ci-split.test.mjs`, and as a `guarded` file in `gate-plan.mjs` whose rule runs that test. Until Phase 4 nothing uses it.
 3. **Two writers and a given tree:** `scripts/_lib/full-gate-record.mjs` (append, and the run id) and `scripts/_lib/review-gate.mjs` (seal a given tree, and the new flag in `planFlags`), with their tests.
-4. **The command:** a new `scripts/_lib/gate-github.mjs`, `scripts/review-gate.mjs`, and in `scripts/_lib/gate-plan.mjs` the local-only list and `full-gate.yml` as a `guarded` file whose rule runs `ci-split.test.mjs`. With their tests.
-   - The list of paths sits in `gate-plan.mjs`. `gate-github.mjs` compares the `scripts` block of `package.json`, because `gate-plan.mjs` makes no git calls.
-   - `gh` is mocked at the module boundary. The tests cover each refusal, an untracked file and a listed file that appear after the first check, each row of the outcome table, a failed run and one without a verdict with an older seal present, an edit made during the run, a run that isn't ours, and both ways of typing the flag.
-   - One test holds the list to the code: every file in `api/` that imports `secretEquals` or `bearerMatches` is on it.
+4. **The command:** the new `full-gate-github.mjs` and `full-gate-paths.mjs`, and `scripts/review-gate.mjs`, with their tests.
+   - `gh` is mocked at the module boundary. The tests cover each refusal, a file whose deletion is staged and that was made again, an untracked file and a listed file that appear after the first check, each row of the outcome table, a failed run and one without a verdict with an older seal present, an edit made during the run, a run that isn't ours, and both ways of typing the flag.
+   - One test holds the list to the code: every file in `api/` and the three services that uses `secretEquals`, `bearerMatches`, `timingSafeEqual` or `compare_digest` is on it.
 5. **The messages and the instructions:** the sentence in `gate-plan.mjs`, `full-gate-record.mjs` and `full-gate-push.mjs`, with their tests, then `CLAUDE.md` ("Commit gate"), `.claude/agents/implementer.md` and `scripts/README.md`.
 6. **Measure,** in the follow-up list, after the first 5 GitHub passes: how many gates moved, how long they took, and the misses. A miss is a local gate, or CI on `main`, that fails on files a GitHub pass had covered. One miss turns the instruction off until it is explained. Five is enough to see whether it works in daily use.
 
-- **Phases 3 to 5 are blocked by the app-lane branch,** which rewrites three of these files and isn't pushed. They start from `main` once it lands. Phases 1 and 2 aren't blocked.
-- Phases 3 to 5 change the gate itself, so their full gates run on the PC.
+- **Phases 2 to 5 are blocked by the app-lane branch,** which rewrites three of these files and isn't pushed. They start from `main` once it lands. Phase 1 isn't blocked.
+- Phases 2 to 5 change the gate itself, so their full gates run on the PC.
 
-**To undo:** make the command refuse every change, with one line in `gate-plan.mjs`, and take the sentence out of the messages. Nothing else depends on it.
+**To undo:** make the command refuse every change, with one line in `full-gate-paths.mjs`, and take the sentence out of the messages. Nothing else depends on it.
 
 ## Questions for the owner
 
-1. **May unfinished work be public a little earlier?** That includes trade math and database migrations you haven't said yes to yet. Default: yes, except the files and the security fixes in the table. For security fixes outside the listed files this is a rule that sessions follow, not a check. If no, this design doesn't work, because GitHub can only test what it can read. The ways around that are a private copy of the repo with paid runners at about half the size (a rough guess is $0.50 a gate), or staying on the PC.
+1. **May unfinished work be public a little earlier?** That includes trade math, database migrations and the research ledger's code that you haven't said yes to yet. Default: yes, except the files and the security fixes in the table. Any of those three can go on the list instead, and then its full gates stay on the PC. For security fixes outside the listed files this is a rule that sessions follow, not a check. If no, this design doesn't work, because GitHub can only test what it can read. The ways around that are a private copy of the repo with paid runners at about half the size (a rough guess is $0.50 a gate), or staying on the PC.
 2. **Use GitHub for every full gate that may move, or only when the PC's queue is busy?** Default: every one. The CPU is the point, and one rule is easier to follow.
-3. **Start now, or first see what the lower CPU priority and the app lane change?** Default: do the trial now, because it touches nothing on `main`, and decide about the rest with its answers. Phases 3 to 5 wait for the app lane anyway.
+3. **Start now, or first see what the lower CPU priority and the app lane change?** Default: do the trial now, because it touches nothing on `main`, and decide about the rest with its answers. Phases 2 to 5 wait for the app lane anyway.
