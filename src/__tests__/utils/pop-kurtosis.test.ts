@@ -13,7 +13,8 @@ import {
 } from '../../utils/calculator';
 import { getKurtosisFactor, DEFAULTS } from '../../constants';
 import type { KurtosisPair } from '../../constants';
-import type { DeltaRow, DeltaTarget } from '../../types';
+import type { DeltaTarget } from '../../types';
+import { rowAtDelta } from '../helpers/delta-rows';
 
 /** Helper: build a symmetric KurtosisPair for tests that don't care about asymmetry */
 const kp = (v: number): KurtosisPair => ({ crash: v, rally: v });
@@ -426,37 +427,35 @@ describe('buildIronCondor adjusted PoP fields', () => {
   const sigma = 0.2;
   const T = calcTimeToExpiry(3);
   const rows = calcAllDeltas(spot, sigma, T, 0.03, 10);
-  const d10 = rows.find(
-    (r): r is DeltaRow => !('error' in r) && r.delta === 10,
-  );
+  const getD10 = () => rowAtDelta(rows, 10);
 
   it('adjustedPoP < probabilityOfProfit when VIX provided', () => {
-    if (!d10) return;
+    const d10 = getD10();
     const ic = buildIronCondor(d10, 25, spot, T, 10, 18);
     expect(ic.adjustedPoP).toBeLessThan(ic.probabilityOfProfit);
   });
 
   it('adjustedPutSpreadPoP < putSpreadPoP', () => {
-    if (!d10) return;
+    const d10 = getD10();
     const ic = buildIronCondor(d10, 25, spot, T, 10, 18);
     expect(ic.adjustedPutSpreadPoP).toBeLessThan(ic.putSpreadPoP);
   });
 
   it('adjustedCallSpreadPoP < callSpreadPoP', () => {
-    if (!d10) return;
+    const d10 = getD10();
     const ic = buildIronCondor(d10, 25, spot, T, 10, 18);
     expect(ic.adjustedCallSpreadPoP).toBeLessThan(ic.callSpreadPoP);
   });
 
   it('higher VIX → lower adjusted PoP', () => {
-    if (!d10) return;
+    const d10 = getD10();
     const lowVix = buildIronCondor(d10, 25, spot, T, 10, 12);
     const highVix = buildIronCondor(d10, 25, spot, T, 10, 28);
     expect(highVix.adjustedPoP).toBeLessThan(lowVix.adjustedPoP);
   });
 
   it('put spread adjustment is more conservative than call spread', () => {
-    if (!d10) return;
+    const d10 = getD10();
     const ic = buildIronCondor(d10, 25, spot, T, 10, 18);
     // Asymmetric kurtosis: crash > rally
     // Put spread PoP should be reduced more than call spread PoP
@@ -508,7 +507,7 @@ describe('strike-delta accuracy', () => {
 
   it('with skew, put strikes are further OTM but delta is still close', () => {
     const result = calcStrikes(spot, sigma, T, 10, 0.05);
-    if (isStrikeError(result)) return;
+    if (isStrikeError(result)) throw new Error(result.error);
 
     const putSigma = sigma * (1 + 0.05);
     const putDelta =
@@ -533,7 +532,7 @@ describe('strike-delta accuracy', () => {
   it('very short T still produces reasonable deltas', () => {
     const shortT = calcTimeToExpiry(0.5);
     const result = calcStrikes(spot, sigma, shortT, 10, 0);
-    if (isStrikeError(result)) return;
+    if (isStrikeError(result)) throw new Error(result.error);
 
     const putDelta =
       calcBSDelta(spot, result.putStrike, sigma, shortT, 'put') * 100;

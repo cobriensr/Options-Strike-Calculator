@@ -11,6 +11,7 @@ import {
   isStrikeError,
 } from '../../utils/calculator';
 import type { DeltaRow } from '../../types';
+import { rowAtDelta } from '../helpers/delta-rows';
 
 describe('Skew: put IV adjustment', () => {
   const spot = 5800;
@@ -307,17 +308,11 @@ describe('calcAllDeltas: Greeks (actual delta & gamma)', () => {
   it('less time → higher gamma at same strike', () => {
     const earlyRows = calcAllDeltas(spot, sigma, calcTimeToExpiry(5), 0, 10);
     const lateRows = calcAllDeltas(spot, sigma, calcTimeToExpiry(2), 0, 10);
-    const early10 = earlyRows.find(
-      (r): r is DeltaRow => !('error' in r) && r.delta === 10,
-    );
-    const late10 = lateRows.find(
-      (r): r is DeltaRow => !('error' in r) && r.delta === 10,
-    );
-    if (early10 && late10) {
-      // Note: strikes move closer with less time, so we compare gamma at the respective snapped strikes
-      // Late gamma at its (closer) snapped strike should be higher
-      expect(late10.putGamma).toBeGreaterThan(early10.putGamma);
-    }
+    const early10 = rowAtDelta(earlyRows, 10);
+    const late10 = rowAtDelta(lateRows, 10);
+    // Note: strikes move closer with less time, so we compare gamma at the respective snapped strikes
+    // Late gamma at its (closer) snapped strike should be higher
+    expect(late10.putGamma).toBeGreaterThan(early10.putGamma);
   });
 });
 
@@ -326,13 +321,10 @@ describe('buildIronCondor', () => {
   const sigma = 0.2;
   const T = calcTimeToExpiry(3);
   const rows = calcAllDeltas(spot, sigma, T, 0, 10);
-  const deltaRow = rows.find(
-    (r): r is DeltaRow => !('error' in r) && r.delta === 10,
-  );
+  const getDeltaRow = () => rowAtDelta(rows, 10);
 
   it('builds valid iron condor legs for 10 delta', () => {
-    expect(deltaRow).toBeDefined();
-    if (!deltaRow) return;
+    const deltaRow = getDeltaRow();
 
     const ic = buildIronCondor(deltaRow, 25, spot, T, 10);
     expect(ic.delta).toBe(10);
@@ -343,7 +335,7 @@ describe('buildIronCondor', () => {
   });
 
   it('long put < short put < short call < long call', () => {
-    if (!deltaRow) return;
+    const deltaRow = getDeltaRow();
     const ic = buildIronCondor(deltaRow, 25, spot, T, 10);
     expect(ic.longPut).toBeLessThan(ic.shortPut);
     expect(ic.shortPut).toBeLessThan(ic.shortCall);
@@ -351,14 +343,14 @@ describe('buildIronCondor', () => {
   });
 
   it('max loss = wing width - credit', () => {
-    if (!deltaRow) return;
+    const deltaRow = getDeltaRow();
     const ic = buildIronCondor(deltaRow, 30, spot, T, 10);
     expect(ic.wingWidthSpx).toBe(30);
     expect(ic.maxLoss).toBeCloseTo(30 - ic.creditReceived, 6);
   });
 
   it('SPY legs are snapped to nearest $0.50', () => {
-    if (!deltaRow) return;
+    const deltaRow = getDeltaRow();
     const ic = buildIronCondor(deltaRow, 25, spot, T, 10);
     expect(Number.isInteger(ic.shortPutSpy * 2)).toBe(true);
     expect(Number.isInteger(ic.longPutSpy * 2)).toBe(true);
@@ -367,7 +359,7 @@ describe('buildIronCondor', () => {
   });
 
   it('works with all wing widths', () => {
-    if (!deltaRow) return;
+    const deltaRow = getDeltaRow();
     for (const w of [5, 10, 15, 20, 25, 30, 50]) {
       const ic = buildIronCondor(deltaRow, w, spot, T, 10);
       expect(ic.shortPut - ic.longPut).toBe(w);
@@ -385,40 +377,40 @@ describe('buildIronCondor', () => {
   });
 
   it('credit received is positive', () => {
-    if (!deltaRow) return;
+    const deltaRow = getDeltaRow();
     const ic = buildIronCondor(deltaRow, 25, spot, T, 10);
     expect(ic.creditReceived).toBeGreaterThan(0);
   });
 
   it('max profit equals credit received', () => {
-    if (!deltaRow) return;
+    const deltaRow = getDeltaRow();
     const ic = buildIronCondor(deltaRow, 25, spot, T, 10);
     expect(ic.maxProfit).toBe(ic.creditReceived);
   });
 
   it('max loss is positive and less than wing width', () => {
-    if (!deltaRow) return;
+    const deltaRow = getDeltaRow();
     const ic = buildIronCondor(deltaRow, 25, spot, T, 10);
     expect(ic.maxLoss).toBeGreaterThan(0);
     expect(ic.maxLoss).toBeLessThan(25);
   });
 
   it('return on risk is between 0 and 1', () => {
-    if (!deltaRow) return;
+    const deltaRow = getDeltaRow();
     const ic = buildIronCondor(deltaRow, 25, spot, T, 10);
     expect(ic.returnOnRisk).toBeGreaterThan(0);
     expect(ic.returnOnRisk).toBeLessThan(1);
   });
 
   it('breakeven low < short put and breakeven high > short call', () => {
-    if (!deltaRow) return;
+    const deltaRow = getDeltaRow();
     const ic = buildIronCondor(deltaRow, 25, spot, T, 10);
     expect(ic.breakEvenLow).toBeLessThan(ic.shortPut);
     expect(ic.breakEvenHigh).toBeGreaterThan(ic.shortCall);
   });
 
   it('breakevens use per-side credit, not total IC credit', () => {
-    if (!deltaRow) return;
+    const deltaRow = getDeltaRow();
     const ic = buildIronCondor(deltaRow, 25, spot, T, 10);
     // breakEvenLow = shortPut - putSpreadCredit (NOT shortPut - totalCredit)
     expect(ic.breakEvenLow).toBeCloseTo(ic.shortPut - ic.putSpreadCredit, 8);
@@ -431,7 +423,7 @@ describe('buildIronCondor', () => {
   });
 
   it('wider wings = more credit but more risk', () => {
-    if (!deltaRow) return;
+    const deltaRow = getDeltaRow();
     const narrow = buildIronCondor(deltaRow, 10, spot, T, 10);
     const wide = buildIronCondor(deltaRow, 50, spot, T, 10);
     expect(wide.creditReceived).toBeGreaterThan(narrow.creditReceived);
@@ -439,20 +431,15 @@ describe('buildIronCondor', () => {
   });
 
   it('PoP is between 0 and 1', () => {
-    if (!deltaRow) return;
+    const deltaRow = getDeltaRow();
     const ic = buildIronCondor(deltaRow, 25, spot, T, 10);
     expect(ic.probabilityOfProfit).toBeGreaterThan(0);
     expect(ic.probabilityOfProfit).toBeLessThan(1);
   });
 
   it('lower delta IC has higher PoP (wider profit zone)', () => {
-    const d5 = rows.find(
-      (r): r is DeltaRow => !('error' in r) && r.delta === 5,
-    );
-    const d20 = rows.find(
-      (r): r is DeltaRow => !('error' in r) && r.delta === 20,
-    );
-    if (!d5 || !d20) return;
+    const d5 = rowAtDelta(rows, 5);
+    const d20 = rowAtDelta(rows, 20);
     const ic5 = buildIronCondor(d5, 25, spot, T, 10);
     const ic20 = buildIronCondor(d20, 25, spot, T, 10);
     expect(ic5.probabilityOfProfit).toBeGreaterThan(ic20.probabilityOfProfit);
@@ -466,18 +453,16 @@ describe('buildIronCondor: PoP uses base sigma (not accelerated)', () => {
   const sigma = 0.2;
   const T = calcTimeToExpiry(2); // significant acceleration at 2h
   const rows = calcAllDeltas(spot, sigma, T, 0, 10);
-  const d10 = rows.find(
-    (r): r is DeltaRow => !('error' in r) && r.delta === 10,
-  );
+  const getD10 = () => rowAtDelta(rows, 10);
 
   it('base sigma is lower than accelerated sigma at 2h remaining', () => {
-    if (!d10) return;
+    const d10 = getD10();
     expect(d10.basePutSigma).toBeLessThan(d10.putSigma);
     expect(d10.baseCallSigma).toBeLessThan(d10.callSigma);
   });
 
   it('IC PoP with base sigma is higher than with accelerated sigma', () => {
-    if (!d10) return;
+    const d10 = getD10();
     const ic = buildIronCondor(d10, 25, spot, T, 10);
     // Manually compute PoP with accelerated sigma for comparison
     const accelPoP = calcPoP(
@@ -495,10 +480,7 @@ describe('buildIronCondor: PoP uses base sigma (not accelerated)', () => {
   it('at market open (no acceleration), base and accel sigma are equal', () => {
     const openT = calcTimeToExpiry(6.5);
     const openRows = calcAllDeltas(spot, sigma, openT, 0, 10);
-    const open10 = openRows.find(
-      (r): r is DeltaRow => !('error' in r) && r.delta === 10,
-    );
-    if (!open10) return;
+    const open10 = rowAtDelta(openRows, 10);
     expect(open10.basePutSigma).toBeCloseTo(open10.putSigma, 10);
     expect(open10.baseCallSigma).toBeCloseTo(open10.callSigma, 10);
   });
@@ -616,12 +598,10 @@ describe('buildIronCondor: per-side breakdown', () => {
   const sigma = 0.2;
   const T = calcTimeToExpiry(3);
   const rows = calcAllDeltas(spot, sigma, T, 0.03, 10);
-  const d10 = rows.find(
-    (r): r is DeltaRow => !('error' in r) && r.delta === 10,
-  );
+  const getD10 = () => rowAtDelta(rows, 10);
 
   it('put spread + call spread credits = total IC credit', () => {
-    if (!d10) return;
+    const d10 = getD10();
     const ic = buildIronCondor(d10, 25, spot, T, 10);
     expect(ic.putSpreadCredit + ic.callSpreadCredit).toBeCloseTo(
       ic.creditReceived,
@@ -630,7 +610,7 @@ describe('buildIronCondor: per-side breakdown', () => {
   });
 
   it('put and call spread credits differ when skew is applied', () => {
-    if (!d10) return;
+    const d10 = getD10();
     const ic = buildIronCondor(d10, 25, spot, T, 10);
     // With 3% skew, the two sides should not be equal
     expect(Math.abs(ic.putSpreadCredit - ic.callSpreadCredit)).toBeGreaterThan(
@@ -639,7 +619,7 @@ describe('buildIronCondor: per-side breakdown', () => {
   });
 
   it('individual spread max losses are positive and < wing width', () => {
-    if (!d10) return;
+    const d10 = getD10();
     const ic = buildIronCondor(d10, 25, spot, T, 10);
     expect(ic.putSpreadMaxLoss).toBeGreaterThan(0);
     expect(ic.putSpreadMaxLoss).toBeLessThan(25);
@@ -648,7 +628,7 @@ describe('buildIronCondor: per-side breakdown', () => {
   });
 
   it('spread BEs are between long and short strikes', () => {
-    if (!d10) return;
+    const d10 = getD10();
     const ic = buildIronCondor(d10, 25, spot, T, 10);
     expect(ic.putSpreadBE).toBeGreaterThan(ic.longPut);
     expect(ic.putSpreadBE).toBeLessThan(ic.shortPut);
@@ -657,21 +637,21 @@ describe('buildIronCondor: per-side breakdown', () => {
   });
 
   it('individual spread PoPs > IC PoP (single tail vs double)', () => {
-    if (!d10) return;
+    const d10 = getD10();
     const ic = buildIronCondor(d10, 25, spot, T, 10);
     expect(ic.putSpreadPoP).toBeGreaterThan(ic.probabilityOfProfit);
     expect(ic.callSpreadPoP).toBeGreaterThan(ic.probabilityOfProfit);
   });
 
   it('spread RoRs are positive', () => {
-    if (!d10) return;
+    const d10 = getD10();
     const ic = buildIronCondor(d10, 25, spot, T, 10);
     expect(ic.putSpreadRoR).toBeGreaterThan(0);
     expect(ic.callSpreadRoR).toBeGreaterThan(0);
   });
 
   it('put and call spread RoRs differ when skew is applied', () => {
-    if (!d10) return;
+    const d10 = getD10();
     const ic = buildIronCondor(d10, 25, spot, T, 10);
     expect(Math.abs(ic.putSpreadRoR - ic.callSpreadRoR)).toBeGreaterThan(0);
   });
