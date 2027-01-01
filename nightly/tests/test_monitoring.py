@@ -35,10 +35,12 @@ from sentry_sdk.transport import Transport
 from sentry_sdk.utils import event_from_exception, has_data_collection_enabled
 
 from config import load_settings
-from constants import REFIT_STEP_NAME
+from constants import FORWARD_CHECK_STEP_NAME, REFIT_STEP_NAME
 from monitoring import (
+    ForwardNotice,
     RefitNotice,
     init_sentry,
+    report_forward,
     report_outcome,
     report_refit,
     report_step,
@@ -1299,3 +1301,40 @@ def test_report_refit_extras_do_not_override_or_mutate(capture_message) -> None:
         "refit": {"reasons": ["rho_below_active"], "n": 1}
     }
     assert extras == {"reasons": "caller text", "n": 1}
+
+
+# --- report_forward --------------------------------------------------------------
+
+FORWARD_STUDY = "example-study"
+FORWARD_PLAN_ID = "example-plan"
+
+
+@pytest.mark.parametrize(
+    ("kind", "title", "level"),
+    [
+        pytest.param("due", "research forward test due", "warning", id="due"),
+        pytest.param("overdue", "research forward test overdue", "error", id="overdue"),
+    ],
+)
+def test_the_notice_fingerprint_and_title_are_fixed(
+    capture_message, kind: ForwardNotice, title: str, level: str
+) -> None:
+    # Alert rule 6262727 mails a new issue: one per study, plan and kind, so a plan that
+    # stays overdue is one issue, and the title never carries a number that changes.
+    report_forward(kind, study=FORWARD_STUDY, plan_id=FORWARD_PLAN_ID, eligible=45, n_sessions=40)
+
+    capture_message.assert_called_once()
+    assert capture_message.call_args.args == (title,)
+    assert capture_message.call_args.kwargs == {
+        "level": level,
+        "tags": {"service": "nightly", "step": FORWARD_CHECK_STEP_NAME},
+        "contexts": {
+            "research_forward": {
+                "study": FORWARD_STUDY,
+                "plan_id": FORWARD_PLAN_ID,
+                "eligible": 45,
+                "n_sessions": 40,
+            }
+        },
+        "fingerprint": ["research-forward", FORWARD_STUDY, FORWARD_PLAN_ID, kind],
+    }

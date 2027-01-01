@@ -140,6 +140,11 @@ RESEARCH_SET_ASIDE_RETRY_DAYS_MAX = 28
 # LARGE_REPORT_BUDGET_SECONDS (1,200 s).
 REPORT_BUDGET_SECONDS = 300
 LARGE_REPORT_BUDGET_SECONDS = 600
+# The last step, which tells the owner when a locked research plan's forward test is due or
+# overdue: its name (the step table, its logs and its Sentry notices, tag `step`) and what a
+# night reserves for it. It only lists the research ledger and reads small records there.
+FORWARD_CHECK_STEP_NAME = "research-forward-check"
+FORWARD_CHECK_BUDGET_SECONDS = 120
 # UW's 403 names this token's boundary, and a full plan reaches back about 2 years: a
 # boundary newer than this many days before the last session means the entitlement
 # shrank, not that UW lacks the day, so it never marks one.

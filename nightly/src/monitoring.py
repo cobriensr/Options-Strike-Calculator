@@ -1,5 +1,5 @@
-"""Sentry for the nightly job: init, the event scrubber and the per-day, per-step and
-refit-decision reports.
+"""Sentry for the nightly job: init, the event scrubber and the per-day, per-step,
+refit-decision and forward-test reports.
 
 Nothing that leaves through Sentry may carry market data or a credential (review
 finding b11). The leak paths, and what closes each:
@@ -31,7 +31,7 @@ from typing import Any, Literal
 import sentry_sdk
 from sentry_sdk.integrations.logging import LoggingIntegration
 
-from constants import REFIT_STEP_NAME
+from constants import FORWARD_CHECK_STEP_NAME, REFIT_STEP_NAME
 from steps import StepOutcome
 from tape_job import RELAND_IDENTICAL, DayOutcome
 
@@ -40,6 +40,9 @@ log = logging.getLogger(__name__)
 RefitNotice = Literal[
     "promoted", "passed", "rejected", "candidate_rejected", "off_version", "deferred"
 ]
+# The two kinds `research_ledger.forward.notice_for` returns. Spelled here: main imports
+# this module at load, and no module it imports then may import a step's dependencies.
+ForwardNotice = Literal["due", "overdue"]
 
 DATA_LIBRARY_REDACTED = "<redacted data-library message>"
 MAX_EXCEPTION_VALUE = 300
@@ -67,6 +70,11 @@ _REFIT_NOTICES: dict[RefitNotice, tuple[str, Literal["warning", "error"]]] = {
     "off_version": ("nightly refit fires scored by another version", "warning"),
     # A passing shadow whose promotion was deferred on three nights running.
     "deferred": ("nightly refit promotion deferred repeatedly", "error"),
+}
+# The forward-test notices: a closed set of titles and the level each one sends at.
+_FORWARD_NOTICES: dict[ForwardNotice, tuple[str, Literal["warning", "error"]]] = {
+    "due": ("research forward test due", "warning"),
+    "overdue": ("research forward test overdue", "error"),
 }
 
 
@@ -239,6 +247,35 @@ def report_refit(
         tags={"service": "nightly", "step": REFIT_STEP_NAME, "refit": kind, "version": version},
         contexts={"refit": {**extras, "reasons": list(reasons)}},
         fingerprint=fingerprint,
+    )
+
+
+def report_forward(
+    kind: ForwardNotice, *, study: str, plan_id: str, eligible: int, n_sessions: int
+) -> None:
+    """One Sentry message that a locked plan's forward test is due, or overdue: the owner
+    runs it from the plan's checkout.
+
+    The title is one of two fixed phrases. The fingerprint is the study, plan and kind, so
+    each plan's `due` and `overdue` are two issues. Alert rule 6262727 mails an issue when
+    it opens, and again when a later event regresses it after the project's 12-hour
+    auto-resolve, which is how a repeated `overdue` mails. `eligible` and `n_sessions` are
+    session counts, never market data.
+    """
+    title, level = _FORWARD_NOTICES[kind]
+    sentry_sdk.capture_message(
+        title,
+        level=level,
+        tags={"service": "nightly", "step": FORWARD_CHECK_STEP_NAME},
+        contexts={
+            "research_forward": {
+                "study": study,
+                "plan_id": plan_id,
+                "eligible": eligible,
+                "n_sessions": n_sessions,
+            }
+        },
+        fingerprint=["research-forward", study, plan_id, kind],
     )
 
 
