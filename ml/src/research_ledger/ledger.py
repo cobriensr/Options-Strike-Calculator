@@ -21,11 +21,12 @@ commit, with that commit's code loaded and the plan's settings (`_confirm`), and
 it ends `error` unless the code it loaded by the finish was still that commit's
 (`_locked_code_problem`) and its daily rows cover every variant and holdout
 session a verdict needs. With `forward=True` too it is a `forward` run: it passes
-the same checks, needs the plan's counted confirmatory run, and records only the
-candidates picked from that run and the plan's rivals, each with the params that
-run recorded for it. Its rows must cover each of them for every eligible session,
-and it ends `incomplete`, which never counts, while a candidate's set is still
-growing or a session of a set is not settled (`_check_forward`).
+the same checks, needs the plan's counted confirmatory run and a fill check that
+runs, and records only the candidates picked from that run and the plan's rivals,
+each with the params that run recorded for it. Its rows must cover each of them for
+every eligible session, and it ends `incomplete`, which never counts, while a
+candidate's set is still growing or a session of a set was not settled at its start
+or at its finish (`_check_forward`).
 
 Reports and results go in as files under the run's own key prefix. `Run.attach`
 reads a report's bytes at the call and scans a text file's bytes, and every file's
@@ -1013,6 +1014,8 @@ class _ForwardStart:
     params: Mapping[str, dict[str, JsonValue]]
     # The sessions that opened after the lock, through the window's end.
     eligible: tuple[date, ...]
+    # Those of them the fill check found pending before the study read anything.
+    pending_at_start: tuple[date, ...]
 
 
 @dataclass(frozen=True)
@@ -1040,6 +1043,7 @@ def _confirm(
     window: tuple[date | None, date | None],
     params: Mapping[str, JsonValue],
     seeds: list[int] | None,
+    known: Mapping[str, str],
 ) -> _Confirmation:
     """Every check a run under a plan passes before its start record, in order. In
     both modes: the plan object, its signature, the checkout's plan file, HEAD, the
@@ -1122,7 +1126,9 @@ def _confirm(
     holdout_sessions: tuple[date, ...] = ()
     forward = None
     if mode == "forward":
-        forward = _forward_start(ledger_store, locked, info.last_modified, window)
+        forward = _forward_start(
+            ledger_store, locked, info.last_modified, window, known
+        )
     else:
         holdout_sessions = _holdout_sessions(plan, window)
     return _Confirmation(
@@ -1158,10 +1164,17 @@ def _forward_start(
     locked: LockedPlan,
     locked_at: datetime,
     window: tuple[date | None, date | None],
+    known: Mapping[str, str],
 ) -> _ForwardStart:
     """Forward mode's own checks, in order: the plan's fill check is one this code
-    knows, the window, and a counted confirmatory run to pick the candidates from.
-    `locked`'s signature has verified: `forward_candidates` takes it on trust.
+    knows, the window, a counted confirmatory run to pick the candidates from, and
+    that the fill check runs. `locked`'s signature has verified:
+    `forward_candidates` takes it on trust.
+
+    The fill check is asked here as well as at the finish, before the study reads
+    anything, so that a session not settled then stays pending even if a tape pass
+    settles it while the study computes (F20). `known` holds the secrets a refusal
+    must not quote.
 
     The window starts at the tune start, as a confirmatory run's does, so a study
     can read the history its features need; only the eligible sessions, all after
@@ -1198,12 +1211,24 @@ def _forward_start(
         raise  # R2 failed, which says nothing about the runs
     except LedgerError as error:
         raise _refusal("forward", str(error)) from error
+    eligible = forward.eligible_sessions(locked_at, days)
+    # Last, because it wakes the database. No chain: a traceback would print the
+    # driver's text, which can hold the database URL.
+    try:
+        pending = fills.pending_sessions(plan.fill_check, eligible)
+    except fills.FillsUnavailable as error:
+        why = _quoted(str(error), _MESSAGE_LIMIT, known)
+        raise _refusal("forward", f"the fill check could not run: {why}") from None
+    except Exception as error:  # the type only, as at the finish
+        why = f"the fill check could not run: {type(error).__name__}"
+        raise _refusal("forward", why) from None
     return _ForwardStart(
         locked_at=locked_at,
         counted_run_id=picked.run.run_id,
         candidates=picked.names,
         params=picked.params,
-        eligible=forward.eligible_sessions(locked_at, days),
+        eligible=eligible,
+        pending_at_start=tuple(sorted(pending)),
     )
 
 
@@ -1929,7 +1954,8 @@ class Run:
         self, error: BaseException | None, plan: Plan, started: _ForwardStart
     ) -> None:
         """For a forward run with no daily gap: walk each candidate's set, ask the
-        fill check once, and keep what finish.json shows in `forward`.
+        fill check again, and keep what finish.json shows in `forward`. A session
+        pending at the start or now is pending.
 
         The run is `incomplete` while a set is growing, while a session of a set
         is pending, or when the fill check could not run (`FillsUnavailable`). Any
@@ -1946,10 +1972,10 @@ class Run:
                 n_sessions=plan.n_sessions,
                 min_trades=plan.min_trades,
             )
-        pending: frozenset[date] = frozenset()
+        pending = frozenset(started.pending_at_start)
         fill_error = None
         try:
-            pending = fills.pending_sessions(plan.fill_check, started.eligible)
+            pending |= fills.pending_sessions(plan.fill_check, started.eligible)
         except BaseException as failure:
             fill_error = type(failure).__name__
             if isinstance(failure, fills.FillsUnavailable):
@@ -2329,6 +2355,7 @@ def _recorded_run(
             window=window,
             params=recorded_params,
             seeds=seeds,
+            known=known,
         )
     )
     lock_verified = store.check_lock(ledger_store)
@@ -2385,6 +2412,9 @@ def _recorded_run(
                 "locked_at_utc": utc_text(found.locked_at),
                 "counted_run_id": found.counted_run_id,
                 "candidates": cast(JsonValue, list(found.candidates)),
+                "pending_at_start": [
+                    session.isoformat() for session in found.pending_at_start
+                ],
             }
     put_record(ledger_store, f"{run._key_prefix}start.json", start, known)
 

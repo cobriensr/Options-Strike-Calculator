@@ -111,6 +111,11 @@ The fires are the rows of `lottery_finder_fires` for the session, and a session 
 no fire is complete. The four `outcome_tape_version` checks run the same query. The
 column in the name says what the study reads.
 
+The run asks twice, before the study reads anything and again at its end, and a
+session not settled at either time is not complete. A study that reads an export (a
+`data_dir` argument) must take it after the tape pass has settled the sessions:
+neither query can see an export.
+
 Use `final-at-close` only when nothing the study reads arrives after the close, such
 as for a study of where the index closed.
 

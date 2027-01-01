@@ -87,17 +87,23 @@ REAL_PENDING = fills.pending_sessions  # every test replaces it
 
 @dataclass
 class FillStub:
-    """What `fills.pending_sessions` is replaced with: it records each call."""
+    """What `fills.pending_sessions` is replaced with: it records each call.
+    `pending` and `error` are its answer at a run's finish, `at_start` and
+    `start_error` at its start, before the run is open."""
 
     pending: tuple[date, ...] = ()
     error: BaseException | None = None
+    at_start: tuple[date, ...] = ()
+    start_error: BaseException | None = None
     calls: list[tuple[str, tuple[date, ...]]] = field(default_factory=list)
 
     def __call__(self, fill_check: str, sessions: Sequence[date]) -> frozenset[date]:
         self.calls.append((fill_check, tuple(sessions)))
-        if self.error is not None:
-            raise self.error
-        return frozenset(self.pending)
+        opening = current_mode() is None
+        error = self.start_error if opening else self.error
+        if error is not None:
+            raise error
+        return frozenset(self.at_start if opening else self.pending)
 
 
 @pytest.fixture(autouse=True)
@@ -223,6 +229,7 @@ def test_forward_start_records_the_lock_time_candidates_and_counted_run(
         "locked_at_utc": "2027-01-11T15:00:00.000Z",
         "counted_run_id": counted_id,
         "candidates": [CANDIDATE],
+        "pending_at_start": [],
     }
     assert start["declared_window"] == {"start": "2026-10-01", "end": "2027-02-10"}
     assert start["lock_verified"] is True
@@ -843,8 +850,10 @@ def test_forward_run_with_complete_sets_and_settled_fills_ends_ok(short, fill_st
         "stuck": [],
         "fill_error": None,
     }
-    # Once, over every eligible session, not only the set's.
-    assert fill_stub.calls == [(FILL_CHECK, tuple(ELIGIBLE))]
+    # At the start and at the finish, over every eligible session, not only the
+    # set's.
+    assert fill_stub.calls == [(FILL_CHECK, tuple(ELIGIBLE))] * 2
+    assert the_forward_records(short.fake)[0]["forward"]["pending_at_start"] == []
     assert daily_key(run) in short.fake.objects
 
 
@@ -895,10 +904,120 @@ def test_a_pending_session_inside_the_set_ends_incomplete(short, fill_stub):
     with forward_run() as run:
         record_both(run)
 
-    finish = finish_of(short)
+    start, finish = the_forward_records(short.fake)
+    assert start["forward"]["pending_at_start"] == []
     assert (finish["status"], finish["error"]) == ("incomplete", None)
     assert finish["forward"]["candidates"][0]["state"] == "complete"
     assert finish["forward"]["pending"] == ["2027-01-14"]
+
+
+def test_a_session_pending_at_the_start_stays_pending_though_settled_later(
+    short, fill_stub
+):
+    # Its fires are provisional when the study reads them, and a tape pass settles
+    # them before the run ends.
+    fill_stub.at_start = (ELIGIBLE[2],)
+
+    with forward_run() as run:
+        record_both(run)
+
+    start, finish = the_forward_records(short.fake)
+    assert start["forward"]["pending_at_start"] == ["2027-01-14"]
+    assert (finish["status"], finish["error"]) == ("incomplete", None)
+    assert finish["forward"]["pending"] == ["2027-01-14"]
+    assert finish["forward"]["fill_error"] is None
+
+
+def test_the_finish_lists_the_union_of_both_answers_and_its_stuck_sessions(
+    short, fill_stub, capsys
+):
+    # 20, 10 and 9 sessions closed after these: 01-27 is stuck and was pending at
+    # the start alone, 01-28 at the finish alone and is not stuck yet.
+    fill_stub.at_start = (ELIGIBLE[10], ELIGIBLE[0])
+    fill_stub.pending = (ELIGIBLE[0], ELIGIBLE[11])
+
+    with forward_run() as run:
+        record_both(run)
+
+    start, finish = the_forward_records(short.fake)
+    assert start["forward"]["pending_at_start"] == ["2027-01-12", "2027-01-27"]
+    assert finish["forward"]["pending"] == ["2027-01-12", "2027-01-27", "2027-01-28"]
+    assert finish["forward"]["stuck"] == ["2027-01-12", "2027-01-27"]
+    assert "2027-01-27 has fires not settled" in capsys.readouterr().err
+
+
+def test_a_session_pending_at_the_start_is_listed_when_the_finish_check_fails(
+    short, fill_stub
+):
+    fill_stub.at_start = (ELIGIBLE[0],)
+    fill_stub.error = fills.FillsUnavailable("made up")
+
+    with forward_run() as run:
+        record_both(run)
+
+    finish = finish_of(short)
+    assert (finish["status"], finish["forward"]["fill_error"]) == (
+        "incomplete",
+        "FillsUnavailable",
+    )
+    assert finish["forward"]["pending"] == ["2027-01-12"]
+    assert finish["forward"]["stuck"] == ["2027-01-12"]
+
+
+# ── the start: the fill check ───────────────────────────────────────────────
+
+
+def test_a_fill_check_outage_at_the_start_refuses_the_run(counted, planned, fill_stub):
+    fill_stub.start_error = fills.FillsUnavailable("DATABASE_URL is not set")
+
+    message = refused_forward(planned.fake, "the fill check could not run")
+
+    assert message == (
+        "forward run refused: the fill check could not run: 'DATABASE_URL is not set'"
+    )
+    assert len(fill_stub.calls) == 1
+
+
+def test_a_refusal_at_the_start_does_not_quote_a_secret(
+    counted, planned, fill_stub, monkeypatch
+):
+    monkeypatch.setattr(
+        "research_ledger.redact.secret_values",
+        lambda: {"made-up-secret-value": "MADE_UP_TOKEN"},
+    )
+    fill_stub.start_error = fills.FillsUnavailable("lost made-up-secret-value")
+
+    message = refused_forward(planned.fake, "the fill check could not run")
+
+    assert message.endswith("<text holding the value of MADE_UP_TOKEN>")
+    assert "made-up-secret-value" not in message
+
+
+@pytest.mark.parametrize(
+    "raised",
+    [
+        pytest.param(RuntimeError("made-up words"), id="any-error"),
+        pytest.param(
+            psycopg2.ProgrammingError("made-up: no such column"), id="a-broken-query"
+        ),
+    ],
+)
+def test_another_fill_check_error_at_the_start_refuses_with_its_type(
+    counted, planned, fill_stub, raised
+):
+    fill_stub.start_error = raised
+
+    with pytest.raises(LedgerError) as caught:
+        with forward_run():
+            raise AssertionError("the body ran")
+
+    # The type alone, and no chain that a traceback would print with the text.
+    assert str(caught.value) == (
+        f"forward run refused: the fill check could not run: {type(raised).__name__}"
+    )
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    assert current_mode() is None
+    assert runs(planned.fake, STUDY)[-1][0]["mode"] == "confirmatory"
 
 
 def test_a_pending_session_after_every_set_ended_changes_nothing(short, fill_stub):
@@ -1088,10 +1207,10 @@ def test_the_real_fill_check_tells_an_outage_from_a_broken_query(
     short, monkeypatch, raised, status, fill_error
 ):
     connection = FakeConnection(fails_with=raised)
-    monkeypatch.setattr(fills, "pending_sessions", REAL_PENDING)
-    replace_connect(monkeypatch, connection)
 
     with forward_run() as run:
+        monkeypatch.setattr(fills, "pending_sessions", REAL_PENDING)  # the finish's
+        replace_connect(monkeypatch, connection)
         record_both(run)
 
     finish = finish_of(short)
@@ -1199,8 +1318,8 @@ def test_a_missing_session_row_ends_error_daily_incomplete(
         "message": f"variant {name!r} has no daily row for the eligible session "
         f"{ELIGIBLE[missing[0]]}",
     }
-    # No set can be walked over a gap, so no fill check is asked either.
-    assert "forward" not in finish and fill_stub.calls == []
+    # No set can be walked over a gap, so the finish asks no fill check.
+    assert "forward" not in finish and len(fill_stub.calls) == 1  # the start's
 
 
 @pytest.mark.parametrize(
@@ -1251,7 +1370,7 @@ def test_a_forward_run_before_any_eligible_session_ends_incomplete(short, fill_s
         "stuck": [],
         "fill_error": None,
     }
-    assert fill_stub.calls == [(FILL_CHECK, ())]
+    assert fill_stub.calls == [(FILL_CHECK, ())] * 2
 
 
 def test_a_variant_must_be_recorded_with_no_eligible_session_too(short):
