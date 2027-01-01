@@ -567,10 +567,19 @@ const TAG = {
   UD: 'UnsecuredDebt',
   LOC: 'LineOfCredit',
   LP: 'LoansPayable',
+  OSTB: 'OtherShortTermBorrowings',
 } as const;
 type Short = keyof typeof TAG;
 const SHORTS = Object.keys(TAG) as Short[];
-const SHORT_OF = new Map<string, Short>(SHORTS.map((s) => [TAG[s], s]));
+/**
+ * Read by a nesting check only, never added by a route (ruling R44: STB = CP +
+ * OSTB shows the paper inside ShortTermBorrowings). It stays a pattern tag no
+ * route reads, under its own name.
+ */
+const CHECK_ONLY: ReadonlySet<Short> = new Set(['OSTB']);
+const SHORT_OF = new Map<string, Short>(
+  SHORTS.filter((s) => !CHECK_ONLY.has(s)).map((s) => [TAG[s], s]),
+);
 const LEASE_SHORTS: readonly Short[] = [
   'FLL',
   'FLLC',
@@ -1216,6 +1225,14 @@ const CHECKS: readonly CheckDef[] = [
     minSubset: 0,
   },
   {
+    // Ruling R44: ShortTermBorrowings may hold the paper (KO 2019-12-31: 10,994 = 10,007 + 987).
+    id: 'STB=CP+OSTB',
+    lhs: 'STB',
+    candidates: [['CP', 'OSTB']],
+    optional: [],
+    minSubset: 0,
+  },
+  {
     id: 'DC~CMBC',
     lhs: 'DC',
     candidates: [['CMBC']],
@@ -1752,6 +1769,8 @@ interface RouteOut {
   read: string[];
   /** The addends the strict total sums, each with its sign (for the double-count check). */
   parts: Part[];
+  /** CommercialPaper added beside ShortTermBorrowings that no check shows inside or beside it (ruling R44): the total less it prints beside. */
+  paper: number | null;
 }
 
 /** One addend of a route's total: a tag at the end, or a part of the lease figure. */
@@ -1789,6 +1808,8 @@ interface Piece {
   leaseHeld: boolean;
   /** Read as 0, this line holds a current line too (n3 with no LTDC to take off), so it pairs only with a missing current line. */
   holdsCurrent: boolean;
+  /** The paper added beside ShortTermBorrowings where no check shows it inside or beside (ruling R44), else 0. */
+  paper: number;
 }
 
 function startPiece(id: string, primary: Short, ctx: Ctx): Piece {
@@ -1809,6 +1830,7 @@ function startPiece(id: string, primary: Short, ctx: Ctx): Piece {
     leaseWant: null,
     leaseHeld: false,
     holdsCurrent: false,
+    paper: 0,
   };
 }
 
@@ -1823,6 +1845,29 @@ function containMark(what: string, c: Contain): string | null {
 
 function pushRead(p: Piece, c: Contain): void {
   if (c.by !== UNCHECKED) p.read.push(c.by);
+}
+
+/** Where ShortTermBorrowings and CommercialPaper are two figures: whether the paper is shown inside the borrowings. */
+type Paper =
+  | { inside: true; yearEnd: string | null }
+  | { inside: false; open: boolean; mark: string };
+
+/**
+ * Ruling R44. ShortTermBorrowings may hold the paper: where the two differ,
+ * STB = CP + OtherShortTermBorrowings shows it inside (KO 2019-12-31: 10,994 =
+ * 10,007 + 987), at the end or by the year-end relation. Where that check
+ * can't run or differs, nothing shows the paper inside or beside, so both are
+ * added, as the plan's default has it. That is open only where STB is above a
+ * non-zero CP, the one case where the paper could sit inside.
+ */
+function paperInStb(ctx: Ctx, stb: number, cp: number): Paper {
+  const c = ctx.ch['STB=CP+OSTB'];
+  if (c?.verdict === 'holds') return { inside: true, yearEnd: c.yearEnd };
+  const mark =
+    c?.verdict === 'differs'
+      ? `CP vs STB: STB differs from CP + OSTB (${signedMm(c.diff ?? 0)})`
+      : 'CP vs STB unchecked';
+  return { inside: false, open: stb > cp && cp > 0, mark };
 }
 
 /** Adds ShortTermBorrowings and CommercialPaper where tagged and not inside the line. */
@@ -1844,6 +1889,21 @@ function addExtras(p: Piece, line: ExtraLine, ctx: Ctx): void {
     addCp = false;
     p.marks.push(insideAny ? 'CP = STB, inside' : 'CP = STB, added once');
   }
+  const paper =
+    !sameFigure && stb !== undefined && cp !== undefined
+      ? paperInStb(ctx, stb, cp)
+      : null;
+  const paperMarks: string[] = [];
+  if (paper) p.read.push('STB=CP+OSTB', 'OSTB');
+  if (paper?.inside) {
+    // The paper goes where ShortTermBorrowings goes: inside the line with it, or added within it.
+    addCp = false;
+    const ye = paper.yearEnd ? `, by year-end relation ${paper.yearEnd}` : '';
+    paperMarks.push(`CP inside STB (STB = CP + OSTB${ye})`);
+  } else if (paper?.open && addStb && addCp) {
+    p.paper = cp ?? 0;
+    paperMarks.push(paper.mark);
+  }
   const extras = [
     { x: 'STB' as const, value: stb, add: addStb, c: stbIn },
     { x: 'CP' as const, value: cp, add: addCp, c: cpIn },
@@ -1861,13 +1921,16 @@ function addExtras(p: Piece, line: ExtraLine, ctx: Ctx): void {
     p.read.push(x);
     pushRead(p, c);
     const mark = containMark(x, c);
-    if (mark && !(sameFigure && x === 'CP')) p.marks.push(mark);
+    // The paper's own mark says nothing where it goes with STB.
+    const withStb = x === 'CP' && (sameFigure || paper?.inside === true);
+    if (mark && !withStb) p.marks.push(mark);
     if (!add) continue;
     p.value += value;
     p.lenient += value;
     p.terms.push(`${x} ${mm(value)}`);
     p.parts.push({ t: x, sign: 1 });
   }
+  p.marks.push(...paperMarks);
 }
 
 const CURRENT_PRIMARY: Record<CurrentId, Short> = {
@@ -1967,8 +2030,20 @@ function n3TakeOffs(p: Piece, ctx: Ctx): void {
       `LTD holds the leases, and the current lease to take off is missing: ${lease.text}`,
       '− current lease n/a (read as 0)',
     );
-  } else if (lease.state === 'zero' || lease.state === 'zero-combined') {
+  } else if (lease.state === 'zero') {
     p.terms.push('− current lease 0');
+  } else if (lease.state === 'zero-combined') {
+    const z = combinedZero('cur', ctx.ch);
+    if (z.ok) {
+      p.terms.push('− current lease 0');
+      if (z.mark) p.marks.push(z.mark);
+    } else {
+      failStrict(
+        p,
+        `LTD holds the leases, and ${z.why}`,
+        '− current lease n/a (read as 0)',
+      );
+    }
   } else if (lease.parts) {
     const cur = lease.cur ?? 0;
     takeOff(p, 'LeaseC', cur, `− current lease ${mm(cur)}`);
@@ -2002,6 +2077,8 @@ function noncurrentPiece(id: NoncurrentId, ctx: Ctx): Piece {
 interface LeaseAdd {
   strictOk: boolean;
   lenientOk: boolean;
+  /** The current part is known (it can be missing while the non-current one is). */
+  curOk: boolean;
   why: string | null;
   value: number;
   lenient: number;
@@ -2014,6 +2091,7 @@ interface LeaseAdd {
 const NO_LEASE: LeaseAdd = {
   strictOk: true,
   lenientOk: true,
+  curOk: true,
   why: null,
   value: 0,
   lenient: 0,
@@ -2023,6 +2101,104 @@ const NO_LEASE: LeaseAdd = {
   parts: [],
 };
 
+type LeaseSide = 'cur' | 'non';
+
+/** Each side's combined debt-and-lease line, its plain debt line, and the check that sets the two side by side. */
+const SIDE_LINES: Record<
+  LeaseSide,
+  { name: string; combined: Short; plain: Short; check: string }
+> = {
+  cur: { name: 'current', combined: 'CMBC', plain: 'LTDC', check: 'LTDC~CMBC' },
+  non: {
+    name: 'non-current',
+    combined: 'CMB',
+    plain: 'LTDN',
+    check: 'LTDN~CMB',
+  },
+};
+
+/**
+ * Ruling R43. Under `zero-combined` no lease fact is filed and a combined
+ * debt-and-lease line is, so the leases sit in the combined lines. A side's
+ * lease is 0 only where a filed line shows it: that side's combined line
+ * equals its plain line within the reading's tolerance, STB and CP left out
+ * (the check's plain verdict), at the end or by the year-end relation. Where
+ * the two differ, the gap is what a route reading the plain line leaves out
+ * (KR 2014-02-01: CMB 9,654 is 490 over LTDN 9,164). Where they can't be set
+ * side by side, nothing shows the 0 either (R-ACCH 2026-09-30 files CMB and
+ * LTDC, and no CMBC). Either way that side's lease is missing. A route that
+ * reads a side's combined line holds that side's lease and never asks.
+ */
+function combinedZero(
+  side: LeaseSide,
+  ch: Record<string, CheckOut>,
+): { ok: true; mark: string | null } | { ok: false; why: string } {
+  const s = SIDE_LINES[side];
+  const c = ch[s.check];
+  if (c?.plain === 'holds') {
+    const mark = c.yearEnd
+      ? `${s.name} lease 0 by year-end relation ${c.yearEnd} (${s.combined} = ${s.plain})`
+      : null;
+    return { ok: true, mark };
+  }
+  const lead = `the ${s.name} lease is missing: no lease fact within ${CARRY_DAYS} days either side, and`;
+  if (c?.plain === 'differs' && c.lhs !== null && c.plainDiff !== null) {
+    const combined = c.lhs - c.plainDiff;
+    const gap = combined - c.lhs;
+    const at = c.yearEnd ? ` at the year-end ${c.yearEnd}` : '';
+    const word = gap > 0 ? 'over' : 'under';
+    return {
+      ok: false,
+      why: `${lead} ${s.combined} ${mm(combined)} is ${mm(Math.abs(gap))} ${word} ${s.plain} ${mm(c.lhs)}${at}`,
+    };
+  }
+  const none = c?.missing.length ? c.missing.join(' and ') : s.combined;
+  return {
+    ok: false,
+    why: `${lead} ${s.combined} can't be set beside ${s.plain} (no ${none})`,
+  };
+}
+
+/** The lease addend under `zero-combined`: each side the route wants is 0 where a filed line shows it, else missing. */
+function combinedZeroAddend(
+  wantCur: boolean,
+  wantNon: boolean,
+  lease: LeaseFig,
+  ch: Record<string, CheckOut>,
+): LeaseAdd {
+  const sides: LeaseSide[] = [];
+  if (wantCur) sides.push('cur');
+  if (wantNon) sides.push('non');
+  const marks = [`lease ${lease.text}`];
+  const shown: LeaseSide[] = [];
+  const missing: LeaseSide[] = [];
+  const whys: string[] = [];
+  for (const side of sides) {
+    const z = combinedZero(side, ch);
+    if (z.ok) {
+      shown.push(side);
+      if (z.mark) marks.push(z.mark);
+    } else {
+      missing.push(side);
+      whys.push(z.why);
+    }
+  }
+  const mark = marks.join('; ');
+  if (missing.length === 0) return { ...NO_LEASE, term: 'lease 0', mark };
+  const names = (list: LeaseSide[]): string =>
+    list.map((x) => SIDE_LINES[x].name).join(' + ');
+  const terms = [`lease ${names(missing)} n/a (read as 0)`];
+  if (shown.length > 0) terms.unshift(`lease ${names(shown)} 0`);
+  return {
+    ...NO_LEASE,
+    strictOk: false,
+    curOk: !missing.includes('cur'),
+    why: whys.join('; '),
+    term: terms.join(' + '),
+    mark,
+  };
+}
+
 /** The lease addend a route takes, by Task 13b's figure. */
 function leaseAddend(
   wantCur: boolean,
@@ -2030,18 +2206,23 @@ function leaseAddend(
   curHeld: boolean,
   nonHeld: boolean,
   lease: LeaseFig,
+  ch: Record<string, CheckOut>,
 ): LeaseAdd {
   if (!wantCur && !wantNon) return NO_LEASE;
   if (lease.state === 'missing') {
     return {
       ...NO_LEASE,
       strictOk: false,
+      curOk: false,
       why: `lease figure ${lease.text}`,
       term: 'lease n/a (read as 0)',
     };
   }
-  if (lease.state === 'zero' || lease.state === 'zero-combined') {
+  if (lease.state === 'zero') {
     return { ...NO_LEASE, term: 'lease 0', mark: `lease ${lease.text}` };
+  }
+  if (lease.state === 'zero-combined') {
+    return combinedZeroAddend(wantCur, wantNon, lease, ch);
   }
   const carried = lease.state === 'carried' ? `lease ${lease.text}` : null;
   const tags = lease.read.join('+');
@@ -2072,6 +2253,7 @@ function leaseAddend(
     return {
       ...NO_LEASE,
       strictOk: false,
+      curOk: false,
       why: `only the lease total is tagged, and the other line already holds part of it (the ${part} part is unknown)`,
       term: `lease ${part} n/a (read as 0)`,
     };
@@ -2114,6 +2296,7 @@ function routeOut(
   if (add.term) terms.push(add.term);
   const marks = pieces.flatMap((p) => p.marks);
   if (add.mark) marks.push(add.mark);
+  const paper = pieces.reduce((a, p) => a + p.paper, 0);
   return {
     id,
     strict: strictOk ? strict : null,
@@ -2124,6 +2307,7 @@ function routeOut(
     marks,
     read: [...new Set(pieces.flatMap((p) => p.read))],
     parts: [...pieces.flatMap((p) => p.parts), ...add.parts],
+    paper: paper > 0 ? paper : null,
   };
 }
 
@@ -2144,8 +2328,9 @@ function pairRoute(c: Piece, n: Piece, ctx: Ctx): RouteOut {
     c.leaseHeld,
     n.leaseHeld,
     ctx.lease,
+    ctx.ch,
   );
-  const current = c.strictOk && add.strictOk ? c.value + add.curPart : null;
+  const current = c.strictOk && add.curOk ? c.value + add.curPart : null;
   return routeOut(`${c.id}+${n.id}`, [c, n], add, current);
 }
 
@@ -2160,7 +2345,7 @@ function totalRoute(id: TotalId, ctx: Ctx): RouteOut {
       const mark = containMark(`lease vs ${primary}`, c);
       if (mark) p.marks.push(mark);
       if (c.v !== 'inside') {
-        add = leaseAddend(true, true, false, false, ctx.lease);
+        add = leaseAddend(true, true, false, false, ctx.lease, ctx.ch);
       }
     } else {
       // The line equals a current part plus a non-current part: each part's lease goes in unless that part holds it.
@@ -2176,6 +2361,7 @@ function totalRoute(id: TotalId, ctx: Ctx): RouteOut {
         c.cur.v === 'inside',
         c.non.v === 'inside',
         ctx.lease,
+        ctx.ch,
       );
     }
   }
@@ -2200,6 +2386,7 @@ function reitRoute(ctx: Ctx): RouteOut {
       marks: [],
       read: [...REIT_SHORTS],
       parts: [],
+      paper: null,
     };
   }
   const sum = (xs: readonly Short[]): number =>
@@ -2224,6 +2411,7 @@ function reitRoute(ctx: Ctx): RouteOut {
   const terms = kept.map((s) => `${s} ${mm(v(s))}`);
   const parts: Part[] = kept.map((s) => ({ t: s, sign: 1 }));
   const stb = valueOf(ctx.reading, 'STB');
+  let open: number | null = null;
   if (stb !== undefined) {
     // STB is the sum of tags read, or a tag read holds STB with others.
     const isSum = subsetsOf(kept).some((s) => !differs(stb, sum(s), ctx.tol));
@@ -2238,6 +2426,18 @@ function reitRoute(ctx: Ctx): RouteOut {
       terms.push(`STB ${mm(stb)}`);
       parts.push({ t: 'STB', sign: 1 });
       marks.push('STB unchecked, added');
+      // Ruling R44, as for the other routes: the paper goes with STB where STB holds it.
+      const at = kept.indexOf('CP');
+      const paper = at >= 0 ? paperInStb(ctx, stb, v('CP')) : null;
+      if (paper?.inside) {
+        total -= v('CP');
+        terms.splice(at, 1);
+        parts.splice(at, 1);
+        marks.push('CP inside STB (STB = CP + OSTB), not added');
+      } else if (paper?.open) {
+        open = v('CP');
+        marks.push(paper.mark);
+      }
     }
   }
   return {
@@ -2250,6 +2450,7 @@ function reitRoute(ctx: Ctx): RouteOut {
     marks,
     read: stb === undefined ? [...tagged] : [...tagged, 'STB'],
     parts,
+    paper: open,
   };
 }
 
@@ -2320,19 +2521,24 @@ function termAmount(t: Term, ctx: Ctx): number | undefined {
  * line's makeup holds a term twice (`repeatedTerms`, DUK 2011-12-31's
  * DebtAndCapitalLeaseObligations), the checks can't both be right, and that
  * is printed apart. ShortTermBorrowings and CommercialPaper count as one fact
- * where STB~CP shows them one figure. This stands in for a test of the route
- * logic (task review finding 15): AMZN's c3 + n3 once counted its
- * ShortTermBorrowings twice, once inside LongTermDebt and once added.
+ * where STB~CP shows them one figure, and ShortTermBorrowings holds the paper
+ * where STB=CP+OSTB shows it inside (ruling R44), so a route adding both
+ * would print the paper twice. Where no check shows the paper inside or
+ * beside STB, it can't see a count twice: `paperOpen` lists those apart. This
+ * stands in for a test of the route logic (task review finding 15): AMZN's
+ * c3 + n3 once counted its ShortTermBorrowings twice, once inside LongTermDebt
+ * and once added.
  */
 function doubleCounts(
   routes: readonly RouteOut[],
   ctx: Ctx,
   reading: ReadingName,
 ): DoubleCount[] {
-  const twins =
-    ctx.ch['STB~CP']?.verdict === 'holds' &&
+  const both =
     valueOf(ctx.reading, 'STB') !== undefined &&
     valueOf(ctx.reading, 'CP') !== undefined;
+  const twins = both && ctx.ch['STB~CP']?.verdict === 'holds';
+  const paperIn = both && !twins && ctx.ch['STB=CP+OSTB']?.verdict === 'holds';
   const out: DoubleCount[] = [];
   for (const r of routes) {
     if (r.strict === null && r.lenient === null) continue;
@@ -2340,7 +2546,9 @@ function doubleCounts(
     for (const part of r.parts) {
       const held: Parts = new Map();
       for (const [t, n] of ctx.expand(part.t).parts) {
-        if (n > 0) held.set(twins && t === 'CP' ? 'STB' : t, 1);
+        if (n <= 0) continue;
+        held.set(twins && t === 'CP' ? 'STB' : t, 1);
+        if (paperIn && t === 'STB') held.set('CP', 1);
       }
       addParts(net, held, part.sign);
     }
@@ -2368,6 +2576,49 @@ function doubleText(d: readonly DoubleCount[]): string {
       return `${x.route} (${x.reading}${as}): ${x.facts.join(', ')}`;
     })
     .join('; ');
+}
+
+/** An end where routes add both STB and CP, STB above a non-zero CP, and no check shows the paper inside or beside STB (ruling R44). */
+interface PaperOpen {
+  reading: ReadingName;
+  stb: number;
+  cp: number;
+  /** "CP vs STB unchecked", or how STB differs from CP + OSTB. */
+  mark: string;
+  /** The routes (built or read as 0) that add both, each with its total and the total with CP read as inside STB. */
+  routes: string[];
+}
+
+function paperOpen(
+  routes: readonly RouteOut[],
+  ctx: Ctx,
+  reading: ReadingName,
+): PaperOpen[] {
+  const stb = valueOf(ctx.reading, 'STB');
+  const cp = valueOf(ctx.reading, 'CP');
+  if (stb === undefined || cp === undefined) return [];
+  const paper = paperInStb(ctx, stb, cp);
+  if (paper.inside) return [];
+  const list = routes.flatMap((r) => {
+    const total = r.strict ?? r.lenient;
+    if (r.paper === null || total === null) return [];
+    const as = r.strict === null ? ' read as 0' : '';
+    return [`${r.id}${as} ${mm(total)}, ${mm(total - r.paper)} with CP inside`];
+  });
+  if (list.length === 0) return [];
+  return [{ reading, stb, cp, mark: paper.mark, routes: list }];
+}
+
+const PAPER_HEAD =
+  'CP MAY BE COUNTED TWICE (added beside a larger STB; no check shows it inside or beside)';
+
+function paperText(p: readonly PaperOpen[]): string {
+  return p
+    .map(
+      (x) =>
+        `${x.reading}: STB ${mm(x.stb)}, CP ${mm(x.cp)}, ${x.mark}; ${x.routes.join('; ')}`,
+    )
+    .join(' | ');
 }
 
 /**
@@ -2519,6 +2770,8 @@ interface EndOut {
   doubles: DoubleCount[];
   /** Lines whose makeup holds a term more than once, in each of the three readings. */
   repeats: RepeatedTerm[];
+  /** Routes adding both STB and CP where no check shows the paper inside or beside STB, in each of the three readings. */
+  paperOpen: PaperOpen[];
 }
 
 interface TagInv {
@@ -2555,9 +2808,9 @@ interface Analysis {
 
 function routeTagsFor(type: CompanyType): Set<string> {
   return new Set(
-    SHORTS.filter((s) => type === 'reit' || !REIT_ONLY.has(s)).map(
-      (s) => TAG[s],
-    ),
+    SHORTS.filter(
+      (s) => !CHECK_ONLY.has(s) && (type === 'reit' || !REIT_ONLY.has(s)),
+    ).map((s) => TAG[s]),
   );
 }
 
@@ -2768,12 +3021,14 @@ function analyze(loaded: Loaded): Analysis | null {
     const routes = buildRoutes(ctx, allowed);
     const doubles = doubleCounts(routes, ctx, 'last-filed FT');
     const repeats = repeatedTerms(ctx, 'last-filed FT');
+    const papers = paperOpen(routes, ctx, 'last-filed FT');
     const routesTight: Record<string, number | null> = {};
     const ctxTight = ctxOf(e, reading, lease, checksTight, 'tight');
     const tight = buildRoutes(ctxTight, allowed);
     for (const r of tight) routesTight[r.id] = r.strict;
     doubles.push(...doubleCounts(tight, ctxTight, 'last-filed 1M'));
     repeats.push(...repeatedTerms(ctxTight, 'last-filed 1M'));
+    papers.push(...paperOpen(tight, ctxTight, 'last-filed 1M'));
     let ownRoutes: Record<string, number | null> | null = null;
     let ownLease: LeaseFig | null = null;
     let ownConflicts: string[] = [];
@@ -2796,6 +3051,7 @@ function analyze(loaded: Loaded): Analysis | null {
       for (const r of ownBuilt) ownRoutes[r.id] = r.strict;
       doubles.push(...doubleCounts(ownBuilt, ctxOwn, 'own filing'));
       repeats.push(...repeatedTerms(ctxOwn, 'own filing'));
+      papers.push(...paperOpen(ownBuilt, ctxOwn, 'own filing'));
       for (const tag of routeTags) {
         const a = reading.get(tag)?.value ?? null;
         const b = own.reading.get(tag)?.value ?? null;
@@ -2854,6 +3110,7 @@ function analyze(loaded: Loaded): Analysis | null {
       noDebt: routes.every((r) => r.strict === null || r.strict === 0),
       doubles,
       repeats,
+      paperOpen: papers,
     });
   }
   return {
@@ -3086,7 +3343,11 @@ function routeLine(ev: EndOut, r: RouteOut): string {
   const marks = r.marks.length > 0 ? `  [${r.marks.join('; ')}]` : '';
   const t = ev.routesTight[r.id] ?? null;
   const tight = t === r.strict ? '' : `  (1M: ${mm(t)})`;
-  return `${r.id} = ${mm(r.strict)} = ${r.formula}${tight}${marks}`;
+  const paper =
+    r.paper !== null && r.strict !== null
+      ? `  (CP inside STB: ${mm(r.strict - r.paper)})`
+      : '';
+  return `${r.id} = ${mm(r.strict)} = ${r.formula}${tight}${paper}${marks}`;
 }
 
 /** The routes that can't build but give a total with their missing addend read as 0, with what was missing. */
@@ -3110,7 +3371,7 @@ function printEnd(a: Analysis, ev: EndOut): void {
   const tagBits: string[] = [];
   for (const s of SHORTS) {
     const fact = reading.get(TAG[s]);
-    if (!fact || !a.routeTags.has(TAG[s])) continue;
+    if (!fact || !(a.routeTags.has(TAG[s]) || CHECK_ONLY.has(s))) continue;
     tagBits.push(`${s} ${mm(fact.value)} [${letters.get(fact.accn) ?? '?'}]`);
   }
   log(`      tags: ${tagBits.join('  ') || 'none'}`);
@@ -3143,6 +3404,9 @@ function printEnd(a: Analysis, ev: EndOut): void {
   }
   if (ev.repeats.length > 0) {
     log(`      A MAKEUP HOLDS A TERM TWICE: ${repeatText(ev.repeats)}`);
+  }
+  if (ev.paperOpen.length > 0) {
+    log(`      ${PAPER_HEAD}: ${paperText(ev.paperOpen)}`);
   }
   const ownRoutes = ev.ownRoutes;
   if (ownRoutes) {
@@ -3305,6 +3569,14 @@ function summarizeFiler(a: Analysis, all: boolean): void {
   for (const e of repeated) {
     log(`         ${e.end}: ${repeatText(e.repeats)}`);
   }
+  const open = a.evals.filter((e) => e.paperOpen.length > 0);
+  log(
+    `      a route adds CP beside a larger STB that may hold it (no check shows it inside or beside) at ${open.length} of ${a.evals.length} examined ends: ${listEnds(
+      open.map((e) => e.end),
+      8,
+    )}`,
+  );
+  for (const e of open) log(`         ${e.end}: ${paperText(e.paperOpen)}`);
   const mixedAll = a.evals.filter((e) => e.accns.length > 1);
   if (mixedAll.length > 0) {
     log(
@@ -3431,7 +3703,7 @@ function stopTable(): unknown[] {
     "\n=== THE STOP: built balance sheets among each company's newest 16 (plan Task 6c Step 3) ===",
   );
   log(
-    '   built = at least one route the type may use builds the end with every addend present (the lease carry allowed, nothing read as 0). disagree = routes that build differ beyond FT. STOP = built x 2 < ends.',
+    "   built = at least one route the type may use builds the end with every addend present (the lease carry allowed, nothing read as 0; under zero-combined, a side's lease 0 only where its combined line equals its plain line, ruling R43). disagree = routes that build differ beyond FT. STOP = built x 2 < ends.",
   );
   const byCompany = new Map<string, Analysis[]>();
   for (const a of analyses) {
@@ -3826,18 +4098,22 @@ function cikCoverage(): unknown[] {
  * (LTDC~CMBC still comes in through LTDC's makeup, once CMBC=LTDC+FLLC names
  * LTDC, and adds no tag), and c3 lists neither LTD=LTDC+LTDN nor
  * DC~LTDC+STB+CP. n1 reads no check: the combined line holds the non-current
- * lease by its name.
+ * lease by its name. A route that adds ShortTermBorrowings and
+ * CommercialPaper reads whether they are one figure and whether the first
+ * holds the second (ruling R44), so it fetches OtherShortTermBorrowings, which
+ * it never adds.
  */
+const PAPER_CHECKS = ['STB~CP', 'STB=CP+OSTB'] as const;
 const ROUTE_DEPS: Record<
   string,
   { lines: Short[]; tags: Short[]; checks: string[] }
 > = {
-  c1: { lines: ['CMBC'], tags: ['STB', 'CP'], checks: ['STB~CP'] },
-  c2: { lines: ['DC'], tags: ['STB', 'CP'], checks: ['STB~CP'] },
+  c1: { lines: ['CMBC'], tags: ['STB', 'CP'], checks: [...PAPER_CHECKS] },
+  c2: { lines: ['DC'], tags: ['STB', 'CP'], checks: [...PAPER_CHECKS] },
   c3: {
     lines: ['LTDC'],
     tags: ['FLLC', 'STB', 'CP'],
-    checks: ['CMBC=LTDC+FLLC', 'STB~CP'],
+    checks: ['CMBC=LTDC+FLLC', ...PAPER_CHECKS],
   },
   n1: { lines: [], tags: ['CMB'], checks: [] },
   n2: { lines: ['LTDN'], tags: ['FLLN'], checks: ['CMB=LTDN+FLLN'] },
@@ -3846,22 +4122,22 @@ const ROUTE_DEPS: Record<
     tags: ['FLLC', 'FLLN', 'STB', 'CP'],
     checks: ['CMBC=LTDC+FLLC', 'CMB=LTDN+FLLN'],
   },
-  t1: { lines: ['DCLO'], tags: ['STB', 'CP'], checks: ['STB~CP'] },
-  t2: { lines: ['CMBT'], tags: ['STB', 'CP'], checks: ['STB~CP'] },
+  t1: { lines: ['DCLO'], tags: ['STB', 'CP'], checks: [...PAPER_CHECKS] },
+  t2: { lines: ['CMBT'], tags: ['STB', 'CP'], checks: [...PAPER_CHECKS] },
   t3: {
     lines: ['DLS'],
     tags: ['FLL', 'FLLC', 'FLLN', 'STB', 'CP'],
-    checks: ['CMBC=LTDC+FLLC', 'CMB=LTDN+FLLN', 'STB~CP'],
+    checks: ['CMBC=LTDC+FLLC', 'CMB=LTDN+FLLN', ...PAPER_CHECKS],
   },
   t4: {
     lines: ['LTD'],
     tags: ['FLL', 'FLLC', 'FLLN', 'STB', 'CP'],
-    checks: ['CMBC=LTDC+FLLC', 'CMB=LTDN+FLLN', 'STB~CP'],
+    checks: ['CMBC=LTDC+FLLC', 'CMB=LTDN+FLLN', ...PAPER_CHECKS],
   },
   t5: {
     lines: [],
     tags: ['NP', 'SD', 'UD', 'LOC', 'LP', 'CP', 'STB'],
-    checks: [],
+    checks: ['STB=CP+OSTB'],
   },
 };
 
@@ -4430,6 +4706,14 @@ function writeFiles(): void {
         .map((e) => ({ end: e.end, repeats: e.repeats })),
     ]),
   );
+  summary.paperOpen = Object.fromEntries(
+    analyses.map((a) => [
+      a.loaded.filer.label,
+      a.evals
+        .filter((e) => e.paperOpen.length > 0)
+        .map((e) => ({ end: e.end, paperOpen: e.paperOpen })),
+    ]),
+  );
   writeOut(
     'summary.json',
     JSON.stringify({ generatedAt, ...summary }, null, 1),
@@ -4502,10 +4786,10 @@ log(
   `tolerances: 1M (a gap above $1M differs) and FT, Task 13b's FILING_TOLERANCE (above ${FILING_TOLERANCE.pct * 100}% of the larger and above $${FILING_TOLERANCE.usd / 1e6}M); amounts in $ millions`,
 );
 log(
-  'routes: c1 CMBC; c2 DC; c3 LTDC + current lease; n1 CMB; n2 LTDN + non-current lease; n3 LTD - LTDC + non-current lease, less the STB or CP that LTD holds beyond LTDC and, where LTD holds the leases, the current lease; each pairing c+n; t1 DCLO; t2 CMBT; t3 DLS + lease; t4 LTD + lease; t5 (REIT) NP, SD, UD, LOC, LP, CP. Every current and total route adds STB and CP where tagged and not inside its line, at any depth of the nesting. Read as 0, a pairing needs one of its two lines, and an n3 read as 0 that holds the current line (LTDC missing, LTD holding CMBC or DC) pairs only with a missing current line.',
+  "routes: c1 CMBC; c2 DC; c3 LTDC + current lease; n1 CMB; n2 LTDN + non-current lease; n3 LTD - LTDC + non-current lease, less the STB or CP that LTD holds beyond LTDC and, where LTD holds the leases, the current lease; each pairing c+n; t1 DCLO; t2 CMBT; t3 DLS + lease; t4 LTD + lease; t5 (REIT) NP, SD, UD, LOC, LP, CP. Every current and total route adds STB and CP where tagged and not inside its line, at any depth of the nesting. Read as 0, a pairing needs one of its two lines, and an n3 read as 0 that holds the current line (LTDC missing, LTD holding CMBC or DC) pairs only with a missing current line. Under the lease state zero-combined (no lease fact, a combined line filed), a side's lease is 0 only where its combined line equals its plain line (CMBC and LTDC, CMB and LTDN) at the reading's tolerance, at the end or by the year-end relation; else that side's lease is missing (ruling R43). Where STB and CP differ, CP is inside STB where STB = CP + OSTB holds and goes with it; else both are added, and where STB is above a non-zero CP the total with CP inside STB prints beside (ruling R44).",
 );
 log(
-  "double-count check: in each reading (last-filed at FT, last-filed at 1M, the end's own filing), every route's addends, built or read as 0, written as what they hold by the checks that hold at the end; a fact counted more than once prints as A FACT COUNTED TWICE (a fact a take-off nets to 0 is not seen); a line whose makeup holds one term twice prints as A MAKEUP HOLDS A TERM TWICE",
+  "double-count check: in each reading (last-filed at FT, last-filed at 1M, the end's own filing), every route's addends, built or read as 0, written as what they hold by the checks that hold at the end; a fact counted more than once prints as A FACT COUNTED TWICE (a fact a take-off nets to 0 is not seen, nor a containment no check shows); STB holds the paper where STB = CP + OSTB holds; a line whose makeup holds one term twice prints as A MAKEUP HOLDS A TERM TWICE; CP added beside a larger STB that no check shows holds it or not prints apart as CP MAY BE COUNTED TWICE",
 );
 const leaseOk =
   edgar.LEASE_TAGS_ASC842.join() === [TAG.FLL, TAG.FLLC, TAG.FLLN].join() &&
@@ -4556,6 +4840,21 @@ await section('DOUBLE COUNTS', () => {
   for (const a of hit) {
     for (const e of a.evals.filter((x) => x.doubles.length > 0)) {
       log(`   ${a.loaded.filer.label} ${e.end}: ${doubleText(e.doubles)}`);
+    }
+  }
+  // Ruling R44: the ends the check can't see, apart.
+  const open = analyses.filter((a) =>
+    a.evals.some((e) => e.paperOpen.length > 0),
+  );
+  const openEnds = open.flatMap((a) =>
+    a.evals.filter((e) => e.paperOpen.length > 0),
+  );
+  log(
+    `   apart, ${PAPER_HEAD}, which the check can't see: at ${openEnds.length} examined ends of ${open.length} filers: ${open.map((a) => a.loaded.filer.label).join(', ') || 'none'}`,
+  );
+  for (const a of open) {
+    for (const e of a.evals.filter((x) => x.paperOpen.length > 0)) {
+      log(`   ${a.loaded.filer.label} ${e.end}: ${paperText(e.paperOpen)}`);
     }
   }
 });
