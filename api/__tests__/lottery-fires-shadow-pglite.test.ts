@@ -6,9 +6,21 @@
  * 2026-12-29-lottery-streaming-detector-design.md, Phase 3).
  *
  * Postgres in WASM (pglite) runs every migration whose SQL names
- * lottery_finder_fires, later ones included, in id order. So a migration that
- * alters the live table and not the shadow fails here. A mocked db.test.ts can
- * count statements but cannot see what LIKE copied.
+ * lottery_finder_fires, later ones included, in id order, and then compares the
+ * two tables. A mocked db.test.ts can count statements but cannot see what LIKE
+ * copied. Compared, and nothing else:
+ *
+ * - columns: name, type, NOT NULL and the generated flag (not their order);
+ * - defaults and generation expressions of every column but `id`, which has
+ *   its own test: it must draw from the shadow's own sequence;
+ * - CHECK, foreign key and exclusion constraints, by definition (not by name,
+ *   and ignoring NOT VALID);
+ * - indexes, by definition without their names;
+ * - user triggers, by definition (their names included) without the table's.
+ *
+ * So a later migration that names the live table and changes one of these there
+ * and not on the shadow fails here. LIKE copies no foreign key and no trigger,
+ * so one added to the live table needs its own statement for the shadow.
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -103,7 +115,8 @@ const columnsOf = async (table: string): Promise<Column[]> =>
     )
   ).rows;
 
-/** Column defaults and generation expressions (`id`'s apart), and CHECKs. */
+/** Column defaults and generation expressions (`id`'s apart), CHECK, foreign
+ *  key and exclusion constraints, and user triggers. */
 const rulesOf = async (table: string) => {
   const defaults = await pg.query<{ attname: string; expr: string }>(
     `SELECT a.attname, pg_get_expr(d.adbin, d.adrelid) AS expr
@@ -115,14 +128,27 @@ const rulesOf = async (table: string) => {
   );
   // A CHECK added NOT VALID (#201, #202) is copied as a validated one: the
   // copy is made on an empty table, and both reject the same new rows.
-  const checks = await pg.query<{ def: string }>(
+  const constraints = await pg.query<{ def: string }>(
     `SELECT replace(pg_get_constraintdef(oid), ' NOT VALID', '') AS def
        FROM pg_constraint
-      WHERE conrelid = $1::regclass AND contype = 'c'
+      WHERE conrelid = $1::regclass AND contype IN ('c', 'f', 'x')
       ORDER BY 1`,
     [table],
   );
-  return { defaults: defaults.rows, checks: checks.rows.map((r) => r.def) };
+  const triggers = await pg.query<{ def: string }>(
+    `SELECT pg_get_triggerdef(oid) AS def
+       FROM pg_trigger
+      WHERE tgrelid = $1::regclass AND NOT tgisinternal
+      ORDER BY 1`,
+    [table],
+  );
+  return {
+    defaults: defaults.rows,
+    constraints: constraints.rows.map((r) => r.def),
+    triggers: triggers.rows.map((r) =>
+      r.def.replace(`public.${table} `, '<table> '),
+    ),
+  };
 };
 
 /** A table's index definitions with its own names blanked, so two compare. */
@@ -249,10 +275,13 @@ describe('migration #220 (the streaming columns and the shadow table)', () => {
     expect(await columnsOf(SHADOW)).toEqual(await columnsOf(LIVE));
   });
 
-  it("the shadow table has the live table's defaults and CHECKs", async () => {
+  it("the shadow table has the live table's defaults, constraints and triggers", async () => {
     const live = await rulesOf(LIVE);
-    // Not two empty lists: the option_type CHECK and the generated score.
-    expect(live.checks).toContainEqual(expect.stringContaining('option_type'));
+    // Not two empty lists: the option_type CHECK and the generated score. The
+    // live table has no foreign key, exclusion constraint or trigger today.
+    expect(live.constraints).toContainEqual(
+      expect.stringContaining('option_type'),
+    );
     expect(live.defaults.map((d) => d.attname)).toContain('combined_score');
     expect(await rulesOf(SHADOW)).toEqual(live);
   });
