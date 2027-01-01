@@ -3110,6 +3110,64 @@ describe('fetch-net-flow-history', () => {
         expect(json).not.toHaveProperty('message');
       });
 
+      it('a REST answer cut off inside a minute, with a silence running into the next one, ends rest_incomplete and writes nothing on a day with no correction', async () => {
+        setUpDay(MONDAY, RUN);
+        // The websocket has a spike at 14:50 CT and is silent from 14:50:55 to
+        // 14:51:10. REST agrees up to 14:49, holds a tenth of the spike at
+        // 14:50 and nothing after it. Written, that tenth would move the labels
+        // far enough to trip the day.
+        const cut = ct(MONDAY, '14:50:00');
+        const times = (n: number): Sums => ({
+          ncp: n * FULL.ncp,
+          npp: n * FULL.npp,
+          callVol: n * FULL.callVol,
+          putVol: n * FULL.putVol,
+        });
+        setRest(
+          'SPY',
+          MONDAY,
+          minutesTo(MONDAY, '14:50:00').map((t) =>
+            tickOf(MONDAY, t, t === cut ? times(10) : FULL),
+          ),
+        );
+        const ws = sessionWs(MONDAY, '15:01:00', [
+          { startMs: cut + 55_000, endMs: cut + 70_000 },
+        ]);
+        const buckets = ws.buckets.map((b) =>
+          b.startMs === cut ? { startMs: cut, ...times(100) } : b,
+        );
+        setWs('SPY', MONDAY, { ...ws, buckets });
+        // The labels add up the websocket's own minutes: no correction.
+        setStored('spy_flow', MONDAY, storedFrom(MONDAY, buckets));
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        expect(json.netFlowRepair.spy_flow.today).toMatchObject({
+          date: MONDAY,
+          outcome: 'rest_incomplete',
+          shortMinutes: 12,
+          restMissingMinutes: 11,
+          restFirstMissing: ctIso(MONDAY, '14:51:00'),
+        });
+        // Check 5 ended it, so check 6 never listed anything.
+        expect(json.netFlowRepair.spy_flow.today).not.toHaveProperty(
+          'unansweredMinutes',
+        );
+        expect(mockReadStored).not.toHaveBeenCalledWith(MONDAY, 'spy_flow');
+        expect(mockWrite).not.toHaveBeenCalled();
+        expect(repairAlerts()).toHaveLength(0);
+        expectSkipWarning({
+          source: 'spy_flow',
+          date: MONDAY,
+          day: 'today',
+          shortMinutes: 12,
+          restMissingMinutes: 11,
+          restFirstMissing: ctIso(MONDAY, '14:51:00'),
+        });
+        expect(json.status).toBe('success');
+      });
+
       it('SPY look 1 on the half day (close cutoff 12:01:30 CT) ends rest_incomplete, silent and no problem', async () => {
         setUpDay(MONDAY, RUN);
         primeEndsEarly('SPY', HALF_DAY, SHORT_DAY);

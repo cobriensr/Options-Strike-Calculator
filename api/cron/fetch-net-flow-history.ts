@@ -61,8 +61,10 @@
  * looks it lost. REST incomplete is one of two things, and both write nothing:
  * a short minute REST has no flow for, which the repair would fill with zeros
  * (check 5), or a check 6 day whose labels hold a correction or do not trip.
- * The email gives the counts of whichever it was, so it shows whether a real
- * outage went unrepaired.
+ * The email gives the counts of whichever it was. Check 5's show whether the
+ * skipped repair was a real outage's or only an edge. Check 6's show how many
+ * trading minutes neither feed answers for; on a held correction they do not
+ * say whether other minutes were also waiting to be repaired.
  *
  * A check that ran and failed for a reason that does not pass by itself (a read
  * rejected with anything but a `TransientDbError`, an unreadable answer, no
@@ -895,10 +897,10 @@ async function evaluateRepair(
       closeCutoffMs: window.closeCutoffMs,
     });
     // Check 5. A short minute REST has no flow for would be replaced with
-    // zeros (the close minute is listed too: it is never written, but a missing
-    // one shows REST's answer ended inside the minute before). Write nothing:
-    // end the check here, before the stored read, on real and shadow checks
-    // alike. It never sets `stop`, so the run's later checks go on.
+    // zeros (a short close minute is listed too: it is never written, but a
+    // missing one shows REST's answer ended inside the minute before). Write
+    // nothing: end the check here, before the stored read, on real and shadow
+    // checks alike. It never sets `stop`, so the run's later checks go on.
     const missing = zeroFilledMinutes(summary.minutes, short);
     const firstMissing = missing[0];
     if (firstMissing != null) {
@@ -1180,7 +1182,7 @@ function lostCauseText(cause: LostCause): string {
  * nothing is asked of anyone.
  *
  * A `REST incomplete` item carries the counts of the check that ended it, so
- * the reader sees from the email alone what went unrepaired, with no log to
+ * the reader sees from the email alone why nothing was written, with no log to
  * open. Check 5's: how many minutes the repair would have fixed, how many of
  * them REST has no flow for, and the first of those in Central time (many more
  * short minutes than minutes without REST flow is a real outage, not only an

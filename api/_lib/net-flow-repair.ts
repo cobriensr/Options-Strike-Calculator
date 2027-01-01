@@ -28,8 +28,9 @@
  *     pair of minutes is not a gap. A minute next to a short one that also
  *     differs is taken in too, so a tick REST stamped in one minute and the
  *     websocket in the next is replaced once, not twice. A "hole", a silent
- *     minute REST has no flow for, is not taken in, except the minute that
- *     holds the close cutoff.
+ *     minute REST has no flow for, is not taken in, except the minute right
+ *     after REST's last one with flow, so that an answer cut off inside a
+ *     minute is caught.
  *  4. `zeroFilledMinutes`: which of those short minutes REST has no flow for.
  *     The cron skips the check when there is one, because `repairedValues`
  *     would replace such a minute with zeros (the spec's check 5).
@@ -342,12 +343,20 @@ function hasFlow(sums: MinuteSums | undefined): boolean {
   );
 }
 
-/** Whether a stretch of `SHORT_GAP_S` or more with no websocket tick overlaps the minute starting at `minute`. */
-function silentIn(gaps: readonly WsGap[], minute: number): boolean {
+/**
+ * Whether a stretch of `SHORT_GAP_S` or more with no websocket tick overlaps
+ * the minute starting at `minute`, before `untilMs` (the minute's end unless
+ * given). The length is the whole stretch's, not only the part inside.
+ */
+function silentIn(
+  gaps: readonly WsGap[],
+  minute: number,
+  untilMs = minute + MINUTE_MS,
+): boolean {
   return gaps.some(
     (g) =>
       g.endMs - g.startMs >= SHORT_GAP_S * 1000 &&
-      g.startMs < minute + MINUTE_MS &&
+      g.startMs < untilMs &&
       g.endMs > minute,
   );
 }
@@ -355,13 +364,15 @@ function silentIn(gaps: readonly WsGap[], minute: number): boolean {
 /**
  * Whether the minute starting at `minute` is a hole: the websocket was silent in
  * it and REST has no flow for it, so neither feed has an answer for it.
+ * `untilMs` is `silentIn`'s.
  */
 function isHole(
   rest: ReadonlyMap<number, MinuteSums>,
   gaps: readonly WsGap[],
   minute: number,
+  untilMs?: number,
 ): boolean {
-  return silentIn(gaps, minute) && !hasFlow(rest.get(minute));
+  return silentIn(gaps, minute, untilMs) && !hasFlow(rest.get(minute));
 }
 
 /**
@@ -369,9 +380,10 @@ function isHole(
  * minutes from `startMs` up to (not including) `closeCutoffMs` are looked at.
  * A minute REST has no flow for counts as all zeros. It can never start a
  * short run, because REST has nothing to put in its place, but it can join one
- * through the neighbors rule below unless it is a hole (the close minute can
- * even then). The cron's check 5 then skips the check (`zeroFilledMinutes`), so
- * the repair never fills such a minute with zeros.
+ * through the neighbors rule below unless it is a hole (the minute right after
+ * REST's last one with flow can even then). The cron's check 5 then skips the
+ * check (`zeroFilledMinutes`), so the repair never fills such a minute with
+ * zeros.
  *
  * Short means all three: REST has flow in it, the websocket's total differs
  * from REST's in any of the four fields, and a silent stretch of
@@ -386,10 +398,15 @@ function isHole(
  * The rule leaves a hole out (check 6). The websocket has part of the first and
  * the last minute of an outage, so they differ; where REST lacks one, taking it
  * in would have check 5 skip the whole day's repair. The cost: a tick the two
- * feeds stamped on opposite sides of that edge counts twice or not at all. The
- * minute holding the close cutoff is the exception: it can still be taken in,
- * hole or not, when the minute before it is short, and check 5 then fires on
- * it when REST has no flow there (see `zeroFilledMinutes`).
+ * feeds stamped on opposite sides of that edge counts twice or not at all.
+ *
+ * One hole can still be taken in: the minute right after REST's last minute
+ * with flow (the last that starts before the cutoff). An answer cut off inside
+ * a minute holds that minute only in part and nothing after it, so leaving the
+ * next one out would let the partial value be written. The next one joins when
+ * REST's last minute is short and the websocket has flow in the next, and
+ * check 5 then fires (see `zeroFilledMinutes`). That covers the close minute
+ * when REST stops at the minute before.
  */
 export function classifyShortMinutes(a: {
   rest: ReadonlyMap<number, MinuteSums>;
@@ -429,10 +446,10 @@ export function classifyShortMinutes(a: {
     differing.filter((m) => hasFlow(a.rest.get(m)) && silentIn(a.gaps, m)),
   );
   // What the neighbors rule may take in: every differing minute but a hole, and
-  // the close minute even then (see above).
-  const closeMinuteMs = minuteOf(a.closeCutoffMs);
+  // the minute after REST's last one with flow even then (see above).
+  const lastRestMs = minutes.filter((m) => hasFlow(a.rest.get(m))).at(-1);
   const joinable = differing.filter(
-    (m) => m === closeMinuteMs || !isHole(a.rest, a.gaps, m),
+    (m) => m - MINUTE_MS === lastRestMs || !isHole(a.rest, a.gaps, m),
   );
   let added: boolean;
   do {
@@ -454,16 +471,18 @@ export function classifyShortMinutes(a: {
  * for, or an entry whose `ncp`, `npp`, `callVol` and `putVol` are all 0.
  *
  * Such a minute can be short only through the neighbors rule: one the websocket
- * has whole (no silence over it), or the minute holding the close cutoff, which
- * the rule can take in even when it is a hole. `repairedValues` would replace
- * it with zeros. It applies no time window: a minute before the open counts as
- * any other, since a zeroed early minute lowers every later label of the day.
+ * has whole (no silence over it), or the minute right after REST's last one with
+ * flow, which the rule can take in even when it is a hole. `repairedValues`
+ * would replace it with zeros. It applies no time window: a minute before the
+ * open counts as any other, since a zeroed early minute lowers every later label
+ * of the day.
  *
- * The minute holding the close cutoff stays in the list. `repairedValues`
- * replaces only minutes that end by the cutoff, so it never writes that one,
- * but a missing close minute is the sign that REST's answer ended inside the
- * minute before it, and the owner's rule names any short minute without REST
- * flow (ruling, 2026-12-25). Don't drop it without asking the owner.
+ * The minute holding the close cutoff, when short, stays in the list.
+ * `repairedValues` replaces only minutes that end by the cutoff, so it never
+ * writes that one, but a missing close minute is the sign that REST's answer
+ * ended inside the minute before it, and the owner's rule names any short minute
+ * without REST flow (ruling, 2026-12-25). Don't drop it without asking the
+ * owner.
  */
 export function zeroFilledMinutes(
   rest: ReadonlyMap<number, MinuteSums>,
@@ -476,7 +495,9 @@ export function zeroFilledMinutes(
  * Check 6's list, sorted: the trading minutes (`netFlowTradingSpans`) that are
  * holes. The websocket was silent somewhere in each, so it may have missed
  * flow, and REST's answer has none to put back. A partly silent minute counts:
- * REST's missing minute would undo an earlier repair of it just the same.
+ * REST's missing minute would undo an earlier repair of it just the same. A
+ * silence counts only up to the span's end: the session span ends at the close
+ * label's cutoff, and no label reads the rest of that minute.
  */
 export function unansweredMinutes(
   rest: ReadonlyMap<number, MinuteSums>,
@@ -486,7 +507,8 @@ export function unansweredMinutes(
   const minutes: number[] = [];
   for (const { startMs, endMs } of spans) {
     for (let m = startMs; m < endMs; m += MINUTE_MS) {
-      if (isHole(rest, gaps, m)) minutes.push(m);
+      const untilMs = Math.min(m + MINUTE_MS, endMs);
+      if (isHole(rest, gaps, m, untilMs)) minutes.push(m);
     }
   }
   return minutes.sort((x, y) => x - y);

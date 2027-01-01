@@ -590,13 +590,16 @@ describe('classifyShortMinutes: a hole is not taken in (check 6)', () => {
   // 10:05:10 to 10:05:25. It has part of 10:03, 10:05 and 10:07, so all five
   // minutes differ from REST, and all five have a silence over them.
   const OUTAGE = ['10:03:00', '10:04:00', '10:05:00', '10:06:00', '10:07:00'];
+  // REST's answer goes on to a healthy 10:30, so no hole of the outage is the
+  // minute right after REST's last one.
   const classify = (restMinutes: Map<number, MinuteSums>): number[] =>
     classifyShortMinutes({
-      rest: restMinutes,
+      rest: new Map([...restMinutes, [at('10:30:00'), sums(usd(500))]]),
       buckets: [
         bucket('10:03:00', usd(100)),
         bucket('10:05:00', usd(100)),
         bucket('10:07:30', usd(100)),
+        bucket('10:30:00', usd(500)),
       ],
       gaps: [stretch('10:03:10', '10:05:10'), stretch('10:05:25', '10:07:40')],
       startMs: at('00:00:00'),
@@ -642,14 +645,19 @@ describe('classifyShortMinutes: a hole is not taken in (check 6)', () => {
 
   it('stops at a hole: the minute past it does not join through it', () => {
     // 10:03 is short. 10:04 is a hole. 10:05 differs and has no silence, but
-    // its only neighbor on that side is the hole, which is not short.
-    const restMinutes = rest([['10:03:00', usd(500)]]);
+    // its only neighbor on that side is the hole, which is not short. REST's
+    // answer goes on to a healthy 10:30.
+    const restMinutes = rest([
+      ['10:03:00', usd(500)],
+      ['10:30:00', usd(500)],
+    ]);
     const short = classifyShortMinutes({
       rest: restMinutes,
       buckets: [
         bucket('10:03:00', usd(100)),
         bucket('10:04:00', usd(100)),
         bucket('10:05:00', usd(100)),
+        bucket('10:30:00', usd(500)),
       ],
       gaps: [stretch('10:03:10', '10:03:30'), stretch('10:04:10', '10:04:30')],
       startMs: at('00:00:00'),
@@ -659,9 +667,62 @@ describe('classifyShortMinutes: a hole is not taken in (check 6)', () => {
     expect(zeroFilledMinutes(restMinutes, short)).toEqual([]);
   });
 
-  it('still takes in the minute holding the close cutoff, hole or not', () => {
+  // REST's answer ends inside 15:50 ET (14:50 CT): it holds $100 of the
+  // websocket's $1,000 in that minute. The websocket was silent from 15:50:55
+  // to 15:51:10 and is back in 15:51.
+  it.each<[string, [string, number][]]>([
+    ['REST has no row after that minute', []],
+    ['REST has a row of zeros in the next minute', [['15:51:00', 0]]],
+    ['REST has flow again only after the close cutoff', [['16:02:00', 100]]],
+  ])(
+    'takes in the hole right after REST’s last minute with flow: %s',
+    (_name, later) => {
+      const restMinutes = rest([['15:50:00', usd(100)], ...later]);
+      const short = classifyShortMinutes({
+        rest: restMinutes,
+        buckets: [
+          bucket('15:50:00', usd(1000)),
+          bucket('15:51:00', usd(300)),
+          bucket('15:52:00', usd(300)),
+        ],
+        gaps: [stretch('15:50:55', '15:51:10')],
+        startMs: at('00:00:00'),
+        closeCutoffMs: at('16:01:30'),
+      });
+      expect(short).toEqual([at('15:50:00'), at('15:51:00'), at('15:52:00')]);
+      expect(zeroFilledMinutes(restMinutes, short)).toEqual([
+        at('15:51:00'),
+        at('15:52:00'),
+      ]);
+    },
+  );
+
+  it('leaves that hole out when REST has flow later in the day', () => {
+    // The same outage, but REST's answer goes on: it only skipped 15:51.
+    const restMinutes = rest([
+      ['15:50:00', usd(100)],
+      ['15:55:00', usd(300)],
+    ]);
+    const short = classifyShortMinutes({
+      rest: restMinutes,
+      buckets: [
+        bucket('15:50:00', usd(1000)),
+        bucket('15:51:00', usd(300)),
+        bucket('15:52:00', usd(300)),
+        bucket('15:55:00', usd(300)),
+      ],
+      gaps: [stretch('15:50:55', '15:51:10')],
+      startMs: at('00:00:00'),
+      closeCutoffMs: at('16:01:30'),
+    });
+    expect(short).toEqual([at('15:50:00')]);
+    expect(zeroFilledMinutes(restMinutes, short)).toEqual([]);
+  });
+
+  it('takes in the close minute when REST stops at the minute before, hole or not', () => {
     // 16:00 is short. 16:01 holds the 16:01:30 cutoff, is silent and has no
-    // REST row: it joins, so check 5 fires on it as it did before check 6.
+    // REST row: it is the minute after REST's last one, so it joins and check 5
+    // fires on it.
     const restMinutes = rest([['16:00:00', usd(500)]]);
     const short = classifyShortMinutes({
       rest: restMinutes,
@@ -766,6 +827,28 @@ describe('unansweredMinutes', () => {
       expect(
         unansweredMinutes(new Map(), gaps, netFlowTradingSpans(date, true)),
       ).toEqual([et(closeMinute)]);
+    },
+  );
+
+  it.each([
+    ['a full day', DAY, '16:01:30'],
+    ['a half day', '2026-11-27', '13:01:30'],
+  ])(
+    'on %s, counts a silence only up to the close label’s cutoff',
+    (_name, date, clock) => {
+      const cutoffMs = Date.parse(`${date}T${clock}-05:00`);
+      const listedFor = (fromMs: number, seconds: number): number[] =>
+        unansweredMinutes(
+          new Map(),
+          [{ startMs: fromMs, endMs: fromMs + seconds * 1000 }],
+          netFlowTradingSpans(date, true),
+        );
+      // No label reads past the cutoff, so a silence from there on says nothing.
+      expect(listedFor(cutoffMs, 15)).toEqual([]);
+      expect(listedFor(cutoffMs + 5_000, 15)).toEqual([]);
+      // One that starts before it is listed, and its whole length is what has
+      // to reach 10 s: only 2 s of this one are before the cutoff.
+      expect(listedFor(cutoffMs - 2_000, 12)).toEqual([cutoffMs - 30_000]);
     },
   );
 
