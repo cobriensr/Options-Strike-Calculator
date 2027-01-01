@@ -451,6 +451,13 @@ A read-only agent, which may run beside an implementer.
   3. What changed on 12-21.
 - **Output:** a short proposal. Any change to `takeit-detect.ts`, and any backfill of the NULL
   scores, is an owner read.
+- **Outcome (owner, 2026-12-31 ~19:55 CT, AskUserQuestion): change nothing.** The slow query is
+  `loadPriorWinRates` (a full scan of `lottery_finder_fires`, 4.5–7.1 s). JN fired 12-28, 12-29 and
+  12-30, not 12-31. But the 08:25 CT run wrote no fires on 12-29..12-31 (first insert 08:30:17 each
+  day), so none went unscored; all of December left 3 fires with `takeit_prob` NULL (12-22 AMD and
+  MU, 12-28 META). The owner decided on two sleep-era mornings, dropping the planned third (01-04).
+  Reopen if unscored fires grow; the change would then be the 08:25 run waiting for the win-rate
+  load before the prefetch (an owner read).
 
 ### Task 11: evaluate-round-trip's deferrals (spec Phase 6d; read-only)
 
@@ -466,6 +473,10 @@ A read-only agent.
 - **Output:** a proposal. Check the speed claim against the existing numbers first. The opening-
   flow evaluator stays as it is: that is open question 9's default, accepted when the owner
   approved the spec on 12-28.
+- **Outcome (owner, 2026-12-31 ~19:55 CT, AskUserQuestion): change nothing.** 23 JD deferrals in
+  December, none after 12-16, none 12-28..12-31. The spec's JD line is corrected. The Task 11
+  report's reopen thresholds: JD on 2 or more sessions in a week, or any `oldestDeferredAgeMin`
+  over 720. A repeat of an existing issue may not email (`unverified`), so it needs a look.
 
 ### Task 12a: Skip the young, complete refit window quietly (spec Phase 7a-1; pushes by 00:45 CT)
 

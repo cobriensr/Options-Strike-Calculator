@@ -682,7 +682,7 @@ owner picked the recommended option for each.
   - **HH:** the Upstash fail-open captures in `uw-rate-limit.ts` and `uw-concurrency.ts`. They
     have fired 3 times since 09-30, and their comment says they exist to fold one Upstash outage
     into a single issue.
-  - **JD:** `evaluate-round-trip`'s budget deferral, worst case 70 of 1,440 minutes.
+  - **JD:** `evaluate-round-trip`'s budget deferral. Corrected 12-31 (Task 11): December's worst was 190 minutes (12-10 11:40 CT), and none after 12-16. The 10-29 and 11-06 events reached 1,440, when 1,174 (10-28) and 497 (11-05) lottery alerts aged out; those were backfilled 12-30 (`a8e246a40`).
   - **JP:** a candle-fetch failure leaving the research-only `range_pos` null.
   - **ND:** a 1.5 s shutdown-step overrun on two redeploys.
   - **N2 and ME:** BotID's script failing inside bot traffic.
