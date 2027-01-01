@@ -1,6 +1,24 @@
 # Spike counts compare by the clock, not by rows
 
-**Goal:** a missing or doubled reading no longer adds to, or hides from, a day's spike counts.
+> **Status: withdrawn, 2027-01-01 17:32 CT. Don't build the rule below.** Owner: "Leave the count alone". `countRatioSpikes` and `countIvSpikes` keep comparing by rows, no stored number changes, and only the descriptions are corrected: the three columns count readings that moved against the reading five before, about five minutes earlier, so one jump that holds counts about five times. The rest of this doc is kept as the record of what was tried.
+
+## Why it was withdrawn
+
+The third review found that the rule makes the count less accurate on days with missing readings, and a second script confirmed it. Both took the days with no reading missing, where the right count is known, and cut the real holes of other days into them (`docs/tmp/spike-count-clock/holes-check.mjs` and `holes-check-10ct.mjs`, untracked; 104 complete days):
+
+| Count                  | Holes taken from                       | Right count | By rows is off by | This rule is off by |
+| ---------------------- | -------------------------------------- | ----------- | ----------------- | ------------------- |
+| `pcr_spike_count`      | the 71 other days, without 04-02       | 59.7        | 0.73              | 1.58                |
+| `pcr_spike_count_10ct` | the same, where the morning has a hole | 21.3        | 0.45              | 0.68                |
+| `pcr_spike_count`      | the 33 outage days                     | 59.7        | 50.50             | 57.60               |
+
+- **Why.** With one reading missing, counting by rows compares some readings six minutes apart instead of five, which gives nearly the same answer. This rule drops two comparisons: the missing reading's own, and the one five minutes later. After a long gap, the false spikes by rows partly stand in for the ones nobody saw.
+- **The outage days can't be counted by any rule.** They have at most 75 of the 385 comparisons. The refill (`summer-gap-rebuild-2026-10-29.md`) is their fix.
+- **Dropping doubled readings alone** does help, but it changes 12 stored days: 04-02 from 66 to 60, and 11 others by 1. The owner chose to leave those too.
+
+## Goal (as it was)
+
+A missing or doubled reading no longer adds to, or hides from, a day's spike counts. The measurements above show that the first half doesn't hold: this rule hides more.
 
 ## Today
 
@@ -39,13 +57,13 @@ One helper sorts the readings by time, does 1 and 2 for both functions and gives
 
 **Tried on made-up days** (`docs/tmp/spike-count-clock/simulate.mjs`, untracked; 200 days a row, about 20 spikes a day, the job's 0 to 8 s jitter):
 
-| Case                                                                                                 | Result                                                      |
-| ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| Complete days, job starting at nine different seconds, with and without 3% slow fetches (3,600 days) | the count by rows on all but 1 day, which is off by 1       |
-| The same days, one reading per clock minute                                                          | differs on 189 to 196 of 200 days for a start at :52 or :55 |
-| Doubled days, live set at seven different seconds                                                    | within 0.3 a day of either set alone                        |
-| Doubled days without step 1                                                                          | nearly twice the count                                      |
-| 30 minutes missing                                                                                   | the count of the pairs that have both ends, on every day    |
+| Case                                                                                                 | Result                                                                                       |
+| ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Complete days, job starting at nine different seconds, with and without 3% slow fetches (3,600 days) | the count by rows on all but 1 day, which is off by 1                                        |
+| The same days, one reading per clock minute                                                          | differs on 189 to 196 of 200 days for a start at :52 or :55                                  |
+| Doubled days, live set at seven different seconds                                                    | within 0.3 a day of either set alone                                                         |
+| Doubled days without step 1                                                                          | nearly twice the count                                                                       |
+| 30 minutes missing                                                                                   | the count of the pairs that have both ends; not the full day's count, which was not compared |
 
 **What stays:** a day with no pair counts 0. `pcr_spike_count_10ct` still needs `MIN_PCR_ROWS_10CT` readings, and `iv_spike_count` still needs `coversSession`. `countRatioSpikes`'s guard for fewer than 6 rows goes, because the rule no longer counts rows.
 
@@ -72,12 +90,14 @@ Task 1, run at 15:57 CT: `docs/tmp/spike-count-clock/measure.ts` (untracked) ove
 ### Known limits
 
 - **A day with many holes gets a low count.** It counts what was seen, not what happened. The outage days keep their low counts until `summer-gap-rebuild-2026-10-29.md` refills them (phase 3) and rebuilds their features (phase 6). That refill can't run yet: `backfill-flow-ratio.mjs` first needs the changes in `2026-11-05-summer-gap-phase3-retrofits.md`.
-- **One missing minute costs one comparison,** so such a day can lose one minute of a fast move.
+- **One missing minute costs two comparisons,** its own and the one five minutes later, so such a day can lose two minutes of a fast move.
 - **A run that writes 30 s or more off its usual second** can lose its comparisons, or drop the reading beside it.
 - **A doubled day whose two sets are about 30 s apart** can switch between the sets. On made-up days that moved the count by 0.3 or less on average. The only doubled day is 04-02, where the live set has a median second of :12 and 5% of it is at :50 or later. There the two together give 56 and the backfilled set alone 57.
 - **The live alerts pair differently.** `detectRatioSurge` and `detectRatioROC` in `api/cron/monitor-flow-ratio.ts` are not part of this change.
 
 ## Tasks
+
+Tasks 2 and 3 were not built.
 
 ### Task 1: measure the rule on the stored readings. Done 2027-01-01
 
@@ -134,6 +154,6 @@ The repair runs after the deploy. Before it, the daily build, or the rebuild of 
 
 ## Open questions
 
-1. **Outage days keep a low count until the refill.** Default: write them. 9 for 08-25 is nearer the truth than 36.
+1. **Outage days keep a low count until the refill.** Settled by the withdrawal: the stored counts stay until then. An earlier version said 9 for 08-25 is nearer the truth than 36. That is wrong: cut with that day's holes, complete days end 54 off by this rule and 42 off by rows.
 2. **The two research models.** Their input moves by at most 2, on 15 of 185 days. Default: no special rerun. Their next ordinary run reads the repaired values.
-3. **The live IV feed.** Task 11 of `2026-12-28-uw-iv-capture.md` will give the builder one row per minute, where a minute with no new value carries the last one, at most 5 minutes old. So an IV comparison there can span up to 10 minutes. Whether carried rows belong in the count depends on how often the feed sends a value, which is not known before its first session (Monday 01-04). Default: Task 11 decides it from the first five live sessions. If each has a fresh value in at least 90% of its minutes, carried rows are left out, which loses at most about a fifth of the comparisons. If not, they stay in.
+3. **The live IV feed.** Withdrawn with the rule: Task 11 keeps the text it had. Task 11 of `2026-12-28-uw-iv-capture.md` will give the builder one row per minute, where a minute with no new value carries the last one, at most 5 minutes old. So an IV comparison there can span up to 10 minutes. Whether carried rows belong in the count depends on how often the feed sends a value, which is not known before its first session (Monday 01-04). Default: Task 11 decides it from the first five live sessions. If each has a fresh value in at least 90% of its minutes, carried rows are left out, which loses at most about a fifth of the comparisons. If not, they stay in.

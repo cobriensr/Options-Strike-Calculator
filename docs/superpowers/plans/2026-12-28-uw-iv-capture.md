@@ -361,7 +361,7 @@ It is one SQL statement, so the builder's query count and the mocks in `build-fe
 **Interfaces:**
 
 - Consumes: `coversSession` (Task 1).
-- Produces: `readDayZeroDteIv(sql: Sql, dateStr: string): Promise<IvReading[]>` with `IvReading = { timestamp: string | Date; volatility: string | number; spx_price: string | number | null; carried: boolean }`, ascending by time. `engineerMonitorFeatures` uses the whole list, except where the rules below leave carried readings out.
+- Produces: `readDayZeroDteIv(sql: Sql, dateStr: string): Promise<IvReading[]>` with `IvReading = { timestamp: string | Date; volatility: string | number; spx_price: string | number | null; carried: boolean }`, ascending by time. `engineerMonitorFeatures` uses the whole list.
 - Produces: `openingIv(readings: readonly IvReading[], dateStr: string): number | null`, the first reading's volatility when that reading is at most 5 minutes after the open, else null. `zeroDteVol` and `iv_open` both come from it, so a feed that starts mid-morning stores no opening value.
 
 One SQL statement, so each builder still makes one query here:
@@ -371,13 +371,11 @@ One SQL statement, so each builder still makes one query here:
 
 `coversSession` and the `iv_crush_rate` end point look only at readings with `carried` false.
 
-`countIvSpikes` and carried readings (`docs/superpowers/specs/2027-01-01-spike-count-clock-design.md`, open question 3): a carried value is up to 5 minutes old, so a comparison with one can span 0 to 10 minutes. Count the fresh minutes of the first five live sessions. If each has a fresh value in at least 90% of its session minutes, pass only readings with `carried` false. If not, pass them all.
-
 - [ ] **Step 1: Write the failing tests**
   - pglite: `returns iv_monitor rows unfilled on a date with two or more, even when the live table has the date`, `skips an iv_monitor date with one reading`, `starts at 08:30 CT and ends at 14:59 CT`, `never carries a pre-open value`: rows at 08:28 and 08:32 only give a first reading at 08:32, `uses the early close on a half day`, `carries a value 5 minutes and no further`, `gives a carried minute its own SPX price`: a value from 10:00 at 5000 carried to 10:04 has the 10:04 price, 5005.8. Also `ignores other tickers and horizons`
   - `openingIv`: a first reading at 08:35 CT returns its value, one at 08:36 returns null, and so does an empty list
   - phase 2: `sets iv_ts_spread from the first live reading when iv_monitor has no rows`, and `leaves the iv_ts columns unset when the feed starts at 10:00 CT`
-  - monitor: `does not count carried readings as coverage`, `takes the last real reading, not a carried one, for iv_crush_rate`, and `leaves carried readings out of iv_spike_count` (or `counts carried readings in iv_spike_count`, by the 90% rule above)
+  - monitor: `does not count carried readings as coverage`, and `takes the last real reading, not a carried one, for iv_crush_rate`
 - [ ] **Step 2: Run them and see them fail.**
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run the gate and commit** as `feat(features): Read the day's 0DTE IV from the live feed`. The commit body names the source change: these columns come back after eight months of NULL, from a new table.
