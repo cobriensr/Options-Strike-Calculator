@@ -117,18 +117,30 @@ describe('fetchGexTarget', () => {
     expect(await read()).toEqual({ kind: 'none' });
   });
 
-  // Neon hands a bigint back as text, so the count is compared as a number:
-  // as text, '10' would sort below '9'.
+  // The query casts the count to int; these cases pin the boundary, 9 refused
+  // and 10 read.
   it.each([
-    ['9', 'bad_ladder'],
-    ['10', 'row'],
+    [9, 'bad_ladder'],
+    [10, 'row'],
   ])("gives %s non-zero oi rows in the row's ladder: %s", async (n, kind) => {
-    mockSql.mockResolvedValueOnce([
-      { ...gexHit('500', '0.8'), ladder_nonzero: n },
-    ]);
+    mockSql.mockResolvedValueOnce([gexHit('500', '0.8', n)]);
 
     expect((await read()).kind).toBe(kind);
   });
+
+  it.each([
+    ['null', null],
+    ['missing', undefined],
+  ])(
+    'returns bad_ladder when the ladder count is %s',
+    async (_label, count) => {
+      mockSql.mockResolvedValueOnce([
+        { ...gexHit('500', '0.8'), ladder_nonzero: count },
+      ]);
+
+      expect(await read()).toEqual({ kind: 'bad_ladder', rowTs });
+    },
+  );
 
   it.each([
     ['a Date', new Date(GEX_ROW_TS)],

@@ -425,10 +425,11 @@ async function seedCallEvent(): Promise<void> {
   await spotBar(DAY, iso(FIRE_AT, -5), 7050);
 }
 
-// Each "rejects" and "does not fire" case below has a real, passing row for the
-// strike in a good ladder two minutes before the fire, and the zero row one
-// minute before it. The feed is current, so only the zero row can stop the
-// fire, and a lookup that stepped back to the older row would fire.
+// Each "rejects" and "does not fire" case below has a good ladder two minutes
+// before the fire and the zero row one minute before it. The feed is current,
+// so only the zero row can stop the fire. Each also has a real, passing row for
+// the strike under it (in that ladder, or on the prior day in the prior-day
+// case), so a lookup that stepped back to the older row would fire.
 describe.each([
   ['live detectPutLottery', () => detectPutLottery(DAY)],
   [
@@ -504,9 +505,11 @@ describe.each([
     });
 
     it("does not fire on a prior day's non-zero row when the latest row is zero", async () => {
+      // Today's good ladder does not hold the strike, so its only real row is
+      // yesterday's.
       await seedPutEvent();
       await rowInGoodLadder({ at: daysBeforeFire(1), gex: 500_000_000 });
-      await rowInGoodLadder({ at: iso(FIRE_AT, -2), gex: 500_000_000 });
+      await seedLadder(pg, { at: iso(FIRE_AT, -2), nonZero: 10 });
       await zeroRowInBadLadder({ at: iso(FIRE_AT, -1) });
 
       expect(await detect()).toEqual([]);
@@ -616,11 +619,8 @@ describe.each([
         gex: -300_000_000,
         strike: STRIKE_CALL,
       });
-      await rowInGoodLadder({
-        at: iso(FIRE_AT, -2),
-        gex: -300_000_000,
-        strike: STRIKE_CALL,
-      });
+      // Today's good ladder does not hold the strike.
+      await seedLadder(pg, { at: iso(FIRE_AT, -2), nonZero: 10 });
       await zeroRowInBadLadder({ at: iso(FIRE_AT, -1), strike: STRIKE_CALL });
 
       expect(await detect()).toEqual([]);

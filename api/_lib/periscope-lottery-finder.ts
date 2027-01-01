@@ -260,9 +260,12 @@ async function fetchGexTarget(
   if (!latest) return { kind: 'none' };
   const rowTs = toDate(latest.timestamp);
   const gexDollars = toNum(latest.gex_dollars);
+  const ladderNonZero = toNum(latest.ladder_nonzero);
+  // A missing or unreadable count (NaN) fails closed: NaN < 10 is false.
   if (
     gexDollars === 0 ||
-    toNum(latest.ladder_nonzero) < GOOD_LADDER_MIN_NONZERO_OI_ROWS
+    Number.isNaN(ladderNonZero) ||
+    ladderNonZero < GOOD_LADDER_MIN_NONZERO_OI_ROWS
   ) {
     return { kind: 'bad_ladder', rowTs };
   }
