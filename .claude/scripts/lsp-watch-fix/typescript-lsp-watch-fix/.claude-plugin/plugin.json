@@ -1,0 +1,4 @@
+{
+  "name": "typescript-lsp-watch-fix",
+  "description": "The official TypeScript language server entry, with a preload that stops the CPU spin after a watched folder is deleted"
+}
