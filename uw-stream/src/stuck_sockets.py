@@ -343,9 +343,9 @@ class _Watch:
     # The ET date of the session the shard rule last ran in; ``None`` before the first
     # check inside the window. A different date clears ``shards``.
     shard_session: date | None = None
-    # Channels that two or more connectors join (the mirrors), which ``_newest_data``
-    # leaves out of a socket's silence clock. Set once, from the shard layout, by
-    # ``run_stuck_socket_watchdog``.
+    # Channels that two or more connectors join (the mirrors). ``_newest_data`` leaves
+    # them out of the silence clock of a socket that also has a channel of its own. Set
+    # once, from the shard layout, by ``run_stuck_socket_watchdog``.
     shared_channels: frozenset[str] = frozenset()
 
 
