@@ -270,7 +270,8 @@ export async function buildAnalysisContext(
   // Parse entryTime ("2:55 PM CT" or "2:55 PM ET") into a UTC ISO cutoff for
   // time-bounded DB queries. When the user sets the calculator to 2:55 PM and
   // runs the review at 6 PM, Claude should only see data that existed at 2:55.
-  // If parsing fails we fall back to unrestricted (asOf = undefined).
+  // If parsing fails we fall back to unrestricted (asOf = undefined), except
+  // for a backtest's previous recommendation, which is then left out (below).
   const asOf = parseEntryTimeAsUtc(
     (context.entryTime as string | undefined) ?? null,
     analysisDate,
@@ -278,7 +279,7 @@ export async function buildAnalysisContext(
 
   // Positions + previous recommendation (both DB-only, fast)
   let positionSummary: string | null = null;
-  let previousRec: string | null = null;
+  let previousContext: string | null = null;
   if (!context.isBacktest && mode !== 'review') {
     try {
       const posData = await getLatestPositions(analysisDate);
@@ -291,13 +292,29 @@ export async function buildAnalysisContext(
       Sentry.captureException(error_);
     }
   }
-  if (mode === 'midday' || mode === 'review') {
+  // The server's read is the previous recommendation, and finding nothing means
+  // there is none. The browser's copy is the last analysis that tab received,
+  // whatever its date and time, so it stands in only when the read fails, and
+  // never in a backtest. A backtest with no usable entry time isn't read:
+  // nothing would keep it from showing what came later.
+  if (
+    (mode === 'midday' || mode === 'review') &&
+    (!context.isBacktest || asOf != null)
+  ) {
     try {
-      previousRec = await getPreviousRecommendation(analysisDate, mode);
+      previousContext = await getPreviousRecommendation(
+        analysisDate,
+        mode,
+        asOf,
+      );
     } catch (error_) {
       logger.error({ err: error_ }, 'Failed to fetch previous recommendation');
       metrics.increment('analyze_context.prev_recommendation_error');
       Sentry.captureException(error_);
+      if (!context.isBacktest) {
+        previousContext =
+          (context.previousRecommendation as string | undefined) ?? null;
+      }
     }
   }
   const positionContext =
@@ -306,10 +323,6 @@ export async function buildAnalysisContext(
       : (positionSummary ??
         (context.currentPosition as string | undefined) ??
         null);
-  const previousContext =
-    previousRec ??
-    (context.previousRecommendation as string | undefined) ??
-    null;
 
   // Initial cone boundaries (from context), may be overwritten by pre-market
   let straddleConeUpper = numOrUndef(context.straddleConeUpper);

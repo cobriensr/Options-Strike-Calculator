@@ -681,8 +681,11 @@ describe('POST /api/analyze', () => {
     expect(contextBlock).toContain('Short 10Δ IC at 5650/5750');
   });
 
-  it('includes review mode text and previous recommendation in context', async () => {
+  it('includes review mode text and, when the read fails, the browser copy in context', async () => {
     mockFinalMessage.mockResolvedValue(makeSDKResponse(SAMPLE_ANALYSIS));
+    vi.mocked(getPreviousRecommendation).mockRejectedValueOnce(
+      new Error('DB timeout'),
+    );
 
     const body = makeBody({
       context: {
@@ -700,6 +703,29 @@ describe('POST /api/analyze', () => {
     const contextBlock = params.messages[0].content.at(-1).text;
     expect(contextBlock).toContain('END-OF-DAY REVIEW');
     expect(contextBlock).toContain('Iron condor at 8Δ');
+  });
+
+  it('leaves the browser copy out when the server finds no previous recommendation', async () => {
+    mockFinalMessage.mockResolvedValue(makeSDKResponse(SAMPLE_ANALYSIS));
+    vi.mocked(getPreviousRecommendation).mockResolvedValueOnce(null);
+
+    const body = makeBody({
+      context: {
+        ...makeBody().context,
+        mode: 'review',
+        previousRecommendation: 'Iron condor at 8Δ',
+      },
+    });
+    const req = mockRequest({ method: 'POST', body });
+    const res = mockResponse();
+    await handler(req, res);
+
+    expect(res._status).toBe(200);
+    const params = mockStream.mock.calls[0]![0];
+    const contextBlock = params.messages[0].content.at(-1).text;
+    expect(contextBlock).toContain('END-OF-DAY REVIEW');
+    expect(contextBlock).not.toContain('Iron condor at 8Δ');
+    expect(contextBlock).not.toContain('## Previous Recommendation');
   });
 
   it('filters out thinking blocks from response', async () => {

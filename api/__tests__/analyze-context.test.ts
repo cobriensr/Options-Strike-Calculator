@@ -19,6 +19,7 @@ import {
   formatMarketInternalsForClaude,
   buildAnalysisContext,
 } from '../_lib/analyze-context.js';
+import { getPreviousRecommendation as lookupPrevious } from '../_lib/db.js';
 import { RECENT_ROWS } from '../_lib/analyze-context-formatters.js';
 import { Sentry } from '../_lib/sentry.js';
 import {
@@ -3401,11 +3402,13 @@ describe('buildAnalysisContext: API-gated paths', () => {
     const result = await buildAnalysisContext([], {
       mode: 'midday',
       selectedDate: '2026-04-10',
+      entryTime: '10:30 AM CT',
     });
 
     expect(vi.mocked(getPreviousRecommendation)).toHaveBeenCalledWith(
       '2026-04-10',
       'midday',
+      '2026-04-10T15:30:59.000Z',
     );
     const textBlock = result.content.find(
       (b) => b.type === 'text' && b.text.includes('Previous Recommendation'),
@@ -3422,11 +3425,13 @@ describe('buildAnalysisContext: API-gated paths', () => {
     await buildAnalysisContext([], {
       mode: 'review',
       selectedDate: '2026-04-10',
+      entryTime: '3:00 PM CT',
     });
 
     expect(vi.mocked(getPreviousRecommendation)).toHaveBeenCalledWith(
       '2026-04-10',
       'review',
+      '2026-04-10T20:00:59.000Z',
     );
   });
 
@@ -3446,6 +3451,156 @@ describe('buildAnalysisContext: API-gated paths', () => {
       expect.objectContaining({ err: expect.any(Error) }),
       expect.stringContaining('Failed to fetch previous recommendation'),
     );
+  });
+});
+
+// ── buildAnalysisContext: previous recommendation ─────────────────
+
+describe('buildAnalysisContext: previous recommendation', () => {
+  const DATE = '2026-04-10';
+  const ENTRY_TIME = '10:30 AM CT';
+  // ENTRY_TIME on that date (CDT), as parseEntryTimeAsUtc stamps it.
+  const AS_OF = '2026-04-10T15:30:59.000Z';
+  const BLOCK = '## Previous Recommendation (from earlier today)';
+  const BROWSER_COPY = 'BROWSER COPY: iron condor at 8Δ';
+  const lookup = vi.mocked(lookupPrevious);
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    mockLogger.error.mockReset();
+    mockSql.mockReset();
+    mockSql.mockResolvedValue([]);
+    lookup.mockReset().mockResolvedValue(null);
+  });
+
+  it('reads in a backtest, bounded by the entry time, and prints what it finds', async () => {
+    lookup.mockResolvedValueOnce('SERVER ROW: put credit spread');
+
+    const result = await buildAnalysisContext([], {
+      mode: 'midday',
+      selectedDate: DATE,
+      entryTime: ENTRY_TIME,
+      isBacktest: true,
+    });
+
+    expect(lookup).toHaveBeenCalledWith(DATE, 'midday', AS_OF);
+    expect(textOf(result)).toContain(BLOCK);
+    expect(textOf(result)).toContain('SERVER ROW: put credit spread');
+  });
+
+  it.each([
+    ['finds nothing', () => Promise.resolve(null)],
+    ['fails', () => Promise.reject(new Error('DB timeout'))],
+  ])(
+    'never uses the browser copy in a backtest whose read %s',
+    async (_label, read) => {
+      lookup.mockImplementationOnce(read);
+
+      const result = await buildAnalysisContext([], {
+        mode: 'midday',
+        selectedDate: DATE,
+        entryTime: ENTRY_TIME,
+        isBacktest: true,
+        previousRecommendation: BROWSER_COPY,
+      });
+
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(textOf(result)).not.toContain(BLOCK);
+      expect(textOf(result)).not.toContain(BROWSER_COPY);
+    },
+  );
+
+  it.each([
+    ['midday', 'no entry time', undefined],
+    ['midday', 'an entry time that does not parse', '10:30'],
+    ['review', 'no entry time', undefined],
+  ])(
+    'makes no read for a %s backtest with %s',
+    async (mode, _label, entryTime) => {
+      const result = await buildAnalysisContext([], {
+        mode,
+        selectedDate: DATE,
+        entryTime,
+        isBacktest: true,
+        previousRecommendation: BROWSER_COPY,
+      });
+
+      expect(lookup).not.toHaveBeenCalled();
+      expect(textOf(result)).not.toContain(BLOCK);
+      expect(textOf(result)).not.toContain(BROWSER_COPY);
+    },
+  );
+
+  it('still reads on a live call with no usable entry time, and prefers what it finds to the browser copy', async () => {
+    lookup.mockResolvedValueOnce('SERVER ROW: call credit spread');
+
+    const result = await buildAnalysisContext([], {
+      mode: 'midday',
+      selectedDate: DATE,
+      previousRecommendation: BROWSER_COPY,
+    });
+
+    expect(lookup).toHaveBeenCalledWith(DATE, 'midday', undefined);
+    expect(textOf(result)).toContain('SERVER ROW: call credit spread');
+    expect(textOf(result)).not.toContain(BROWSER_COPY);
+  });
+
+  it.each(['midday', 'review'])(
+    'uses the browser copy on a live %s call whose read fails, and reports the failure',
+    async (mode) => {
+      const failure = new Error('DB timeout');
+      lookup.mockRejectedValueOnce(failure);
+      const { metrics } = await import('../_lib/sentry.js');
+      vi.mocked(metrics.increment).mockClear();
+      vi.mocked(Sentry.captureException).mockClear();
+
+      const result = await buildAnalysisContext([], {
+        mode,
+        selectedDate: DATE,
+        entryTime: ENTRY_TIME,
+        previousRecommendation: BROWSER_COPY,
+      });
+
+      expect(textOf(result)).toContain(BLOCK);
+      expect(textOf(result)).toContain(BROWSER_COPY);
+      expect(mockLogger.error).toHaveBeenCalledWith(
+        { err: failure },
+        'Failed to fetch previous recommendation',
+      );
+      expect(vi.mocked(metrics.increment)).toHaveBeenCalledWith(
+        'analyze_context.prev_recommendation_error',
+      );
+      expect(vi.mocked(Sentry.captureException)).toHaveBeenCalledWith(failure);
+    },
+  );
+
+  it.each(['midday', 'review'])(
+    'ignores the browser copy on a live %s call whose read finds nothing',
+    async (mode) => {
+      const result = await buildAnalysisContext([], {
+        mode,
+        selectedDate: DATE,
+        entryTime: ENTRY_TIME,
+        previousRecommendation: BROWSER_COPY,
+      });
+
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(textOf(result)).not.toContain(BLOCK);
+      expect(textOf(result)).not.toContain(BROWSER_COPY);
+    },
+  );
+
+  it('ignores the browser copy on an entry call, which reads nothing', async () => {
+    const result = await buildAnalysisContext([], {
+      mode: 'entry',
+      selectedDate: DATE,
+      entryTime: ENTRY_TIME,
+      previousRecommendation: BROWSER_COPY,
+    });
+
+    expect(lookup).not.toHaveBeenCalled();
+    expect(textOf(result)).not.toContain(BLOCK);
+    expect(textOf(result)).not.toContain(BROWSER_COPY);
   });
 });
 

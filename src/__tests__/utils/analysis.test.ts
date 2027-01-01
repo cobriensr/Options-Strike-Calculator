@@ -193,4 +193,25 @@ describe('buildPreviousRecommendation', () => {
     expect(output).not.toContain('Profit target');
     expect(output).toContain('Stop conditions: Delta exceeds 30');
   });
+
+  // A response that failed the server's schema reaches the tab as parsed, so
+  // stopConditions can be anything. A throw here stops the next request from
+  // being built.
+  it.each([
+    ['a string', 'Exit if SPX breaks 6600'],
+    ['an object', { put: 'Exit if SPX breaks 6600' }],
+    ['a number', 6600],
+  ])('leaves out stopConditions that are %s', (_label, stopConditions) => {
+    const result = makeResult({
+      managementRules: {
+        profitTarget: '40% credit',
+        stopConditions: stopConditions as unknown as string[],
+      },
+    });
+
+    const output = buildPreviousRecommendation(result);
+
+    expect(output).toContain('Profit target: 40% credit');
+    expect(output).not.toContain('Stop conditions');
+  });
 });
