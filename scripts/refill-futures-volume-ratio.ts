@@ -17,7 +17,8 @@
  * .env.local) and writes a plan file and nothing to the database. The plan is
  * also the undo file: it is never overwritten, and a path with a `.worktrees`
  * folder in it is refused. Every mode refuses 18:00-05:00 CT (Neon sleeps) and
- * 08:15-15:30 CT on a trading day.
+ * 08:15-15:30 CT on a trading day. --allow-night, with any mode, lifts the
+ * overnight refusal only: an owner-approved run, which wakes Neon on purpose.
  *
  * A "Redis not configured" log line at start is expected: the env file loads
  * after the imports, and this script never uses Redis.
@@ -49,7 +50,7 @@ async function main(): Promise<number> {
     return 0;
   }
   const run = args.mode === 'apply' ? runApply : runUndo;
-  const written = await run(args.planFile);
+  const written = await run(args.planFile, args.allowNight);
   console.log(`Database: ${written.database}`);
   console.log(formatWrite(written));
   return exitCodeOfWrite(written);

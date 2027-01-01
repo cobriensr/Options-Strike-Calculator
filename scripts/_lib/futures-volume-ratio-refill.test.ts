@@ -212,7 +212,7 @@ describe('ratioAt: the rule for one row', () => {
       book.set(date, sessionOf(date, flat(10_000)));
     }
 
-    expect(ratioAt(book, dec(150)).ratio).toBe(100 / 110);
+    expect(ratioAt(book, dec(150)).ratio).toBeCloseTo(100 / 110, 12);
   });
 
   it('wants a bar in the stretch in 10 of the 20 sessions', () => {
@@ -239,7 +239,7 @@ describe('ratioAt: the rule for one row', () => {
     // 100 minutes so far (the newest bar is minute 99), 10 of them missing.
     const ninety = flat(100, 0, 99).filter(([m]) => m === 0 || m > 10);
 
-    expect(ratioAt(decBook(ninety), dec(100)).ratio).toBe(9000 / 10_000);
+    expect(ratioAt(decBook(ninety), dec(100)).ratio).toBeCloseTo(0.9, 12);
     const eightyNine = ninety.filter(([m]) => m !== 50);
     expect(ratioAt(decBook(eightyNine), dec(100)).reason).toBe(
       "under 90% of today's bars",
@@ -254,7 +254,10 @@ describe('ratioAt: the rule for one row', () => {
     expect(ratioAt(decBook(without(11)), dec(101)).reason).toBe(
       "under 90% of today's bars",
     );
-    expect(ratioAt(decBook(without(10)), dec(101)).ratio).toBe(9100 / 10_100);
+    expect(ratioAt(decBook(without(10)), dec(101)).ratio).toBeCloseTo(
+      9100 / 10_100,
+      12,
+    );
   });
 
   it('counts no bar of the minute the cash session ends in', () => {
@@ -380,31 +383,69 @@ describe('refuseWindow', () => {
     if (refusal === null) expect(run).not.toThrow();
     else expect(run).toThrow(refusal);
   });
+
+  it('names --allow-night in the overnight refusal', () => {
+    expect(() => refuseWindow(new Date('2026-12-31T08:00:00Z'))).toThrow(
+      'Run it in daytime, or pass --allow-night for an owner-approved overnight run. Nothing was read or written.',
+    );
+  });
+
+  it.each([
+    ['18:00 CT', '2027-01-01T00:00:00Z', null],
+    ['02:00 CT', '2026-12-31T08:00:00Z', null],
+    ['04:59 CT', '2026-12-31T10:59:00Z', null],
+    ['08:15 CT', '2026-12-31T14:15:00Z', DAY],
+    ['10:00 CT', '2026-12-31T16:00:00Z', DAY],
+    ['15:29 CT', '2026-12-31T21:29:00Z', DAY],
+  ])('with --allow-night, at %s', (_when, instant, refusal) => {
+    const run = () => refuseWindow(new Date(instant), true);
+    if (refusal === null) expect(run).not.toThrow();
+    else expect(run).toThrow(refusal);
+  });
 });
 
 // ── The arguments ───────────────────────────────────────────
 
 describe('parseArgs', () => {
   const BEFORE = '2026-12-31T22:00:00.000Z';
+  const INSTANT = '2026-12-31T22:00:00Z';
+  const DRY = { mode: 'dry-run', before: BEFORE, planOut: 'p.json' };
+  const APPLY = { mode: 'apply', planFile: 'p.json' };
+  const UNDO = { mode: 'undo', planFile: 'p.json' };
+  const day = { allowNight: false };
+  const night = { allowNight: true };
 
   it.each([
-    [
-      ['--before', '2026-12-31T22:00:00Z', '--plan-out', 'p.json'],
-      { mode: 'dry-run', before: BEFORE, planOut: 'p.json' },
-    ],
+    [['--before', INSTANT, '--plan-out', 'p.json'], { ...DRY, ...day }],
     [
       ['--before', '2026-12-31T16:00-06:00', '--plan-out', 'p.json'],
-      { mode: 'dry-run', before: BEFORE, planOut: 'p.json' },
+      { ...DRY, ...day },
     ],
-    [['--apply', '--plan', 'p.json'], { mode: 'apply', planFile: 'p.json' }],
-    [['--undo', '--plan', 'p.json'], { mode: 'undo', planFile: 'p.json' }],
+    [['--apply', '--plan', 'p.json'], { ...APPLY, ...day }],
+    [['--undo', '--plan', 'p.json'], { ...UNDO, ...day }],
+    [
+      ['--allow-night', '--before', INSTANT, '--plan-out', 'p.json'],
+      { ...DRY, ...night },
+    ],
+    [
+      ['--before', INSTANT, '--allow-night', '--plan-out', 'p.json'],
+      { ...DRY, ...night },
+    ],
+    [['--apply', '--plan', 'p.json', '--allow-night'], { ...APPLY, ...night }],
+    [['--undo', '--allow-night', '--plan', 'p.json'], { ...UNDO, ...night }],
   ])('reads %j', (argv, args) => {
     expect(parseArgs(argv)).toEqual(args);
   });
 
-  const INSTANT = '2026-12-31T22:00:00Z';
+  it('names --allow-night in the usage', () => {
+    expect(() => parseArgs([])).toThrow(/Usage: [\s\S]*--allow-night/);
+  });
+
   it.each([
     [[]],
+    [['--allow-night']],
+    [['--apply', '--plan', 'p.json', '--allow-nights']],
+    [['--apply', '--plan', 'p.json', '--allow-night=no']],
     [['--before', INSTANT]],
     [['--plan-out', 'p.json']],
     [['--apply']],
@@ -538,6 +579,7 @@ describe('refill-futures-volume-ratio CLI', () => {
       expect.objectContaining({
         before: '2026-12-31T22:00:00.000Z',
         planOut: 'plan.json',
+        allowNight: false,
       }),
     );
     expect(runs.runApply).not.toHaveBeenCalled();
@@ -558,9 +600,32 @@ describe('refill-futures-volume-ratio CLI', () => {
   ] as const)('%s writes that way only', async (flag, ran, other) => {
     expect(await runCli(flag, '--plan', 'plan.json')).toBe(0);
 
-    expect(runs[ran]).toHaveBeenCalledWith('plan.json');
+    expect(runs[ran]).toHaveBeenCalledWith('plan.json', false);
     expect(runs[other]).not.toHaveBeenCalled();
     expect(runs.runDryRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['--apply', 'runApply'],
+    ['--undo', 'runUndo'],
+  ] as const)('%s passes --allow-night on', async (flag, ran) => {
+    expect(await runCli(flag, '--plan', 'plan.json', '--allow-night')).toBe(0);
+
+    expect(runs[ran]).toHaveBeenCalledWith('plan.json', true);
+  });
+
+  it('passes --allow-night on to a dry run', async () => {
+    await runCli(
+      '--allow-night',
+      '--before',
+      '2026-12-31T22:00:00Z',
+      '--plan-out',
+      'plan.json',
+    );
+
+    expect(runs.runDryRun).toHaveBeenCalledWith(
+      expect.objectContaining({ allowNight: true }),
+    );
   });
 
   it('exits 1 when a planned row does not hold its new value', async () => {

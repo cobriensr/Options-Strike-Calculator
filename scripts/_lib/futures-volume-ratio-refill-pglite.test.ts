@@ -1108,12 +1108,19 @@ describe('refusals, in every mode, before any query', () => {
     return planFile;
   }
 
-  async function allRefuse(planFile: string, why: RegExp): Promise<void> {
+  /** `allowNight` unset is passed on as unset: the modes' own default rules. */
+  async function allRefuse(
+    planFile: string,
+    why: RegExp,
+    allowNight?: boolean,
+  ): Promise<void> {
     const stored = await table();
     const planOut = path('plan.json');
-    await expect(runDryRun({ before: BEFORE, planOut })).rejects.toThrow(why);
-    await expect(runApply(planFile)).rejects.toThrow(why);
-    await expect(runUndo(planFile)).rejects.toThrow(why);
+    await expect(
+      runDryRun({ before: BEFORE, planOut, allowNight }),
+    ).rejects.toThrow(why);
+    await expect(runApply(planFile, allowNight)).rejects.toThrow(why);
+    await expect(runUndo(planFile, allowNight)).rejects.toThrow(why);
     expect(getDbSpy).not.toHaveBeenCalled();
     expect(existsSync(planOut)).toBe(false);
     expect(await table()).toEqual(stored);
@@ -1128,6 +1135,34 @@ describe('refusals, in every mode, before any query', () => {
     vi.setSystemTime(new Date(instant));
 
     await allRefuse(planFile, why);
+  });
+
+  it('runs each mode at 02:00 CT with --allow-night, and none without it', async () => {
+    const planFile = await planFileOfSmall();
+    // Thursday 2026-12-31 02:00 CST.
+    vi.setSystemTime(new Date('2026-12-31T08:00:00Z'));
+    await allRefuse(planFile, /pass --allow-night/);
+
+    const night = await runDryRun({
+      before: BEFORE,
+      planOut: path('plan.json'),
+      allowNight: true,
+    });
+
+    expect(planned(night.plan).size).toBe(5);
+    await expect(runApply(night.planFile, true)).resolves.toMatchObject({
+      atTarget: 5,
+    });
+    await expect(runUndo(night.planFile, true)).resolves.toMatchObject({
+      atTarget: 5,
+    });
+  });
+
+  it('refuses at 10:00 CT on a trading day with --allow-night too', async () => {
+    const planFile = await planFileOfSmall();
+    vi.setSystemTime(new Date('2026-12-31T16:00:00Z'));
+
+    await allRefuse(planFile, /08:15–15:30 CT/, true);
   });
 
   it('refuses a DATABASE_URL that names no database', async () => {

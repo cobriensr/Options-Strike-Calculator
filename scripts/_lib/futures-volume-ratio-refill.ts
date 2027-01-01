@@ -234,11 +234,14 @@ export function asStored(ratio: number): string {
 
 // ── The clock and the arguments ─────────────────────────────
 
-/** Refuse the hours the tool must not query in. */
-export function refuseWindow(now: Date): void {
-  if (neonAsleep(now)) {
+/**
+ * Refuse the hours the tool must not query in. `allowNight` lifts the overnight
+ * refusal only: an owner-approved run wakes Neon on purpose.
+ */
+export function refuseWindow(now: Date, allowNight = false): void {
+  if (!allowNight && neonAsleep(now)) {
     throw new Error(
-      'Refusing to run between 18:00 and 05:00 CT: Neon sleeps overnight and a query would wake it. Nothing was read or written.',
+      'Refusing to run between 18:00 and 05:00 CT: Neon sleeps overnight and a query would wake it. Run it in daytime, or pass --allow-night for an owner-approved overnight run. Nothing was read or written.',
     );
   }
   const { hour, minute } = getCTTime(now);
@@ -256,15 +259,17 @@ export function refuseWindow(now: Date): void {
 
 const USAGE = `Usage: npx tsx scripts/refill-futures-volume-ratio.ts --before <ISO instant> --plan-out <new file>
        npx tsx scripts/refill-futures-volume-ratio.ts --apply --plan <dry-run file>
-       npx tsx scripts/refill-futures-volume-ratio.ts --undo --plan <dry-run file>`;
+       npx tsx scripts/refill-futures-volume-ratio.ts --undo --plan <dry-run file>
+Each also takes --allow-night: run 18:00 to 05:00 CT too (owner-approved only).`;
 
 /** A date and a time of day with a zone: `Date.parse` takes far more. */
 const ISO_INSTANT =
   /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/;
 
-export type Args =
+export type Args = { allowNight: boolean } & (
   | { mode: 'dry-run'; before: string; planOut: string }
-  | { mode: 'apply' | 'undo'; planFile: string };
+  | { mode: 'apply' | 'undo'; planFile: string }
+);
 
 function badArguments(why: string): Error {
   return new Error(`${why}\n${USAGE}`);
@@ -280,6 +285,7 @@ function flagsOf(argv: string[]) {
         apply: { type: 'boolean' },
         undo: { type: 'boolean' },
         plan: { type: 'string' },
+        'allow-night': { type: 'boolean' },
       },
     }).values;
   } catch (err) {
@@ -288,12 +294,16 @@ function flagsOf(argv: string[]) {
 }
 
 export function parseArgs(argv: string[]): Args {
-  const { before, 'plan-out': planOut, apply, undo, plan } = flagsOf(argv);
+  const flags = flagsOf(argv);
+  const { before, 'plan-out': planOut, apply, undo, plan } = flags;
+  const allowNight = flags['allow-night'] ?? false;
   if (apply || undo) {
     if ((apply && undo) || plan == null || before != null || planOut != null) {
-      throw badArguments('--apply and --undo each take --plan and no more.');
+      throw badArguments(
+        '--apply and --undo each take --plan and no dry-run flag.',
+      );
     }
-    return { mode: apply ? 'apply' : 'undo', planFile: plan };
+    return { mode: apply ? 'apply' : 'undo', planFile: plan, allowNight };
   }
   if (before == null || planOut == null || plan != null) {
     throw badArguments('A dry run takes --before and --plan-out.');
@@ -303,7 +313,12 @@ export function parseArgs(argv: string[]): Args {
       `--before must be an instant with its time zone, such as 2026-12-31T22:00:00Z (got "${before}")`,
     );
   }
-  return { mode: 'dry-run', before: new Date(before).toISOString(), planOut };
+  return {
+    mode: 'dry-run',
+    before: new Date(before).toISOString(),
+    planOut,
+    allowNight,
+  };
 }
 
 // ── The plan file ───────────────────────────────────────────
@@ -680,11 +695,13 @@ async function checkAgainstApp(samples: readonly Sample[]): Promise<void> {
 export async function runDryRun({
   before,
   planOut,
+  allowNight = false,
 }: {
   before: string;
   planOut: string;
+  allowNight?: boolean;
 }): Promise<DryRunResult> {
-  refuseWindow(new Date());
+  refuseWindow(new Date(), allowNight);
   requireUsableDatabase();
   refuseWorktreePath(planOut);
 
@@ -783,8 +800,9 @@ export interface WriteResult {
 async function writePlan(
   mode: WriteResult['mode'],
   planFile: string,
+  allowNight: boolean,
 ): Promise<WriteResult> {
-  refuseWindow(new Date());
+  refuseWindow(new Date(), allowNight);
   requireUsableDatabase();
   const plan = readFileAs(planFile, PlanSchema, 'dry-run plan');
   requireSameDatabase(planFile, plan.database);
@@ -863,11 +881,15 @@ async function writePlan(
   return result;
 }
 
-export const runApply = (planFile: string): Promise<WriteResult> =>
-  writePlan('apply', planFile);
+export const runApply = (
+  planFile: string,
+  allowNight = false,
+): Promise<WriteResult> => writePlan('apply', planFile, allowNight);
 
-export const runUndo = (planFile: string): Promise<WriteResult> =>
-  writePlan('undo', planFile);
+export const runUndo = (
+  planFile: string,
+  allowNight = false,
+): Promise<WriteResult> => writePlan('undo', planFile, allowNight);
 
 /** 0 only when every planned row holds the value the run writes. */
 export function exitCodeOfWrite(result: WriteResult): 0 | 1 {
