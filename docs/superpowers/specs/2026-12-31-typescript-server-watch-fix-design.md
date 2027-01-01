@@ -55,9 +55,10 @@ All under `.claude/scripts/`, which the gate checks as `tooling` (`AREA_PATTERNS
 
 **The server entry** is `typescript-language-server --stdio` with the official extension map, and `env` sets `NODE_OPTIONS` to `--require ${CLAUDE_PLUGIN_ROOT}/watch-fix.cjs`. Claude Code fills in the path. In a real session the add-on loaded in all four Node processes of the server. Nothing on the PC sets `NODE_OPTIONS` today (checked: user, machine, and both settings files), so nothing is overwritten.
 
-**The add-on** replaces `fs.watch` with one that calls the real one with the same arguments and returns the same watcher. It changes one thing. When a watcher reports a `rename` whose name is the full path of the watched folder itself, the add-on closes the watcher and emits one `error` with code `EPERM`, as Node's docs describe.
+**The add-on** replaces `fs.watch` with one that calls the real one with the same arguments and returns the same watcher. It changes one thing. When a watcher reports a `rename` whose name is the full path of the watched folder itself, the add-on closes the watcher and, in place of that event, emits one `error` with code `EPERM`, as Node's docs describe.
 
-- Both paths are made full and plain before they are compared, the watched one when the watch starts: resolved against the current folder, with backslashes, no trailing slash, no `\\?\` prefix, and without case. TypeScript passes `F:/dev/…` and the event says `\\?\F:\dev\…`, so without this the add-on would do nothing for it.
+- Only a name that is already a full path can match. A relative one is never resolved: a child folder can have the same name as the watched folder.
+- Both paths are made plain before they are compared. The watched one is resolved against the current folder when the watch starts. Then both have backslashes, no trailing slash, no `\\?\` prefix, and without case. TypeScript passes `F:/dev/…` and the event says `\\?\F:\dev\…`, so without this the add-on would do nothing for it.
 - It compares names and doesn't ask whether the folder exists. A folder that was deleted and made again exists, and its old watcher still spins.
 - Every other event passes through as it came. A normal event carries a path relative to the folder, never the full one.
 - **A limit, accepted:** after the error TypeScript waits for the folder to appear, and it doesn't notice one that is already back. So when a folder is deleted and made again at once, files added to it later aren't seen, and an import of one keeps a false "Cannot find module" until the session restarts. It is the same today without the add-on. A folder that comes back a second and a half later is fine.
@@ -75,7 +76,7 @@ claude plugin disable typescript-lsp@claude-plugins-official --scope user
 ```
 
 - The official plugin has to be off: with two plugins on one file type, Claude Code uses whichever registered first.
-- A local marketplace runs in place, from the main checkout. **The risk, accepted:** while that checkout lacks `watch-fix.cjs`, a new session's server can't start and gives no hints. The main checkout follows `origin/main`, where the file has passed the gate's syntax check.
+- A local marketplace runs in place, from the main checkout. **The risk, accepted:** while that checkout lacks `watch-fix.cjs`, a new session's server can't start and gives no hints. Whatever that checkout holds is what loads. A push usually brings it up to `origin/main`, where the file has passed the gate's syntax check, but not when it is off `main` or has changes, or when the pushing session started in a worktree.
 - An open session keeps its old server until it is restarted. `/reload-plugins` may do it too, but the docs don't say whether it stops the old server, so a restart is the sure way.
 - To undo: enable the official plugin and disable this one, with the same commands.
 
@@ -84,19 +85,20 @@ claude plugin disable typescript-lsp@claude-plugins-official --scope user
 1. **Build it:** the five files and the README. The tests run a small watcher in a child process, with and without the add-on. Neither CI nor the gate runs them, so the README says to run them by hand after a change. They cover:
    - a deleted folder, watched with and without `recursive`: one `EPERM`, then no event for half a second;
    - the same with its path given with forward slashes, with a trailing slash, as a relative path, and in another case;
+   - a watched folder with a child folder of the same name made inside it, started from the folder above: no error;
    - the same with the folder made again at once;
    - ordinary changes (a file made, changed, renamed and deleted, a subfolder removed): the same events as without the add-on;
    - a removed junction to a folder that still exists: no error;
    - each way to call `fs.watch`: with and without options, with and without a listener;
    - the file named in `.lsp.json` exists;
    - **the bug itself, without the add-on:** more than 1,000 events in half a second, not just one. When this one fails, Node has fixed it, and its message says the add-on can go.
-2. **Check it in a real session, turn it on, and check it again.** Use the extension's own binary, `claude.exe` under `~/.vscode/extensions/anthropic.claude-code-<version>-win32-x64/`: first with `--plugin-dir`, and the official plugin turned off for that run with `--settings`. Then run the three commands and repeat both checks with neither flag, so it is the installed plugin that is tested. In one session:
-   - edit a file in a throwaway git worktree, remove that worktree, and read the server's CPU for 10 seconds: under 0.05 of a core. Without the add-on this fails, so a pass also shows that the add-on is running;
+2. **Check it in a real session, turn it on, and check it again.** Use the extension's own binary, `claude.exe` under `~/.vscode/extensions/anthropic.claude-code-<version>-win32-x64/`: first with `--plugin-dir`, and the official plugin turned off for that run with `--settings`. Then, once the main checkout holds the pushed `watch-fix.cjs`, and not before, run the three commands and repeat both checks with neither flag, so it is the installed plugin that is tested. In one session:
+   - edit a file in a throwaway git worktree, remove that worktree, wait 30 seconds, and add up the CPU of all the server's Node processes over the next 10: under 0.05 of a core. Without the add-on this fails, so a pass also shows that the add-on is running;
    - then a change in `a.ts` that breaks `b.ts` still reports both errors.
 
    A failure after the three commands means undo.
 
-3. **Check it after a day of normal use,** from the follow-up list: in sessions started after the turn-on, no server holds more than a tenth of a core between edits. It can't be done sooner, because the servers that got stuck had been open for many hours. If one is stuck, take a CPU profile of it: the cause is then a second one.
+3. **Check it after a day of normal use,** from the follow-up list: in sessions started after the turn-on, no server holds more than a tenth of a core between edits. It counts only if one of them has been open 8 hours or more and a worktree it worked in was removed. Otherwise the check moves a day. It can't be done sooner, because the servers that got stuck had been open for many hours. If one is stuck, take a CPU profile of it: the cause is then a second one.
 
 ## Questions for the owner
 
