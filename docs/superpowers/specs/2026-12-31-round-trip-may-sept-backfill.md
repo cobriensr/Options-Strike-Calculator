@@ -1,6 +1,6 @@
 # Round-trip backfill for 20 days, May to September 2026
 
-**Status (2026-12-31):** approved by the owner at 19:00 CT (AskUserQuestion). The owner chose the scope at 18:01 CT (AskUserQuestion, "Fridays + 11 days"). Spec review (opus) 18:30 CT: revise, 9 findings for the author, all settled here. Second read (Astra run `20261231-183232-5f14`): 2 real claims, both fixed. Open questions decided: (1) hold 05-26; (2) allow 05-18..05-22 against later references. Phase 0 ran 2027-01-01 16:02–16:16 CT: pass, no tape held, references picked ("Phase 0 results"). Next: Phase 2, read-only. Nothing is written to production before the owner's yes on Phase 3.
+**Status (2026-12-31):** approved by the owner at 19:00 CT (AskUserQuestion). The owner chose the scope at 18:01 CT (AskUserQuestion, "Fridays + 11 days"). Spec review (opus) 18:30 CT: revise, 9 findings for the author, all settled here. Second read (Astra run `20261231-183232-5f14`): 2 real claims, both fixed. Open questions decided: (1) hold 05-26; (2) allow 05-18..05-22 against later references. Phase 0 ran 2027-01-01 16:02–16:16 CT: pass, no tape held, references picked ("Phase 0 results"). Phase 2 ran 16:20–16:35 CT: 15 dates pass every gate, and 05-18, 05-19, 05-20 and 06-10 would be refused, so they are held ("Phase 2 results"). Next: the owner's yes on Phase 3 for the 15, and the owner's call on the four. Nothing is written to production before that yes.
 
 **Parents:**
 
@@ -242,6 +242,57 @@ Silent Boom NULL and valued per target: 05-18 88/0, 05-19 8/5, 05-20 200/33, 05-
 **Found on the way, outside this backfill: 05-19 lost its fires after 09:56 CT.** `lottery_finder_fires` has no 05-19 row after 09:56:43 and `silent_boom_alerts` none after the 09:40 bucket; the rows are absent, not NULL, so this job can't touch them. A verifier found no record of it. The likely cause is that uw-stream's ingest fell behind from about 09:51 CT: insert delays rose from 43 s to 448 s by 09:59, and the detector read only `executed_at >= NOW() − 7 min` (`SCAN_WINDOW_MIN`), so late rows were never seen. Why it fell behind is unverified. The day's Full Tape is in R2, so a replay is possible. That is the owner's call, and any repaired rows would come back to this script as NULL.
 
 **Pass.** Every target has its counts, a cause confirmed or narrowed, and two references that pass. No tape is held. 05-26 stays held by the owner's decision. Next: Phase 2 for the other 19 dates.
+
+## Phase 2 results (2027-01-01, 16:20–16:35 CT, read-only)
+
+Logs: `docs/tmp/round-trip-may-sept-phase0/phase2/` in the main checkout (untracked). Every `--validate` and dry run exited 0 and wrote nothing. Every target on all 19 dates was covered, with 0 skipped. Each run took 20–56 s.
+
+| Target | Lottery targets (non-zero deduct) | Silent Boom targets (non-zero) | Worst part (a) unit | Part (b) | Day check     | V5     | Result |
+| ------ | --------------------------------- | ------------------------------ | ------------------- | -------- | ------------- | ------ | ------ |
+| 05-18  | 1,795 (484)                       | 88 (3)                         | 92.67%              | 93.13%   | reported (0)  | 99.08% | held   |
+| 05-19  | 744 (257)                         | 8 (0)                          | 75.75%              | 77.46%   | 75.75% FAIL   | 99.09% | held   |
+| 05-20  | 4,042 (1,115)                     | 200 (4)                        | 92.93%              | 92.41%   | 98.58%        | 99.16% | held   |
+| 05-21  | 510 (143)                         | 3 (0)                          | 99.64%              | 98.90%   | 99.65%        | 99.38% | pass   |
+| 05-22  | 417 (178)                         | 46 (0)                         | 99.91%              | 99.75%   | 99.07%        | 99.36% | pass   |
+| 05-29  | 448 (195)                         | 69 (0)                         | 98.75%              | 97.36%   | 98.92%        | 99.21% | pass   |
+| 06-05  | 1,171 (402)                       | 79 (2)                         | 100%                | 100%     | 99.29%        | 100%   | pass   |
+| 06-10  | 3,562 (747)                       | 83 (8)                         | 94.41%              | 97.80%   | 94.45% FAIL   | 99.78% | held   |
+| 06-12  | 2,278 (550)                       | 67 (1)                         | 99.88%              | 99.76%   | 100%          | 100%   | pass   |
+| 06-18  | 605 (223)                         | 48 (0)                         | 100%                | 100%     | 96.09%        | 100%   | pass   |
+| 06-26  | 5,376 (1,465)                     | 112 (4)                        | 99.91%              | 99.94%   | reported (5)  | 100%   | pass   |
+| 06-29  | 4,164 (1,066)                     | 81 (5)                         | 99.91%              | 99.90%   | 100%          | 100%   | pass   |
+| 07-01  | 5,422 (1,641)                     | 109 (6)                        | 96.53%              | 98.44%   | reported (16) | 100%   | pass   |
+| 07-02  | 5,823 (1,850)                     | 103 (2)                        | 96.46%              | 98.44%   | reported (0)  | 100%   | pass   |
+| 07-10  | 694 (255)                         | 40 (1)                         | 100%                | 100%     | 96.39%        | 100%   | pass   |
+| 07-17  | 904 (284)                         | 45 (1)                         | 100%                | 100%     | 99.51%        | 100%   | pass   |
+| 09-11  | 580 (187)                         | 34 (1)                         | 99.93%              | 99.79%   | 100%          | 100%   | pass   |
+| 09-18  | 759 (279)                         | 54 (2)                         | 100%                | 100%     | 100%          | 100%   | pass   |
+| 09-25  | 607 (235)                         | 49 (2)                         | 100%                | 100%     | 100%          | 100%   | pass   |
+
+**15 dates pass every gate.** Together they hold 29,758 lottery targets (8,953 with a non-zero deduct) and 939 Silent Boom targets (27 non-zero).
+
+**4 dates would be refused, so they are held.** Per "Why these rows are NULL", a refusal is reported and the date held, and any way around it is the owner's question. Together they hold 10,143 lottery targets (2,603 non-zero) and 379 Silent Boom targets (15).
+
+- **05-18 and 05-20: the references' mornings.** The pool of 05-27 and 05-28 fails part (a) at 09:00 CT (2,018 of 2,149, 93.90%) and at 10:00 CT (92.67%; 92.93% on 05-20, which adds 77 of its own). Every other hour passes.
+  - Two more read-only runs of 05-18 split the pool, pairing each reference with the spare 06-01. Solved per day:
+    - 05-27 misses 13.6% at 09:00 (125 of 920) and 7.5% at 10:00 (13 of 173);
+    - 05-28 misses 0.5% at 09:00 and 7.3% at 10:00 (58 of 796);
+    - 06-01 misses under 3% in each morning hour.
+  - So the spare alone can't pass either date.
+  - A third run, against 06-01 and 06-02, failed worse: 06-02 misses 26.8% at 08:00 and 23.0% at 09:00.
+  - The search stopped there. Trying pairs until one passes would pick references for passing the gate, not for being like the target.
+  - Three of the four days checked (05-27, 05-28 and 06-02) disagree with the tape on 7–27% of some morning hour's fires; 06-01 is the exception. Why is unknown. The 06-29 dry run's hand-check row for Silent Boom 69329 prints `spike_volume=1377` against 3,784 in the tape's bucket, but the hand check below found it an outlier: 125 of that day's 143 Silent Boom alerts have a `spike_volume` equal to the tape's bucket, and none has more. So it says little about May.
+- **05-19: its own 09:00 hour.** 784 of 1,035 valued fires agree (75.75%), and part (b) is 77.46%. This is the hour in which uw-stream's ingest fell behind (the 05-19 finding above).
+- **06-10: its own 10:00 hour.** 456 of 483 agree (94.41%), and the day check is 1,956 of 2,071 (94.45%), just under 95%. Those valued rows are all live (Phase 0), so the microsecond difference doesn't explain it.
+
+**Hand check (verifier agent, 16:30–16:40 CT, not shown the script's values).** It recomputed two dry-run rows from the Full Tape in R2, by the live rule (`evaluate-round-trip.ts`, `aggregateChunk`: prints after the anchor up to 60 minutes later, not canceled; net = (ask − bid) / total).
+
+- Lottery 933205 (09-18, MU 1010 put): ask 526, bid 3,515, total 4,100, net −0.72902…, deduct −3.
+- Silent Boom 69329 (06-29, IREN 39 put): ask 1,702, bid 2,200, total 4,226, net −0.11784…, deduct −1.
+- Both equal the script's values to the last digit.
+- One edge: the tape times prints to the microsecond and the live rows to the millisecond. 933205's trigger print is at .832555 on the tape and its anchor at .832000. Cut to the millisecond, as production stores it, that print sits on the anchor and is left out, which is what the script does. Counted raw, the net would be −0.7269, and the deduct still −3.
+
+**Next:** Phase 3 for the 15 dates, after the owner's yes. The four held dates and 05-26 stay NULL unless the owner picks a way around.
 
 ## Open questions (owner)
 
