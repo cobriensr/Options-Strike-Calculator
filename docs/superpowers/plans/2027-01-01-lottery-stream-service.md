@@ -172,7 +172,7 @@ Read-only. No code is committed. The results go in this plan's ledger and in the
 
   Use a scratch script under `docs/tmp/lottery-stream/`.
 
-- [ ] **Step 2: Cold-load probe (prod, read-only, 05:00–18:00 CT, by 2027-01-02 18:00 CT).** A scratch script reads `DATABASE_URL` from `.env.local` without printing it. It runs Task 9's load query for 2026-12-31, paging by id with 20,000 rows a page, and reports:
+- [x] **Step 2: Cold-load probe (prod, read-only, 05:00–18:00 CT, by 2027-01-02 18:00 CT).** A scratch script reads `DATABASE_URL` from `.env.local` without printing it. It runs Task 9's load query for 2026-12-31, paging by id with 20,000 rows a page, and reports:
   - pages and rows;
   - the largest page's bytes;
   - wall time serially, and with 4 pages at once over split id ranges;
@@ -180,14 +180,14 @@ Read-only. No code is committed. The results go in this plan's ledger and in the
 
   It gives up after 10 minutes.
 
-- [ ] **Step 3: The longest uw-stream write.** Read `flush_max_s` in uw-stream's `uw-stream pipeline minute` log lines (`uw-stream/src/pipeline_stats.py`) over the last sessions Railway's log history keeps. Use read-only `railway logs` on the uw-stream service; `railway run` is never used. Report the maximum and the p99.
-- [ ] **Step 4: Live `alert_seq` (prod, read-only).** Over the last 20 sessions of `lottery_finder_fires`, count fires by `alert_seq`. If more than 1% have `alert_seq > 1`, stop: owner question 6's premise that live fires are first of their run doesn't hold, and the owner hears it before Task 12.
-- [ ] **Step 5: Late rows (prod, read-only, by 2027-01-02 18:00 CT).** On 2026-12-31's `ws_option_trades`, over the store's chains (Global Constraints):
+- [x] **Step 3: The longest uw-stream write.** Read `flush_max_s` in uw-stream's `uw-stream pipeline minute` log lines (`uw-stream/src/pipeline_stats.py`) over the last sessions Railway's log history keeps. Use read-only `railway logs` on the uw-stream service; `railway run` is never used. Report the maximum and the p99.
+- [x] **Step 4: Live `alert_seq` (prod, read-only).** Over the last 20 sessions of `lottery_finder_fires`, count fires by `alert_seq`. If more than 1% have `alert_seq > 1`, stop: owner question 6's premise that live fires are first of their run doesn't hold, and the owner hears it before Task 12.
+- [x] **Step 5: Late rows (prod, read-only, by 2027-01-02 18:00 CT).** On 2026-12-31's `ws_option_trades`, over the store's chains (Global Constraints):
   - Count, for each minute, the rows that executed before their chain's newest print received at least 1 s earlier. Use `received_at` as the stand-in for when a poll sees a row, and say so in the ledger.
   - For each such row, add the chain's print count so far. The minute's rebuild time is that sum × 0.39 µs.
   - Report the count and the rebuild time for the median minute, the largest minute, and the 09:30–09:35 ET minutes.
   - On 2026-12-31's `ws_net_flow_per_ticker`, report the maximum and the p99.9 of `received_at − ts` over the session: how long after its tick time a flow row becomes readable, with `received_at` again the stand-in. Task 12's flow re-read reaches back `OVERLAP_MS` from the last read's start, so step 6 sizes `OVERLAP_MS` to cover it.
-- [ ] **Step 6: Record.** In the ledger, record:
+- [x] **Step 6: Record.** Done 2027-01-01 (ledger; "As measured" under Task 6). In the ledger, record:
   - `OVERLAP_MS = max(60_000, ceil(max flush_max_s) * 1000 + 11_000, <step 5's flow maximum in ms> + 10_000)` rounded up to 5 s. If step 3 found no logs, use 90,000 for its term and say so.
   - `PAGE_ROWS` and `LOAD_CONCURRENCY`: the largest page under 16 MiB, and the concurrency that brings step 2 under 3 minutes once its time is scaled linearly from 12-31's row count to 6,159,127 kept prints, the budget day (plan review 2, M-h).
   - Step 1's largest 5-minute window was 11,640, under 20,000, so no head-index task.
@@ -427,6 +427,7 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
   - `export function loadConfig(env: NodeJS.ProcessEnv, argv: readonly string[]): StreamConfig`. A missing `LOTTERY_STREAM_TARGET` is `shadow`, and a bad value throws at boot.
   - The constants every later task imports are exported from `config.ts`:
     - `POLL_INTERVAL_MS = 1_000`, `OVERLAP_INTERVAL_MS = 10_000`, and `OVERLAP_MS`, `SHORT_OVERLAP_MS` (5,000 until Task 0 step 7 sets it), `PAGE_ROWS`, `LOAD_CONCURRENCY` from Task 0;
+      - **As measured (Task 0 step 6, 2027-01-01):** `OVERLAP_MS = 60_000`, `PAGE_ROWS = 20_000`, `LOAD_CONCURRENCY = 4`, `SHORT_OVERLAP_MS = 5_000`. Step 7's values go in with Task 10 (ledger).
     - `FIRE_CONCURRENCY = 4`, `RETRY_INTERVAL_MS = 60_000`, `FILLS_INTERVAL_MS = 10_000`;
     - `ANCHOR_FILL_DELAY_MS = 30_000 + OVERLAP_MS`, `CLUSTER_FILL_DELAY_MS = 360_000`, `FILL_LIMIT_MS = 900_000`;
     - `NO_PRINTS_WARN_MS = 120_000`, `READ_PAST_REACH_MS = OVERLAP_MS` (decision 4), `POLL_START_BEFORE_OPEN_MS = 1_200_000`, `FILLS_AFTER_REACH_MS = 900_000`;
