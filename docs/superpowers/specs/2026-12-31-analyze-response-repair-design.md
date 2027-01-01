@@ -175,6 +175,31 @@ The rules above pick which values to replace and which to list. Under the owner 
 - The script lives with its output in `docs/tmp/`, not in `scripts/`: it's a one-off measurement, not shipped code. It reads `DATABASE_URL` from `.env.local` and runs only `SELECT`.
 - This replaces the SQL counts planned in `docs/tmp/follow-ups/2027-01-01-analyses-mode-and-shape-counts.md` for this spec, because `jsonb_typeof` and `?` can't see several shapes the rules act on (an array of non-strings, a numeral string, a `null` in a required string, an off-list `mode`). That file keeps its counts for the previous-recommendation spec.
 
+**Run 1 result (2027-01-01, export 16:00 CT, read-only).** 251 rows (ids 1–263; 12 ids absent, cause not looked into), 63 dates from 01-02 to 07-24, saved 03-15 to 07-24 CT. Modes: midday 127, entry 65, review 59. The tallies and every row id are in the untracked `docs/tmp/analyze-repair-2027-01-01/tally.md`; a second walk without Zod agreed on every `null`.
+
+- `analysisResponseSchema` passes 1 row (257, a review). History's `analysisResultSchema` passes all 251, so today no stored row hides a date.
+- No row's top level is a non-object, no enum holds an off-list string, no `structure`, `confidence` or `suggestedDelta` is of the wrong type, and no row carries `repairedFields` or `notSaved`.
+- No row shows today's prompt: the newest was saved 07-24, and the prompt files have changed since. The calibration-example test in Phase 2 is the check for today's answers.
+
+Each tallied path, the rule that acts on it, and whether it lists:
+
+| Path                                                                                                                                                                                                                                                                                        | What's stored | Rows                                                | Rule                | What the repair does          | Listed  |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- | --------------------------------------------------- | ------------------- | ----------------------------- | ------- |
+| 15 named `chartConfidence` keys (`deltaFlow`, `marketInternals`, `netGexHeatmap`, `nopeSignal`, `zeroGamma`, `futuresContext`, `darkPool`, `ivTermStructure`, `overnightGap`, `pinRisk`, `skew`, `spxCandles`, `vannaExposure`, `periscopeCharm`, `aggregateGex`, `netCharm`, `spxNetFlow`) | missing       | 64–239 each, dates 01-02 to 04-16                   | 4                   | nothing                       | no      |
+| `entryPlan.entry1.condition`, `entry2.timing`, `entry3.timing`                                                                                                                                                                                                                              | missing       | 193, 191, 184                                       | 5, first exception  | nothing                       | no      |
+| `entryPlan.entryN.delta` (11, 30, 39), `entry2.sizePercent` (2)                                                                                                                                                                                                                             | `null`        | 45 rows, 82 values                                  | 6                   | nothing (`null` stays `null`) | no      |
+| `entryPlan.entry3.structure` (31), `entry2.structure` (19), `entry3.note` (3), `hedge.estimatedCost` (2)                                                                                                                                                                                    | `null`        | 33 rows, 55 values                                  | 5, second exception | `null` becomes `''`           | no      |
+| `imageIssues`                                                                                                                                                                                                                                                                               | missing       | 3 (ids 228, 253, 259; midday; saved 04-08 to 04-21) | 2                   | `[]`                          | **yes** |
+
+The four lists:
+
+- **Prompt-shaped rows that would still be listed: none.** The 3 rows listed for `imageIssues` left out a field the prompt asks for in every answer ("Set imageIssues to an empty array [] if all images are usable", in the prompt since `844b4fa92`, 03-14). 248 of 251 rows carry it.
+- **`null` in a required string: 55 values in 33 rows, saved 03-15 to 03-27.** Rule 5's reading holds on them. Every `null` `structure` sits on an unused step whose `delta` is also `null`, with no exception. Both `null` `estimatedCost` values sit on a `NO HEDGE` answer. The 30 `null` deltas beside a non-null `structure` are midday steps about a position already on or being closed ("FILLED", "Close existing position"), where a delta doesn't apply.
+- **Values rules 6 and 8 would turn into `null` or `'UNKNOWN'`: none.** The 82 number-path faults are all `null` already and stay `null`. So every row's repair is `saveable`.
+- **Rows the history read would repair: 250** (every row but 257). It lists something on 3 of them (`imageIssues`) and returns `repairedFields: []` on the other 247. The rows Phase 5 would rewrite: none (open question 2).
+
+Run 2 checks the built repair against this: `repairedFields` is `['imageIssues']` on ids 228, 253 and 259 and `[]` on the other 250 rows, and `saveable` is true on all 251.
+
 ### Phase 0a: the columns take a fractional delta (4 files)
 
 - `api/_lib/db-analyses.ts`: `saveAnalysis` binds `Math.round(suggestedDelta)` to `suggested_delta` only when it's a finite number, so `8.5` saves as `9`. Anything else binds as today: `null` and missing as `0`, and any other value as it is, so a save that fails today still fails. That matters between Phase 0a and Phase 2, when the value isn't repaired yet: `Math.round(true)` is `1` and `Math.round("")` is `0`, so rounding everything would start saving values that fail today.
@@ -335,6 +360,7 @@ The rules above pick which values to replace and which to list. Under the owner 
    - Default: if Phase 0 finds any with a wrong-typed value, add a Phase 5. A one-off script rewrites each with its repaired version, with `--dry-run` first and one or two rows checked by hand before `--apply`, per the owner's backfill rule.
    - Rows that only lack a later `chartConfidence` key, or entry-step fields the prompt leaves out, aren't rewritten. Nor is a row whose repair isn't `saveable`: writing `'UNKNOWN'` into it is what answer B rules out.
    - If it finds none, no Phase 5.
+   - **Answer from Phase 0 run 1 (2027-01-01): no Phase 5.** No stored row holds a value the repair replaces and lists as malformed. The stored `null`s are the prompt's "not applicable" (rule 5's `null` becomes `''` unlisted; rule 6's stays `null`), and the 3 rows missing `imageIssues` lack a field rather than carry a wrong-typed one. The history read repairs all of them on load, and no server reader names `imageIssues` or an entry step's text.
 3. **The inner boundary (Phase 4).** Default: build it. With the repair in place it's a backstop for crashes nobody has found yet.
 
 ## Review
