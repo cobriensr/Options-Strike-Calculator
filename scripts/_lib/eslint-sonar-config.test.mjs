@@ -41,7 +41,6 @@ const OFF_IN_TESTS = [
 /** Off everywhere until the existing hits are fixed. */
 const OFF_UNTIL_FIXED = [
   'assertions-in-test-cases',
-  'explicit-test-skip',
   'hooks-before-test-cases',
   'no-forced-browser-interaction',
   'no-trivial-assertions',
@@ -150,6 +149,19 @@ describe('no-fixed-wait-in-tests', () => {
   ])('%s resolves to severity %i', async (file, severity) => {
     expect(await severities(file, ['no-fixed-wait-in-tests'])).toEqual({
       'no-fixed-wait-in-tests': severity,
+    });
+  });
+});
+
+describe('explicit-test-skip', () => {
+  it.each([
+    'src/__tests__/x.test.ts',
+    'api/__tests__/x.test.ts',
+    'e2e/x.spec.ts',
+    'scripts/_lib/x.test.mjs',
+  ])('is on for %s', async (file) => {
+    expect(await severities(file, ['explicit-test-skip'])).toEqual({
+      'explicit-test-skip': 2,
     });
   });
 });

@@ -303,7 +303,7 @@ export default [
       'sonarjs/os-command': 'error',
     },
   },
-  // Off until the existing hits are fixed (Phases 2-4 of
+  // Off until the existing hits are fixed (Phases 2 and 4 of
   // docs/superpowers/specs/2026-12-02-sonarjs-4.2-adoption-design.md). Take a
   // line out when its hits are gone. scripts/_lib/eslint-sonar-config.test.mjs
   // finds this block by name and lists the same rules.
@@ -311,7 +311,6 @@ export default [
     name: 'sonarjs/off-until-fixed',
     rules: {
       'sonarjs/prefer-specific-assertions': 'off', // Phase 2
-      'sonarjs/explicit-test-skip': 'off', // Phase 3
       'sonarjs/assertions-in-test-cases': 'off', // Phase 4, as are the rest
       'sonarjs/no-trivial-assertions': 'off',
       'sonarjs/hooks-before-test-cases': 'off',
