@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, ClassVar
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import aiohttp
 import orjson
@@ -3157,9 +3157,14 @@ async def test_other_frames_still_go_to_the_receive_queue(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_full_shadow_queue_drops_and_counts(monkeypatch) -> None:
-    """A comparison that falls behind loses the new frame and counts it: the mismatch
-    alarm skips the interval. Nothing spills into the receive queue or its drop count."""
+    """A comparison that falls behind loses the new frame, counts it and warns (the real
+    limiter keeps that to a line a minute): the mismatch alarm skips the interval.
+    Nothing spills into the receive queue or its drop count."""
+    import connector as connector_mod
+
     monkeypatch.setattr(state, "handlers", {})
+    limiter = MagicMock()
+    monkeypatch.setattr(connector_mod, "rate_limited_log", limiter)
     frames = [f'["net_flow:SPY",{{"n":{i}}}]' for i in range(3)]
     receive_queue, shadow_queue = asyncio.Queue(maxsize=10), asyncio.Queue(maxsize=1)
 
@@ -3170,6 +3175,15 @@ async def test_full_shadow_queue_drops_and_counts(monkeypatch) -> None:
     assert _drain(receive_queue) == []
     assert state.receive_queue_drops == 0
     assert socket_stats.get("conn8").frames == 3
+    # One call per dropped frame, none for the frame that fitted.
+    assert limiter.warning.call_count == 2
+    assert limiter.warning.call_args.kwargs == {
+        "scope": "connector",
+        "kind": "shadow_queue_full",
+        "key": "conn8",
+        "message": "net_flow shadow queue full; frame dropped",
+        "extra": {"shard": "conn8"},
+    }
 
 
 @pytest.mark.asyncio

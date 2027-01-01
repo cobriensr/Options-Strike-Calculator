@@ -188,6 +188,8 @@ class MirrorDedupe:
         """Write the interval's line, with what ``on_interval`` adds to it.
 
         The books are closed first, so a callback that raises loses only its fields.
+        It is reported as an error, which sends a Sentry event: net_flow's callback
+        is its copy-mismatch alarm.
         """
         metrics = state.handler(self._name)
         dupes = metrics.dupes_dropped - self._logged_dupes
@@ -221,7 +223,7 @@ class MirrorDedupe:
             try:
                 extra.update(self._on_interval(interval))
             except Exception as exc:
-                rate_limited_log.warning(
+                rate_limited_log.error(
                     scope="mirror_dedupe",
                     kind="interval_callback_failed",
                     message="mirror dedupe interval callback failed",

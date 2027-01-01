@@ -552,7 +552,7 @@ class Connector:
                     # sustained overload we'd rather lose stale ticks than
                     # back up the OS receive buffer.
                     # A shadow channel's frame goes to the comparison instead,
-                    # which loses the new frame when full and counts it.
+                    # which loses the new frame when full, counts it and warns.
                     if raw.startswith(
                         shadow_prefixes if isinstance(raw, str) else shadow_prefixes_bytes
                     ):
@@ -560,6 +560,13 @@ class Connector:
                             self._shadow_queue.put_nowait(raw)
                         except asyncio.QueueFull:
                             state.handler("net_flow").mirror_frames_dropped += 1
+                            rate_limited_log.warning(
+                                scope="connector",
+                                kind="shadow_queue_full",
+                                key=self.name,
+                                message="net_flow shadow queue full; frame dropped",
+                                extra={"shard": self.name},
+                            )
                     else:
                         try:
                             self._receive_queue.put_nowait(raw)

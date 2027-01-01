@@ -372,7 +372,7 @@ async def test_raising_interval_callback_still_queues_the_tick(monkeypatch, cloc
     await handler.enqueue(_tick(500))
 
     assert len(_queued(handler)) == before + 1
-    assert failures.warning.call_args.kwargs["kind"] == "interval_callback_failed"
+    assert failures.error.call_args.kwargs["kind"] == "interval_callback_failed"
 
     # The event never went out, so the next bad interval sends it.
     await _feed(handler, primary_only=20, start=600)

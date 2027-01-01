@@ -360,13 +360,17 @@ def test_a_raising_callback_still_logs_and_rotates(clock, info_logs, monkeypatch
     ]
     assert mirror._log_at == clock.stamp(601)
     assert list(mirror.current) == ["b"]
-    limiter.warning.assert_called_once()
-    warning = limiter.warning.call_args.kwargs
-    assert (warning["scope"], warning["kind"], warning["key"]) == (
+    # An error, which reaches Sentry: in net_flow the callback is the mismatch alarm.
+    limiter.error.assert_called_once()
+    limiter.warning.assert_not_called()
+    error = limiter.error.call_args.kwargs
+    assert (error["scope"], error["kind"], error["key"]) == (
         "mirror_dedupe",
         "interval_callback_failed",
         _NAME,
     )
+    assert error["message"] == "mirror dedupe interval callback failed"
+    assert error["extra"] == {"handler": _NAME, "err": "RuntimeError('made-up failure')"}
 
 
 async def test_option_trades_log_fields_unchanged_without_a_callback(clock, info_logs):
