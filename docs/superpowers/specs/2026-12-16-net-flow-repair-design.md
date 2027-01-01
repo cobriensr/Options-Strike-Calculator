@@ -2,7 +2,7 @@
 
 Raw market readings in this document are illustrative; aggregate statistics are real.
 
-**Status:** design, 2026-12-16; revised 2026-12-17 after spec reviews 1 and 2, and after the owner's answer to open question 6 (00:50 CT, "yes, re-check the previous trading day") and to open question 7 (08:46 CT, "yes, make it silent and stop after the first failure"; 12:06 CT, "yes, build it with yesterday's checks first"). Owner approved approach A on 2026-12-16 at 23:36 CT ("yes, go with the cron repair and the RUTW fix"). Amended 2026-12-24 after open question 8 (owner, ~13:55 CT, "A: look back 3 days"): each run re-checks the three trading days before today, a failed write stops the run's checks, and build-features rebuilds every repaired day by itself, so no failure asks for a manual rerun (sections marked 2026-12-24; Phase 3b). Amended 2026-12-25 after open question 9 (owner, 22:31 CT "Skip incomplete REST", refined at 23:05 CT "Skip only when it would zero"): a check writes nothing when the repair would replace websocket flow with zeros for lack of REST flow (check 5; sections marked 2026-12-25; Phase 3c).
+**Status:** design, 2026-12-16; revised 2026-12-17 after spec reviews 1 and 2, and after the owner's answer to open question 6 (00:50 CT, "yes, re-check the previous trading day") and to open question 7 (08:46 CT, "yes, make it silent and stop after the first failure"; 12:06 CT, "yes, build it with yesterday's checks first"). Owner approved approach A on 2026-12-16 at 23:36 CT ("yes, go with the cron repair and the RUTW fix"). Amended 2026-12-24 after open question 8 (owner, ~13:55 CT, "A: look back 3 days"): each run re-checks the three trading days before today, a failed write stops the run's checks, and build-features rebuilds every repaired day by itself, so no failure asks for a manual rerun (sections marked 2026-12-24; Phase 3b). Amended 2026-12-25 after open question 9 (owner, 22:31 CT "Skip incomplete REST", refined at 23:05 CT "Skip only when it would zero"): a check writes nothing when the repair would replace websocket flow with zeros for lack of REST flow (check 5; sections marked 2026-12-25; Phase 3c). Amended 2026-12-31 (owner, 23:43 CT, "fix the net-flow bug next"; 23:53 CT, "Fix what it can"): once a day's labels hold a correction, a REST answer with no flow for a trading minute the websocket was silent in changes nothing; a day not yet corrected gets what REST covers, and the email says what is still missing (check 6; sections marked 2026-12-31; Phase 3d).
 **Parent:** `docs/superpowers/specs/2026-12-13-retire-ws-duplicated-crons-design.md`. Its open question 2, "Gap repair", defaulted to no repair job; the owner reversed that on 2026-12-16.
 
 ## Goal
@@ -61,7 +61,7 @@ An earlier day was already checked by its own run, so on a healthy day these pas
 
 Such a day is repaired by the next run that reaches it, with no one acting. Why (owner, 2026-12-24): the two-day design left a failed previous-day write to a manual rerun before 23:00 CT; the owner asked that it happen on its own ("make sure this is automated and not manual"). A day whose own run and all three later looks fail stays wrong, but never unseen. The rule is to stay quiet while a retry is still coming, and to email when the last chance is lost:
 
-- A check that could not run (the REST fetch failed, REST had no flow in a minute the repair would fill with zeros (2026-12-25, check 5), Neon was unavailable, or the run ran out of time, see "Order of the checks") is silent when a later look covers it. On its day's last look (see above) it emails (`net_flow_repair_unchecked`, see "A lost last look emails once").
+- A check that could not run (the REST fetch failed, REST had no flow in a minute the repair would fill with zeros (2026-12-25, check 5), neither feed has an answer for a trading minute and the labels already hold a correction or need none (2026-12-31, check 6), Neon was unavailable, or the run ran out of time, see "Order of the checks") is silent when a later look covers it. On its day's last look (see above) it emails (`net_flow_repair_unchecked`, see "A lost last look emails once").
 - A check that ran and failed for a reason that does not pass by itself emails on every look: a read rejected with anything but a `TransientDbError`, an answer the repair cannot read, a REST answer with no ticks or another day's ticks, or a write rejected outright. So does a save Neon did not answer (`net_flow_repair_write_uncertain`, a warning), since it may have landed. The text says whether a later look comes.
 
 Last looks run first, then the other earlier days oldest first, then today, so a stop seldom costs a last look, and one that does emails (see "Order of the checks").
@@ -152,6 +152,10 @@ Only minutes that start before the close label's cutoff are classified. A minute
 - Why: suppose the websocket stamps a tick in m2 while REST stamps it in m1, and only m1 has a stretch. Replacing only m1 with REST counts that tick twice; replacing both counts it once.
 - The same rule takes in the partly-missed minutes at each end of an outage.
 - **From 2026-12-25 (check 5),** a check whose short minutes include one where REST has no flow writes nothing. Such a minute would be replaced with zeros (all but the close-cutoff minute, which is never written but still counts; check 5), so the zero-filling this rule allows is never written.
+- **From 2026-12-31 (check 6),** a minute that meets condition 3 and has no REST flow is a **hole**. Condition 1 already kept it from being short by itself; now the neighbors rule doesn't take it in either.
+  - Why: otherwise an outage whose first or last minute REST lacks is never repaired. The websocket has part of that minute, so it differs, the neighbors rule takes it in, and check 5 skips the whole day.
+  - The cost: when the two feeds stamped a tick on opposite sides of that one edge, it counts twice or not at all.
+  - One exception: the minute that holds the close cutoff can still be taken in, so check 5 fires on it as it did (owner's rule of 2026-12-25, and the ruling in `zeroFilledMinutes`).
 
 **The day's first ticked minute.** The stretch from the read window's start (ET midnight) to the day's first tick overlaps the first ticked minute. So that minute always meets condition 3, and condition 2 alone decides it. That is intended: a uw-stream down at 06:30 CT is a gap.
 
@@ -225,7 +229,15 @@ The same stop applies partway through the run, to the repair's own reads. When a
 
 **A time budget (2026-12-24, spec reviews 1 and 2).** Repair reads per run go from about 10 to about 18 (two per check), so a slow Neon that never fails outright could carry the run past 300 s, and a run killed at the limit sends no `net_flow_repair_unchecked`. So a check starts only while the run is under `REPAIR_TIME_BUDGET_MS` (150 s from the handler's start, the earlier-day REST fetches and the history part included). The budget test comes first, before the Neon stop and before every check that needs no database: every check after it ends `out_of_time`, silent unless it is a last look, and the run message ends `stopped early: out of time`. 150 s leaves room for the check already running: two reads that each still succeed on `withDbRetry`'s third attempt (about 33 s each: three 10 s attempts plus 1 s and 2 s of backoff) and a 60 s write abort, about 126 s, so the run ends by about 276 s plus its alerts. Last looks run first, so the budget costs them only when the history part has used most of it. The history part's own run time was not measured on 2026-12-24; each run's metadata records when the repair started (`repairStartMs`, milliseconds after the handler's start), so Phase 4 reads it.
 
-- **A lost last look emails once.** A last look is as defined in "Four days per run" (none on a holiday's run, none on a run before today's close cutoff plus `REPAIR_START_DELAY`). After the checks, every source whose last-look check could not run is a problem and counts the repair `partial`: it ended `neon_unavailable` (its own read blipped, an earlier check's blip or uncertain write stopped it, or the history store's `TransientDbError` skipped the whole repair), `out_of_time`, `fetch_failed`, or `rest_incomplete` (2026-12-25, check 5). The problem item is `<source> <date> look <n>: not re-checked (<reason>)`, the reason `Neon unavailable`, `out of time`, `REST fetch failed` or `REST incomplete`. If there is at least one, the run sends ONE Sentry message, not one per source: kind `net_flow_repair_unchecked`, level `warning`, tags `component=rollups`, `alert=net_flow_repair_unchecked`, `repair_day=previous` and `source=<the lost sources joined with ",", in NET_FLOW_SOURCES order>`, fingerprint `['net-flow-repair', 'net_flow_repair_unchecked']`, and the text `net-flow repair: the last re-check did not run for <items joined ", ">.` with each item `<source> <date> (<reason>)` (a shadow source as `<source> (shadow) <date> (<reason>)`). From 2026-12-26 a `REST incomplete` item also gives check 5's counts inside its parentheses: `(REST incomplete: <shortMinutes> short minutes, <restMissingMinutes> without REST flow, first <HH:MM> CT)`, the first such minute in Central time. So the email shows whether a real outage went unrepaired (many more short minutes than minutes without REST flow) or only an edge, with no log to open (owner, 2026-12-26). The text goes on with ` Labels of <real sources' dates> stay as their last check left them; no later run looks at them.` when a real source is lost, and the existing shadow note (`A shadow check reads and writes no flow_data, so for <shadow sources> only the report is missing.`) when a shadow source is. It names no manual step. A last-look check that ends `failed`, `write_uncertain` or skipped by check 3 or 4 already alerts through its own path and is not added to it. The same outcomes on a check that is not a last look stay silent and are no problems.
+- **A lost last look emails once.** A last look is as defined in "Four days per run" (none on a holiday's run, none on a run before today's close cutoff plus `REPAIR_START_DELAY`). After the checks, every source whose last-look check could not run is a problem and counts the repair `partial`: it ended `neon_unavailable` (its own read blipped, an earlier check's blip or uncertain write stopped it, or the history store's `TransientDbError` skipped the whole repair), `out_of_time`, `fetch_failed`, or `rest_incomplete` (2026-12-25, check 5). The problem item is `<source> <date> look <n>: not re-checked (<reason>)`, the reason `Neon unavailable`, `out of time`, `REST fetch failed` or `REST incomplete`. If there is at least one, the run sends ONE Sentry message, not one per source: kind `net_flow_repair_unchecked`, level `warning`, tags `component=rollups`, `alert=net_flow_repair_unchecked`, `repair_day=previous` and `source=<the lost sources joined with ",", in NET_FLOW_SOURCES order>`, fingerprint `['net-flow-repair', 'net_flow_repair_unchecked']`, and the text `net-flow repair: the last re-check did not run for <items joined ", ">.` with each item `<source> <date> (<reason>)` (a shadow source as `<source> (shadow) <date> (<reason>)`). From 2026-12-26 a `REST incomplete` item also gives check 5's counts inside its parentheses: `(REST incomplete: <shortMinutes> short minutes, <restMissingMinutes> without REST flow, first <HH:MM> CT)`, the first such minute in Central time. So the email shows whether a real outage went unrepaired (many more short minutes than minutes without REST flow) or only an edge, with no log to open (owner, 2026-12-26). From 2026-12-31 an item that check 6 ended has its own wording (see "Check 6 in the emails"). The text goes on with ` Labels of <real sources' dates> stay as their last check left them; no later run looks at them.` when a real source is lost, and the existing shadow note (`A shadow check reads and writes no flow_data, so for <shadow sources> only the report is missing.`) when a shadow source is. It names no manual step. A last-look check that ends `failed`, `write_uncertain` or skipped by check 3 or 4 already alerts through its own path and is not added to it. The same outcomes on a check that is not a last look stay silent and are no problems.
+- **Check 6 in the emails (2026-12-31).** `<gap>` is `1 minute with a websocket gap and no REST flow, first 09:12 CT`, or `30 minutes with a websocket gap and no REST flow, first 09:00 CT`.
+  - In `net_flow_repair_unchecked`, the item's parentheses read:
+    - when the labels already held a correction: `(REST incomplete: <gap>; the labels already differ from the websocket's totals, most likely from an earlier repair, so nothing was changed)`;
+    - otherwise `(REST incomplete: <gap>)`, and when the day also has short minutes `(REST incomplete: <gap>; 29 other short minutes, all under the floor)`, or `1 other short minute, under the floor`.
+
+    An item check 5 ended keeps check 5's wording.
+
+  - In `net_flow_repaired` and `net_flow_repair_would_write`: `; still missing: <gap>`, after the largest changes and before `report only; nothing written`. So a partial repair never reads as a whole one. The phrase `some changes came without a short minute (a rollup bug, not a feed gap)` is left out of such a text, because there a feed gap is the cause. The metadata's `changedWithoutShort` is unchanged.
 - **Problem items** name the day as `today` or `look <n>`: `<source> <date> today: <problem>`, `<source> <date> look <n>: <problem>`.
 - The run message: items are the problems, then `stopped early: Neon unavailable` or `stopped early: out of time` as the last item when a stop cut the checks short: on its own when there is no problem, after the problems otherwise. The history-gate message, `net-flow repair skipped: Neon unavailable`, is unchanged, and its status is `partial` from the lost last looks. The stop item also appears when the stop lands on the last check, with no check left to skip, so the run message always shows a check that went unevaluated. The status follows the problems alone.
 - The history part is untouched: its rows are already stored when the repair runs.
@@ -243,7 +255,7 @@ The owner decided the silent blip and the early stop on 2026-12-17, 08:46 CT ("y
 5. **A minute the repair would fill with zeros (owner, 2026-12-25; Phase 3c).** This check runs after `classifyShortMinutes` and before the stored read. When a short minute has no flow in REST's answer, the check writes nothing and ends `rest_incomplete`. "No flow" means no tick in that minute (`summarizeRest`'s `minutes` has no entry), or ticks that sum to zero in all four fields.
    - **What it catches.** Such a minute can be short only through the neighbors rule ("Short minutes"), and `repairedValues` then replaces it with zeros. The one exception is the minute holding the close cutoff (15:01 CT on a full day): `repairedValues` replaces only minutes that end by the cutoff, so it never writes that minute. Check 5 still counts it (second spec review 2026-12-25, finding 2), because the owner's rule names any short minute without REST flow, and a missing close minute is also the sign that REST's answer ended inside the minute before. The minute differs from REST, so the websocket has flow in it, and the write would store zeros in its place. That is the one case where the repair writes a value REST does not support, so it is the one check 5 skips. Owner, 23:05 CT: "Skip only when it would zero", over a skip on any REST gap and over the first answer's session-minutes-only rule.
    - **Every minute of the read window counts,** the minutes before the open included: a zeroed early minute lowers every later label of the day.
-   - **What it does not stop.** A REST gap away from every short minute does not stop the check. Those minutes cannot be short, so the repair keeps the websocket's flow in them and still repairs the day's other short minutes.
+   - **What it does not stop.** A REST gap away from every short minute does not stop the check, and from 2026-12-31 neither does a hole next to one ("Short minutes"; check 6). Those minutes cannot be short, so the repair keeps the websocket's flow in them and still repairs the day's other short minutes.
    - **It is a check that could not run.** It is silent, and no problem, while a later look comes. On a last look it is a problem with the reason `REST incomplete`, named in `net_flow_repair_unchecked` (see "A lost last look emails once"). Today is never a last look, so today's `rest_incomplete` is silent: the next run re-checks the day as look 1, with a fresh REST answer.
    - **Why silent on looks 1 and 2** (owner, 22:31 CT; spec review 2026-12-25, finding 6). It is a retry, as a failed fetch is: UW can still fill a past day's answer, and the next look reads it fresh. A hole UW never fills emails on the day's last look, two runs later. Each skip logs a warning and records its count in the metadata.
    - **Logging.** One `logger.warn` names the source, date and day, how many short minutes REST has no flow for, and the first of them. The report carries `restMissingMinutes` (that count) and `restFirstMissing` (ISO), on this outcome only, plus the existing `shortMinutes` (second spec review, finding 3). Together they show whether a skipped day lost a real outage's repair (a `shortMinutes` well above `restMissingMinutes`) or only an edge.
@@ -255,10 +267,53 @@ The owner decided the silent blip and the early stop on 2026-12-17, 08:46 CT ("y
      - the next look with a complete answer writes it back (`probe-rest-ends-early-heal.ts`), but a hole REST never fills would stay.
 
      The Phases 1–2 ship review raised the case on 2026-12-17 (recommendation 1). The main session deferred it to the Phase 3 gate, and it was not put to the owner there.
+
    - **Evidence that it skips no healthy day.** The 68 REST answers saved since 2026-12-17 (`docs/tmp/net-flow-repair/rest/`, untracked) were checked against the websocket files beside them (`ws/`). They cover SPY and QQQ for 30 sessions each, 11-04 to 12-16, and SPX for 8 sessions, 12-15 to 12-24; three of them fall on the two half days (SPY and QQQ on 11-27, SPX on 12-24).
-     - No minute, before the open or in session, has websocket flow and REST no tick or an all-zero tick, so check 5 would have skipped none of them.
+     - No minute, before the open or in session, has websocket flow and REST no tick or an all-zero tick, so check 5 would have skipped none of them. (In one minute, SPY 11-27 at 08:25 CT, both feeds have ticks that sum to zero, so they agree.)
      - Phase 2's live runs read `shortMinutesWithoutRest` 0 on every session.
-6. **Otherwise,** read the stored rows, compute and decide.
+6. **A trading minute neither feed has an answer for (2026-12-31; Phase 3d).** Owner, 23:53 CT: "Fix what it can".
+
+   **The bug it fixes.** A minute is short only when REST has flow for it. So when the websocket missed a minute and REST's answer lacks it too, the feeds agree on nothing, the minute isn't short, and R holds the websocket's low total. Two things follow:
+   1. **A later look undoes a repair.** The websocket is down from 09:00 to 09:30 CT, and today's look repairs the day from a full answer. Look 1 gets an answer without those 30 minutes. R is the low total again, the day trips, and the low values are written back.
+   2. **An outage no answer covers goes unnoticed.** Each look ends `evaluated` with 0 short minutes, and not even the last one emails.
+
+   **The rule:**
+   1. After check 5, `unansweredMinutes` lists every **trading minute** that is a hole ("Short minutes"): a no-tick stretch of at least `SHORT_GAP_S` overlaps it, and REST has no flow for it, as check 5 defines that. A partly silent minute counts: with a 33 s gap inside one minute, REST's missing minute would undo the repair just the same.
+
+      Trading minutes are those that start from 08:30 CT up to (not including) the close label's cutoff, so the last one is 15:01 CT on a full day. For a source whose options trade before the open (`spy_flow`, `qqq_flow`) they also run from 06:30 up to (not including) 08:25 CT. SPY and QQQ options pause between the 08:25 CT minute and 08:30, and `SPX` has no flow before 08:30.
+
+   2. **No such minute:** go on to check 7, as before.
+   3. **At least one:** read the stored rows and compare them with the plain websocket recompute, before any decision. The labels **hold a correction** when some stored row differs from its plain value in `ncp`, `npp` or `net_volume`, or has no plain value. A grid label with no stored row doesn't count: the repair would have inserted it.
+
+      | Labels hold a correction | Day trips    | Outcome                                                             |
+      | ------------------------ | ------------ | ------------------------------------------------------------------- |
+      | yes                      | not computed | `rest_incomplete`: nothing written                                  |
+      | no                       | yes          | `evaluated`: written, and the email names the minutes still missing |
+      | no                       | no           | `rest_incomplete`: nothing written                                  |
+
+   **Worked example.** The websocket is down from 09:00 to 09:30 CT. Today's answer covers 29 of the 30 minutes: the 29 are written, and the email ends `still missing: 1 minute with a websocket gap and no REST flow, first 09:12 CT`. If tomorrow's answer lacks that minute again, or all 30, nothing changes. When an answer covers all 30, the day has no hole, so it runs as usual and the last minute is filled in if it is at or over the floor.
+
+   - **Why compare stored rows with the recompute.** They are equal unless something corrected them: in 18 saved SPY and QQQ sessions (12-16 to 12-29) all 1,782 live labels equal it. So no lookup in `flow_data_revisions` is needed, the check reads nothing it didn't read before, and the time budget is unchanged. One other thing makes a label differ: the rollup wrote it a tick too early, which a uw-stream redeploy can cause (`rollups.ready`'s docstring). Then a day never repaired is left alone too. That errs on the safe side: nothing wrong is written, the next full answer repairs the day, and the last look emails.
+   - **A shadow check** follows the same rule. Its stored side is the plain recompute, so it never holds a correction.
+   - **When it ends `rest_incomplete`, it is a check that could not finish,** on check 5's terms: silent and no problem while a later look comes, a problem with the reason `REST incomplete` on a last look, named in `net_flow_repair_unchecked`. It never stops the run's later checks. So a minute still missing on the last look always emails, after a partial repair too. Check 5 comes first and is unchanged: when it fires, check 6 doesn't run.
+   - **Logging.** One `logger.warn` whenever a minute is listed, with the source, date, day and the report fields (see the metadata list under "Alerting").
+   - **Evidence** (2026-12-31 and 2027-01-01; local files only, scripts in `docs/tmp/net-flow-undo/`, untracked). 88 saved answers with their websocket files: SPY and QQQ for 38 sessions each, 11-04 to 12-29, and SPX (websocket `SPX` and `SPXW` together) for 12, 12-15 to 12-31; half days included.
+     - **As saved** (`rest-holes.mjs`, `keep-replay.ts`): no trading minute is a hole, and every short-minute list is the same with the new neighbors rule, so nothing changes. Before the open, SPY's and QQQ's REST starts at 06:30 CT every time and lacks only minutes from 08:25 to 08:29 CT.
+     - **With a 30-minute outage cut into each session** (`keep-replay.ts`), repaired from the full answer: a second answer that lacks the outage makes today's code undo the repair in 88 of 88.
+     - **Random outages** (`simple-sweep.ts`): 1,232 made-up outages, 1 to 45 minutes long, each with one or two answers full of holes and then a complete one; some with labels missing or one written too early. The new rule never changed a repaired day on an answer with a hole, no minute went unreported, and the complete answer always finished the repair. The second answer left the day further from its true labels in 570 runs with today's code and in 11 with the new rule. All 11 are a day's first, partial repair (see the limits).
+     - **Why the no-tick stretch alone can't be the test:** on every day it overlaps the 08:30 CT minute, because the quiet before the open runs into it.
+   - **Known limits.**
+     - A partial repair can leave a label further from the truth than the outage did, when the minutes still missing run the other way. The email names them, and today's code does the same with no such word. The owner chose it over skipping the day.
+     - An answer that fills an old hole but has a new one is refused once the labels hold a correction, and so is one that covers a second outage but lacks the first. The next look tries again. After the last look the day stays as it was, with the email.
+     - After a complete answer, a minute that was missing is written only when the day trips, so a remainder under the 1% floor stays. The floor is the owner's (2026-12-17).
+     - A later answer that has a minute but with less flow still replaces the value, as today. No saved file shows whether that happens.
+     - When the websocket died before the close and REST lacks the rest of the day, the missing labels are inserted with the last known total, as today. Such rows equal the recompute, so a better answer still updates them.
+     - The 08:25 CT minute isn't counted. REST had flow in it on 46 of 78 SPY and QQQ days, so a hole there can't be told from a quiet minute.
+     - Check 5 still skips a day when REST lacks a minute right next to an outage that the websocket has whole, or the closing minute (owner, 2026-12-25; open question 11).
+     - A trading halt in options silences both feeds rightly. Its minutes are listed, so its day may email although nothing is wrong. No halt is in the saved sessions.
+     - Every saved session is on standard time. The window is fixed on the exchange's clock, so daylight time should not move it; no saved session shows it.
+
+7. **Otherwise,** read the stored rows (unless check 6 did), compute and decide.
 
 ### Alerting
 
@@ -271,7 +326,8 @@ Every alert but one is one message per source and day, tagged `component=rollups
   - the labels inserted and updated;
   - the short minutes: their count, and the first and last, in CT;
   - the largest change in `ncp` and in `npp`, each with its label;
-  - whether any change came without a short minute.
+  - whether any change came without a short minute;
+  - from 2026-12-31, the minutes still missing (check 6, "Check 6 in the emails").
 - **`net_flow_repair_would_write`**: Phase 2 only. Same text, plus "report only; nothing written". As built (Phase 3, rulings P3-1 and P3-2): the kind stays for SHADOW checks (`spx_flow` before its start date), which never write: a shadow check that trips sends it, with "(shadow)" in the text and the `shadow` tag. A real check that trips writes and sends `net_flow_repaired` instead.
 - **`net_flow_repair_failed`**: a read was rejected, a write was rejected outright (not `isRetryableDbError`, see "A failed write, split as a read's failure is"), or REST's answer could not be read. The cron returns `partial`, with a message that names the source and the day. A `TransientDbError` on a repair read never sends it, on any day: that is `neon_unavailable` (see "Order of the checks"). An earlier day's failed REST fetch no longer sends it (2026-12-24; check 2). An empty error message reads "unknown error". Its text (2026-12-24) ends with what happens next, and never with a manual step:
   - when the check is not a last look: `The next run re-checks <date>.`;
@@ -279,7 +335,7 @@ Every alert but one is one message per source and day, tagged `component=rollups
   - The rerun sentence of the two-day design ("To retry, run fetch-net-flow-history again in Vercel before 23:00 CT today, then run build-features with ?date=…", `rerunNote` in `api/cron/fetch-net-flow-history.ts`) is removed, from this alert and from `net_flow_repair_unchecked`.
 - **`net_flow_repair_skipped`**: checks 3 and 4 above. Its text ends as `net_flow_repair_failed`'s does (2026-12-24).
 - **`net_flow_repair_write_uncertain`** (2026-12-24, owner 15:45 CT): a write Neon did not answer; it may have landed. Level `warning`, one per source and day, text and ending as in "A failed write, split as a read's failure is". A `partial` problem only on a last look.
-- **`net_flow_repair_unchecked`** (2026-12-24): at least one last-look check could not run (Neon unavailable, out of time, its REST fetch failed, or, from 2026-12-25, REST had no flow in a minute the repair would fill with zeros). The one alert that is per run, not per source and day: `source` joins the lost sources with `,`, `repair_day` is `previous`, the level is `warning`, and the fingerprint is `['net-flow-repair', 'net_flow_repair_unchecked']`, so one run's loss is one issue. The text names each lost source with its date and reason (a `REST incomplete` reason with check 5's counts, 2026-12-26), and that the day stays as its last check left it; it names no manual step (see "A lost last look emails once"). The last look is why this one emails while the same outcome on an earlier look does not.
+- **`net_flow_repair_unchecked`** (2026-12-24): at least one last-look check could not run (Neon unavailable, out of time, its REST fetch failed, or, from 2026-12-25, REST had no flow in a minute the repair would fill with zeros, or, from 2026-12-31, neither feed has an answer for a trading minute and the labels already hold a correction or need none). The one alert that is per run, not per source and day: `source` joins the lost sources with `,`, `repair_day` is `previous`, the level is `warning`, and the fingerprint is `['net-flow-repair', 'net_flow_repair_unchecked']`, so one run's loss is one issue. The text names each lost source with its date and reason (a `REST incomplete` reason with check 5's counts, 2026-12-26, or check 6's, 2026-12-31), and that the day stays as its last check left it; it names no manual step (see "A lost last look emails once"). The last look is why this one emails while the same outcome on an earlier look does not.
 
 An alert reports what the statement did. `net_flow_repaired` is built from the write's `RETURNING` rows, not from the decision. So a second run of the same day, which writes nothing, sends nothing.
 
@@ -298,7 +354,8 @@ The cron's metadata gains, per source and day:
 - the largest difference;
 - whether the day tripped;
 - the REST tick count, duplicate count, first and last `tape_time`, and the first `date` on the answer that is not the requested day (`restOtherDay`, null when every tick has it). These are recorded on every run, holidays and skips included;
-- on a `rest_incomplete` check only (2026-12-25): how many short minutes REST has no flow for (`restMissingMinutes`), and the first of them (`restFirstMissing`, ISO); `shortMinutes` is set on this outcome too. On an `evaluated` check `shortMinutesWithoutRest` is now always 0, since a short minute REST has no row for ends the check at check 5.
+- on a `rest_incomplete` check only (2026-12-25): how many short minutes REST has no flow for (`restMissingMinutes`), and the first of them (`restFirstMissing`, ISO); `shortMinutes` is set on this outcome too. On an `evaluated` check `shortMinutesWithoutRest` is now always 0, since a short minute REST has no row for ends the check at check 5. From 2026-12-31 a `rest_incomplete` from check 6 has neither of the pair;
+- from 2026-12-31, whenever check 6 lists a minute, whatever the outcome: how many (`unansweredMinutes`), the first of them (`firstUnanswered`, ISO), `shortMinutes`, and `heldCorrection: true` when the labels already held one.
 
 ### Not in scope
 
@@ -485,6 +542,52 @@ Gate: the owner's yes to this diff, because it changes code the owner read for P
   - The existing test "counts the short minutes REST has no row for, and nothing else changes" now expects `rest_incomplete`, because its case is exactly the one check 5 skips.
 - **Docs.** The cron's header and the comments that list the three old reasons or say the neighbors rule writes zeros, `docs/ARCHITECTURE.md`'s `fetch-net-flow-history` row, and the uw-stream README's repair paragraph ("A check that could not run"). The README edit redeploys uw-stream, so it goes in its own commit and is pushed in the uw-stream window.
 
+### Phase 3d: an answer with a hole can't undo a repair (owner, 2026-12-31; owner read)
+
+Gate: the owner's yes to this diff, because it changes code the owner read for Phases 3 and 3c. There is no history to repair: on 2026-12-31 `flow_data_revisions` held no row for the three sources, so the repair had never written and nothing had been undone.
+
+Two tasks, in this order, each with its tests in the same commit, pushed together.
+
+**Task 1: the pure modules.**
+
+- `api/_lib/net-flow-labels.ts`:
+  - `NetFlowSource` gains `tradesPreOpen: boolean`: true for `spy_flow` and `qqq_flow`, false for `spx_flow`. The parity fixture pins only the keys and the websocket tickers, so it doesn't change.
+  - `netFlowTradingSpans(date, tradesPreOpen)` returns check 6's trading minutes as `{ startMs, endMs }` spans, from the module's own ET helpers and the grid. Tests: a full day, a half day, with and without `tradesPreOpen`, a day on each side of a DST change, and a date that is no trading day throws as `netFlowSessionStartIso` does.
+- `api/_lib/net-flow-repair.ts`. `hasFlow` and the silence test have one copy each, shared by `classifyShortMinutes` and `unansweredMinutes`.
+  - `classifyShortMinutes`: the neighbors rule doesn't take in a hole, except the minute that holds the close cutoff. Its signature stays. Tests: a hole at the first, the last and an inner minute of an outage leaves the other minutes short and itself out; REST-less minutes the websocket has whole still join; the close minute still joins.
+  - `unansweredMinutes` takes REST's minutes, the gaps and the spans, and returns the listed minutes, sorted. Tests:
+    - no gap gives none, whatever REST lacks, and a gap REST covers gives none;
+    - a 30-minute gap REST lacks gives all 30;
+    - a 33 s gap inside one minute REST lacks gives that minute, though the websocket has flow in it;
+    - a 9 s gap gives none, and a 12 s gap across a minute edge gives both minutes when REST lacks both;
+    - a REST row of all zeros counts as no flow;
+    - for SPY, 06:30 and 08:24 CT can be listed, and 06:29 and 08:25 to 08:29 CT can't; for SPX, nothing before 08:30 CT can;
+    - the minute that holds the close cutoff can be listed and the next one can't, on a full day and on a half day.
+  - `holdsCorrection` takes the grid, the plain values and the stored rows. Tests: equal rows give false; a difference in each column alone gives true; a stored row with no plain value gives true; a grid label with no stored row, and a stored row off the grid, give false; `valuesAsStored(plain)` gives false.
+  - `repairAlertText` takes the listed minutes and adds `still missing: <gap>` as "Check 6 in the emails" has it, without the rollup-bug phrase. `<gap>` comes from one exported function, which the cron uses for the other email. Tests: one and many minutes, with and without `report only`, and no minute leaves today's text as it is.
+
+**Task 2: the cron and the docs.**
+
+- `api/cron/fetch-net-flow-history.ts`: checks 6 and 7 as written in "Order of the checks". `LostCause`'s `REST incomplete` becomes one of two shapes, check 5's counts or check 6's. Tests:
+  - **The bug, end to end:** the day was repaired and look 1's answer lacks the outage. The check ends `rest_incomplete` with `heldCorrection`, writes nothing, sends no alert, and the status is `success`. On today's code this test writes.
+  - The same for an outage at 07:10 CT, and for a repaired day whose next answer covers a second outage but lacks the first.
+  - **A partial repair:** REST lacks one minute of a 30-minute outage, once inside it, once at its start and once at its end. The others are written, the outcome is `evaluated`, and the email names the missing minute.
+  - After that partial repair: a look with the same hole writes nothing, and on look 3 emails; a look with a complete answer fills the minute in.
+  - **The outage nobody answers:** `rest_incomplete`, silent on today and looks 1 and 2; on look 3 `partial` with one `net_flow_repair_unchecked`, and the run's later checks still run.
+  - **The websocket dead from 14:30 CT and REST ending at 14:29:** the seven missing labels are inserted, the email names the missing minutes, and a next answer that lacks one minute still updates them.
+  - **A label written too early on a day never repaired, and a hole:** nothing is written; a complete answer on the next look repairs the day.
+  - Each wording in "Check 6 in the emails", the singular ones included.
+  - Check 5 and a hole on the same day: check 5's outcome, wording and report, with no stored read.
+  - A shadow check (`spx_flow`): `would_write` with the missing minute when it trips, and `rest_incomplete` with the shadow note on its last look when it doesn't.
+  - The stored read rejected on a day with a hole: a `TransientDbError` ends `neon_unavailable` and stops the later checks, anything else is `failed`.
+  - A normal SPY day, with both feeds silent before 06:30 CT and from 08:26 to 08:29 CT, is `evaluated` with none of the new fields.
+  - **Existing tests.** Every assertion stays. Two fixtures have a gap wider than the one minute their REST answer covers, so the new text would name the rest: "today's repair gets the raw REST answer, before the in-session filter" (14:59:50 to 15:02:00 CT) and "counts a short minute before the open apart, writes the repair and reports what the statement did" (06:59:40 to 07:01:20 CT). Narrow the gap or add REST rows for the neighbors. A fixture elsewhere with the same shape gets the same treatment; the rule is never loosened to fit one.
+- **Docs.** The headers of the cron and the repair module, `RepairReport`'s comment, and `docs/ARCHITECTURE.md`'s `fetch-net-flow-history` row if its wording no longer holds.
+
+**After the review:** the shipped functions over the 88 saved sessions, as saved and with random outages, give the results under "Evidence" (read-only, local files).
+
+**A separate commit:** the uw-stream README's sentence "REST incomplete: a short minute REST has no flow for…". It is pushed in the uw-stream window, because a README edit redeploys uw-stream.
+
 ### Phase 4: first live week with writes (read-only)
 
 - Each run's metadata shows the repair evaluated for both sources.
@@ -493,7 +596,7 @@ Gate: the owner's yes to this diff, because it changes code the owner read for P
 - From Phase 3c on, a `rest_incomplete` check (2026-12-25, finding 6):
   - On today or looks 1–2 it is silent and is recorded. It passes if a later look of the same day ends `evaluated`.
   - On a last look it emails. The owner hears the same day, with `shortMinutes`, `restMissingMinutes` and `restFirstMissing`.
-  - A `shortMinutes` well above `restMissingMinutes` means a real outage went unrepaired. Then REST for that day is read again, outside 08:15–15:30 CT.
+  - A `shortMinutes` well above `restMissingMinutes`, or any `unansweredMinutes` (2026-12-31), means some real flow is still missing, unless options were halted. Then REST for that day is read again, outside 08:15–15:30 CT.
 
 ## Data dependencies
 
@@ -531,15 +634,25 @@ Gate: the owner's yes to this diff, because it changes code the owner read for P
      - keep the first rule.
 
      None of the three would have skipped any of the 68 saved sessions.
+10. ~~**Owner: a gap REST can only partly fill.**~~ **Settled 2026-12-31, 23:53 CT: "Fix what it can (Recommended)".** The options were:
+    - fill what REST covers when the day isn't repaired yet, say what is still missing, and let no answer with a hole change a repaired day, at the price of one small extra lookup (chosen);
+    - skip the whole day until an answer covers every missed minute. Simpler, but a minute that never arrives costs the day every other minute too.
+
+    As designed it needs no lookup: the stored rows show a correction by themselves (check 6). Two other designs were tried and dropped on 2027-01-01. The lookup's extra read didn't fit the time budget, and a save that only filled missing labels with the last total counted as a repair. Protecting each five-minute piece by itself allowed more repairs, but it took a label written too early for a repair and could spread that error (spec reviews 2 and 3).
+
+    Not offered: keeping each answer's minutes to fill a later answer's holes. It needs a store for the minutes before 08:30 CT, which `net_flow_per_ticker_history` doesn't hold, for a case not seen in 88 sessions.
+
+11. **Owner: a REST hole right next to an outage, in a minute the websocket has whole** (spec review 3, finding 5). Default: **leave it**, as decided on 2026-12-25 (open question 9). The websocket misses 09:00 to 09:30 CT, and REST has those 30 minutes but lacks 09:30. Check 5 then skips the day on that look, although the repair needs nothing from REST for 09:30. The next look asks again, and the last one emails. The same happens when REST lacks only the closing minute. The alternative: the neighbors rule never takes in a minute REST has no flow for, so check 5 has nothing left to catch and goes away. Neither case was seen in 88 sessions.
 
 ## Constants
 
-| Name                 | Value                                                                                                   | Source                                                                                                                                                              |
-| -------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SHORT_GAP_S`        | 10 s                                                                                                    | 0a Q4: healthy regular-session gaps 2 to 5 s; the one outage was 33 s                                                                                               |
-| `REPAIR_FLOOR`       | 1% of the day's largest absolute R, per column                                                          | owner, 2026-12-17; Phase 0 reports both readings                                                                                                                    |
-| `REPAIR_START_DELAY` | 15 min after the close label's cutoff                                                                   | keeps a manual run before the close from inserting future labels; the scheduled run comes 8.5 min later in winter (15:25 CT) and 68.5 min later under daylight time |
-| `REPAIR_LOOKBACK_DAYS` | 3 trading days before today | owner, 2026-12-24 (open question 8); a shadow check runs on look 1 only |
-| `REPAIR_TIME_BUDGET_MS` | 150 s from the handler's start | the function's 300 s limit, less one slow check (two reads at about 33 s each, a 60 s write abort) and the alerts (spec reviews 1 and 2, 2026-12-24) |
-| Bucket width         | 30 s                                                                                                    | every cutoff lies on a 30-second boundary                                                                                                                           |
-| Grid constants       | 07:30 ET first label, 5-minute step, 09:26 ET first live run, 90 s and 300 s cutoffs, ET-midnight start | `uw-stream/src/rollups.py`, pinned by the parity fixture                                                                                                            |
+| Name                     | Value                                                                                                   | Source                                                                                                                                                              |
+| ------------------------ | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SHORT_GAP_S`            | 10 s                                                                                                    | 0a Q4: healthy regular-session gaps 2 to 5 s; the one outage was 33 s                                                                                               |
+| `REPAIR_FLOOR`           | 1% of the day's largest absolute R, per column                                                          | owner, 2026-12-17; Phase 0 reports both readings                                                                                                                    |
+| `REPAIR_START_DELAY`     | 15 min after the close label's cutoff                                                                   | keeps a manual run before the close from inserting future labels; the scheduled run comes 8.5 min later in winter (15:25 CT) and 68.5 min later under daylight time |
+| `REPAIR_LOOKBACK_DAYS`   | 3 trading days before today                                                                             | owner, 2026-12-24 (open question 8); a shadow check runs on look 1 only                                                                                             |
+| `REPAIR_TIME_BUDGET_MS`  | 150 s from the handler's start                                                                          | the function's 300 s limit, less one slow check (two reads at about 33 s each, a 60 s write abort) and the alerts (spec reviews 1 and 2, 2026-12-24)                |
+| Pre-open trading minutes | 06:30 up to 08:25 CT, `spy_flow` and `qqq_flow` only                                                    | 76 saved SPY and QQQ sessions, 2026-12-31 (check 6)                                                                                                                 |
+| Bucket width             | 30 s                                                                                                    | every cutoff lies on a 30-second boundary                                                                                                                           |
+| Grid constants           | 07:30 ET first label, 5-minute step, 09:26 ET first live run, 90 s and 300 s cutoffs, ET-midnight start | `uw-stream/src/rollups.py`, pinned by the parity fixture                                                                                                            |
