@@ -194,6 +194,10 @@ interface RepairReport {
   /** On a `rest_incomplete` check only: the short minutes REST has no flow for, and the first of them (ISO). */
   restMissingMinutes?: number;
   restFirstMissing?: string;
+  /** Once check 6 lists a minute: how many, and the first of them (ISO). */
+  unansweredMinutes?: number;
+  firstUnanswered?: string;
+  heldCorrection?: true;
   preOpenShortMinutes?: number;
   closeMinuteShort?: boolean;
   tripped?: boolean;
@@ -434,6 +438,128 @@ function primeTrip(source: Source, date: string): StoredLabel {
     d === date && s === source ? stored : baseStored(d, s),
   );
   return first;
+}
+
+// ── A whole session, minute by minute (checks 5 and 6) ──────
+
+/** A Central wall-clock time of a December `date`, as epoch ms. */
+const ct = (date: string, clock: string): number =>
+  Date.parse(`${date}T${clock}-06:00`);
+const ctIso = (date: string, clock: string): string =>
+  new Date(ct(date, clock)).toISOString();
+
+interface Sums {
+  ncp: number;
+  npp: number;
+  callVol: number;
+  putVol: number;
+}
+// A healthy minute (what `makeTick` carries, in cents), half of it, and none.
+const FULL: Sums = {
+  ncp: HEALTHY_NCP,
+  npp: HEALTHY_NPP,
+  callVol: HEALTHY_CALL_VOL,
+  putVol: HEALTHY_PUT_VOL,
+};
+const HALF: Sums = { ncp: 25_000, npp: -10_000, callVol: 5, putVol: 2 };
+const ZERO: Sums = { ncp: 0, npp: 0, callVol: 0, putVol: 0 };
+
+/** What check 5 logs when it skips a check. */
+const SKIP_MESSAGE =
+  'fetch-net-flow-history: REST has no flow in a short minute; net-flow repair check skipped';
+
+/** REST's tick for the minute starting at `ms`, carrying `sums`. */
+const tickOf = (date: string, ms: number, sums: Sums) => ({
+  ...restTick(date, new Date(ms).toISOString()),
+  net_call_premium: (sums.ncp / 100).toFixed(2),
+  net_put_premium: (sums.npp / 100).toFixed(2),
+  net_call_volume: sums.callVol,
+  net_put_volume: sums.putVol,
+});
+
+/** Every minute start from `firstClock` through `lastClock`. */
+function minutesBetween(
+  date: string,
+  firstClock: string,
+  lastClock: string,
+): number[] {
+  const minutes: number[] = [];
+  for (let t = ct(date, firstClock); t <= ct(date, lastClock); t += 60_000) {
+    minutes.push(t);
+  }
+  return minutes;
+}
+
+/** Every minute start from the 08:30 CT open through `lastClock`. */
+const minutesTo = (date: string, lastClock: string): number[] =>
+  minutesBetween(date, '08:30:00', lastClock);
+
+/** The websocket's day: `FULL` every minute from the open through `closeClock`, and these silences. */
+function sessionWs(
+  date: string,
+  closeClock: string,
+  gaps: WsDayRead['gaps'] = [],
+): WsDayRead {
+  return {
+    buckets: minutesTo(date, closeClock).map((startMs) => ({
+      startMs,
+      ...FULL,
+    })),
+    gaps,
+  };
+}
+
+/** A 12 s silence inside the minute starting at `clock`. */
+const gapIn = (date: string, clock: string) => ({
+  startMs: ct(date, clock) + 20_000,
+  endMs: ct(date, clock) + 32_000,
+});
+
+/**
+ * What the rollup would have stored for `buckets`: each label holds every
+ * bucket that starts before its cutoff, and a label with none has no row.
+ */
+function storedFrom(
+  date: string,
+  buckets: WsDayRead['buckets'],
+): StoredLabel[] {
+  return netFlowLabelGrid(date).flatMap((g) => {
+    const cutoffMs = Date.parse(g.label) + g.cutoffS * 1000;
+    const inside = buckets.filter((b) => b.startMs < cutoffMs);
+    if (inside.length === 0) return [];
+    return [
+      {
+        labelMs: Date.parse(g.label),
+        ncp: inside.reduce((s, b) => s + b.ncp, 0),
+        npp: inside.reduce((s, b) => s + b.npp, 0),
+        netVolume: inside.reduce((s, b) => s + b.callVol + b.putVol, 0),
+      },
+    ];
+  });
+}
+
+/** The websocket read of `tickers` on `date` answers `read`; every other read is as before. */
+function setWs(tickers: string, date: string, read: WsDayRead): void {
+  const base = mockReadWs.getMockImplementation() ?? primedWsRead;
+  mockReadWs.mockImplementation(
+    async (list: readonly string[], startIso: string, endIso: string) =>
+      list.join() === tickers && startIso === netFlowSessionStartIso(date)
+        ? read
+        : base(list, startIso, endIso),
+  );
+}
+
+/** The stored labels of `source` on `date` are `labels`; every other read is as before. */
+function setStored(source: string, date: string, labels: StoredLabel[]): void {
+  const base = mockReadStored.getMockImplementation() ?? primedStoredRead;
+  mockReadStored.mockImplementation(async (d: string, s: string) =>
+    d === date && s === source ? labels : base(d, s),
+  );
+}
+
+/** `ticker`'s REST answer for `date` is `ticks`; every other ticker's stays the healthy minute. */
+function setRest(ticker: string, date: string, ticks: Ticks): void {
+  answerByTicker(date, { [ticker]: ticks }, [restTick(date, healthyIso(date))]);
 }
 
 async function runCron() {
@@ -2668,7 +2794,8 @@ describe('fetch-net-flow-history', () => {
         },
         [restTick(TODAY, healthyIso(TODAY))],
       );
-      // The websocket has no bucket in 15:01 CT, and a silent stretch over it.
+      // The websocket has no bucket in 15:01 CT, and a silent stretch over it:
+      // that minute and no other, as REST has no row for 14:59 or 15:00.
       const baseWs = mockReadWs.getMockImplementation() ?? primedWsRead;
       mockReadWs.mockImplementation(
         async (
@@ -2687,7 +2814,7 @@ describe('fetch-net-flow-history', () => {
             ...read,
             gaps: [
               {
-                startMs: Date.parse('2026-12-15T20:59:50.000Z'),
+                startMs: Date.parse('2026-12-15T21:01:00.000Z'),
                 endMs: Date.parse('2026-12-15T21:02:00.000Z'),
               },
             ],
@@ -2726,7 +2853,8 @@ describe('fetch-net-flow-history', () => {
         }),
       );
       // SPY's REST answer has a tick at 07:00 CT (13:00Z, before the 08:30 CT
-      // open) that the websocket missed, with a silent stretch over it.
+      // open) that the websocket missed, with a silent stretch over that minute
+      // alone, as REST has no row for 06:59 or 07:01.
       answerByTicker(
         TODAY,
         {
@@ -2755,8 +2883,8 @@ describe('fetch-net-flow-history', () => {
             ...read,
             gaps: [
               {
-                startMs: Date.parse('2026-12-15T12:59:40.000Z'),
-                endMs: Date.parse('2026-12-15T13:01:20.000Z'),
+                startMs: Date.parse('2026-12-15T13:00:00.000Z'),
+                endMs: Date.parse('2026-12-15T13:01:00.000Z'),
               },
             ],
           };
@@ -2885,134 +3013,15 @@ describe('fetch-net-flow-history', () => {
       const HALF_DAY = '2026-12-24';
       const TUESDAY = '2026-12-22';
       const RUN = new Date('2026-12-28T22:00:00Z'); // 16:00 CT
-      const SKIP_MESSAGE =
-        'fetch-net-flow-history: REST has no flow in a short minute; net-flow repair check skipped';
       // What the email item says in its parentheses on the probe's case on a
       // full day: 12 short minutes, 11 of them without REST flow, the first at
       // 14:51 CT.
       const PROBE_COUNTS =
         'REST incomplete: 12 short minutes, 11 without REST flow, first 14:51 CT';
 
-      /** A Central wall-clock time of a December `date`, as epoch ms. */
-      const ct = (date: string, clock: string): number =>
-        Date.parse(`${date}T${clock}-06:00`);
-      const ctIso = (date: string, clock: string): string =>
-        new Date(ct(date, clock)).toISOString();
-
-      interface Sums {
-        ncp: number;
-        npp: number;
-        callVol: number;
-        putVol: number;
-      }
-      // A healthy minute (what `makeTick` carries, in cents), half of it, and none.
-      const FULL: Sums = {
-        ncp: HEALTHY_NCP,
-        npp: HEALTHY_NPP,
-        callVol: HEALTHY_CALL_VOL,
-        putVol: HEALTHY_PUT_VOL,
-      };
-      const HALF: Sums = { ncp: 25_000, npp: -10_000, callVol: 5, putVol: 2 };
-      const ZERO: Sums = { ncp: 0, npp: 0, callVol: 0, putVol: 0 };
       /** Where REST's answer ends and the session's last minute, on a full day and on the half day. */
       const FULL_DAY = { endClock: '14:50:00', closeClock: '15:01:00' };
       const SHORT_DAY = { endClock: '11:50:00', closeClock: '12:01:00' };
-
-      /** REST's tick for the minute starting at `ms`, carrying `sums`. */
-      const tickOf = (date: string, ms: number, sums: Sums) => ({
-        ...restTick(date, new Date(ms).toISOString()),
-        net_call_premium: (sums.ncp / 100).toFixed(2),
-        net_put_premium: (sums.npp / 100).toFixed(2),
-        net_call_volume: sums.callVol,
-        net_put_volume: sums.putVol,
-      });
-
-      /** Every minute start from the 08:30 CT open through `lastClock`. */
-      function minutesTo(date: string, lastClock: string): number[] {
-        const minutes: number[] = [];
-        for (
-          let t = ct(date, '08:30:00');
-          t <= ct(date, lastClock);
-          t += 60_000
-        ) {
-          minutes.push(t);
-        }
-        return minutes;
-      }
-
-      /** The websocket's day: `FULL` every minute from the open through `closeClock`, and these silences. */
-      function sessionWs(
-        date: string,
-        closeClock: string,
-        gaps: WsDayRead['gaps'] = [],
-      ): WsDayRead {
-        return {
-          buckets: minutesTo(date, closeClock).map((startMs) => ({
-            startMs,
-            ...FULL,
-          })),
-          gaps,
-        };
-      }
-
-      /** A 12 s silence inside the minute starting at `clock`. */
-      const gapIn = (date: string, clock: string) => ({
-        startMs: ct(date, clock) + 20_000,
-        endMs: ct(date, clock) + 32_000,
-      });
-
-      /**
-       * What the rollup would have stored for `buckets`: each label holds every
-       * bucket that starts before its cutoff, and a label with none has no row.
-       */
-      function storedFrom(
-        date: string,
-        buckets: WsDayRead['buckets'],
-      ): StoredLabel[] {
-        return netFlowLabelGrid(date).flatMap((g) => {
-          const cutoffMs = Date.parse(g.label) + g.cutoffS * 1000;
-          const inside = buckets.filter((b) => b.startMs < cutoffMs);
-          if (inside.length === 0) return [];
-          return [
-            {
-              labelMs: Date.parse(g.label),
-              ncp: inside.reduce((s, b) => s + b.ncp, 0),
-              npp: inside.reduce((s, b) => s + b.npp, 0),
-              netVolume: inside.reduce((s, b) => s + b.callVol + b.putVol, 0),
-            },
-          ];
-        });
-      }
-
-      /** The websocket read of `tickers` on `date` answers `read`; every other read is as before. */
-      function setWs(tickers: string, date: string, read: WsDayRead): void {
-        const base = mockReadWs.getMockImplementation() ?? primedWsRead;
-        mockReadWs.mockImplementation(
-          async (list: readonly string[], startIso: string, endIso: string) =>
-            list.join() === tickers && startIso === netFlowSessionStartIso(date)
-              ? read
-              : base(list, startIso, endIso),
-        );
-      }
-
-      /** The stored labels of `source` on `date` are `labels`; every other read is as before. */
-      function setStored(
-        source: string,
-        date: string,
-        labels: StoredLabel[],
-      ): void {
-        const base = mockReadStored.getMockImplementation() ?? primedStoredRead;
-        mockReadStored.mockImplementation(async (d: string, s: string) =>
-          d === date && s === source ? labels : base(d, s),
-        );
-      }
-
-      /** `ticker`'s REST answer for `date` is `ticks`; every other ticker's stays the healthy minute. */
-      function setRest(ticker: string, date: string, ticks: Ticks): void {
-        answerByTicker(date, { [ticker]: ticks }, [
-          restTick(date, healthyIso(date)),
-        ]);
-      }
 
       /**
        * The probe's case for `ticker` on `date`: REST agrees with the websocket
@@ -3533,6 +3542,919 @@ describe('fetch-net-flow-history', () => {
         expect(mockWrite).not.toHaveBeenCalled();
         expect(json.status).toBe('success');
         expect(json).not.toHaveProperty('message');
+      });
+    });
+
+    describe('check 6: a trading minute neither feed has an answer for', () => {
+      // A Tuesday (`TODAY`) and the three trading days before it, all full days
+      // on CST.
+      const HOLE_MESSAGE =
+        'fetch-net-flow-history: websocket gap with no REST flow in a trading minute';
+      const HELD =
+        "; the labels already differ from the websocket's totals, most likely from an earlier repair, so nothing was changed";
+
+      /** SPY's minutes of a full day: 06:30 to 08:25 CT, then 08:30 to 15:01 CT. */
+      const spyMinutes = (date: string): number[] => [
+        ...minutesBetween(date, '06:30:00', '08:25:00'),
+        ...minutesTo(date, '15:01:00'),
+      ];
+      /** `count` minutes from `clock`. */
+      const stretch = (date: string, clock: string, count: number): number[] =>
+        Array.from({ length: count }, (_, i) => ct(date, clock) + i * 60_000);
+      const without = (
+        minutes: number[],
+        ...dropped: readonly number[][]
+      ): number[] => {
+        const gone = new Set(dropped.flat());
+        return minutes.filter((m) => !gone.has(m));
+      };
+      const full = (minutes: number[]): WsDayRead['buckets'] =>
+        minutes.map((startMs) => ({ startMs, ...FULL }));
+      /** One silent stretch over each non-empty run of minutes. */
+      const silences = (
+        runs: readonly number[][],
+      ): { startMs: number; endMs: number }[] =>
+        runs.flatMap((run) => {
+          const startMs = run[0];
+          const last = run.at(-1);
+          return startMs == null || last == null
+            ? []
+            : [{ startMs, endMs: last + 60_000 }];
+        });
+
+      /**
+       * One source's day on `date`. `day` is every minute with flow. The
+       * websocket missed each run of `outages` and was silent over it, REST's
+       * answer lacks `restLacks`, and `flow_data`'s labels add up `stored`.
+       */
+      function primeOutage(a: {
+        ticker?: 'SPY' | 'SPX';
+        date: string;
+        day: number[];
+        outages: readonly number[][];
+        restLacks: readonly number[];
+        stored: number[];
+      }): void {
+        const ticker = a.ticker ?? 'SPY';
+        setRest(
+          ticker,
+          a.date,
+          without(a.day, [...a.restLacks]).map((t) => tickOf(a.date, t, FULL)),
+        );
+        setWs(ticker === 'SPX' ? 'SPX,SPXW' : ticker, a.date, {
+          buckets: full(without(a.day, ...a.outages)),
+          gaps: silences(a.outages),
+        });
+        setStored(
+          ticker === 'SPX' ? 'spx_flow' : 'spy_flow',
+          a.date,
+          storedFrom(a.date, full(a.stored)),
+        );
+      }
+
+      /** The stored-label reads of `source` on `date`. */
+      const storedReads = (date: string, source: string) =>
+        mockReadStored.mock.calls.filter(
+          ([d, s]) => d === date && s === source,
+        );
+
+      interface WrittenRow {
+        label: string;
+        cutoffS: number;
+        ncp: number;
+        npp: number;
+        netVolume: number;
+      }
+
+      /** Each write call's rows come back as updated, or as inserted when `stored` has no such label. */
+      function answerWrites(stored: readonly StoredLabel[]): void {
+        const have = new Set(stored.map((s) => s.labelMs));
+        mockWrite.mockImplementation(
+          async (_date: string, _source: string, rows: WrittenRow[]) => ({
+            inserted: rows
+              .filter((r) => !have.has(Date.parse(r.label)))
+              .map((r) => r.label),
+            updated: rows
+              .filter((r) => have.has(Date.parse(r.label)))
+              .map((r) => r.label),
+          }),
+        );
+      }
+
+      /** The rows of the one write so far. */
+      function writtenRows(): WrittenRow[] {
+        expect(mockWrite).toHaveBeenCalledTimes(1);
+        return (mockWrite.mock.calls[0] as [string, string, WrittenRow[]])[2];
+      }
+
+      /** `stored` after `rows` were upserted into it. */
+      function afterWrite(
+        stored: readonly StoredLabel[],
+        rows: readonly WrittenRow[],
+      ): StoredLabel[] {
+        const byLabel = new Map(stored.map((s) => [s.labelMs, s]));
+        for (const row of rows) {
+          byLabel.set(Date.parse(row.label), {
+            labelMs: Date.parse(row.label),
+            ncp: row.ncp,
+            npp: row.npp,
+            netVolume: row.netVolume,
+          });
+        }
+        return [...byLabel.values()].sort((x, y) => x.labelMs - y.labelMs);
+      }
+
+      /** A later day's run, after its close: everything healthy until primed. */
+      function nextRunOn(today: string): void {
+        vi.clearAllMocks();
+        mockWrite.mockResolvedValue({ inserted: [], updated: [] });
+        setUpDay(today, new Date(`${today}T22:00:00Z`));
+      }
+
+      it.each([
+        ['in the session', '09:00:00'],
+        ['before the open', '07:10:00'],
+      ])(
+        'the bug, end to end, for an outage %s: the day was repaired and look 1 lacks the outage, so nothing is written',
+        async (_when, clock) => {
+          setUpDay(TODAY, AFTER_CLOSE);
+          const day = spyMinutes(PREVIOUS);
+          const lost = stretch(PREVIOUS, clock, 30);
+          // The labels hold the whole day: an earlier run repaired the outage.
+          primeOutage({
+            date: PREVIOUS,
+            day,
+            outages: [lost],
+            restLacks: lost,
+            stored: day,
+          });
+
+          const res = await runCron();
+          const json = res._json as RunJson;
+
+          expect(reportOf(json, 'spy_flow', 1)).toEqual({
+            date: PREVIOUS,
+            outcome: 'rest_incomplete',
+            look: 1,
+            restTicks: 478,
+            restDuplicates: 0,
+            restMisaligned: 0,
+            restMalformed: 0,
+            restFirst: ctIso(PREVIOUS, '06:30:00'),
+            restLast: ctIso(PREVIOUS, '15:01:00'),
+            restOtherDay: null,
+            shortMinutes: 0,
+            unansweredMinutes: 30,
+            firstUnanswered: ctIso(PREVIOUS, clock),
+            heldCorrection: true,
+          });
+          expect(mockWrite).not.toHaveBeenCalled();
+          expect(repairAlerts()).toHaveLength(0);
+          expect(json.status).toBe('success');
+          expect(json).not.toHaveProperty('message');
+          expect(storedReads(PREVIOUS, 'spy_flow')).toHaveLength(1);
+          expect(logger.warn).toHaveBeenCalledTimes(1);
+          expect(logger.warn).toHaveBeenCalledWith(
+            {
+              source: 'spy_flow',
+              date: PREVIOUS,
+              day: 'previous',
+              shortMinutes: 0,
+              unansweredMinutes: 30,
+              firstUnanswered: ctIso(PREVIOUS, clock),
+              heldCorrection: true,
+            },
+            HOLE_MESSAGE,
+          );
+        },
+      );
+
+      it('a repaired day whose next answer covers a second outage but lacks the first changes nothing', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        const day = spyMinutes(PREVIOUS);
+        const first = stretch(PREVIOUS, '09:00:00', 30);
+        const second = stretch(PREVIOUS, '11:00:00', 20);
+        // The first outage was repaired, the second not yet.
+        primeOutage({
+          date: PREVIOUS,
+          day,
+          outages: [first, second],
+          restLacks: first,
+          stored: without(day, second),
+        });
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        expect(reportOf(json, 'spy_flow', 1)).toMatchObject({
+          outcome: 'rest_incomplete',
+          shortMinutes: 20,
+          unansweredMinutes: 30,
+          firstUnanswered: ctIso(PREVIOUS, '09:00:00'),
+          heldCorrection: true,
+        });
+        expect(mockWrite).not.toHaveBeenCalled();
+        expect(repairAlerts()).toHaveLength(0);
+        expect(json.status).toBe('success');
+      });
+
+      it.each([
+        ['inside the outage', '09:12:00', '09:12'],
+        ['at its start', '09:00:00', '09:00'],
+        ['at its end', '09:29:00', '09:29'],
+      ])(
+        'a partial repair, with REST lacking one minute %s: the others are written and the email names the missing one',
+        async (_where, holeClock, hhmm) => {
+          setUpDay(TODAY, AFTER_CLOSE);
+          const day = spyMinutes(TODAY);
+          const lost = stretch(TODAY, '09:00:00', 30);
+          const hole = ct(TODAY, holeClock);
+          // Not repaired yet: the labels hold what the websocket saw.
+          primeOutage({
+            date: TODAY,
+            day,
+            outages: [lost],
+            restLacks: [hole],
+            stored: without(day, lost),
+          });
+          answerWrites(storedFrom(TODAY, full(without(day, lost))));
+
+          const res = await runCron();
+          const json = res._json as RunJson;
+
+          const report = json.netFlowRepair.spy_flow.today;
+          expect(report).toMatchObject({
+            outcome: 'evaluated',
+            shortMinutes: 29,
+            shortMinutesWithoutRest: 0,
+            unansweredMinutes: 1,
+            firstUnanswered: new Date(hole).toISOString(),
+            tripped: true,
+            inserted: 0,
+          });
+          expect(report).not.toHaveProperty('heldCorrection');
+          const rows = writtenRows();
+          expect(report.updated).toBe(rows.length);
+          // The close label: every minute of the day but the missing one.
+          expect(rows.at(-1)?.ncp).toBe((day.length - 1) * FULL.ncp);
+          expect(repairAlerts()).toEqual([
+            [
+              expect.stringMatching(
+                new RegExp(
+                  `; still missing: 1 minute with a websocket gap and no REST flow, first ${hhmm} CT$`,
+                ),
+              ),
+              alertContext('net_flow_repaired', 'spy_flow', 'today'),
+            ],
+          ]);
+          expect(repairAlerts()[0]?.[0]).not.toContain('rollup bug');
+          expect(storedReads(TODAY, 'spy_flow')).toHaveLength(1);
+          expect(logger.warn).toHaveBeenCalledTimes(1);
+          expect(logger.warn).toHaveBeenCalledWith(
+            {
+              source: 'spy_flow',
+              date: TODAY,
+              day: 'today',
+              shortMinutes: 29,
+              unansweredMinutes: 1,
+              firstUnanswered: new Date(hole).toISOString(),
+            },
+            HOLE_MESSAGE,
+          );
+          expect(json.status).toBe('success');
+        },
+      );
+
+      it('after a partial repair, a look with the same hole writes nothing and emails on look 3, and a complete answer fills the minute in', async () => {
+        const day = spyMinutes(TODAY);
+        const lost = stretch(TODAY, '09:00:00', 30);
+        const hole = ct(TODAY, '09:12:00');
+        const outage = {
+          date: TODAY,
+          day,
+          outages: [lost],
+          restLacks: [hole],
+        };
+
+        // The day's own run repairs all but 09:12.
+        setUpDay(TODAY, AFTER_CLOSE);
+        const before = storedFrom(TODAY, full(without(day, lost)));
+        primeOutage({ ...outage, stored: without(day, lost) });
+        answerWrites(before);
+        await runCron();
+        const repaired = afterWrite(before, writtenRows());
+        const partial = without(day, [hole]);
+        expect(repaired.at(-1)?.ncp).toBe(partial.length * FULL.ncp);
+
+        // The next day, look 1: the same hole. Nothing changes, no email.
+        nextRunOn('2026-12-16');
+        primeOutage({ ...outage, stored: partial });
+        let json = (await runCron())._json as RunJson;
+        expect(reportOf(json, 'spy_flow', 1)).toMatchObject({
+          date: TODAY,
+          outcome: 'rest_incomplete',
+          heldCorrection: true,
+        });
+        expect(mockWrite).not.toHaveBeenCalled();
+        expect(repairAlerts()).toHaveLength(0);
+        expect(json.status).toBe('success');
+
+        // Look 3: the same hole is the last chance.
+        nextRunOn('2026-12-18');
+        primeOutage({ ...outage, stored: partial });
+        json = (await runCron())._json as RunJson;
+        expect(reportOf(json, 'spy_flow', 3)).toMatchObject({
+          date: TODAY,
+          outcome: 'rest_incomplete',
+          lastLook: true,
+        });
+        expect(mockWrite).not.toHaveBeenCalled();
+        expect(repairAlerts()).toEqual([
+          uncheckedAlert([
+            {
+              source: 'spy_flow',
+              date: TODAY,
+              reason: `REST incomplete: 1 minute with a websocket gap and no REST flow, first 09:12 CT${HELD}`,
+            },
+          ]),
+        ]);
+        expect(json.status).toBe('partial');
+
+        // A look whose answer is complete writes the minute, large enough here
+        // to trip the day on its own.
+        const BIG: Sums = {
+          ncp: 50_000_000,
+          npp: -20_000_000,
+          callVol: 10_000,
+          putVol: 5_000,
+        };
+        nextRunOn('2026-12-16');
+        primeOutage({ ...outage, restLacks: [], stored: partial });
+        setRest(
+          'SPY',
+          TODAY,
+          day.map((t) => tickOf(TODAY, t, t === hole ? BIG : FULL)),
+        );
+        answerWrites(repaired);
+        json = (await runCron())._json as RunJson;
+        const report = reportOf(json, 'spy_flow', 1);
+        expect(report).toMatchObject({ outcome: 'evaluated', tripped: true });
+        expect(report).not.toHaveProperty('unansweredMinutes');
+        expect(writtenRows().at(-1)?.ncp).toBe(
+          partial.length * FULL.ncp + BIG.ncp,
+        );
+        expect(repairAlerts()[0]?.[0]).not.toContain('still missing');
+      });
+
+      it('an outage nobody answers is silent on today and looks 1 and 2, and emails on look 3 without stopping the run', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        for (const date of [TODAY, PREVIOUS, LOOK2, LOOK3]) {
+          const day = spyMinutes(date);
+          const lost = stretch(date, '09:00:00', 30);
+          primeOutage({
+            date,
+            day,
+            outages: [lost],
+            restLacks: lost,
+            stored: without(day, lost),
+          });
+        }
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        for (const which of WHICH) {
+          const report = reportOf(json, 'spy_flow', which);
+          expect(report).toMatchObject({
+            outcome: 'rest_incomplete',
+            shortMinutes: 0,
+            unansweredMinutes: 30,
+          });
+          expect(report).not.toHaveProperty('heldCorrection');
+        }
+        expect(mockWrite).not.toHaveBeenCalled();
+        expect(repairAlerts()).toEqual([
+          uncheckedAlert([
+            {
+              source: 'spy_flow',
+              date: LOOK3,
+              reason:
+                'REST incomplete: 30 minutes with a websocket gap and no REST flow, first 09:00 CT',
+            },
+          ]),
+        ]);
+        expect(json.status).toBe('partial');
+        expect(json.message).toBe(
+          `net-flow repair: ${notReChecked('spy_flow', LOOK3, 3, 'REST incomplete')}`,
+        );
+        // Every later check still ran.
+        expect(mockReadWs).toHaveBeenCalledTimes(10);
+        expect(reportOf(json, 'qqq_flow', 3).outcome).toBe('evaluated');
+      });
+
+      it('a websocket dead from 14:30 CT and REST ending at 14:29: the seven missing labels are inserted, and a next answer lacking one minute still updates them', async () => {
+        const day = spyMinutes(TODAY);
+        const dead = minutesBetween(TODAY, '14:30:00', '15:01:00');
+        const alive = without(day, dead);
+        // The rollup wrote no label from 14:30 CT on.
+        const before = storedFrom(TODAY, full(alive)).filter(
+          (r) => r.labelMs < ct(TODAY, '14:30:00'),
+        );
+        const labels = [0, 5, 10, 15, 20, 25, 30].map((m) =>
+          new Date(ct(TODAY, '14:30:00') + m * 60_000).toISOString(),
+        );
+        const feeds = (restLacks: number[], stored: StoredLabel[]) => {
+          setRest(
+            'SPY',
+            TODAY,
+            without(day, restLacks).map((t) => tickOf(TODAY, t, FULL)),
+          );
+          setWs('SPY', TODAY, {
+            buckets: full(alive),
+            gaps: [
+              {
+                startMs: ct(TODAY, '14:30:00'),
+                endMs: ct(TODAY, '15:02:00'),
+              },
+            ],
+          });
+          setStored('spy_flow', TODAY, stored);
+        };
+
+        setUpDay(TODAY, AFTER_CLOSE);
+        feeds(dead, before);
+        answerWrites(before);
+        let json = (await runCron())._json as RunJson;
+
+        expect(json.netFlowRepair.spy_flow.today).toMatchObject({
+          outcome: 'evaluated',
+          shortMinutes: 0,
+          unansweredMinutes: 32,
+          firstUnanswered: ctIso(TODAY, '14:30:00'),
+          tripped: true,
+          inserted: 7,
+          updated: 0,
+        });
+        const inserted = writtenRows();
+        // Each holds the last known total.
+        expect(inserted.map((r) => [r.label, r.ncp])).toEqual(
+          labels.map((label) => [label, alive.length * FULL.ncp]),
+        );
+        expect(repairAlerts()[0]?.[0]).toContain(
+          '; still missing: 32 minutes with a websocket gap and no REST flow, first 14:30 CT',
+        );
+        // Those rows equal the websocket's recompute, and the text names the
+        // gap rather than a rollup bug.
+        expect(repairAlerts()[0]?.[0]).not.toContain('rollup bug');
+
+        // The next day's answer covers all but 14:40.
+        const after = afterWrite(before, inserted);
+        nextRunOn('2026-12-16');
+        feeds([ct(TODAY, '14:40:00')], after);
+        answerWrites(after);
+        json = (await runCron())._json as RunJson;
+
+        const report = reportOf(json, 'spy_flow', 1);
+        expect(report).toMatchObject({
+          outcome: 'evaluated',
+          shortMinutes: 31,
+          unansweredMinutes: 1,
+          firstUnanswered: ctIso(TODAY, '14:40:00'),
+          inserted: 0,
+          updated: 7,
+        });
+        expect(report).not.toHaveProperty('heldCorrection');
+        const updated = writtenRows();
+        expect(updated.map((r) => r.label)).toEqual(labels);
+        // The close label holds the day but 14:40, which REST lacks, and 15:01,
+        // which ends after its 15:01:30 CT cutoff.
+        expect(updated.at(-1)?.ncp).toBe((day.length - 2) * FULL.ncp);
+      });
+
+      it('a label written too early on a day never repaired, beside a hole: nothing is written, and the next complete answer repairs the day', async () => {
+        const day = spyMinutes(PREVIOUS);
+        const lost = stretch(PREVIOUS, '09:00:00', 30);
+        const early = ctIso(PREVIOUS, '10:00:00');
+        // The websocket's own totals, but for one label a minute short.
+        const stored = storedFrom(PREVIOUS, full(without(day, lost))).map(
+          (r) =>
+            r.labelMs === Date.parse(early)
+              ? { ...r, ncp: (r.ncp ?? 0) - FULL.ncp }
+              : r,
+        );
+        const outage = {
+          date: PREVIOUS,
+          day,
+          outages: [lost],
+          stored: without(day, lost),
+        };
+
+        setUpDay(TODAY, AFTER_CLOSE);
+        primeOutage({ ...outage, restLacks: [ct(PREVIOUS, '09:12:00')] });
+        setStored('spy_flow', PREVIOUS, stored);
+        let json = (await runCron())._json as RunJson;
+
+        // The other 29 minutes would trip the day, but nothing is written.
+        expect(reportOf(json, 'spy_flow', 1)).toMatchObject({
+          outcome: 'rest_incomplete',
+          shortMinutes: 29,
+          unansweredMinutes: 1,
+          heldCorrection: true,
+        });
+        expect(mockWrite).not.toHaveBeenCalled();
+
+        nextRunOn('2026-12-16');
+        primeOutage({ ...outage, restLacks: [] });
+        setStored('spy_flow', PREVIOUS, stored);
+        answerWrites(stored);
+        json = (await runCron())._json as RunJson;
+
+        const report = reportOf(json, 'spy_flow', 2);
+        expect(report).toMatchObject({ outcome: 'evaluated', tripped: true });
+        expect(report).not.toHaveProperty('unansweredMinutes');
+        const rows = writtenRows();
+        expect(rows.map((r) => r.label)).toContain(early);
+        expect(rows.at(-1)?.ncp).toBe(day.length * FULL.ncp);
+      });
+
+      // The wording of each `REST incomplete` item check 6 ends a last look with.
+      // `hole` is what REST lacks and the websocket missed; `short` is minutes the
+      // websocket had 1 cent less of than REST, in a silence of their own.
+      it.each<[string, [string, number], [string, number], boolean, string]>([
+        [
+          'one minute',
+          ['09:12:00', 1],
+          ['09:13:00', 0],
+          false,
+          '1 minute with a websocket gap and no REST flow, first 09:12 CT',
+        ],
+        [
+          'several minutes',
+          ['09:00:00', 30],
+          ['09:30:00', 0],
+          false,
+          '30 minutes with a websocket gap and no REST flow, first 09:00 CT',
+        ],
+        [
+          'with other short minutes',
+          ['09:00:00', 1],
+          ['09:01:00', 29],
+          false,
+          '1 minute with a websocket gap and no REST flow, first 09:00 CT; 29 other short minutes, all under the floor',
+        ],
+        [
+          'with one other short minute',
+          ['09:12:00', 1],
+          ['09:13:00', 1],
+          false,
+          '1 minute with a websocket gap and no REST flow, first 09:12 CT; 1 other short minute, under the floor',
+        ],
+        [
+          'on a held correction',
+          ['09:12:00', 1],
+          ['09:13:00', 0],
+          true,
+          `1 minute with a websocket gap and no REST flow, first 09:12 CT${HELD}`,
+        ],
+        [
+          'on a held correction beside short minutes',
+          ['09:00:00', 30],
+          ['11:00:00', 20],
+          true,
+          `30 minutes with a websocket gap and no REST flow, first 09:00 CT${HELD}`,
+        ],
+      ])('the email item %s', async (_name, hole, short, held, wording) => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        const day = spyMinutes(LOOK3);
+        const missed = stretch(LOOK3, ...hole);
+        const partly = stretch(LOOK3, ...short);
+        const buckets = full(without(day, missed)).map((b) =>
+          partly.includes(b.startMs) ? { ...b, ncp: b.ncp - 1 } : b,
+        );
+        setRest(
+          'SPY',
+          LOOK3,
+          without(day, missed).map((t) => tickOf(LOOK3, t, FULL)),
+        );
+        setWs('SPY', LOOK3, {
+          buckets,
+          gaps: silences([missed, partly]),
+        });
+        setStored(
+          'spy_flow',
+          LOOK3,
+          storedFrom(LOOK3, held ? full(day) : buckets),
+        );
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        expect(reportOf(json, 'spy_flow', 3)).toMatchObject({
+          outcome: 'rest_incomplete',
+          shortMinutes: partly.length,
+          unansweredMinutes: missed.length,
+        });
+        expect(repairAlerts()).toEqual([
+          uncheckedAlert([
+            {
+              source: 'spy_flow',
+              date: LOOK3,
+              reason: `REST incomplete: ${wording}`,
+            },
+          ]),
+        ]);
+        expect(mockWrite).not.toHaveBeenCalled();
+        expect(json.status).toBe('partial');
+      });
+
+      it('check 5 comes first: with a hole on the same day its outcome, report and wording are unchanged, and nothing stored is read', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        const hole = ct(LOOK3, '09:12:00');
+        const end = ct(LOOK3, '14:50:00');
+        // The probe's case (REST ends at a half-size 14:50 CT minute with a 12 s
+        // gap), and a 09:12 CT minute neither feed has.
+        setRest(
+          'SPY',
+          LOOK3,
+          without(minutesTo(LOOK3, '14:50:00'), [hole]).map((t) =>
+            tickOf(LOOK3, t, t === end ? HALF : FULL),
+          ),
+        );
+        setWs('SPY', LOOK3, {
+          buckets: full(without(minutesTo(LOOK3, '15:01:00'), [hole])),
+          gaps: [...silences([[hole]]), gapIn(LOOK3, '14:50:00')],
+        });
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        expect(reportOf(json, 'spy_flow', 3)).toEqual({
+          date: LOOK3,
+          outcome: 'rest_incomplete',
+          look: 3,
+          lastLook: true,
+          restTicks: 380,
+          restDuplicates: 0,
+          restMisaligned: 0,
+          restMalformed: 0,
+          restFirst: ctIso(LOOK3, '08:30:00'),
+          restLast: ctIso(LOOK3, '14:50:00'),
+          restOtherDay: null,
+          shortMinutes: 12,
+          restMissingMinutes: 11,
+          restFirstMissing: ctIso(LOOK3, '14:51:00'),
+        });
+        expect(storedReads(LOOK3, 'spy_flow')).toHaveLength(0);
+        expect(logger.warn).toHaveBeenCalledTimes(1);
+        expect(logger.warn).toHaveBeenCalledWith(
+          {
+            source: 'spy_flow',
+            date: LOOK3,
+            day: 'previous',
+            shortMinutes: 12,
+            restMissingMinutes: 11,
+            restFirstMissing: ctIso(LOOK3, '14:51:00'),
+          },
+          SKIP_MESSAGE,
+        );
+        expect(repairAlerts()).toEqual([
+          uncheckedAlert([
+            {
+              source: 'spy_flow',
+              date: LOOK3,
+              reason:
+                'REST incomplete: 12 short minutes, 11 without REST flow, first 14:51 CT',
+            },
+          ]),
+        ]);
+      });
+
+      it('a shadow check that trips beside a hole says would write, with the missing minute before "report only"', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        const day = minutesTo(PREVIOUS, '15:01:00');
+        const lost = stretch(PREVIOUS, '09:00:00', 30);
+        primeOutage({
+          ticker: 'SPX',
+          date: PREVIOUS,
+          day,
+          outages: [lost],
+          restLacks: [ct(PREVIOUS, '09:12:00')],
+          stored: without(day, lost),
+        });
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        const report = reportOf(json, 'spx_flow', 1);
+        expect(report).toMatchObject({
+          outcome: 'evaluated',
+          shadow: true,
+          lastLook: true,
+          shortMinutes: 29,
+          unansweredMinutes: 1,
+          tripped: true,
+        });
+        expect(report).not.toHaveProperty('heldCorrection');
+        expect(report).not.toHaveProperty('inserted');
+        expect(repairAlerts()).toEqual([
+          [
+            expect.stringMatching(
+              /; still missing: 1 minute with a websocket gap and no REST flow, first 09:12 CT; report only; nothing written$/,
+            ),
+            alertContext('net_flow_repair_would_write', 'spx_flow', 1, {
+              shadow: true,
+            }),
+          ],
+        ]);
+        expect(storedReads(PREVIOUS, 'spx_flow')).toHaveLength(0);
+        expect(mockWrite).not.toHaveBeenCalled();
+        expect(json.status).toBe('success');
+      });
+
+      it("a shadow check with a hole that doesn't trip ends rest_incomplete, and its last look emails with the shadow note", async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        const day = minutesTo(PREVIOUS, '15:01:00');
+        const lost = stretch(PREVIOUS, '09:00:00', 30);
+        primeOutage({
+          ticker: 'SPX',
+          date: PREVIOUS,
+          day,
+          outages: [lost],
+          restLacks: lost,
+          stored: without(day, lost),
+        });
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        expect(reportOf(json, 'spx_flow', 1)).toMatchObject({
+          outcome: 'rest_incomplete',
+          shadow: true,
+          lastLook: true,
+          unansweredMinutes: 30,
+        });
+        expect(repairAlerts()).toEqual([
+          uncheckedAlert([
+            {
+              source: 'spx_flow',
+              date: PREVIOUS,
+              reason:
+                'REST incomplete: 30 minutes with a websocket gap and no REST flow, first 09:00 CT',
+            },
+          ]),
+        ]);
+        expect(storedReads(PREVIOUS, 'spx_flow')).toHaveLength(0);
+        expect(json.status).toBe('partial');
+      });
+
+      it('SPX has no trading minute before 08:30 CT: a silence there lists nothing', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        const day = minutesTo(PREVIOUS, '15:01:00');
+        setRest(
+          'SPX',
+          PREVIOUS,
+          day.map((t) => tickOf(PREVIOUS, t, FULL)),
+        );
+        setWs('SPX,SPXW', PREVIOUS, {
+          buckets: full(day),
+          gaps: [
+            {
+              startMs: Date.parse(netFlowSessionStartIso(PREVIOUS)),
+              endMs: ct(PREVIOUS, '08:30:00'),
+            },
+          ],
+        });
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        const report = reportOf(json, 'spx_flow', 1);
+        expect(report).toMatchObject({ outcome: 'evaluated', tripped: false });
+        expect(report).not.toHaveProperty('unansweredMinutes');
+        expect(logger.warn).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        [
+          'a TransientDbError ends neon_unavailable and stops the later checks',
+          blip(),
+          'neon_unavailable',
+        ],
+        [
+          'anything else is failed and the later checks run',
+          new Error('stored read rejected'),
+          'failed',
+        ],
+      ])(
+        'the stored read rejected on a day with a hole: %s',
+        async (_name, err, outcome) => {
+          setUpDay(TODAY, AFTER_CLOSE);
+          const day = spyMinutes(LOOK3);
+          const lost = stretch(LOOK3, '09:00:00', 30);
+          primeOutage({
+            date: LOOK3,
+            day,
+            outages: [lost],
+            restLacks: lost,
+            stored: day,
+          });
+          failStoredRead('spy_flow', LOOK3, err);
+
+          const res = await runCron();
+          const json = res._json as RunJson;
+
+          const report = reportOf(json, 'spy_flow', 3);
+          // What check 6 listed is on the report whatever the outcome.
+          expect(report).toMatchObject({
+            outcome,
+            shortMinutes: 0,
+            unansweredMinutes: 30,
+            firstUnanswered: ctIso(LOOK3, '09:00:00'),
+          });
+          expect(report).not.toHaveProperty('heldCorrection');
+          expect(mockWrite).not.toHaveBeenCalled();
+          expect(json.status).toBe('partial');
+          // And the warning for a listed minute is logged, once.
+          expect(
+            vi
+              .mocked(logger.warn)
+              .mock.calls.filter(([, message]) => message === HOLE_MESSAGE),
+          ).toEqual([
+            [
+              {
+                source: 'spy_flow',
+                date: LOOK3,
+                day: 'previous',
+                shortMinutes: 0,
+                unansweredMinutes: 30,
+                firstUnanswered: ctIso(LOOK3, '09:00:00'),
+              },
+              HOLE_MESSAGE,
+            ],
+          ]);
+          if (outcome === 'neon_unavailable') {
+            expect(mockReadWs).toHaveBeenCalledTimes(1);
+            expect(reportOf(json, 'qqq_flow', 3).outcome).toBe(
+              'neon_unavailable',
+            );
+            expect(repairAlerts()).toEqual([uncheckedAlert(LAST_LOOKS)]);
+            expect(json.message).toContain('stopped early: Neon unavailable');
+          } else {
+            expect(reportOf(json, 'qqq_flow', 3).outcome).toBe('evaluated');
+            expect(repairAlerts()).toEqual([
+              [
+                `net-flow repair failed spy_flow ${LOOK3} (look 3): stored read rejected. ${noLaterRun(LOOK3)}`,
+                alertContext('net_flow_repair_failed', 'spy_flow', 3),
+              ],
+            ]);
+            expect(json.message).toBe(
+              `net-flow repair: spy_flow ${LOOK3} look 3: repair failed`,
+            );
+          }
+        },
+      );
+
+      it('a normal SPY day, silent before 06:30 CT and from 08:26 to 08:29 CT, is evaluated with none of the new fields', async () => {
+        setUpDay(TODAY, AFTER_CLOSE);
+        const day = spyMinutes(TODAY);
+        setRest(
+          'SPY',
+          TODAY,
+          day.map((t) => tickOf(TODAY, t, FULL)),
+        );
+        // Each silence ends just inside the next minute that trades, which both
+        // feeds have.
+        setWs('SPY', TODAY, {
+          buckets: full(day),
+          gaps: [
+            {
+              startMs: Date.parse(netFlowSessionStartIso(TODAY)),
+              endMs: ct(TODAY, '06:30:00') + 500,
+            },
+            {
+              startMs: ct(TODAY, '08:26:00'),
+              endMs: ct(TODAY, '08:30:00') + 500,
+            },
+          ],
+        });
+        setStored('spy_flow', TODAY, storedFrom(TODAY, full(day)));
+
+        const res = await runCron();
+        const json = res._json as RunJson;
+
+        const report = json.netFlowRepair.spy_flow.today;
+        expect(report).toMatchObject({
+          outcome: 'evaluated',
+          shortMinutes: 0,
+          tripped: false,
+        });
+        expect(report).not.toHaveProperty('unansweredMinutes');
+        expect(report).not.toHaveProperty('firstUnanswered');
+        expect(report).not.toHaveProperty('heldCorrection');
+        expect(storedReads(TODAY, 'spy_flow')).toHaveLength(1);
+        expect(logger.warn).not.toHaveBeenCalled();
+        expect(mockWrite).not.toHaveBeenCalled();
+        expect(json.status).toBe('success');
       });
     });
 

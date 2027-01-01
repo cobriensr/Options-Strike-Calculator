@@ -46,14 +46,25 @@
  * retry is still coming and to email when the last chance is lost. A day's
  * last look is a real check on look 3, or a shadow check on look 1, on a run
  * that is at or after today's close cutoff plus `REPAIR_START_DELAY_MS` on a
- * trading day (`lastLook` in the report). A check that could not run (Neon
- * unavailable, out of time, REST fetch failed, or REST incomplete: a short
- * minute REST has no flow for, which the repair would fill with zeros, so check
- * 5 skips the check and writes nothing) is silent and no problem unless
- * it is a last look, and the run then sends one `net_flow_repair_unchecked`
- * message for all the last looks it lost (a REST incomplete one gives check
- * 5's counts, so the email shows whether a real outage went unrepaired). A
- * check that ran and failed for a reason that does not pass by itself (a read
+ * trading day (`lastLook` in the report).
+ *
+ * A later look with a hole in its answer never rewrites a corrected day. When
+ * the websocket was silent in a trading minute and REST has no flow for it
+ * either, neither feed has an answer for that minute (check 6,
+ * `unansweredMinutes`). Labels that already hold a correction are then left
+ * alone. Labels that hold none still get what REST covers when the day trips,
+ * and the email says what is `still missing`.
+ *
+ * A check that could not run (Neon unavailable, out of time, REST fetch failed,
+ * or REST incomplete) is silent and no problem unless it is a last look, and
+ * the run then sends one `net_flow_repair_unchecked` message for all the last
+ * looks it lost. REST incomplete is one of two things, and both write nothing:
+ * a short minute REST has no flow for, which the repair would fill with zeros
+ * (check 5), or a check 6 day whose labels hold a correction or do not trip.
+ * The email gives the counts of whichever it was, so it shows whether a real
+ * outage went unrepaired.
+ *
+ * A check that ran and failed for a reason that does not pass by itself (a read
  * rejected with anything but a `TransientDbError`, an unreadable answer, no
  * REST ticks, another day's ticks, a write rejected outright) is `failed` or
  * skipped, with its own alert on every look and the run `partial`; its text
@@ -118,6 +129,7 @@ import {
   REPAIR_LOOKBACK_DAYS,
   isBeforeCheckFrom,
   netFlowLabelGrid,
+  netFlowTradingSpans,
 } from '../_lib/net-flow-labels.js';
 import type { NetFlowSource } from '../_lib/net-flow-labels.js';
 import {
@@ -125,11 +137,14 @@ import {
   SHADOW_NOTE,
   classifyShortMinutes,
   decideRepair,
+  holdsCorrection,
   repairAlertText,
   repairWindow,
   repairedValues,
   shortMinuteCounts,
   summarizeRest,
+  unansweredGapText,
+  unansweredMinutes,
   valuesAsStored,
   zeroFilledMinutes,
 } from '../_lib/net-flow-repair.js';
@@ -457,8 +472,12 @@ type RepairOutcome =
  * `date` that is not the requested day, or null. The fields from
  * `shortMinutes` through `changedWithoutShort` (`shortMinutesWithoutRest`
  * among them) are present only on `evaluated` and `write_uncertain`, except
- * that `shortMinutes` is also set on `rest_incomplete`, which sets
- * `restMissingMinutes` and `restFirstMissing` and no other;
+ * that `shortMinutes` is also set on `rest_incomplete` and wherever check 6
+ * listed a minute. Check 5's `rest_incomplete` adds `restMissingMinutes` and
+ * `restFirstMissing` and no other. Check 6, once it lists a minute, adds
+ * `unansweredMinutes`, `firstUnanswered` and, when the labels held one,
+ * `heldCorrection`, whatever the outcome (the stored read or the write can
+ * still fail);
  * `inserted` and `updated` only on an `evaluated` check that is not a shadow
  * check; `error` only on `failed` and `write_uncertain`; `shadow` only on a
  * shadow check, whatever its outcome; `look` only on an earlier day;
@@ -497,6 +516,12 @@ interface RepairReport {
   restMissingMinutes?: number;
   /** On `rest_incomplete` only: the first of them, as an ISO instant. */
   restFirstMissing?: string;
+  /** Check 6: how many trading minutes neither feed has an answer for. */
+  unansweredMinutes?: number;
+  /** The first of them, as an ISO instant. */
+  firstUnanswered?: string;
+  /** Set beside them when the stored labels already hold a correction. */
+  heldCorrection?: true;
   preOpenShortMinutes?: number;
   closeMinuteShort?: boolean;
   tripped?: boolean;
@@ -528,9 +553,10 @@ interface RepairAlert {
 
 /**
  * Why a last look did not run, as the run message and `net_flow_repair_unchecked`
- * word it. A `REST incomplete` always carries check 5's counts (the same
- * values the report holds) and no other reason carries any, so the email can
- * give the counts with no fallback for a missing one.
+ * word it. A `REST incomplete` always carries the counts of the check that
+ * ended it, check 5's or check 6's (the same values the report holds), and no
+ * other reason carries any, so the email can give them with no fallback for a
+ * missing one.
  */
 type LostCause =
   | { reason: 'Neon unavailable' | 'out of time' | 'REST fetch failed' }
@@ -539,7 +565,15 @@ type LostCause =
         RepairReport,
         'shortMinutes' | 'restMissingMinutes' | 'restFirstMissing'
       >
-    >);
+    >)
+  | {
+      reason: 'REST incomplete';
+      /** Check 6's `<gap>` (`unansweredGapText`). */
+      gap: string;
+      heldCorrection: boolean;
+      /** With no correction held, these are all under the floor. */
+      shortMinutes: number;
+    };
 
 interface RepairResult {
   report: RepairReport;
@@ -550,8 +584,8 @@ interface RepairResult {
   /**
    * Set only when this check is a last look that could not run (Neon
    * unavailable, out of time, REST fetch failed, REST incomplete): why. A
-   * `REST incomplete` carries check 5's counts (`LostCause`). It has no alert
-   * of its own; `runRepair` names every such check in one
+   * `REST incomplete` carries check 5's or check 6's counts (`LostCause`). It
+   * has no alert of its own; `runRepair` names every such check in one
    * `net_flow_repair_unchecked` message. `problem` is set with it, and names
    * the reason only.
    */
@@ -648,11 +682,19 @@ function writeUncertainAlert(a: Check, message: string): RepairAlert {
  * holiday, too early, REST fetch failed, no REST ticks, a tick dated another
  * day, then the websocket read and the short minutes, check 5 (a short minute
  * REST has no flow for ends the check as `rest_incomplete`, before the stored
- * read and with no write), then the stored read and the decision. A real check
- * that trips then WRITES the decision's inserts and updates
- * (`writeNetFlowRepair`, one statement) and alerts `net_flow_repaired` only
- * when the statement's `RETURNING` rows hold one. A day that does not trip
- * calls no write.
+ * read and with no write), check 6's list of trading minutes neither feed has
+ * an answer for, then the stored read (one, for check 6 and the decision both)
+ * and the decision. A real check that trips then WRITES the decision's inserts
+ * and updates (`writeNetFlowRepair`, one statement) and alerts
+ * `net_flow_repaired` only when the statement's `RETURNING` rows hold one. A
+ * day that does not trip calls no write.
+ *
+ * With a minute on check 6's list, the check ends `rest_incomplete` with no
+ * write when the stored labels already hold a correction (`holdsCorrection`),
+ * because this answer may put the websocket's lower total back, and also
+ * when the day does not trip, because something is still missing. A day with
+ * no correction that trips is written as usual, and its alert names what is
+ * still missing.
  *
  * A day before the source's `checkFrom` is a SHADOW check: the same checks and
  * the same decision, but the stored side is not `flow_data` (those rows are
@@ -685,8 +727,9 @@ function writeUncertainAlert(a: Check, message: string): RepairAlert {
  * day. On a last look (`a.lastLook`) they are a problem and the run names them
  * in its one `net_flow_repair_unchecked` message (`lost`). `rest_incomplete`
  * never sets `stop`, so the run's later checks go on, and it applies to a
- * shadow check as to a real one. Today is never a last look, so today's is
- * silent: the next run re-checks the day as look 1, on a fresh REST answer.
+ * shadow check as to a real one (whose stored side is the recompute, so it
+ * never holds a correction). Today is never a last look, so today's is silent:
+ * the next run re-checks the day as look 1, on a fresh REST answer.
  *
  * Reading the REST answer is one of those throws, but it is caught early and
  * held: the silent checks (out of time, Neon down, holiday, too early) come
@@ -721,31 +764,48 @@ async function evaluateRepair(
       unreadable = { err };
     }
   }
+  // What check 6 found, once it lists a minute. Every report after that carries
+  // it, that of a failed stored read or write included.
+  let holes: Pick<
+    RepairReport,
+    'shortMinutes' | 'unansweredMinutes' | 'firstUnanswered' | 'heldCorrection'
+  > = {};
+  // Every outcome ends here, once. So check 6's one warning is logged here: it
+  // is logged whatever follows a listed minute, a failed stored read included.
   const done = (
     outcome: RepairOutcome,
     extra: Partial<RepairReport> = {},
     alert: RepairAlert | null = null,
     problem: string | null = null,
-  ): RepairResult => ({
-    report: {
-      date,
-      outcome,
-      ...(day === 'previous' && a.look != null && { look: a.look }),
-      ...(a.lastLook && { lastLook: true as const }),
-      ...(shadow && { shadow: true as const }),
-      ...restFields(summary),
-      ...extra,
-    },
-    alert,
-    problem,
-    lost: null,
-    stop: false,
-  });
+  ): RepairResult => {
+    if (holes.unansweredMinutes != null) {
+      logger.warn(
+        { source, date, day, ...holes },
+        'fetch-net-flow-history: websocket gap with no REST flow in a trading minute',
+      );
+    }
+    return {
+      report: {
+        date,
+        outcome,
+        ...(day === 'previous' && a.look != null && { look: a.look }),
+        ...(a.lastLook && { lastLook: true as const }),
+        ...(shadow && { shadow: true as const }),
+        ...restFields(summary),
+        ...holes,
+        ...extra,
+      },
+      alert,
+      problem,
+      lost: null,
+      stop: false,
+    };
+  };
   /**
    * A check that could not run. Silent and no problem, unless it is a last
    * look: then it is a problem (naming `lost.reason` only), and `lost` carries
    * the cause for the run's one `net_flow_repair_unchecked` message. `extra`
-   * adds report fields (check 5's counts).
+   * adds report fields (check 5's counts; check 6's are `holes`).
    */
   const notChecked = (
     outcome:
@@ -857,6 +917,21 @@ async function evaluateRepair(
         skipped,
       );
     }
+    // Check 6. The trading minutes the websocket was silent in and REST has no
+    // flow for: this answer cannot say what traded in them.
+    const unanswered = unansweredMinutes(
+      summary.minutes,
+      ws.gaps,
+      netFlowTradingSpans(date, config.tradesPreOpen),
+    );
+    const [firstUnanswered] = unanswered;
+    if (firstUnanswered != null) {
+      holes = {
+        shortMinutes: short.length,
+        unansweredMinutes: unanswered.length,
+        firstUnanswered: new Date(firstUnanswered).toISOString(),
+      };
+    }
     const repaired = repairedValues(grid, ws.buckets, summary.minutes, short);
     const plain = repairedValues(grid, ws.buckets, summary.minutes, []);
     // A shadow day's stored side is the rollup's own rebuild: `flow_data` still
@@ -865,6 +940,23 @@ async function evaluateRepair(
       ? valuesAsStored(plain)
       : await readStoredLabels(date, source);
     const decision = decideRepair({ grid, repaired, plain, stored });
+    const gap = unansweredGapText(unanswered);
+    if (gap != null) {
+      const held = holdsCorrection(grid, plain, stored);
+      if (held) holes.heldCorrection = true;
+      // Labels that hold a correction are left alone, whether or not the day
+      // would trip: rewriting them from this answer could undo it. Without one,
+      // a day that trips is written below. Ending here, the check could not
+      // finish, and like check 5 it never stops the run.
+      if (held || !decision.tripped) {
+        return notChecked('rest_incomplete', {
+          reason: 'REST incomplete',
+          gap,
+          heldCorrection: held,
+          shortMinutes: short.length,
+        });
+      }
+    }
     const counts = shortMinuteCounts(short, date, window.closeCutoffMs);
     const found = {
       shortMinutes: counts.total,
@@ -901,6 +993,7 @@ async function evaluateRepair(
                 short,
                 decision,
                 shadow,
+                unanswered,
               }),
             }
           : null,
@@ -957,6 +1050,7 @@ async function evaluateRepair(
               short,
               decision,
               shadow,
+              unanswered,
             }),
           }
         : null,
@@ -1025,8 +1119,8 @@ function sendRepairAlert(
 
 /**
  * A last look the run could not make, as `sendUncheckedAlert` names it: the
- * cause (a `REST incomplete` with check 5's counts) on the check's source and
- * day.
+ * cause (a `REST incomplete` with check 5's or check 6's counts) on the check's
+ * source and day.
  */
 type LostLook = LostCause & { source: string; date: string; shadow: boolean };
 
@@ -1044,14 +1138,33 @@ function centralClockOf(iso: string): string {
 }
 
 /**
+ * What follows check 6's `<gap>` in an email item. A held correction says why
+ * nothing was changed. Without one the day did not trip, so its short minutes,
+ * if any, are under the floor.
+ */
+function afterGapText(heldCorrection: boolean, shortMinutes: number): string {
+  if (heldCorrection) {
+    return "; the labels already differ from the websocket's totals, most likely from an earlier repair, so nothing was changed";
+  }
+  if (shortMinutes === 0) return '';
+  if (shortMinutes === 1) return '; 1 other short minute, under the floor';
+  return `; ${shortMinutes} other short minutes, all under the floor`;
+}
+
+/**
  * What an email item says in its parentheses: the reason, and on a `REST
- * incomplete` check 5's counts and the Central time of the first minute REST
- * has no flow for. "Short minutes" is always plural: a minute with no REST flow
- * can never start a short run (`classifyShortMinutes`), so the set also holds a
- * short minute that has REST flow: at least two.
+ * incomplete` the counts of the check that ended it. Check 5 gives its counts
+ * and the Central time of the first minute REST has no flow for; there "short
+ * minutes" is always plural, as a minute with no REST flow can never start a
+ * short run (`classifyShortMinutes`), so the set also holds a short minute that
+ * has REST flow: at least two. Check 6 gives `<gap>`, then `afterGapText`.
  */
 function lostCauseText(cause: LostCause): string {
   if (cause.reason !== 'REST incomplete') return cause.reason;
+  if ('gap' in cause) {
+    const rest = afterGapText(cause.heldCorrection, cause.shortMinutes);
+    return `REST incomplete: ${cause.gap}${rest}`;
+  }
   return `REST incomplete: ${cause.shortMinutes} short minutes, ${cause.restMissingMinutes} without REST flow, first ${centralClockOf(cause.restFirstMissing)} CT`;
 }
 
@@ -1066,11 +1179,14 @@ function lostCauseText(cause: LostCause): string {
  * skipped has its own alert and is not here. The text names no manual step:
  * nothing is asked of anyone.
  *
- * A `REST incomplete` item carries check 5's counts: how many minutes the
- * repair would have fixed, how many of them REST has no flow for, and the
- * first of those in Central time. The reader sees from the email alone
- * whether a real outage went unrepaired (many more short minutes than minutes
- * without REST flow) or only an edge of one, with no log to open.
+ * A `REST incomplete` item carries the counts of the check that ended it, so
+ * the reader sees from the email alone what went unrepaired, with no log to
+ * open. Check 5's: how many minutes the repair would have fixed, how many of
+ * them REST has no flow for, and the first of those in Central time (many more
+ * short minutes than minutes without REST flow is a real outage, not only an
+ * edge of one). Check 6's: how many trading minutes neither feed has an answer
+ * for and the first of them, then either that the labels already hold a
+ * correction, or how many other short minutes there were, all under the floor.
  *
  * A lost shadow check is marked `(shadow)` in the text. "Stay as their last
  * check left them" is true of a real check's `flow_data` rows only: a shadow
@@ -1191,10 +1307,10 @@ function planChecks(today: string, nowMs: number): Check[] {
  * check is silent and no problem while a later look covers it, and the run's
  * status comes from the problems alone. Each last look lost that way, whatever
  * caused it (its own read, an earlier check's stop, the time budget, the REST
- * fetch, REST's answer lacking flow in a short minute, or the history store's
- * skip), is a problem, and one `net_flow_repair_unchecked` message names them
- * all. This runs before the handler's `reportStoreFailures`, so a rethrow
- * cannot cost the message.
+ * fetch, REST's answer lacking flow in a short minute or in a trading minute
+ * the websocket missed, or the history store's skip), is a problem, and one
+ * `net_flow_repair_unchecked` message names them all. This runs before the
+ * handler's `reportStoreFailures`, so a rethrow cannot cost the message.
  *
  * `nowMs` is one reading of the clock, taken before the earlier-day fetches, for
  * both "too early for today" and "is this run a last look".
