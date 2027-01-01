@@ -434,6 +434,7 @@ def forward_candidates(ledger_store, locked: LockedPlan, locked_at: datetime) ->
 - **The shared checks.** `_confirm` splits into the checks both modes share (plan object, signature, plan file, HEAD, foreign modules, clean tree, locked code, seeds, params) and the mode's own window checks.
   - Its refusals say `forward run refused:` in forward mode.
   - The confirmatory refusals keep their exact text, so the existing tests pass unchanged.
+  - As built (2026-12-31): the confirmatory window check now runs after the seeds and params checks, as the split implies. The texts are unchanged. Only which refusal shows first when two things are wrong differs.
 - **Forward's own checks, after the shared ones, in this order:**
   1. **The fill check's name** must be in `fills._CHECKS`; otherwise the run is refused, naming it. `parse_plan_object` never applies `check_policy`, so a stored plan can name a check that no longer exists (F13).
   2. **The lock time** is `ledger_store.head(plan key).last_modified`.
@@ -442,6 +443,10 @@ def forward_candidates(ledger_store, locked: LockedPlan, locked_at: datetime) ->
   5. **The candidates** are `family.forward_candidates(...)`, refused when there is no counted confirmatory run (F3).
   6. **The eligible sessions** are `forward.eligible_sessions(lock time, trading_days(start, end))`.
   7. **The lock check** must pass, as for confirmatory.
+  - As built (2026-12-31):
+    - Item 6 reads the calendar from the lock's day: `trading_days(lock_day(lock time), end)`. The holiday table covers only 2025–2028, so the literal call would refuse every plan tuned before 2025. No earlier day opens after the lock, so the set is the same.
+    - Item 4 checks that the 16:00 New York close of the declared end is before now. That is the report's own accountability clause, so the ledger and the report cannot disagree. A weekend end is accepted once 16:00 New York that day has passed, and the check needs no calendar year.
+    - After the final review, a forward run also records each candidate and rival with the params the counted confirmatory run recorded. `Run.forward_variants` gives the study those names and params.
 - **`Run.variant`** in forward mode accepts only a candidate or a rival of the plan (F6). Any other name raises `LedgerError("variant 'x' is not a forward candidate or rival of the plan")`, and the run is marked failed.
 - **`start.json`** adds `plan_id` and `plan_sha256`, as confirmatory does. It also adds `forward`: `{"locked_at_utc": <R2 lock time>, "counted_run_id": <id>, "candidates": [<names>]}`.
 
