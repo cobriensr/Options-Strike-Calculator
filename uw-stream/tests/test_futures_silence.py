@@ -763,6 +763,22 @@ def test_a_reconnect_that_did_nothing_is_not_acted_and_starts_no_cooldown(monkey
     assert [run.context(i)["reconnect"] for i in (0, 1)] == ["not acted", "forced"]
 
 
+def test_a_held_rule_1_start_logs_its_reconnect_outcome_on_the_held_line(monkeypatch, logs):
+    """The second start (02:15) forces a reconnect, which fixes the feed: ES and NQ are back
+    at 02:20, before the cooldown lifts, so its email is dropped. The held line is then the
+    only record of that start's reconnect."""
+    feed = _dies_twice().trade(("ES", "NQ"), _at(2, 20), _at(2, 25))
+    run = _Run(monkeypatch, feed)
+    run.connector.force_reconnect.side_effect = [False, True]
+    run.until(_at(1, 50), _at(2, 25))
+
+    assert run.emails == [("02:05:00", _FEED)]
+    assert run.context(0)["reconnect"] == "not acted"
+    held = [extra for message, extra in logs["info"] if message == _HELD]
+    assert held == [{"key": "feed", "since_last_email_s": 600.0, "reconnect": "forced"}]
+    assert (_DROPPED, {"key": "feed", "reason": "feed rule ended"}) in logs["info"]
+
+
 def test_a_reconnect_that_raises_is_logged_the_email_goes_and_the_cooldown_starts(
     monkeypatch, errors
 ):

@@ -224,11 +224,16 @@ def _cooled(watch: _Watch, key: str, now_mono: float) -> bool:
     return last is None or now_mono - last >= FUTURES_SILENCE_EMAIL_COOLDOWN_S
 
 
-def _log_held(watch: _Watch, key: str, now_mono: float) -> None:
-    log.info(
-        "futures silence email held by the cooldown",
-        extra={"key": key, "since_last_email_s": round(now_mono - watch.last_emailed_at[key], 1)},
-    )
+def _log_held(watch: _Watch, key: str, now_mono: float, reconnect: str | None = None) -> None:
+    """The line for a fire the cooldown holds. A held rule 1 start passes its ``reconnect``
+    outcome, so the outcome is on record even if the email is then dropped."""
+    extra: dict[str, object] = {
+        "key": key,
+        "since_last_email_s": round(now_mono - watch.last_emailed_at[key], 1),
+    }
+    if reconnect is not None:
+        extra["reconnect"] = reconnect
+    log.info("futures silence email held by the cooldown", extra=extra)
 
 
 def _log_dropped(key: str, reason: str) -> None:
@@ -372,7 +377,7 @@ def _feed_rule(
             _send_feed(watch, session, connector, silences, now_mono)
         else:
             session.feed_held = True
-            _log_held(watch, _FEED_KEY, now_mono)
+            _log_held(watch, _FEED_KEY, now_mono, reconnect=session.feed_reconnect)
     elif session.feed_held and _cooled(watch, _FEED_KEY, now_mono):
         _send_feed(watch, session, connector, silences, now_mono)
 
@@ -393,12 +398,13 @@ def _root_rule(
                 entry.held = False
                 _log_dropped(root, "root printed")
     started = session.feed_started_at
+    silent = over_limit(silences)
     due: list[str] = []
     for root, entry in session.roots.items():
         # Off while rule 1 lasts for a root with no frame since it started: that email covers it.
         if started is not None and not _printed_since(stamps, (root,), started):
             continue
-        if entry.fired_at is None and silences[root] >= FUTURES_SILENCE_LIMIT_S[root]:
+        if entry.fired_at is None and root in silent:
             entry.fired_at = now_mono
             entry.fires += 1
             if _cooled(watch, root, now_mono):

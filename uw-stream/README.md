@@ -2855,7 +2855,10 @@ roots, and ES's limit equal to NQ's. They are code constants, not env vars.
   quiet. Rule 2 never reconnects: one root's silence is most likely on UW's side.
 - **The cooldown.** Each key emails at most once per 30 minutes. A fire inside
   it is held, not dropped, and logs `futures silence email held by the cooldown`
-  with `key` and `since_last_email_s`; the rule moves on as usual. A held key
+  with `key` and `since_last_email_s`; the rule moves on as usual. A held rule 1
+  start's line also carries `reconnect`, so every start's reconnect outcome is on
+  record, on its email line or on this one, even when a reconnect that fixed the
+  feed ends rule 1 and the email is dropped. A held key
   emails at the first pass after its cooldown lifts if its fire still stands, in
   one email with any roots firing then. One whose fire ended first is dropped and
   logs `futures silence held email dropped` with `key` and `reason`: `feed rule
