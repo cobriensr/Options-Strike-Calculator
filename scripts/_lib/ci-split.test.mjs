@@ -182,9 +182,12 @@ function codeLines(text) {
  * - 10 spaces: an entry of the step key above it, kept under `with:` and
  *   `env:`.
  *
+ * A job's `if:` or `needs:`, or a step's `run:` or `if:`, that goes on to a
+ * deeper line throws: YAML joins the two, and the reader would keep the first.
+ *
  * A key the job doesn't set is absent from the result, never defaulted.
- * `required` names the job keys that must be there; ci.yml's jobs all set
- * `needs:` and `if:`.
+ * `required` names the job keys that must be there; the ci.yml jobs this file
+ * reads all set `needs:` and `if:`.
  *
  * @returns {{ name?: string, needs?: string[], if?: string, runsOn?: string,
  *   timeout?: number, env?: Record<string, string>, failFast?: boolean,
@@ -209,7 +212,9 @@ function readCiJob(
     if (indent <= 2) break;
     const content = line.trim();
     if (indent === 4) readJobKey(content, job, at, fail);
-    else if (at.section === 'strategy')
+    else if (at.section === 'if' || at.section === 'needs') {
+      throw fail(`${at.section} continues on another line`);
+    } else if (at.section === 'strategy')
       readStrategy(indent, content, job, at, fail);
     else if (at.section === 'env') readEnvLine(indent, content, job, fail);
     else if (at.section === 'steps')
@@ -354,6 +359,8 @@ function readStepLine(indent, content, job, at, fail) {
     readStepKey(content.slice(1).trim(), at, fail);
   } else if (indent === 8) {
     readStepKey(content, at, fail);
+  } else if (indent > 8 && (at.key === 'run' || at.key === 'if')) {
+    throw fail(`${at.key} continues on another line`);
   } else if (indent === 10 && at.step) {
     readStepEntry(content, at, fail);
   } else if (indent > 10 && at.key === 'env') {
@@ -382,7 +389,6 @@ function readStepKey(text, at, fail) {
 }
 
 function readStepEntry(content, at, fail) {
-  if (at.key === 'run') throw fail('run continues on another line');
   const block =
     at.key === 'with' || at.key === 'env' ? at.step[at.key] : undefined;
   const pair = block ? splitKey(content) : null;
@@ -747,6 +753,31 @@ describe('readCiJob', () => {
       'step env continuation',
       ['    steps:', '      - env:', '          A: one', '            two'],
       /step env continues on another line/,
+    ],
+    [
+      'run: that goes on 9 in',
+      ['    steps:', '      - run: one', '         || true'],
+      /run continues on another line/,
+    ],
+    [
+      'run: that goes on 12 in',
+      ['    steps:', '      - run: one', '            || true'],
+      /run continues on another line/,
+    ],
+    [
+      "step's if: that goes on 10 in",
+      ['    steps:', '      - if: a', '          && b'],
+      /if continues on another line/,
+    ],
+    [
+      "job's if: that goes on",
+      ['    if: a', '      && b'],
+      /if continues on another line/,
+    ],
+    [
+      'needs: that goes on',
+      ['    needs: [a]', '      || b'],
+      /needs continues on another line/,
     ],
     [
       'matrix exclude:',
@@ -1347,8 +1378,11 @@ const [
 
 const LINE_ENDINGS = 'git config --global core.autocrlf input';
 const CHECKOUT = 'actions/checkout@v6';
+const SETUP_NODE = 'actions/setup-node@v6';
 const SETUP_PYTHON = 'actions/setup-python@v6';
-const SETUP = [LINE_ENDINGS, CHECKOUT, 'actions/setup-node@v6', 'npm ci'];
+const SETUP = [LINE_ENDINGS, CHECKOUT, SETUP_NODE, 'npm ci'];
+// The Node the owner's machine runs.
+const NODE_VERSION = readFileSync(path.join(ROOT, '.nvmrc'), 'utf8').trim();
 /** Every step of a job, as the action it uses or the command it runs. */
 const sequence = (job) =>
   job.steps.map((step) => step.uses ?? npx(step.run ?? ''));
@@ -1572,6 +1606,30 @@ describe('.github/workflows/full-gate.yml trigger, reach and runners', () => {
       'fetch-depth': '1',
       'persist-credentials': 'false',
     });
+  });
+
+  it.each(GATE_JOB_IDS)(
+    '%s sets up the Node of .nvmrc, with no package cache',
+    (id) => {
+      expect(withOf(gateJob(id), SETUP_NODE)).toEqual({
+        'node-version': NODE_VERSION,
+        'package-manager-cache': 'false',
+      });
+    },
+  );
+
+  // A step run in another directory, or under a variable the local gate does
+  // not set, can pass on less than the local chain checks.
+  it('runs every step at the repository root', () => {
+    expect(gateLines(/working-directory/)).toEqual([]);
+  });
+
+  it('sets env for the whole run and for the scripts tests, and nowhere else', () => {
+    expect(gateLines(/\benv:/)).toEqual(['env:', '        env:']);
+    expect(gateBlock('env')).toEqual([
+      '  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true',
+      "  NODE_OPTIONS: '--max-old-space-size=6144'",
+    ]);
   });
 
   // The runner's own TEMP is a short 8.3 path, which one scripts test fails
