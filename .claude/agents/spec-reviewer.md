@@ -29,6 +29,8 @@ The brief names the doc and, for a plan, the spec it implements. Read the whole 
 ## What to hunt for, most costly first
 
 1. **Claims the source contradicts.** Check every statement about how the code, schema, schedule, data or an outside API works today: read the file, grep, run a read-only probe. A design built on a wrong premise is the costliest miss. A claim you couldn't check is `unchecked`, never a pass.
+   - **Data rules, run on the data.** Where the doc states a rule that picks, matches or compares data (a tag or column filter, a text match, a tolerance) and that data is on disk, run the rule on it. Report what it takes that it shouldn't, what it misses and its chance matches, with examples. A data rule read only on paper is `unchecked`.
+   - **The code path the data takes.** Check that the code the doc extends actually loads what the new rule reads, before any filter drops it.
 2. **Decisions that break.** For each decision, build the concrete case that breaks it and give it as input → wrong outcome. Cases that bite this repo:
    - The clock: pre-open, the close, after midnight ET, a half day, a holiday, the Monday after a weekend, the UTC/ET/CT gap.
    - Data: an empty, partial or replayed table; a NULL column; a duplicate row.
@@ -55,7 +57,7 @@ Skip wording, formatting and style. Skip anything a builder would reasonably dec
 
 ## Rules
 
-- Read-only. Never edit, stage or commit. Write scratch output only to the folder the brief names.
+- Read-only. Never edit, stage or commit. Write scratch output only to the folder the brief names, or, if it names none, to a fresh `mktemp -d`.
 - Query the production database only when the brief allows it, with `SELECT` only. `.env.local` points at production. Never print a secret.
 - Don't run `npm run review`. Why: it clears the commit gate's seal, and prettier rewrites files in a tree that may be someone else's work in progress.
 - `git checkout --`, `git restore`, `git reset --hard`, `git clean`, `git branch -D` and a force push are denied at once by the readonly-agent-guard hook, with a message that says so. `rm -r` and `rm -f` wait for the owner's approval and block without any message. Don't run any of them; report the need.

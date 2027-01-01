@@ -95,12 +95,14 @@ A change that **spans 3+ files, introduces a new feature end-to-end, or was scop
 - **Cite code by symbol** (function, constant, table or file), with a line number only beside one. Why: line numbers drift as code moves.
 - **Skip it** for a bug fix in one file, a refactor inside one module, or a config-only or `.md` change.
 
-**Adversarial review (owner rule).** Every new doc in `docs/superpowers/specs/` or `plans/` gets a hostile read by a fresh agent before the owner sees it, because the author checks it against their own beliefs. Hooks block the end of the turn and the commit until it has one. To skip it, the owner types `waive review <specs/… or plans/….md>` on one line at the start of a prompt.
+**Adversarial review (owner rule).** Every new doc in `docs/superpowers/specs/` or `plans/`, and every new section added to one (a new plan task included), gets a hostile read by a fresh agent before the owner sees it, because the author checks it against their own beliefs. Hooks block the end of the turn and the commit until a new doc has one; they don't yet see a section added by Edit, so dispatch that review yourself. To skip it, the owner types `waive review <specs/… or plans/….md>` on one line at the start of a prompt.
 
-- Dispatch the `spec-reviewer` agent with `model: "opus"`. The brief gives only the doc's path; for a plan, also the path of the spec it implements. Leave out your reasoning, so the review isn't anchored on it.
+- **Run a data rule before the review (owner rule, 2027-01-01).** A rule in the doc that picks, matches or compares data (a tag or column filter, a text match, a tolerance) runs first on the data already on disk, and the doc says what it took, what it missed and its chance matches. Where the data isn't on disk yet, the doc says so and its first task measures it. Why: Task 6d's rules, written only in words, failed on the filings in two reviews running.
+- Dispatch the `spec-reviewer` agent with `model: "opus"`. The brief gives only the doc's path and where the data its rules read sits on disk; for a plan, also the path of the spec it implements. Leave out your reasoning, so the review isn't anchored on it.
 - Settle the findings marked `author` yourself, in the doc.
 - Bring the owner only the findings marked `owner`, in one message, most important first, with a short list of what the review changed.
-- Re-review only when the fixes changed the design, and at most twice; then hand it over with what's still open.
+- Re-review only when the fixes changed the design, and at most twice unasked.
+- **At the limit, ask (owner rule, 2027-01-01).** When the second review's fixes changed the design, ask the owner in a question whether to run a third review or go on with what's still open. Build nothing from the doc until they answer. Why: Task 6d's third version reached its builder unreviewed, with its open points only in the controller's notes.
 - It replaces brainstorming's builder check. For a plan, it runs after writing-plans' self-review and overrides that skill's "not a subagent dispatch" line.
 - An edit that only records status (an "As built" note, a checked box) needs no review. Make it with Edit: the gate counts a Write as a new doc.
 
