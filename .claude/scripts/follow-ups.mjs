@@ -18,10 +18,10 @@
 
 import {
   existsSync,
-  linkSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -196,10 +196,10 @@ function remind(dir, { event, now, refresh }) {
 
 /**
  * Runs one move at a time across the list. This is what lets only one session have a check:
- * on Windows two renames of one file, or two unlinks, can both succeed, while only one process
- * can create a given file. A move that is stopped leaves the lock, and every later move is
- * refused until a person has looked and deleted it. It never expires: taking over an old one
- * would need a delete that only one process can win.
+ * on Windows two renames of one file can both succeed, while only one process can create a
+ * given file. A move that is stopped leaves the lock, and every later move is refused until a
+ * person has looked and deleted it. It never expires: taking over an old one would need a
+ * delete that only one process can win.
  */
 function locked(dir, work) {
   const lock = join(dir, '.moving');
@@ -209,7 +209,7 @@ function locked(dir, work) {
     if (err.code === 'ENOENT') throw new Error(`there is no ${dir}`);
     // Not only EEXIST: a create that lands while the other move deletes its lock gives EPERM.
     throw new Error(
-      `another move is under way, or its lock can't be made (${err.code}). If no move is running, one stopped halfway: see which folders the check is in, then delete ${lock}`,
+      `another move is under way, or its lock can't be made (${err.code}): run the command again; if it still refuses, a move stopped halfway, so see which folder the check is in, then delete ${lock}`,
     );
   }
   try {
@@ -219,18 +219,24 @@ function locked(dir, work) {
   }
 }
 
-/** Moves a check into its next state's folder, creating it. Refuses a missing file or a taken name. */
+/**
+ * Moves a check into its next state's folder, creating it. Refuses a missing file or a taken
+ * name. The move is one rename, so one that fails leaves the check where it was. A rename
+ * replaces a file that is there, hence the look first: the lock keeps other moves out meanwhile.
+ */
 function move(source, target) {
   if (!statSync(source, { throwIfNoEntry: false })?.isFile())
     throw new Error(`there is no ${source}`);
+  if (existsSync(target)) throw new Error(`${target} already exists`);
   mkdirSync(dirname(target), { recursive: true });
   try {
-    linkSync(source, target); // unlike a rename, never replaces a file that is there
+    renameSync(source, target);
   } catch (err) {
-    if (err.code === 'EEXIST') throw new Error(`${target} already exists`);
-    throw err;
+    // Windows refuses, for one, while another program holds the file open.
+    throw new Error(
+      `${source} could not be moved (${err.code}): is another program holding it open?`,
+    );
   }
-  unlinkSync(source);
 }
 
 /** The text with "Claimed: <stamp>" under its title, or on top when it opens with none. */

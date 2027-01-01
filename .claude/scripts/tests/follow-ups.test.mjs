@@ -8,7 +8,6 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
-  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -682,21 +681,73 @@ test('a file name with a path in it is refused by all three moves', () => {
 
 test('a Claimed: line that cannot be written: exit 1, and the file stays in running/', () => {
   const dir = list({ '2027-03-01-a.md': check() });
-  chmodSync(join(dir, '2027-03-01-a.md'), 0o444); // moves, but cannot be written
+  chmodSync(join(dir, '2027-03-01-a.md'), 0o444); // renames, but cannot be written
   const target = join(dir, 'running', '2027-03-01-a.md');
   try {
     refused(
       move(dir, 'claim', '2027-03-01-a.md'),
       /in running\/, but the Claimed: line could not be written/,
     );
-    // Two links share the attribute: removing the old one must not have cleared it.
-    assert.equal(statSync(target).mode & 0o222, 0, 'still read-only');
     assert.deepEqual(snapshot(dir), { 'running/2027-03-01-a.md': check() });
     assert.match(remind(dir), /2027-03-01-a\.md \| claim time unknown/);
   } finally {
     if (existsSync(target)) chmodSync(target, 0o666);
   }
 });
+
+/**
+ * Holds a file open from PowerShell the way an editor can: others may read and write it, but
+ * not move or delete it, which Node can't ask Windows for. Resolves once the file is held,
+ * with the function that ends the holder.
+ */
+async function hold(path) {
+  const command = [
+    "$ErrorActionPreference = 'Stop'",
+    "$file = [IO.File]::Open($env:HELD, 'Open', 'Read', 'ReadWrite')",
+    "[Console]::Out.WriteLine('held')",
+    '[Console]::In.ReadLine() | Out-Null', // until stdin closes
+    '$file.Close()',
+  ].join('; ');
+  const child = spawn(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', command],
+    // The timeout is a last resort: closing stdin is what ends it.
+    { env: { ...process.env, HELD: path }, timeout: 60_000 },
+  );
+  let why = '';
+  child.stderr.setEncoding('utf8').on('data', (d) => (why += d));
+  const ended = new Promise((done) => {
+    child.on('close', () => done(false));
+    child.on('error', () => done(false));
+  });
+  const held = new Promise((yes) => child.stdout.once('data', () => yes(true)));
+  if (!(await Promise.race([held, ended])))
+    throw new Error(`the holder ended before it held ${path}: ${why}`);
+  return () => {
+    child.stdin.end();
+    return ended;
+  };
+}
+
+test(
+  'a check another program holds open is not claimed: a plain reason, and it stays put',
+  { skip: process.platform !== 'win32' }, // only Windows refuses such a move
+  async () => {
+    const dir = list({ '2027-03-01-a.md': check() });
+    const release = await hold(join(dir, '2027-03-01-a.md'));
+    try {
+      const r = move(dir, 'claim', '2027-03-01-a.md');
+      // running/ is made before the move is tried, so it is there, empty.
+      assert.deepEqual(snapshot(dir), {
+        '2027-03-01-a.md': check(),
+        'running/': '',
+      });
+      refused(r, /2027-03-01-a\.md could not be moved \(E[A-Z]+\)/);
+    } finally {
+      await release();
+    }
+  },
+);
 
 test('an unknown command or the wrong number of arguments exits 1 with the usage', () => {
   const dir = list({ '2027-03-01-a.md': check() });
@@ -818,30 +869,6 @@ test('a finish and a release started together: done or back, never both', async 
 
 // ---- a move that stopped halfway ---------------------------------------------
 
-/** A list where a move stopped between its two steps: one check under two names. */
-function halfMoved(from, to) {
-  const dir = list({ [from]: check({ tail: '\n## Result\n' }) });
-  mkdirSync(dirname(join(dir, to)), { recursive: true });
-  linkSync(join(dir, from), join(dir, to));
-  return dir;
-}
-
-test('a claim stopped halfway leaves the check in both folders, and it is not claimed again', () => {
-  const dir = halfMoved('2027-03-01-a.md', 'running/2027-03-01-a.md');
-  const before = snapshot(dir);
-  refused(move(dir, 'claim', '2027-03-01-a.md'), TAKEN);
-  refused(move(dir, 'release', '2027-03-01-a.md', '2027-03-01'), TAKEN);
-  assert.deepEqual(snapshot(dir), before);
-});
-
-test('a finish stopped halfway: the check is neither claimed nor finished again', () => {
-  const dir = halfMoved('running/2027-03-01-a.md', 'done/2027-03-01-a.md');
-  const before = snapshot(dir);
-  refused(move(dir, 'claim', '2027-03-01-a.md'), /there is no /);
-  refused(move(dir, 'finish', '2027-03-01-a.md'), TAKEN);
-  assert.deepEqual(snapshot(dir), before);
-});
-
 test('the lock a stopped move leaves behind refuses every move until it is deleted', () => {
   const dir = list({
     '2027-03-01-a.md': check(),
@@ -854,9 +881,10 @@ test('the lock a stopped move leaves behind refuses every move until it is delet
     ['finish', '2027-03-01-b.md'],
     ['release', '2027-03-01-b.md', '2027-03-05'],
   ]) {
+    // Two moves at one moment are normal, so the retry comes before the delete.
     refused(
       move(dir, ...args),
-      /another move is under way.*\(EEXIST\).*delete .*\.moving/,
+      /another move is under way.*\(EEXIST\): run the command again; if it still refuses.*delete .*\.moving/,
     );
   }
   assert.deepEqual(snapshot(dir), before);

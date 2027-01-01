@@ -154,6 +154,8 @@ node .claude/scripts/follow-ups.mjs release <file> <YYYY-MM-DD>
 
 A move that is refused, for example because the name is taken, changes nothing, says why and exits 1. If `claim` moves the file but can't write `Claimed:`, it says so, and the file stays in `running/`, listed as `claim time unknown`.
 
+One move runs at a time: the script holds `.moving` in the list folder while it moves a check, so a second command run at that moment is refused. Run it again. A `.moving` that stays means a move stopped partway. Before deleting it, make sure no session is moving a check, then see which folder the check is in. A `claim` that stopped there may have left no `Claimed:` line, and a `release` may have left one behind.
+
 ### A stuck check
 
 A check claimed over 24 hours ago and never finished may have died halfway. Read the file, work out which steps ran, and ask the owner before running any step that writes. To take it over, `release` it to today and `claim` it again, so only one session can.
