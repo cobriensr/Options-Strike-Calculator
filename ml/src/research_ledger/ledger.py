@@ -20,7 +20,9 @@ A run is `exploratory`, unless `research_run` is given `plan=`: then it is
 commit, with that commit's code loaded and the plan's settings (`_confirm`), and
 it ends `error` unless the code it loaded by the finish was still that commit's
 (`_locked_code_problem`) and its daily rows cover every variant and holdout
-session a verdict needs.
+session a verdict needs. With `forward=True` too it is a `forward` run: it passes
+the same checks, needs the plan's counted confirmatory run, and records only the
+candidates picked from that run and the plan's rivals.
 
 Reports and results go in as files under the run's own key prefix. `Run.attach`
 reads a report's bytes at the call and scans a text file's bytes, and every file's
@@ -55,8 +57,8 @@ pandas, polars and numpy are never imported here. A value of one of their types 
 only reach this module if the caller already imported it, so the code asks
 `sys.modules` for each and recognises their values only when it is there. pyarrow
 is imported inside the functions that build the daily file. The plan modules, and
-numpy with them, are imported only inside the functions a confirmatory run reaches:
-the nightly image copies none of them.
+numpy with them, are imported only inside the functions a confirmatory or forward
+run reaches: the nightly image copies none of them.
 """
 
 from __future__ import annotations
@@ -95,9 +97,9 @@ from .redact import JsonValue
 from .store import LedgerError
 
 if TYPE_CHECKING:
-    from .plan import Plan
+    from .plan import LockedPlan, Plan
 
-Mode = Literal["exploratory", "scheduled", "confirmatory"]
+Mode = Literal["exploratory", "scheduled", "confirmatory", "forward"]
 DateLike = date | datetime | str
 
 _MESSAGE_LIMIT = 2000  # characters of an error message kept in finish.json
@@ -151,6 +153,11 @@ def _new_york() -> ZoneInfo:
     # Built on use, not at import: ZoneInfo reads its zone file when it is made,
     # and importing the package reads no file. ZoneInfo caches by name itself.
     return ZoneInfo("America/New_York")
+
+
+def _now() -> datetime:
+    """The current time, tz-aware UTC. This module reads the clock only here."""
+    return datetime.now(UTC)
 
 
 def _is_null(value: Any) -> bool:
@@ -987,7 +994,19 @@ def _read_summary(path: Path) -> bytes:
 
 # ── a run under a locked plan ───────────────────────────────────────────────
 #
-# Only a confirmatory run reaches these, so they import the plan modules inside.
+# Only a confirmatory or forward run reaches these, so they import the plan
+# modules inside.
+
+
+@dataclass(frozen=True)
+class _ForwardStart:
+    """What a forward run's own start checks established."""
+
+    locked_at: datetime  # R2's time of the plan object
+    counted_run_id: str  # the confirmatory run the candidates were picked from
+    candidates: tuple[str, ...]
+    # The sessions that opened after the lock, through the window's end.
+    eligible: tuple[date, ...]
 
 
 @dataclass(frozen=True)
@@ -998,15 +1017,17 @@ class _Confirmation:
     plan_sha256: str
     locked_sha: str
     git: dict[str, JsonValue]  # the state the checks passed on; start.json records it
-    holdout_sessions: tuple[date, ...]  # empty with no holdout
+    holdout_sessions: tuple[date, ...]  # empty with no holdout, and in forward mode
+    forward: _ForwardStart | None  # None for a confirmatory run
 
 
-def _refusal(why: str) -> LedgerError:
-    return LedgerError(f"confirmatory run refused: {why}")
+def _refusal(mode: Mode, why: str) -> LedgerError:
+    return LedgerError(f"{mode} run refused: {why}")
 
 
 def _confirm(
     ledger_store: store.LedgerStore,
+    mode: Mode,
     study: str,
     plan_id: str,
     *,
@@ -1014,105 +1035,188 @@ def _confirm(
     params: Mapping[str, JsonValue],
     seeds: list[int] | None,
 ) -> _Confirmation:
-    """Every check a confirmatory run passes before its start record, in order: the
-    plan object, its signature, the checkout's plan file, HEAD, the loaded modules,
-    a clean tree, the loaded code against the locked commit, then the run's window,
-    seeds and params. Any failure raises a `LedgerError`, with nothing written.
+    """Every check a run under a plan passes before its start record, in order. In
+    both modes: the plan object, its signature, the checkout's plan file, HEAD, the
+    loaded modules, a clean tree, the loaded code against the locked commit, the
+    seeds and the params. Then the mode's own checks (`_holdout_sessions`,
+    `_forward_start`). Any failure raises a `LedgerError`, with nothing written.
 
     The code is compared here as well as at the finish, because by then the study
     has read its holdout: a checkout with CRLF line endings, a gitignored module or
     one from a nested worktree would use the holdout up.
 
-    The holdout's sessions are read last, once HEAD is the locked commit and the
-    tree is clean, so the calendar they come from is that commit's own copy.
+    The session calendar is read only once HEAD is the locked commit and the tree
+    is clean, so the days come from that commit's own copy.
     """
-    from . import family, records, sessions, signing
+    from . import family, records, signing
     from . import plan as plan_module
 
     key = records.plan_key(study, plan_id)
-    if ledger_store.head(key) is None:
-        raise _refusal(f"no locked plan at {key}")
+    info = ledger_store.head(key)
+    if info is None:
+        raise _refusal(mode, f"no locked plan at {key}")
     try:
         stored = json.loads(ledger_store.get(key))
     except (ValueError, RecursionError):
-        raise _refusal(f"{key} is not JSON") from None
+        raise _refusal(mode, f"{key} is not JSON") from None
     locked = plan_module.parse_plan_object(stored, study=study, plan_id=plan_id)
 
     if ledger_store.head(constants.SIGNER_KEY) is None:
-        raise _refusal("no signer key is stored, so no plan can be verified")
+        raise _refusal(mode, "no signer key is stored, so no plan can be verified")
     signer = ledger_store.get(constants.SIGNER_KEY)
     message = signing.lock_message(
         study, plan_id, locked.plan_sha256, locked.locked_sha
     )
     if not signing.verify(message, locked.signature, signer):
-        raise _refusal(f"the signature of {key} does not verify")
+        raise _refusal(mode, f"the signature of {key} does not verify")
 
     where = f"ml/plans/{study}/{plan_id}.yaml"
     try:
         text = (constants.REPO_ROOT / where).read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as error:
-        raise _refusal(f"{where} cannot be read ({type(error).__name__})") from None
+        why = f"{where} cannot be read ({type(error).__name__})"
+        raise _refusal(mode, why) from None
     if plan_module.plan_sha256(plan_module.parse_plan(text)) != locked.plan_sha256:
-        raise _refusal(f"{where} is not the locked plan: its plan_sha256 differs")
+        why = f"{where} is not the locked plan: its plan_sha256 differs"
+        raise _refusal(mode, why)
 
     state = _git_state()
     if state["head"] != locked.locked_sha:
         raise _refusal(
+            mode,
             f"HEAD is {str(state['head'])[:12]}, not the locked commit "
             f"{locked.locked_sha[:12]}: run from its checkout "
-            "(python -m research_ledger checkout)"
+            "(python -m research_ledger checkout)",
         )
     foreign = _foreign_modules()
     if foreign:
         raise _refusal(
+            mode,
             "modules are loaded from outside this checkout and the interpreter's "
-            f"own install: {', '.join(foreign)}"
+            f"own install: {', '.join(foreign)}",
         )
     if not family._is_clean(state):
         raise _refusal(
+            mode,
             f"the tree is not clean outside {', '.join(constants.OUTPUT_PATHS)} "
-            "(see git status), or git could not say"
+            "(see git status), or git could not say",
         )
     problem = _locked_code_problem(locked.locked_sha)
     if problem is not None:
         raise _refusal(
-            f"{problem} (files must match byte for byte, so CRLF line endings differ)"
+            mode,
+            f"{problem} (files must match byte for byte, so CRLF line endings differ)",
         )
 
     plan = locked.plan
-    holdout = plan.holdout
-    end = (holdout or plan.tune).end
-    if window != (plan.tune.start, end):
-        raise _refusal(f"declared_window must be {plan.tune.start} to {end}")
     if (seeds or []) != list(plan.seeds):
-        raise _refusal("the seeds are not the plan's")
-    _check_params(plan, params)
+        raise _refusal(mode, "the seeds are not the plan's")
+    _check_params(mode, plan, params)
+
+    holdout_sessions: tuple[date, ...] = ()
+    forward = None
+    if mode == "forward":
+        forward = _forward_start(ledger_store, locked, info.last_modified, window)
+    else:
+        holdout_sessions = _holdout_sessions(plan, window)
     return _Confirmation(
         plan=plan,
         plan_sha256=locked.plan_sha256,
         locked_sha=locked.locked_sha,
         git=state,
-        holdout_sessions=()
-        if holdout is None
-        else tuple(sessions.trading_days(holdout.start, holdout.end)),
+        holdout_sessions=holdout_sessions,
+        forward=forward,
     )
 
 
-def _check_params(plan: Plan, params: Mapping[str, JsonValue]) -> None:
+def _holdout_sessions(
+    plan: Plan, window: tuple[date | None, date | None]
+) -> tuple[date, ...]:
+    """Confirmatory mode's own checks: the window is the plan's history, from the
+    tune start to the holdout's end (the tune's with no holdout). Returns the
+    holdout's sessions."""
+    from . import sessions
+
+    holdout = plan.holdout
+    end = (holdout or plan.tune).end
+    if window != (plan.tune.start, end):
+        why = f"declared_window must be {plan.tune.start} to {end}"
+        raise _refusal("confirmatory", why)
+    if holdout is None:
+        return ()
+    return tuple(sessions.trading_days(holdout.start, holdout.end))
+
+
+def _forward_start(
+    ledger_store: store.LedgerStore,
+    locked: LockedPlan,
+    locked_at: datetime,
+    window: tuple[date | None, date | None],
+) -> _ForwardStart:
+    """Forward mode's own checks, in order: the plan's fill check is one this code
+    knows, the window, and a counted confirmatory run to pick the candidates from.
+    `locked`'s signature has verified: `forward_candidates` takes it on trust.
+
+    The window starts at the tune start, as a confirmatory run's does, so a study
+    can read the history its features need; only the eligible sessions, all after
+    the lock, are for the sets and the verdict. It ends on or before the last
+    session that has closed, so no session still trading can pass for one with no
+    trade.
+    """
+    from . import family, fills, forward, sessions
+
+    plan = locked.plan
+    # `parse_plan_object` never runs `check_policy`, so a stored plan can name a
+    # check that does not exist.
+    if plan.fill_check not in fills._CHECKS:
+        why = f"the plan's fill check {plan.fill_check!r:.80} is not known"
+        raise _refusal("forward", why)
+    start, end = window
+    if start != plan.tune.start:
+        why = f"declared_window must start at {plan.tune.start}"
+        raise _refusal("forward", why)
+    if end is None:
+        raise _refusal("forward", "declared_window needs an end")
+    now = _now()
+    # `end` is on or before the last closed session exactly when a session from
+    # `end` on has closed.
+    since = sessions.trading_days(end, now.astimezone(_new_york()).date())
+    if not any(family._new_york_close(day) < now for day in since):
+        why = f"declared_window ends {end}, after the last session that has closed"
+        raise _refusal("forward", why)
+    try:
+        picked = family.forward_candidates(ledger_store, locked, locked_at)
+    except store.LedgerUnavailable:
+        raise  # R2 failed, which says nothing about the runs
+    except LedgerError as error:
+        raise _refusal("forward", str(error)) from error
+    # From the lock's day: no earlier one opened after the lock, and a tune start
+    # can lie before the first year of the holiday table.
+    days = sessions.trading_days(forward.lock_day(locked_at), end)
+    return _ForwardStart(
+        locked_at=locked_at,
+        counted_run_id=picked.run.run_id,
+        candidates=picked.names,
+        eligible=forward.eligible_sessions(locked_at, days),
+    )
+
+
+def _check_params(mode: Mode, plan: Plan, params: Mapping[str, JsonValue]) -> None:
     """The run's params are the plan's (plan decision P4): each pinned one is there
     and equal as canonical JSON, so 5 and 5.0 differ, and any other is listed in
     `unpinned_params`, because studies pass `vars(args)` with this machine's paths
     in it. A refusal names a key, never a value."""
     for key, pinned in plan.params.items():
         if key not in params:
-            raise _refusal(f"the pinned param {key!r:.80} is missing")
+            raise _refusal(mode, f"the pinned param {key!r:.80} is missing")
         if _canonical_json({key: params[key]}) != _canonical_json({key: pinned}):
-            raise _refusal(f"the param {key!r:.80} differs from the plan's")
+            raise _refusal(mode, f"the param {key!r:.80} differs from the plan's")
     for key in params:
         if key not in plan.params and key not in plan.unpinned_params:
             raise _refusal(
+                mode,
                 f"the param {key!r:.80} is not one the plan pins or lists in "
-                "unpinned_params"
+                "unpinned_params",
             )
 
 
@@ -1327,7 +1431,7 @@ class Run:
         self.run_id = run_id
         self.study = study
         self.mode = mode
-        self._confirmation = confirmation  # set for a confirmatory run only
+        self._confirmation = confirmation  # set for a run under a plan only
         self._window = window
         self._store = ledger_store
         self._attach_root = attach_root  # a scheduled run's one root, resolved
@@ -1434,16 +1538,25 @@ class Run:
     def _check_room_for(self, name: str) -> None:
         """A confirmatory run records at most the plan's `max_variants` names, and
         at most `max_variants - len(rivals)` that are not rivals, so that a skipped
-        rival cannot give its slot to one more candidate."""
+        rival cannot give its slot to one more candidate. A forward run records only
+        its candidates and the rivals, so it tries nothing new on forward
+        sessions."""
         if self._confirmation is None:
             return
         plan = self._confirmation.plan
+        rivals = dict(plan.rivals)
+        forward = self._confirmation.forward
+        if forward is not None:
+            if name in rivals or name in forward.candidates:
+                return
+            raise LedgerError(
+                f"variant {name!r} is not a forward candidate or rival of the plan"
+            )
         if len(self._variants) >= plan.max_variants:
             raise LedgerError(
                 f"variant {name!r} is one too many: the plan's max_variants is "
                 f"{plan.max_variants}"
             )
-        rivals = dict(plan.rivals)
         room = plan.max_variants - len(rivals)
         taken = sum(known not in rivals for known in self._variants)
         if name not in rivals and taken >= room:
@@ -1781,7 +1894,7 @@ class Run:
         or an attachment whose name, or text, holds a secret value known by now
         (one that entered the environment after the file was attached). A name
         becomes part of the R2 key, so every name is checked, text or not.
-        `with_daily` is False for a confirmatory run that failed its code check.
+        `with_daily` is False for a run under a plan that failed its code check.
         """
         daily = self._daily_file(known, error) if with_daily else None
         files = [] if daily is None else [daily]
@@ -1842,7 +1955,7 @@ class Run:
     def _finish(self, error: BaseException | None) -> None:
         """Finish a run whose body ended with `error` (None: it returned).
 
-        Every confirmatory run checks its code here, however its body ended,
+        Every run under a plan checks its code here, however its body ended,
         because a study may import modules after the start.
         """
         if self._confirmation is None:
@@ -1859,7 +1972,7 @@ class Run:
         self, error: BaseException | None, code_check: str | None
     ) -> None:
         """Upload the run's files, then write finish.json. `code_check` is None
-        outside confirmatory mode.
+        for a run under no plan.
 
         A file that fails to upload stops the uploads and ends the run `error`;
         finish.json is still written and lists the files that landed. A finish.json
@@ -1907,7 +2020,7 @@ class Run:
                 "observed_window": self._observed_window(),
                 "modules": cast(JsonValue, _repo_modules()),
                 "attachments": landed,
-                "client_time_utc": utc_text(datetime.now(UTC)),
+                "client_time_utc": utc_text(_now()),
             }
             if code_check is not None:
                 # Redacted before it is cut, as the message is.
@@ -2052,8 +2165,9 @@ def _recorded_run(
     checked: open the store, check the lock, put `start.json`, run the body, put
     `finish.json`. `child_environ` is the environment of the child process that
     this run records: its secrets are known to the run, with this process's own
-    winning where both name a value. With `plan_id` the run is confirmatory: the
-    plan's checks come first (`_confirm`), and a failed lock check refuses it."""
+    winning where both name a value. With `plan_id` the run is under a plan,
+    `confirmatory` or `forward` as `mode` says: the plan's checks come first
+    (`_confirm`), and a failed lock check refuses it."""
     global _active
     environ = dict(os.environ)  # what `known` was read from, for `_learn_secrets`
     known = redact.secret_values()
@@ -2065,6 +2179,7 @@ def _recorded_run(
         if plan_id is None
         else _confirm(
             ledger_store,
+            mode,
             slug,
             plan_id,
             window=window,
@@ -2076,15 +2191,16 @@ def _recorded_run(
     if not lock_verified:
         if confirmation is not None:
             raise _refusal(
+                mode,
                 "the lock check failed: ledger objects can be overwritten "
-                "(run verify-lock)"
+                "(run verify-lock)",
             )
         _say(
             "WARNING the lock check failed: ledger objects can be overwritten "
             "(run verify-lock)"
         )
 
-    moment = datetime.now(UTC)
+    moment = _now()
     run = Run(
         run_id=mint_run_id(moment),
         study=slug,
@@ -2119,6 +2235,13 @@ def _recorded_run(
     if confirmation is not None:
         start["plan_id"] = plan_id
         start["plan_sha256"] = confirmation.plan_sha256
+        found = confirmation.forward
+        if found is not None:
+            start["forward"] = {
+                "locked_at_utc": utc_text(found.locked_at),
+                "counted_run_id": found.counted_run_id,
+                "candidates": cast(JsonValue, list(found.candidates)),
+            }
     put_record(ledger_store, f"{run._key_prefix}start.json", start, known)
 
     _active = run
@@ -2182,12 +2305,18 @@ def research_run(
     declared_window: tuple[DateLike | None, DateLike | None],
     seed: int | Sequence[int] | None,
     plan: str | None = None,
+    forward: bool = False,
 ) -> Iterator[Run]:
     """Record a study run: `start.json` before the body, `finish.json` after it.
 
     With `plan`, a plan id of this study, the run is confirmatory: before anything
     is written the locked plan must verify, the checkout must be its locked commit,
     clean, and the window, params and seed must be the plan's (`_confirm`).
+
+    With `forward=True` as well it is a forward run, and `plan` is required. It
+    passes the same checks, except that its window starts at the plan's tune start
+    and ends on a session that has closed, and the plan needs a counted
+    confirmatory run, from which its candidates are picked (`_forward_start`).
 
     1. Validate the slug and check it is in `registry.STUDIES`, then validate the
        window and the params and read the seed; any failure raises here, before
@@ -2206,7 +2335,7 @@ def research_run(
     body's exception still propagates, with a note; a clean body, a
     `sys.exit(0)` included, raises the failure instead.
 
-    A confirmatory run differs in two places: a failed lock check refuses it, and
+    A run under a plan differs in two places: a failed lock check refuses it, and
     when its code check does not pass at the finish, `daily.parquet` is not
     uploaded.
 
@@ -2226,6 +2355,8 @@ def research_run(
         raise LedgerError(
             f"plan id {str(plan)[:60]!r} must match {constants.PLAN_ID_RE.pattern}"
         )
+    if forward and plan is None:
+        raise LedgerError("forward=True needs plan=: only a locked plan runs forward")
     parent_id = os.environ.get(constants.PARENT_RUN_ENV)
     if parent_id is not None:
         if plan is not None:
@@ -2235,7 +2366,9 @@ def research_run(
         with _child_run(slug, window, parent_id) as run:
             yield run
         return
-    mode: Mode = "exploratory" if plan is None else "confirmatory"
+    mode: Mode = "exploratory"
+    if plan is not None:
+        mode = "forward" if forward else "confirmatory"
     arguments = [str(argument) for argument in sys.argv]
     with _recorded_run(
         slug, mode, arguments, recorded_params, window, seeds, None, plan_id=plan
