@@ -515,6 +515,26 @@ def test_the_reasons_a_run_is_not_accountable(changes, lock, reasons):
     assert found == reasons
 
 
+def test_counted_run_takes_the_first_ok_passed_accountable_run_in_start_order():
+    def at(hours: int) -> datetime:
+        return STARTED + timedelta(hours=hours)
+
+    errored = own_run("own-1", started=at(0), status="error")
+    unchecked = own_run("own-2", started=at(1), code_check="failed: load.py")
+    first = own_run("own-3", started=at(2))
+    later = own_run("own-4", started=at(3))
+    dirty = own_run("own-0", started=at(0), clean=False)  # not accountable
+    # Listed out of order: the start decides, not the place in the list.
+    runs = [later, first, unchecked, errored, dirty]
+
+    found = family.counted_run(runs, STUDY, PLAN_ID, locked(a_plan()), LOCKED_AT)
+
+    assert found is first
+    none = [errored, unchecked, dirty]
+    assert family.counted_run(none, STUDY, PLAN_ID, locked(a_plan()), LOCKED_AT) is None
+    assert family.counted_run(runs, STUDY, PLAN_ID, None, None) is None
+
+
 def test_a_run_started_before_the_lock_is_not_accountable():
     early = own_run(started=LOCKED_AT - timedelta(seconds=1))
     later = a_run("later")

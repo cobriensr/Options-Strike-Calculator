@@ -15,10 +15,10 @@ while there is one, every Summary and every m warns that m may be understated, a
 with it the holdout and the verdict. A counted plan shows its text, lock time,
 locked SHA and signature, its family's plans, m and the forward threshold, the
 holdout register and the historical verdict. That verdict is computed from the
-daily file of the plan's first accountable run (`family.accountable`) that ended
-`ok` with `code_check` passed, the run that also cuts the holdout (rulings R11 and
-R12). A confirmatory run the report cannot account for is listed with why, is never
-the verdict's run, and is a problem.
+daily file of the plan's counted run (`family.counted_run`: the first accountable
+run that ended `ok` with `code_check` passed), which also cuts the holdout (rulings
+R11 and R12). A confirmatory run the report cannot account for is listed with why,
+is never the verdict's run, and is a problem.
 
 This is the owner's check before a finding is traded: it shows every run behind a
 study and how many candidates they tried. The text is markdown-shaped and is
@@ -45,7 +45,6 @@ still gets its section.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import unicodedata
@@ -56,7 +55,7 @@ from datetime import datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from . import constants, family, ledger, records, sessions, store, verdict
+from . import constants, family, ledger, records, store, verdict
 from . import plan as plan_module
 
 _MODES = ("exploratory", "scheduled", "confirmatory")
@@ -222,37 +221,6 @@ def _observed_window_of(finish: dict[str, Any] | None) -> str | None:
     return f"{first} to {last}"
 
 
-def _params_key(params: dict[str, Any]) -> str | None:
-    """A digest of a variant's params, equal for equal params whatever their key
-    order. A digest and not the text, so the tally holds 32 bytes for each
-    distinct set of params."""
-    try:
-        text = json.dumps(params, sort_keys=True)
-    except (TypeError, ValueError, RecursionError):
-        return None
-    return hashlib.sha256(text.encode("ascii")).hexdigest()
-
-
-def _variants_of(finish: dict[str, Any] | None) -> list[tuple[str, str]] | None:
-    """(name, params digest) of each variant, or None when the list is not what
-    the helper writes."""
-    value = records.field_of(finish, "variants")
-    if not isinstance(value, list):
-        return None
-    found: list[tuple[str, str]] = []
-    for item in value:
-        if not isinstance(item, dict):
-            return None
-        name, params = item.get("name"), item.get("params")
-        if not isinstance(name, str) or not isinstance(params, dict):
-            return None
-        key = _params_key(params)
-        if key is None:
-            return None
-        found.append((name, key))
-    return found
-
-
 def _metrics_of(finish: dict[str, Any] | None) -> list[str] | None:
     """One `  - key: value` line a metric, by key; None when `metrics` is not a
     mapping. A string prints as it is and any other value as JSON."""
@@ -289,16 +257,6 @@ def _attachments_of(finish: dict[str, Any] | None) -> list[str] | None:
             return None
         shown.append(f"{inline(name)} ({size} bytes)")
     return shown
-
-
-def _daily_sha_of(finish: dict[str, Any] | None) -> str | None:
-    """The sha256 the finish lists for the daily file; None when it lists none."""
-    value = records.field_of(finish, "attachments")
-    for item in value if isinstance(value, list) else []:
-        if isinstance(item, dict) and item.get("name") == constants.DAILY_NAME:
-            digest = item.get("sha256")
-            return digest if isinstance(digest, str) else None
-    return None
 
 
 def _error_of(
@@ -426,7 +384,7 @@ def _render_run(
     )
     section.add("seeds", _seeds_of(start))
 
-    found = None if missing else _variants_of(finish)
+    found = None if missing else records.variants_of(finish)
     if missing or found is None:
         section.add("variants", _NO_FINISH if missing else None)
     else:
@@ -492,7 +450,8 @@ def _render_run(
         runs.facts.append(facts)
         if facts.mode == "confirmatory":
             names = None if found is None else tuple(name for name, _ in found)
-            runs.confirmatory.append(_Confirmatory(facts, names, _daily_sha_of(finish)))
+            digest = records.daily_sha256_of(finish)
+            runs.confirmatory.append(_Confirmatory(facts, names, digest))
     return section.lines
 
 
@@ -611,51 +570,6 @@ def _later_lines(first: _Confirmatory, later: list[_Confirmatory]) -> list[str]:
     return lines
 
 
-def _historical_verdict(
-    ledger_store: store.LedgerStore,
-    plan: plan_module.Plan,
-    holdout: plan_module.Window,
-    run: _Confirmatory,
-    *,
-    seen: bool,
-) -> verdict.HistoricalVerdict:
-    """The verdict on the plan's holdout from `run`'s daily file. What stops it is
-    a `LedgerError`; `LedgerUnavailable` means R2 failed.
-
-    `head` goes first, because `get` answers a missing key as it answers an outage.
-    """
-    key = records.run_key(
-        run.facts.study, run.facts.run_id, f"files/{constants.DAILY_NAME}"
-    )
-    if ledger_store.head(key) is None:
-        raise store.LedgerError("daily file missing")
-    body = ledger_store.get(key)
-    if run.daily_sha256 is None:
-        raise store.LedgerError("its finish record lists no daily.parquet")
-    if hashlib.sha256(body).hexdigest() != run.daily_sha256:
-        raise store.LedgerError("daily.parquet is not the file its finish record lists")
-    if run.variants is None:
-        raise store.LedgerError("the variants of its finish record cannot be read")
-    rule = verdict.RULES.get(plan.rule)  # an unknown rule is the verdict's to name
-    if rule is not None and rule.bootstrap and not plan.seeds:
-        raise store.LedgerError("the rule bootstraps and the plan gives no seed")
-    return verdict.historical_verdict(
-        verdict.read_daily(body),
-        rule=plan.rule,
-        thresholds=plan.thresholds,
-        hit_threshold_pct=plan_module.hit_threshold_pct(plan),
-        correction=plan.correction,
-        candidates=plan_module.candidates(plan, run.variants),
-        rivals=[name for name, _ in plan.rivals],
-        holdout_sessions=sessions.trading_days(holdout.start, holdout.end),
-        # A bootstrap rule draws from the plan's first seed, and one with none was
-        # refused above. A rule that draws no bootstrap reads no seed, so a plan
-        # of one may give none and 0 stands in.
-        seed=plan.seeds[0] if plan.seeds else 0,
-        seen=seen,
-    )
-
-
 def _correction_text(correction: verdict.Correction) -> str:
     if correction.method != "bh":
         return f"correction {correction.method}"
@@ -706,8 +620,14 @@ def _verdict_lines(
         return ["- historical verdict: no confirmatory run yet"], 0
     run_id = first.facts.run_id
     try:
-        result = _historical_verdict(
-            ledger_store, locked.plan, holdout, first, seen=seen
+        result = family.historical_verdict_of(
+            ledger_store,
+            locked.plan,
+            study=first.facts.study,
+            run_id=run_id,
+            daily_sha256=first.daily_sha256,
+            variants=first.variants,
+            seen=seen,
         )
     except store.LedgerUnavailable:
         raise
@@ -769,15 +689,11 @@ def _counted_section(
             odd.append((run.facts, "; ".join(why)))
         else:
             accounted.append(run)
-    # The run that cuts the holdout: `accounted` is in start order.
-    first = next(
-        (
-            run
-            for run in accounted
-            if run.facts.status == "ok" and run.facts.code_check == "passed"
-        ),
-        None,
+    counted = family.counted_run(
+        [run.facts for run in accounted], view.study, view.plan_id, locked, locked_at
     )
+    first = next((run for run in accounted if run.facts is counted), None)
+    # `accounted` is in start order, so the later runs are the ones after it.
     later = [] if first is None else accounted[accounted.index(first) + 1 :]
     judged, failed = _verdict_lines(
         ledger_store,

@@ -17,13 +17,15 @@ The package's image files never import this module (`nightly/Dockerfile`).
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from . import constants, records, store
+from . import constants, records, sessions, store, verdict
+from . import plan as plan_module
 from .plan import LockedPlan, Plan
 
 _FORWARD_ALPHA = 0.05  # over the family's m, the forward p a candidate must reach
@@ -186,6 +188,83 @@ def accountable(
     return not unaccountable_reasons(run, study, plan_id, locked, locked_at)
 
 
+# ── a plan's counted run ────────────────────────────────────────────────────
+
+
+def counted_run(
+    runs: Sequence[RunFacts],
+    study: str,
+    plan_id: str,
+    locked: LockedPlan | None,
+    locked_at: datetime | None,
+) -> RunFacts | None:
+    """The plan's run that counts: the first by start that is accountable, ended
+    `ok` and has `code_check` passed; None when there is none yet. The historical
+    verdict reads its daily file, and its start cuts the holdout."""
+    return min(
+        (
+            run
+            for run in runs
+            if run.status == "ok"
+            and run.code_check == "passed"
+            and accountable(run, study, plan_id, locked, locked_at)
+        ),
+        key=lambda run: (run.started, run.run_id),  # as a listing orders them
+        default=None,
+    )
+
+
+def historical_verdict_of(
+    ledger_store: store.LedgerStore,
+    plan: Plan,
+    *,
+    study: str,
+    run_id: str,
+    daily_sha256: str | None,
+    variants: Sequence[str] | None,
+    seen: bool,
+) -> verdict.HistoricalVerdict:
+    """The verdict on the plan's holdout from the daily file of run `run_id` of
+    `study`, checked against what that run's finish record lists: `daily_sha256`
+    and `variants`, each None when the record does not give it. With no holdout
+    the label is `n/a`, after the same checks. What stops it is a `LedgerError`;
+    `LedgerUnavailable` means R2 failed.
+
+    `head` goes first, because `get` answers a missing key as it answers an outage.
+    """
+    key = records.run_key(study, run_id, f"files/{constants.DAILY_NAME}")
+    if ledger_store.head(key) is None:
+        raise store.LedgerError("daily file missing")
+    body = ledger_store.get(key)
+    if daily_sha256 is None:
+        raise store.LedgerError("its finish record lists no daily.parquet")
+    if hashlib.sha256(body).hexdigest() != daily_sha256:
+        raise store.LedgerError("daily.parquet is not the file its finish record lists")
+    if variants is None:
+        raise store.LedgerError("the variants of its finish record cannot be read")
+    rule = verdict.RULES.get(plan.rule)  # an unknown rule is the verdict's to name
+    if rule is not None and rule.bootstrap and not plan.seeds:
+        raise store.LedgerError("the rule bootstraps and the plan gives no seed")
+    holdout = plan.holdout
+    return verdict.historical_verdict(
+        verdict.read_daily(body),
+        rule=plan.rule,
+        thresholds=plan.thresholds,
+        hit_threshold_pct=plan_module.hit_threshold_pct(plan),
+        correction=plan.correction,
+        candidates=plan_module.candidates(plan, variants),
+        rivals=[name for name, _ in plan.rivals],
+        holdout_sessions=None
+        if holdout is None
+        else sessions.trading_days(holdout.start, holdout.end),
+        # A bootstrap rule draws from the plan's first seed, and one with none was
+        # refused above. A rule that draws no bootstrap reads no seed, so a plan
+        # of one may give none and 0 stands in.
+        seed=plan.seeds[0] if plan.seeds else 0,
+        seen=seen,
+    )
+
+
 # ── families ────────────────────────────────────────────────────────────────
 
 
@@ -299,11 +378,10 @@ def holdout_status(
     """Whether the plan's holdout was seen before it is judged, with every reason.
 
     A look is a run of the family that read a holdout date and started before the
-    cut. The cut is the start of the plan's first accountable run that ended `ok`
-    with a finish saying the locked code ran (`code_check` passed); with none yet,
-    every run is before it. The plan's own accountable runs are no look when their
-    finish says that, or when they left no finish: running the locked code again
-    gives the same answer.
+    cut. The cut is the start of the plan's counted run (`counted_run`): with none
+    yet, every run is before it. The plan's own accountable runs are no look when
+    their finish says the locked code ran (`code_check` passed), or when they left
+    no finish: running the locked code again gives the same answer.
     """
     holdout = plan.holdout
     if holdout is None:
@@ -317,14 +395,8 @@ def holdout_status(
         reasons.append(
             f"holdout starts {holdout.start}, before the ledger epoch {epoch}"
         )
-    cut = min(
-        (
-            run.started
-            for run in runs
-            if run.status == "ok" and run.code_check == "passed" and ran_as_locked(run)
-        ),
-        default=None,
-    )
+    counted = counted_run(runs, plan.study, plan.plan_id, locked, locked_at)
+    cut = None if counted is None else counted.started
     for run in runs:
         if not in_family(run, family) or (cut is not None and run.started >= cut):
             continue

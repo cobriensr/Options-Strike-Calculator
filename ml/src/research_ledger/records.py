@@ -30,6 +30,7 @@ The package's image files never import this module (`nightly/Dockerfile`).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -471,6 +472,47 @@ def word(record: dict[str, Any] | None, name: str) -> str | None:
     value = field_of(record, name)
     if isinstance(value, str) and _WORD_RE.fullmatch(value):
         return value
+    return None
+
+
+def _params_key(params: dict[str, Any]) -> str | None:
+    """A digest of a variant's params, equal for equal params whatever their key
+    order. A digest and not the text, so the tally holds 32 bytes for each
+    distinct set of params."""
+    try:
+        text = json.dumps(params, sort_keys=True)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def variants_of(finish: dict[str, Any] | None) -> list[tuple[str, str]] | None:
+    """(name, params digest) of each variant, or None when the list is not what
+    the helper writes."""
+    value = field_of(finish, "variants")
+    if not isinstance(value, list):
+        return None
+    found: list[tuple[str, str]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            return None
+        name, params = item.get("name"), item.get("params")
+        if not isinstance(name, str) or not isinstance(params, dict):
+            return None
+        key = _params_key(params)
+        if key is None:
+            return None
+        found.append((name, key))
+    return found
+
+
+def daily_sha256_of(finish: dict[str, Any] | None) -> str | None:
+    """The sha256 the finish lists for the daily file; None when it lists none."""
+    value = field_of(finish, "attachments")
+    for item in value if isinstance(value, list) else []:
+        if isinstance(item, dict) and item.get("name") == constants.DAILY_NAME:
+            digest = item.get("sha256")
+            return digest if isinstance(digest, str) else None
     return None
 
 
