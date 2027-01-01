@@ -134,11 +134,14 @@ Single asyncio process:
    of at most `WS_MAX_CHANNELS_PER_CONN` (45, under UW's 50-per-connection
    cap). A shard holds one per-ticker family, and the global channels fold
    into the first shard with room. The IV channels (`iv_term_structure:` and
-   `interpolated_iv:`, `SNAPSHOT_FAMILIES` in `src/config.py`) are the
+   `interpolated_iv:`, `SNAPSHOT_FAMILIES` in `src/config.py`) are one
    exception: after the globals, they join as one group the first family shard
    that has room for all of them and no `periscope:` channel, else they get a
-   shard of their own. With the production list that gives 7 sockets, then 2
-   mirror sockets (below), 9 in all:
+   shard of their own. The `net_flow` mirror is the other: with
+   `WS_REDUNDANT_NET_FLOW` at `shadow` or `live`, `net_flow:QQQ`, `SPX`, `SPXW`
+   and `SPY` are also joined, as one group, on a trade mirror shard that has room
+   for all of them. With the production list that gives 7 sockets, then 2 mirror
+   sockets (below), 9 in all:
 
    | Socket  | Channels                                                | Count |
    | ------- | ------------------------------------------------------- | ----- |
@@ -1702,7 +1705,7 @@ at boot, not at first use.
 | `WS_CHANNELS`                                  | no             | Comma-separated; default `flow-alerts`. Tokens: exact channels (`flow-alerts`, `off_lit_trades`, `futures_trades`, `futures_blocks`, `iv_term_structure:SPX`, `iv_term_structure:SPXW`, `interpolated_iv:SPX`), per-ticker channels (`option_trades:<T>`, `net_flow:<T>`, `gex_strike_expiry:<T>`, `periscope:SPX`), or the shorthands `option_trades_lottery`, `net_flow_lottery`, `gex_strike_expiry_lottery`. An unknown token or an empty list fails the boot |
 | `WS_MAX_CHANNELS_PER_CONN`                     | no             | Default 45. Channels per socket (UW caps at 50). The socket count, mirrors included, must be 10 or fewer (UW's per-token cap) or the boot fails                                                                                                                                                                                                      |
 | `WS_REDUNDANT_OPTION_TRADES`                   | no             | Default `true`. Kill switch for the mirror sockets (below). `false` restores the sockets from before them (7 with Periscope) and idles the dedupe, with no code change; a redeploy applies it                                                                                                                                                                         |
-| `WS_REDUNDANT_NET_FLOW`                        | no             | Default `off`. `shadow` or `live` (any case) joins `net_flow:QQQ`, `SPX`, `SPXW` and `SPY` a second time, on a trade mirror socket. Any other value reads as `off` and files the `WS_REDUNDANT_NET_FLOW not understood` Sentry error. A change restarts uw-stream: make it in a uw-stream window. It exists so a variable, not a code change, can promote or undo the mirror if UW treats a twice-joined `net_flow` channel unlike an `option_trades` one |
+| `WS_REDUNDANT_NET_FLOW`                        | no             | Default `off`. `shadow` or `live` (any case) joins `net_flow:QQQ`, `SPX`, `SPXW` and `SPY` a second time, on a trade mirror socket. With no trade mirror, or no room on one, the four are left out and boot files a `uw-stream net_flow mirror skipped` Sentry error. Any other value reads as `off` and files the `WS_REDUNDANT_NET_FLOW not understood` Sentry error. A change restarts uw-stream: make it in a uw-stream window. It exists so a variable, not a code change, can promote or undo the mirror if UW treats a twice-joined `net_flow` channel unlike an `option_trades` one |
 | `WS_RECEIVE_QUEUE_SIZE`                        | no             | Default 10000. Buffer between connectors and router. Read from the process environment only                                                                                                                                                                                                                                                          |
 | `WS_QUEUE_SIZE`                                | no             | Default 50000 (per handler queue). The shared `option_trades` handler ignores it: 200000, with two writers (see Queue size and writers).                                                                                                                                                                                                             |
 | `WS_BATCH_SIZE`                                | no             | Default 500 rows                                                                                                                                                                                                                                                                                                                                     |

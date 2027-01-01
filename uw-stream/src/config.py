@@ -8,7 +8,7 @@ development can override via `.env`.
 from __future__ import annotations
 
 from collections import Counter
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings
@@ -170,6 +170,9 @@ _NET_FLOW_PREFIX = "net_flow:"
 # union of ``rollups.NET_FLOW_SOURCES``. Spec:
 # docs/superpowers/specs/2026-12-29-net-flow-mirror-socket-design.md.
 NET_FLOW_MIRROR_TICKERS: tuple[str, ...] = ("QQQ", "SPX", "SPXW", "SPY")
+
+# The values ``WS_REDUNDANT_NET_FLOW`` is understood as (``Settings.net_flow_mirror_mode``).
+_NetFlowMirrorMode = Literal["off", "shadow", "live"]
 
 # The families of UW's live IV feeds: a few channels, each updated at most every ~5 s.
 # ``iv_term_structure`` sends an expiry only when its values change, ``interpolated_iv``
@@ -628,20 +631,20 @@ class Settings(BaseSettings):
                 return
 
     @property
-    def net_flow_mirror_mode(self) -> Literal["off", "shadow", "live"]:
-        """``ws_redundant_net_flow`` read as a mode: ``off`` unless ``shadow`` or ``live``."""
-        match self.ws_redundant_net_flow.strip().lower():
-            case "shadow":
-                return "shadow"
-            case "live":
-                return "live"
-            case _:
-                return "off"
+    def _net_flow_switch(self) -> _NetFlowMirrorMode | None:
+        """``ws_redundant_net_flow``, stripped and lowercased, as a mode; ``None`` if it is none."""
+        value = self.ws_redundant_net_flow.strip().lower()
+        return next((mode for mode in get_args(_NetFlowMirrorMode) if mode == value), None)
+
+    @property
+    def net_flow_mirror_mode(self) -> _NetFlowMirrorMode:
+        """The switch as a mode; ``off`` for a value that is none of the three."""
+        return self._net_flow_switch or "off"
 
     @property
     def net_flow_mirror_setting_understood(self) -> bool:
-        """Whether the stripped, lowercased ``ws_redundant_net_flow`` is one of the three modes."""
-        return self.ws_redundant_net_flow.strip().lower() in ("off", "shadow", "live")
+        """Whether the switch's value is one of the three modes."""
+        return self._net_flow_switch is not None
 
     @property
     def net_flow_mirror_wanted(self) -> frozenset[str]:
