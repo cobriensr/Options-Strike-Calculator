@@ -105,6 +105,8 @@ test.describe('Panel reorder modal', () => {
 });
 
 test.describe('Panel reorder modal — a11y scan', () => {
+  // Only the axe scan is limited (false positives elsewhere, see
+  // a11y-automated.spec.ts). The drag-UI tests above are not skipped.
   test.skip(({ browserName }) => browserName !== 'chromium', 'Chromium only');
 
   test('open modal has no critical axe violations', async ({ page }) => {

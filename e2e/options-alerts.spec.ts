@@ -149,12 +149,12 @@ test.describe('Options Alerts view', () => {
     await expect(page.getByText(/need live market context/i)).toBeVisible();
   });
 
-  // Axe scans run on Chromium only — Firefox/WebKit report false positives due
-  // to rendering differences in how they expose ARIA attributes.
   test('alerts view (gated) has no critical a11y violations', async ({
     page,
     browserName,
   }) => {
+    // Axe scan: Firefox/WebKit report false positives due to rendering
+    // differences in how they expose ARIA attributes.
     test.skip(browserName !== 'chromium', 'Chromium only');
 
     await page

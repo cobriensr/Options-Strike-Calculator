@@ -177,6 +177,8 @@ test.describe('VegaSpikeFeed panel', () => {
   });
 
   test.describe('a11y scan', () => {
+    // Only the axe scan is limited (false positives elsewhere, see
+    // a11y-automated.spec.ts). The feed tests above are not skipped.
     test.skip(({ browserName }) => browserName !== 'chromium', 'Chromium only');
 
     test('panel has no critical a11y violations', async ({ page }) => {
