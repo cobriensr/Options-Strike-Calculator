@@ -955,18 +955,21 @@ def test_stuck_sessions_are_listed_and_printed(short, fill_stub, capsys):
 
 
 @pytest.mark.parametrize(
-    ("marker", "outcome"),
+    ("marker", "outcome", "stuck"),
     [
-        pytest.param("(stuck)", {"pending": (ELIGIBLE[0],)}, id="stuck"),
+        pytest.param(
+            "(stuck)", {"pending": (ELIGIBLE[0],)}, ["2027-01-12"], id="stuck"
+        ),
         pytest.param(
             "the fill check is unavailable",
             {"error": fills.FillsUnavailable("made up")},
+            [],
             id="outage",
         ),
     ],
 )
 def test_a_line_that_cannot_print_does_not_cost_the_record(
-    short, monkeypatch, marker, outcome
+    short, monkeypatch, marker, outcome, stuck
 ):
     monkeypatch.setattr(fills, "pending_sessions", FillStub(**outcome))
     say = ledger._say
@@ -986,6 +989,7 @@ def test_a_line_that_cannot_print_does_not_cost_the_record(
     finish = finish_of(short)
     assert len(lost) == 1
     assert (finish["status"], finish["error"]) == ("incomplete", None)
+    assert finish["forward"]["stuck"] == stuck  # the block survived the lost line
 
 
 # ── the finish: gaps ────────────────────────────────────────────────────────
