@@ -387,8 +387,9 @@ function isHole(
  * the last minute of an outage, so they differ; where REST lacks one, taking it
  * in would have check 5 skip the whole day's repair. The cost: a tick the two
  * feeds stamped on opposite sides of that edge counts twice or not at all. The
- * minute holding the close cutoff is the exception: it is taken in, hole or
- * not, so check 5 still fires on it (see `zeroFilledMinutes`).
+ * minute holding the close cutoff is the exception: it can still be taken in,
+ * hole or not, when the minute before it is short, and check 5 then fires on
+ * it (see `zeroFilledMinutes`).
  */
 export function classifyShortMinutes(a: {
   rest: ReadonlyMap<number, MinuteSums>;
@@ -454,9 +455,9 @@ export function classifyShortMinutes(a: {
  *
  * Such a minute can be short only through the neighbors rule: one the websocket
  * has whole (no silence over it), or the minute holding the close cutoff, which
- * the rule takes in even when it is a hole. `repairedValues` would replace it
- * with zeros. It applies no time window: a minute before the open counts as any
- * other, since a zeroed early minute lowers every later label of the day.
+ * the rule can take in even when it is a hole. `repairedValues` would replace
+ * it with zeros. It applies no time window: a minute before the open counts as
+ * any other, since a zeroed early minute lowers every later label of the day.
  *
  * The minute holding the close cutoff stays in the list. `repairedValues`
  * replaces only minutes that end by the cutoff, so it never writes that one,

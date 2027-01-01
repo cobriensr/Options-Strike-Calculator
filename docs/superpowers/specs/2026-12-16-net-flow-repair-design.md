@@ -308,7 +308,7 @@ The owner decided the silent blip and the early stop on 2026-12-17, 08:46 CT ("y
      - After a complete answer, a minute that was missing is written only when the day trips, so a remainder under the 1% floor stays. The floor is the owner's (2026-12-17).
      - A later answer that has a minute but with less flow still replaces the value, as today. No saved file shows whether that happens.
      - When the websocket died before the close and REST lacks the rest of the day, the missing labels are inserted with the last known total, as today. Such rows equal the recompute, so a better answer still updates them.
-     - The 08:25 CT minute isn't counted. REST had flow in it on 46 of 78 SPY and QQQ days, so a hole there can't be told from a quiet minute.
+     - The 08:25 CT minute isn't counted. REST had flow in it on 46 of 78 SPY and QQQ days, so a hole there can't be told from a quiet minute. So a later answer that lacks the 08:25 CT minute can still lower a repaired day by what that minute held. Where the websocket has part of it and a minute next to it is short, this is new: check 5 used to skip such a day. That minute held at least 1% of the day's largest value on 1 of the 78 days (SPY 2026-12-24, 2.7%).
      - Check 5 still skips a day when REST lacks a minute right next to an outage that the websocket has whole, or the closing minute (owner, 2026-12-25; open question 11).
      - A trading halt in options silences both feeds rightly. Its minutes are listed, so its day may email although nothing is wrong. No halt is in the saved sessions.
      - Every saved session is on standard time. The window is fixed on the exchange's clock, so daylight time should not move it; no saved session shows it.

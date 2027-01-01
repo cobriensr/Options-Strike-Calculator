@@ -640,6 +640,25 @@ describe('classifyShortMinutes: a hole is not taken in (check 6)', () => {
     ).toEqual([at('10:03:00'), at('10:04:00'), at('10:05:00')]);
   });
 
+  it('stops at a hole: the minute past it does not join through it', () => {
+    // 10:03 is short. 10:04 is a hole. 10:05 differs and has no silence, but
+    // its only neighbor on that side is the hole, which is not short.
+    const restMinutes = rest([['10:03:00', usd(500)]]);
+    const short = classifyShortMinutes({
+      rest: restMinutes,
+      buckets: [
+        bucket('10:03:00', usd(100)),
+        bucket('10:04:00', usd(100)),
+        bucket('10:05:00', usd(100)),
+      ],
+      gaps: [stretch('10:03:10', '10:03:30'), stretch('10:04:10', '10:04:30')],
+      startMs: at('00:00:00'),
+      closeCutoffMs: at('16:01:30'),
+    });
+    expect(short).toEqual([at('10:03:00')]);
+    expect(zeroFilledMinutes(restMinutes, short)).toEqual([]);
+  });
+
   it('still takes in the minute holding the close cutoff, hole or not', () => {
     // 16:00 is short. 16:01 holds the 16:01:30 cutoff, is silent and has no
     // REST row: it joins, so check 5 fires on it as it did before check 6.
