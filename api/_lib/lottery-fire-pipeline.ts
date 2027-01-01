@@ -304,8 +304,10 @@ export async function scoreFireRecord(
     dayOfWeek: weekdayOf(rec.date),
     // NOTE: Phase D context features (spxSpotCharmOi, spxSpotVannaOi,
     // mktTideNcp, mktTideNpp, mktTideDiff, mktTideOtmDiff,
-    // spxSpotGammaOi) removed 2026-05-23 — walk-forward found them
-    // systematically overfit (+0.099 OOS Sharpe gain from removal).
+    // spxSpotGammaOi) removed 2026-05-23, after a walk-forward run read them
+    // as overfit (+0.099 OOS Sharpe gain from removal). That v22 run had a
+    // time-unit bug, found later: it read pandas 3 timestamps as ns, which
+    // broke its cluster bonus. The figure is due to be re-checked.
   };
   const score = scoreLotteryV2(active.weights, scoreInput);
   // Take-It's input stays on its own pinned version: the same score
