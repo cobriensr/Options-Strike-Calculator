@@ -33,6 +33,7 @@ from ledger_fakes import FakeS3, client_error
 from research_ledger import (
     cli,
     constants,
+    forward,
     ledger,
     records,
     registry,
@@ -2675,6 +2676,46 @@ def counted_plan(
     return digest, run_id
 
 
+def recorded_block(
+    fake: FakeS3, key: str, body: bytes, end: date, names: tuple[str, ...]
+) -> dict[str, Any] | None:
+    """The `forward` block a run of `names` would record: each candidate's set to
+    `end`, walked from the daily file `body` under the terms of the plan object at
+    `key`. None when `body` is no daily file."""
+    try:
+        days = verdict.read_daily(body)
+    except store.LedgerError:
+        return None
+    n_sessions = min_trades = 5
+    if key in fake.objects:
+        terms = json.loads(fake.objects[key].body)["plan"]["windows"]["forward"]
+        n_sessions, min_trades = terms["n_sessions"], terms["min_trades"]
+    candidates = []
+    for name in names:
+        if name == "current":  # the rival has no set of its own
+            continue
+        counts = [
+            (day.date, day.n_trades)
+            for day in days.get(name, ())
+            if day.date in sessions_to(end)
+        ]
+        chosen = forward.select_set(
+            counts, n_sessions=n_sessions, min_trades=min_trades
+        )
+        candidates.append(
+            {
+                "name": name,
+                "state": chosen.state,
+                "with_trades": chosen.with_trades,
+                "trades": chosen.trades,
+                "last_session": chosen.sessions[-1].isoformat()
+                if chosen.sessions
+                else None,
+            }
+        )
+    return written_block(candidates=candidates, pending=[], stuck=[])
+
+
 def seed_forward(
     fake: FakeS3,
     plan_sha: str,
@@ -2686,10 +2727,14 @@ def seed_forward(
     **changes: Any,
 ) -> str:
     """A forward run that ended `ok` with its code check passed, unless `changes`
-    say not, with a daily file of `names` through `end`."""
+    say not, with a daily file of `names` through `end` and the `forward` block the
+    ledger would write from that file."""
     if body is None:
         # A file needs a row, even for a run that declares an end before any session.
         body = forward_daily(max(end or THROUGH, ELIGIBLE[0]), names=names)
+    key = plan_key(changes.get("study", STUDY), changes.get("plan_id", PLAN_ID))
+    block = recorded_block(fake, key, body, end or THROUGH, names)
+    changes.setdefault("forward_block", block)
     return seed_run(
         fake,
         plan_sha,
@@ -2724,7 +2769,7 @@ def computed_line() -> str:
 
 def test_a_forward_run_and_incomplete_status_are_not_problems(fake, verifies):
     digest, _ = counted_plan(fake)
-    run_id = seed_forward(fake, digest, status="incomplete")
+    run_id = seed_forward(fake, digest, status="incomplete", forward_block=None)
 
     result = study_report_now()
 
@@ -3412,6 +3457,136 @@ def test_a_declared_end_with_no_session_after_the_lock_gets_no_verdict(fake, ver
         f"- forward verdict: not computed from run `{run_id}`: no session after the "
         "lock by its declared end" in forward_part(result.text)
     )
+
+
+def v1_block(**changes: Any) -> dict[str, Any]:
+    """The block the run of `counted_plan` records, its v1 entry or a field of
+    the block changed. The set is complete: five trades, 01-12 to 01-19."""
+    entry = {
+        "name": "v1",
+        "state": "complete",
+        "with_trades": 5,
+        "trades": 5,
+        "last_session": "2027-01-19",
+    }
+    entry |= {key: changes.pop(key) for key in tuple(changes) if key in entry}
+    return written_block(candidates=[entry], pending=[], stuck=[]) | changes
+
+
+OTHER_SET = "recorded another set for v1 than this report computes"
+PENDING_SET = "recorded as pending a session of the set this report computes for v1"
+
+
+@pytest.mark.parametrize(
+    "block, why",
+    [
+        pytest.param(v1_block(state="starved"), OTHER_SET, id="state"),
+        pytest.param(v1_block(with_trades=4), OTHER_SET, id="with-trades"),
+        pytest.param(v1_block(trades=6), OTHER_SET, id="trades"),
+        pytest.param(v1_block(last_session="2027-01-15"), OTHER_SET, id="last-session"),
+        pytest.param(v1_block(candidates=[]), OTHER_SET, id="no-set-for-it"),
+        pytest.param(
+            v1_block(
+                candidates=v1_block()["candidates"]
+                + [{**v1_block()["candidates"][0], "name": "v2"}]
+            ),
+            "recorded another set for v2 than this report computes",
+            id="a-set-for-another",
+        ),
+        pytest.param(
+            v1_block(pending=["2027-01-19"]), PENDING_SET, id="pending-last-session"
+        ),
+        pytest.param(
+            v1_block(trades=6, pending=["2027-01-12"]),
+            f"{OTHER_SET}; {PENDING_SET}",
+            id="both",
+        ),
+        pytest.param(None, "has no readable forward block", id="no-block"),
+        pytest.param(
+            v1_block(candidates=v1_block()["candidates"] * 2),
+            "has no readable forward block",
+            id="a-name-twice",
+        ),
+        pytest.param(
+            v1_block(last_session=19),
+            "has no readable forward block",
+            id="last-session-not-text",
+        ),
+    ],
+)
+def test_a_verdicts_run_whose_sets_are_not_the_reports_gets_no_verdict(
+    block, why, fake, verifies
+):
+    digest, _ = counted_plan(fake)
+    run_id = seed_forward(fake, digest, forward_block=block)
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    part = forward_part(result.text)
+    no_verdict(part, run_id, why)
+    assert listed(part, run_id).endswith(
+        f": {'; '.join(f'it {one}' for one in why.split('; '))}; the verdict's run"
+    )
+    assert "- 0 of 1 of this study's forward candidates passed" in plan_block(
+        result.text
+    )
+
+
+def test_a_garbled_forward_block_is_a_field_and_a_verdict_problem(fake, verifies):
+    digest, _ = counted_plan(fake)
+    run_id = seed_forward(fake, digest, forward_block="complete")
+
+    result = study_report_now()
+
+    assert result.problems == 2  # the run's own field, and the verdict
+    no_verdict(forward_part(result.text), run_id, "has no readable forward block")
+    assert "- forward: unreadable" in section_of(result.text, run_id)
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        pytest.param(v1_block(), id="the-same"),
+        # Past the end of the set, so it is not part of the verdict.
+        pytest.param(v1_block(pending=["2027-01-20"]), id="pending-past-the-set"),
+    ],
+)
+def test_a_verdicts_run_whose_sets_are_the_reports_gets_the_verdict(
+    block, fake, verifies
+):
+    digest, _ = counted_plan(fake)
+    run_id = seed_forward(fake, digest, forward_block=block)
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    part = forward_part(result.text)
+    assert (
+        f"- forward verdict from run `{run_id}`, eligible sessions through "
+        "2027-01-20" in part
+    )
+    assert any(
+        line.startswith("- candidate v1: pass, set 2027-01-12 to 2027-01-19 (")
+        for line in part
+    )
+    assert listed(part, run_id).endswith(": the verdict's run")
+
+
+def test_a_forged_candidate_in_a_forward_block_is_escaped(fake, verifies):
+    digest, _ = counted_plan(fake)
+    forged = {**v1_block()["candidates"][0], "name": "x\u202e\n- status: ok"}
+    block = v1_block(candidates=[*v1_block()["candidates"], forged])
+    run_id = seed_forward(fake, digest, forward_block=block)
+
+    result = study_report_now()
+
+    no_verdict(
+        forward_part(result.text),
+        run_id,
+        "recorded another set for x\\u202e\\x0a- status: ok than this report computes",
+    )
+    assert "\u202e" not in result.text
 
 
 def test_a_tampered_forward_daily_file_is_a_problem(fake, verifies):

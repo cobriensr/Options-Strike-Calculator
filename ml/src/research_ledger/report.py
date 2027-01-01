@@ -33,6 +33,11 @@ run's, and an `ok` or `incomplete` one that does not record them all: a run that
 died part-way declared only what it had got to. Where the run that counts is one of
 these, there is no verdict: it could stand on a rule nobody picked.
 
+Nor is there one unless the recomputed sets are the ones the run judged: each
+candidate's state, counts and last session as its finish recorded them, and no
+session of a set among those it recorded as pending (`_set_faults`). The calendar
+that recomputes them is not the one the run read. That is a problem too.
+
 This is the owner's check before a finding is traded: it shows every run behind a
 study and how many candidates they tried. The text is markdown-shaped and is
 pasted raw, so it must read the same whoever held the R2 key. Every string a
@@ -52,7 +57,7 @@ A field the report cannot read (the record failed its integrity check, is not
 JSON, or the field is not what the helper writes) is printed as `unreadable`, and
 the run counts toward `problems`, as do every object the helper never writes, every
 plan object that does not count, every confirmatory or forward run the report cannot
-account for, every forward run with the wrong variants or params (above),
+account for, every forward run with the wrong variants, params or sets (above),
 candidates it cannot pick, every later forward run whose rows it cannot compare and
 every historical or forward verdict it cannot compute. A run with an unreadable
 record still gets its section.
@@ -379,6 +384,29 @@ class _Tally:
 
 
 @dataclass(frozen=True)
+class _Recorded:
+    """What a forward run's finish record says of its sets."""
+
+    # Candidate to (state, sessions with trades, trades, last session).
+    sets: Mapping[str, tuple[str, int, int, str | None]]
+    pending: frozenset[str]  # the sessions its fill check left pending
+
+
+def _recorded_of(block: Any) -> _Recorded | None:
+    """The sets in a finish record's `forward` block; None when it is not what the
+    helper writes."""
+    if _forward_block_of(block) is None:
+        return None
+    sets: dict[str, tuple[str, int, int, str | None]] = {}
+    for one in block["candidates"]:
+        name, last = one["name"], one.get("last_session")
+        if name in sets or not (last is None or isinstance(last, str)):
+            return None
+        sets[name] = (one["state"], one["with_trades"], one["trades"], last)
+    return _Recorded(sets, frozenset(block["pending"]))
+
+
+@dataclass(frozen=True)
 class _PlanRun:
     """A confirmatory or forward run as its own section read it: what a plan's
     section needs of it, and no record body."""
@@ -387,6 +415,7 @@ class _PlanRun:
     variants: tuple[str, ...] | None  # the finish's variant names; None = none read
     daily_sha256: str | None  # of the finish's daily file entry; None = no entry
     params_digests: tuple[tuple[str, str], ...]  # (name, digest); empty if none read
+    recorded: _Recorded | None  # of a forward run's sets; None = none read
 
 
 @dataclass
@@ -528,7 +557,10 @@ def _render_run(
             names = records.variant_names(found)
             digest = records.daily_sha256_of(finish)
             kept = runs.confirmatory if facts.mode == "confirmatory" else runs.forward
-            kept.append(_PlanRun(facts, names, digest, tuple(found or ())))
+            recorded = _recorded_of(records.field_of(finish, "forward"))
+            kept.append(
+                _PlanRun(facts, names, digest, tuple(found or ()), recorded=recorded)
+            )
     return section.lines
 
 
@@ -792,6 +824,46 @@ def _rows_at(
     }
 
 
+def _set_faults(
+    recorded: _Recorded | None, computed: Mapping[str, forward.ForwardSet]
+) -> list[str]:
+    """What keeps `computed`, this report's set for each candidate, from being the
+    one the run judged, as `recorded` in its finish. One clause each, to follow the
+    run's name; none when the two agree and no set holds a pending session."""
+    if recorded is None:
+        return ["has no readable forward block"]
+    mine = {
+        name: (
+            chosen.state,
+            chosen.with_trades,
+            chosen.trades,
+            chosen.sessions[-1].isoformat() if chosen.sessions else None,
+        )
+        for name, chosen in computed.items()
+    }
+    differ = sorted(
+        name
+        for name in mine.keys() | recorded.sets.keys()
+        if mine.get(name) != recorded.sets.get(name)
+    )
+    held = sorted(
+        name
+        for name, chosen in computed.items()
+        if any(day.isoformat() in recorded.pending for day in chosen.sessions)
+    )
+    faults: list[str] = []
+    if differ:
+        faults.append(
+            f"recorded another set for {_joined(differ)} than this report computes"
+        )
+    if held:
+        faults.append(
+            "recorded as pending a session of the set this report computes for "
+            f"{_joined(held)}"
+        )
+    return faults
+
+
 def _judge_forward(
     ledger_store: store.LedgerStore,
     plan: plan_module.Plan,
@@ -799,11 +871,12 @@ def _judge_forward(
     run: _PlanRun,
     candidates: Sequence[str],
     alpha: float,
-) -> _Judged:
+) -> _Judged | list[str]:
     """Each candidate's forward verdict from `run`, over the sessions that opened
     after the lock (`locked_at`, R2's time) up to the end the run declared. The set
-    and its rows are recomputed from the daily file. What stops it is a
-    `LedgerError`."""
+    and its rows are recomputed from the daily file. When the sets are not the ones
+    the run recorded, no rule runs and `_set_faults` says why. What else stops it is
+    a `LedgerError`."""
     end = run.facts.declared_end
     assert end is not None  # an accountable forward run declared one
     if run.variants is None:
@@ -814,6 +887,17 @@ def _judge_forward(
     if not eligible:
         raise store.LedgerError("no session after the lock by its declared end")
     days = _daily_of(ledger_store, run)
+    computed = {
+        name: forward.select_set(
+            [(d.date, d.n_trades) for d in days.get(name, ()) if d.date in eligible],
+            n_sessions=plan.n_sessions,
+            min_trades=plan.min_trades,
+        )
+        for name in candidates
+    }
+    faults = _set_faults(run.recorded, computed)
+    if faults:
+        return faults
     rivals = [name for name, _ in plan.rivals]
     verdicts: list[tuple[verdict.ForwardVerdict, int]] = []
     under: set[tuple[str, date]] = set()
@@ -831,14 +915,8 @@ def _judge_forward(
             alpha=alpha,
             seed=plan.seeds[0] if plan.seeds else 0,
         )
-        # A starved verdict says nothing of the sessions with trades: walk it again.
-        counts = [
-            (day.date, day.n_trades) for day in days[name] if day.date in eligible
-        ]
-        chosen = forward.select_set(
-            counts, n_sessions=plan.n_sessions, min_trades=plan.min_trades
-        )
-        verdicts.append((result, chosen.with_trades))
+        # A starved verdict says nothing of the sessions with trades: the set does.
+        verdicts.append((result, computed[name].with_trades))
         under |= {(who, on) for who in (name, *rivals) for on in result.sessions}
     return _Judged(tuple(verdicts), _rows_at(days, under), eligible[-1])
 
@@ -920,6 +998,14 @@ def _variant_faults(run: _PlanRun, wanted: Mapping[str, str | None]) -> list[str
     return faults
 
 
+def _no_verdict(run: _PlanRun, faults: Sequence[str]) -> str:
+    """The line that stands where the verdict would, and says what is wrong with
+    the run it would have come from."""
+    return (
+        f"- forward verdict: not computed: run `{run.facts.run_id}` {'; '.join(faults)}"
+    )
+
+
 def _forward_part(
     ledger_store: store.LedgerStore,
     view: records.PlanView,
@@ -980,11 +1066,10 @@ def _forward_part(
         outcome = ["- forward verdict: not computed: the candidates are not known"]
     elif faults[first.facts.run_id]:
         # It could stand on a rule nobody picked. The run's line counts the problem.
-        why = "; ".join(faults[first.facts.run_id])
-        outcome = [f"- forward verdict: not computed: run `{first.facts.run_id}` {why}"]
+        outcome = [_no_verdict(first, faults[first.facts.run_id])]
     else:
         try:
-            judged = _judge_forward(
+            result = _judge_forward(
                 ledger_store, locked.plan, locked_at, first, found.names, alpha
             )
         except store.LedgerUnavailable:
@@ -996,7 +1081,13 @@ def _forward_part(
             ]
             problems += 1
         else:
-            outcome = _judged_lines(judged, first, head, locked.locked_sha, alpha)
+            if isinstance(result, _Judged):
+                judged = result
+                outcome = _judged_lines(judged, first, head, locked.locked_sha, alpha)
+            else:
+                # Not the sets the run judged. As above, its line counts the problem.
+                faults[first.facts.run_id] = result
+                outcome = [_no_verdict(first, result)]
 
     lines.append("- forward runs:")
     after_first = False
