@@ -118,14 +118,14 @@ sessions with Labor Day left out. They were measured locally on 12-31 from the f
 repair file `docs/tmp/futures-repair-0728/front-month-repair-2026-11-13T05-10-59Z.jsonl`.
 Those are REST-repaired bars, so they show market quiet, not our own outages.
 
-| Root | Longest empty run (min) | Runs ≥ 5 min | Worst time (CT) | Limit |
-|---|---|---|---|---|
-| ES | 1 | 0 | — | 5 min |
-| NQ | 1 | 0 | — | 5 min |
-| GC | 4 | 0 | — | 10 min |
-| CL | 5 | 1 | 18:47 (08-26) | 15 min |
-| RTY | 9 | 6 | 22:39 (08-11) | 20 min |
-| ZN | 17 | 106 | 17:37 (08-18) | 30 min |
+| Root | Longest empty run (min) | Runs ≥ 5 min | Worst time (CT) | Limit  |
+| ---- | ----------------------- | ------------ | --------------- | ------ |
+| ES   | 1                       | 0            | —               | 5 min  |
+| NQ   | 1                       | 0            | —               | 5 min  |
+| GC   | 4                       | 0            | —               | 10 min |
+| CL   | 5                       | 1            | 18:47 (08-26)   | 15 min |
+| RTY  | 9                       | 6            | 22:39 (08-11)   | 20 min |
+| ZN   | 17                      | 106          | 17:37 (08-18)   | 30 min |
 
 - **Databento, ES and NQ.** Over 263 sessions (2025-04-01 to 2026-04-17,
   `ml/data/archive/ohlcv_1m/`), the longest empty run was 1 minute for ES and 2 minutes for
@@ -269,8 +269,7 @@ capture_message(
   per shard in the hour, and one down shard backs off to 60 s, so it can take tens of minutes
   or never fire.
 - The email carries `connected`, so a down socket reads plainly. A hard outage can send both
-  this alert and the storm alert. Each new Sentry issue may also email once through rule
-  3176627.
+  this alert and the storm alert. Each new Sentry issue may also email once through rule 3176627.
 - In cash hours a stalled `conn1` can also trip the stuck-shard or group rules. Those are
   about the option channels; this one is about futures.
 
@@ -328,6 +327,28 @@ on 01-01; the blocker until then is no Neon SQL from 18:00 to 05:00 CT.
 - Raise any root whose longest counted run breaks the rule, and record the numbers here.
   ES and NQ go up together ("Limits").
 - The push waits for this phase. The code does not.
+
+**Phase 0 result, run 2027-01-01 16:00 CT on Neon (the appendix SQL as written, read-only).**
+It read 30 sessions, trade dates 2026-11-18 to 2026-12-31. No row had `outage` true and no
+run had an island, so every run counted in full (`counted_len` = `len`). No longest run
+started at the 17:00 CT open.
+
+| Root | Longest counted run (min) | Where (CT)                       | 1.5 × (N + 2), rounded up to 5 | Limit  | Holds             |
+| ---- | ------------------------- | -------------------------------- | ------------------------------ | ------ | ----------------- |
+| ES   | none of 2 or more         | —                                | —                              | 5 min  | yes               |
+| NQ   | none of 2 or more         | —                                | —                              | 5 min  | yes               |
+| GC   | 4                         | 11-25 15:38                      | 10 min                         | 10 min | yes, at the limit |
+| CL   | 3                         | 11-17 19:50 (and four more of 3) | 10 min                         | 15 min | yes               |
+| RTY  | 6                         | 12-13 23:50                      | 15 min                         | 20 min | yes               |
+| ZN   | 11                        | 12-24 04:13                      | 20 min                         | 30 min | yes               |
+
+- No limit rises.
+- **ZN at 12:00 CT on the half days:** no run. ZN had a bar in every minute from 11:45 to 12:14
+  CT on both 11-27 and 12-24 (30 of 30), so the "ZN halts at 12:00" claim doesn't hold on
+  these two days.
+- **ZN on 12-31's afternoon:** no early stop. It had 237 bars in the 240 minutes from 12:00 to
+  16:00 CT, and no empty run of 2 minutes or more. Open question 3 needs no bond early-close
+  list on this evidence.
 
 **Phase 1: the alert.** Branch `feat/futures-silence-alert`, worktree
 `.worktrees/futures-silence-alert`.
@@ -449,6 +470,7 @@ soft. Three of the seven are tests, and the change is one feature, reviewed once
 
      Without a reconnect, the email's only remedy is a manual restart, and overnight nobody
      is awake to do it.
+
    - **Precedent:** for the same kind of fault on the trade sockets, the owner chose "alert
      and reconnect" (2026-11-14, the `stuck_sockets.py` module docstring).
    - **Cost:**
@@ -499,6 +521,7 @@ soft. Three of the seven are tests, and the change is one feature, reviewed once
 - Retiring `isFeedStale`. It still checks the bars the app reads.
 
 **Not covered:**
+
 - **A wire-format change.** If UW changes its frames so that every one is rejected later (a
   new `sym` shape, for example), the stamps stay fresh while bars stop. Those rejections log
   at warning only. The stamp stays before the queue anyway, so a slow flush can't fake
