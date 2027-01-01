@@ -2,7 +2,7 @@
 
 **Goal:** a session that ends its turn with a question for the owner in plain text is sent back to ask it with the `AskUserQuestion` prompt.
 
-**Status:** approved by the owner on 2026-12-31 ("Yes, build the check"). Phase 1 was built on 2027-01-01 and passed its third code review. Phase 2, the live check, follows the push, and Phase 3 goes in the follow-up list.
+**Status:** approved by the owner on 2026-12-31 ("Yes, build the check"). Live since 2027-01-01 00:53 CT (`bcc5121a1`). Phase 2 passed at 00:54: a made-up question at the end of a turn was sent back with the reason below. Phase 3, the measurement, is in the follow-up list for 2027-01-03.
 
 ## Why
 
