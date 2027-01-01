@@ -99,6 +99,12 @@ function tickerRouter(
 }
 
 describe('useGexStrikeExpiry', () => {
+  // Restores spies, such as the AbortSignal.timeout one the hung-endpoint tests
+  // install.
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('public access skips fetch and clears loading', async () => {
     vi.mocked(getAccessMode).mockReturnValue('public');
     const { result } = renderHook(() => useGexStrikeExpiry(true, '2026-05-07'));
@@ -504,10 +510,6 @@ describe('useGexStrikeExpiry', () => {
   // key (expiry, at) or unmount aborts a round now; a poll tick or a refresh
   // with the same key waits for the round in flight, which then times out and
   // counts.
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
 
   /**
    * Hang every fetch, rejecting with its signal's reason when the signal

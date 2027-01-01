@@ -80,9 +80,7 @@ test.describe('Panel reorder modal', () => {
     });
     await expect(resetVisibility).toBeDisabled();
 
-    await page
-      .getByRole('checkbox', { name: 'Hide Date & Time' })
-      .click({ force: true });
+    await page.getByRole('checkbox', { name: 'Hide Date & Time' }).click();
 
     // The /api/** block aborts the panel-prefs PUT, so the optimistic UI
     // state still flips and the reset button becomes enabled.

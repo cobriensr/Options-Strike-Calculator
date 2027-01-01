@@ -13,7 +13,7 @@
  *   - the returned `sortedRows` is a fresh array (never mutates input)
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, expectTypeOf } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import {
   useTableSort,
@@ -454,14 +454,10 @@ describe('useTableSort: empty input', () => {
   });
 });
 
-// Type-level sanity check — purely compile-time, no runtime assertions
-// needed. If the `SortDirection` union narrows or the generic constraint
-// drifts, this assertion fails to type-check.
+// Type-level sanity check — purely compile-time, nothing runs. If the
+// `SortDirection` union narrows or widens, this fails to type-check.
 describe('useTableSort: type exports', () => {
   it('exports SortDirection as the expected literal union', () => {
-    const asc: SortDirection = 'asc';
-    const desc: SortDirection = 'desc';
-    expect(asc).toBe('asc');
-    expect(desc).toBe('desc');
+    expectTypeOf<SortDirection>().toEqualTypeOf<'asc' | 'desc'>();
   });
 });

@@ -101,7 +101,7 @@ describe('DataQualityAlerts', () => {
   it('does not render detail element when detail is undefined', () => {
     renderAlerts([makeWarning({ message: 'Simple warning' })]);
     // Only the message should appear, no extra detail div
-    expect(screen.queryByText('Simple warning')).toBeInTheDocument();
+    expect(screen.getByText('Simple warning')).toBeInTheDocument();
     // The message's parent should have exactly one child div
     // (just the message text)
     const messageEl = screen.getByText('Simple warning');

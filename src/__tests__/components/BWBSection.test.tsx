@@ -98,6 +98,10 @@ function renderSection(
 // ============================================================
 
 describe('BWBSection', () => {
+  beforeEach(() => {
+    mockExportBWBComparison.mockReset();
+  });
+
   // ============================================================
   // Heading
   // ============================================================
@@ -465,10 +469,6 @@ describe('BWBSection', () => {
   // ============================================================
   // Export click handler — happy path
   // ============================================================
-
-  beforeEach(() => {
-    mockExportBWBComparison.mockReset();
-  });
 
   it('export button click triggers exportBWBComparison with correct args', async () => {
     mockExportBWBComparison.mockResolvedValue(undefined);

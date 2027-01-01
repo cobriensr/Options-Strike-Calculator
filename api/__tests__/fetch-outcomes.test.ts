@@ -427,8 +427,6 @@ describe('fetch-outcomes handler', () => {
       expect(mockedSchwabFetch).toHaveBeenCalledTimes(3);
       expect(mockedSchwabFetch).toHaveBeenCalledWith(VIX_PATH);
       expect(mockedSchwabFetch).toHaveBeenCalledWith(VIX3M_PATH);
-      expect(VIX_PATH).toBe('/quotes?symbols=$VIX,$VIX1D&fields=quote');
-      expect(VIX3M_PATH).toBe('/quotes?symbols=$VIX3M&fields=quote');
     });
 
     it('starts both quote calls before either answers: a hung $VIX3M call cannot hold up the VIX call, nor the reverse', async () => {

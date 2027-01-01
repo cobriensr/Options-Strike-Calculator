@@ -47,17 +47,6 @@ const { universe, index_set: indexSet } = FLOW_REGIME_BASELINE;
 const DATE = '2026-06-05'; // a regular RTH weekday (EDT)
 const OFF_UNIVERSE = 'ZZZZ'; // intentionally not in the baseline universe
 
-// Sanity: the fixture assumptions hold for the committed baseline.
-expect(universe).toContain('SPY');
-expect(universe).toContain('QQQ');
-expect(universe).toContain('SPXW');
-expect(indexSet).toEqual(expect.arrayContaining(['SPY', 'QQQ', 'SPXW']));
-expect(universe).not.toContain(OFF_UNIVERSE);
-// NVDA is in the universe but NOT in the index_set (used to test the 0DTE
-// index-put FILTER excludes non-index puts while keeping them in total_premium).
-expect(universe).toContain('NVDA');
-expect(indexSet).not.toContain('NVDA');
-
 /**
  * One fixture trade specified at the SQL level. `etMinute` is the ET
  * minute-of-day of execution (e.g. 9:30 = 570); we convert it to the correct
@@ -346,6 +335,19 @@ const BROAD_FIXTURES: Fixture[] = [
 ];
 
 describe('flow-regime in-SQL aggregation (pglite, real SQL)', () => {
+  it('holds the fixture assumptions for the committed baseline', () => {
+    expect(universe).toContain('SPY');
+    expect(universe).toContain('QQQ');
+    expect(universe).toContain('SPXW');
+    expect(indexSet).toEqual(expect.arrayContaining(['SPY', 'QQQ', 'SPXW']));
+    expect(universe).not.toContain(OFF_UNIVERSE);
+    // NVDA is in the universe but NOT in the index_set (used to test the 0DTE
+    // index-put FILTER excludes non-index puts while keeping them in
+    // total_premium).
+    expect(universe).toContain('NVDA');
+    expect(indexSet).not.toContain('NVDA');
+  });
+
   it('confirms pglite executes AT TIME ZONE / extract (timezone data present)', async () => {
     const res = (await db.query(
       `SELECT extract(hour FROM (timestamptz '2026-06-05 14:15:00+00'

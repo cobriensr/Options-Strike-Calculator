@@ -904,7 +904,8 @@ describe('paging', () => {
     const runs = bigDay();
     const rows = runs.flatMap((r) => r.rows);
     expect(rows).toHaveLength(5120);
-    expect(5000 % 16).not.toBe(0); // the first page ends 8 rows into a group
+    // The first page ends 8 rows into a group (a run is one group).
+    expect(5000 % runs[0]!.rows.length).toBe(8);
     await seed(rows);
 
     expect(await dryRun()).toBe(0);

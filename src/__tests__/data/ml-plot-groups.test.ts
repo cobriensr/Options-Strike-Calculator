@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, expectTypeOf } from 'vitest';
 import {
   ML_PLOT_GROUPS,
   PUBLIC_ML_PLOT_NAMES,
@@ -97,7 +97,7 @@ describe('isPublicMLPlotName', () => {
   it('narrows a string to MLPlotName', () => {
     const name: string = 'timeline';
     if (!isPublicMLPlotName(name)) throw new Error('timeline must be listed');
-    const narrowed: MLPlotName = name;
-    expect(narrowed).toBe('timeline');
+    // Checked by tsc: fails to type-check if the guard stops narrowing.
+    expectTypeOf(name).toEqualTypeOf<MLPlotName>();
   });
 });
