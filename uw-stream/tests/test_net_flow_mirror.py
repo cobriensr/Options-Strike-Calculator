@@ -3,8 +3,9 @@
 With WS_REDUNDANT_NET_FLOW ``shadow`` or ``live``, the net_flow channels of SPX, SPXW,
 SPY and QQQ are joined on a second, mirror socket as well. In ``live`` ``enqueue`` drops
 the second copy of a tick before the queue. In ``shadow`` the mirror's frames go to
-``run_shadow``, which only compares them with the primary's copies. In both, each dedupe
-log interval is judged, and one whose copies do not match raises a Sentry event. Spec:
+``run_shadow``, which only compares them with the primary's copies. In both, a dedupe log
+interval that can be judged and has 1% or more of its keys from one socket only raises a
+Sentry event, once until a judged interval is under 1%. Spec:
 docs/superpowers/specs/2026-12-29-net-flow-mirror-socket-design.md.
 
 Every value here is made up. The monotonic clock is faked at the module boundary

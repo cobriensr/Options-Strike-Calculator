@@ -25,8 +25,10 @@ SPXW, SPY and QQQ are joined on a trade mirror socket too
 (``Settings.channel_shards``). In ``live`` ``enqueue`` drops the second copy of
 a tick before the queue. In ``shadow`` the mirror's frames go to
 ``run_shadow``, which only compares them with the primary's and writes none.
-Either way a ``mirror_dedupe`` log interval whose copies do not match sends a
-Sentry event. See
+Either way each ``mirror_dedupe`` log interval is checked. One that can be
+judged (``_is_judged``) and has 1% or more of its keys from one socket only
+sends a Sentry event, and no further one goes out until a judged interval is
+under 1%. See
 docs/superpowers/specs/2026-12-29-net-flow-mirror-socket-design.md.
 
 Important semantic note (confirmed via UW's reference notebook
@@ -65,6 +67,7 @@ from market_calendar import session_bounds
 from sentry_setup import capture_message
 from state import state
 from utils import numbers, timestamps, unusable
+from utils.ws_frames import is_join_ack
 
 _TABLE = "ws_net_flow_per_ticker"
 # The dedupe key. UW can send two different ticks in one (ticker, millisecond), so
@@ -361,7 +364,7 @@ class NetFlowHandler(Handler):
         self._drops_logged = self._drops_read
         self._drops_seen_at: float | None = None
         self._mirror_acks = 0  # the mirror socket's join acks since the last line
-        # Set by a mismatch event, cleared by a judged interval that matches.
+        # Set by a mismatch event, cleared by a judged interval under the share.
         self._mismatch_sent = False
         if self._mirror_tickers:
             self._mirror = mirror_dedupe.MirrorDedupe(
@@ -417,7 +420,7 @@ class NetFlowHandler(Handler):
         payload = frame[1] if isinstance(frame, list) and len(frame) == 2 else None
         if not isinstance(payload, dict):
             self._warn_frame("mirror_bad_frame", "net_flow mirror frame is no envelope", raw)
-        elif payload.get("status") == "ok" and "response" in payload:
+        elif is_join_ack(payload):
             self._mirror_acks += 1
         elif "error" in payload:
             self._warn_frame("mirror_error_frame", "UW sent the net_flow mirror an error", raw)
@@ -502,7 +505,10 @@ class NetFlowHandler(Handler):
         return bool(state.connections.get(shard)) and started is not None and started < since
 
     def _check_mismatch(self, interval: mirror_dedupe.MirrorInterval) -> None:
-        """Send one event when a judged interval mismatches, and none until one matches."""
+        """Send one event for a judged interval with 1% or more one-socket keys.
+
+        No further one goes out until a judged interval is under 1%.
+        """
         if interval.singles / interval.retired < _MIRROR_ALARM_SHARE:
             self._mismatch_sent = False
             return

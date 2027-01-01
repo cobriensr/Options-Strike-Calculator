@@ -30,6 +30,7 @@ from config import settings
 from logger_setup import log, rate_limited_log
 from sentry_setup import capture_message, throttled_capture
 from state import state
+from utils.ws_frames import is_join_ack
 
 # A bare ``{"error": ...}`` frame (see ``Router._report_error_frame``): the text is
 # cut to this many characters, and each distinct text goes to Sentry once per window,
@@ -175,7 +176,7 @@ class Router:
         # Detect the server's "you joined OK" ack. The server replies
         # with `["channel", {"response": {}, "status": "ok"}]` shortly
         # after a join frame.
-        if _is_join_ack(payload):
+        if is_join_ack(payload):
             acked = state.channel(channel)
             acked.subscribed = True
             acked.subscribed_at = _now()
@@ -241,10 +242,6 @@ def _now() -> datetime:
     ticks every 15.6 ms, so two back-to-back acks can read the same instant.
     """
     return datetime.now(UTC)
-
-
-def _is_join_ack(payload: object) -> bool:
-    return isinstance(payload, dict) and payload.get("status") == "ok" and "response" in payload
 
 
 def _truncate(obj: object, limit: int = 200) -> str:
