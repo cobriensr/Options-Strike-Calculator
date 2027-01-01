@@ -211,7 +211,9 @@ export default withCronInstrumentation(
     // the helper gives the bundle load 10 s (its own deadline) and then the
     // prefetch 5 s, and on any failure returns null, so takeit_prob stays
     // NULL, the heuristic INSERT still lands, and it tells us why through
-    // the callback).
+    // the callback). A bad manifest entry is reported through it too, with
+    // `servedVersion`, when the helper returns a context on the last good
+    // model.
     let takeitPrefetchFailure = null as TakeitPrefetchFailure | null;
 
     // ── Setup: three independent reads, in parallel ────────────────────
@@ -410,13 +412,17 @@ export default withCronInstrumentation(
 
     const takeitPrefetchError = takeitPrefetchFailure?.reason ?? null;
     const takeitPrefetchFailureKind = takeitPrefetchFailure?.kind ?? null;
+    const takeitServedVersion = takeitPrefetchFailure?.servedVersion;
     // The helper or the bundle loader already sent this run's Sentry event.
-    // 'error' is a broken query, an invalid bundle or a Blob config problem
-    // (such as a manifest without a lottery bundle).
+    // 'error' is a broken query, an invalid bundle or a bad manifest entry
+    // (such as one naming no lottery bundle). With `servedVersion` the entry
+    // is bad, and the run still scores, with the last good model.
     if (takeitPrefetchFailureKind === 'error') {
       ctx.logger.error(
         { takeitPrefetchError, takeitPrefetchFailureKind },
-        'detect-lottery-fires: Take-It prefetch error; takeit_prob left null',
+        takeitServedVersion == null
+          ? 'detect-lottery-fires: Take-It prefetch error; takeit_prob left null'
+          : `detect-lottery-fires: bad Take-It manifest entry; scored with last good model ${takeitServedVersion}`,
       );
     } else if (takeitPrefetchFailureKind != null) {
       ctx.logger.warn(
@@ -1020,9 +1026,10 @@ export default withCronInstrumentation(
 
     // Status:
     //   - a genuine flow-series error or a Take-It prefetch error (a broken
-    //     query, an invalid bundle, or a Blob config problem such as a
-    //     manifest without a lottery bundle) → 'error', whatever was
-    //     written: it is a bug or bad config, and the cron monitor goes red;
+    //     query, an invalid bundle, or a bad manifest entry such as one
+    //     naming no lottery bundle, whether or not the last good model scored
+    //     in its place) → 'error', whatever was written: it is a bug or bad
+    //     config, and the cron monitor goes red;
     //   - else a Take-It prefetch that timed out or hit a Neon blip, or Blob
     //     unreachable with no bundle cached (takeit_prob NULL on every
     //     fire), a fire whose Take-It scoring threw (takeit_* NULL on that

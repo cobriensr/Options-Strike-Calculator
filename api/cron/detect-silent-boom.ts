@@ -446,7 +446,9 @@ export default withCronInstrumentation(
     // own 10 s deadline (BUNDLE_LOAD_DEADLINE_MS in takeit-bundle-loader.ts)
     // and then the queries 5 s, so 15 s at most, and on any failure returns
     // null (takeit_prob stays NULL, the heuristic INSERT still lands) and
-    // tells us why via the callback.
+    // tells us why via the callback. A bad manifest entry is reported through
+    // it too, with `servedVersion`, when the helper returns a context on the
+    // last good model.
     //
     // The two recent-fire lookbacks (35 and 10 min) carry a `date` bound
     // too: it is the leading column of the (date, bucket_ct) and (date,
@@ -504,13 +506,17 @@ export default withCronInstrumentation(
     );
     const takeitPrefetchError = takeitPrefetchFailure?.reason ?? null;
     const takeitPrefetchFailureKind = takeitPrefetchFailure?.kind ?? null;
+    const takeitServedVersion = takeitPrefetchFailure?.servedVersion;
     // The helper or the bundle loader already sent this run's Sentry event.
-    // 'error' is a broken query, an invalid bundle or a Blob config problem
-    // (such as a manifest without a silentboom bundle).
+    // 'error' is a broken query, an invalid bundle or a bad manifest entry
+    // (such as one naming no silentboom bundle). With `servedVersion` the
+    // entry is bad, and the run still scores, with the last good model.
     if (takeitPrefetchFailureKind === 'error') {
       ctx.logger.error(
         { takeitPrefetchError, takeitPrefetchFailureKind },
-        'detect-silent-boom: Take-It prefetch error; takeit_prob left null',
+        takeitServedVersion == null
+          ? 'detect-silent-boom: Take-It prefetch error; takeit_prob left null'
+          : `detect-silent-boom: bad Take-It manifest entry; scored with last good model ${takeitServedVersion}`,
       );
     } else if (takeitPrefetchFailureKind != null) {
       ctx.logger.warn(
@@ -1415,11 +1421,11 @@ export default withCronInstrumentation(
     // Status contract (FIX #1 + #9). Alerts ALWAYS land — status only
     // signals degradation:
     //   - a genuine (non-transient) macro, flow-series or Take-It prefetch
-    //     error (for Take-It: a broken query, an invalid bundle, or a Blob
-    //     config problem such as a manifest without a silentboom bundle) →
-    //     'error' (loud; pages via the cron monitor), REGARDLESS of
-    //     inserted count: a genuine schema bug is real even on a 0-fire
-    //     tick.
+    //     error (for Take-It: a broken query, an invalid bundle, or a bad
+    //     manifest entry such as one naming no silentboom bundle, whether or
+    //     not the last good model scored in its place) → 'error' (loud; pages
+    //     via the cron monitor), REGARDLESS of inserted count: a genuine
+    //     schema bug is real even on a 0-fire tick.
     //   - else a transient macro failure, a Take-It prefetch that timed out
     //     or hit a Neon blip, or Blob unreachable with no bundle cached
     //     (takeit_prob NULL), an alert whose Take-It scoring threw

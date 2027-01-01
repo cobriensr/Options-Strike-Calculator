@@ -4385,6 +4385,55 @@ describe('detect-lottery-fires handler', () => {
     const SCORED = { prob: 0.42, version: 'test-v1', features: { a: 1 } };
     const SCORE_FAILED = { prob: null, version: null, features: null };
 
+    // A bad manifest entry the loader scored around: the helper returns a
+    // context on the last good model and reports which version it is.
+    it('scores with the last good model when the manifest entry is bad: the fire keeps a score, the run is error and the log names the version', async () => {
+      const reason =
+        'Take-It bundle takeit/lottery_classifier_v0.json unavailable: not the model asked for';
+      const version = 'v2026-05-09';
+      const lastGood = { bundle: { version }, ctx: {} };
+      mockLoadTakeitDetectContext.mockImplementation(
+        async (
+          _alertType: string,
+          _deps: unknown,
+          onPrefetchFailure: (failure: {
+            reason: string;
+            kind: string;
+            servedVersion: string;
+          }) => void,
+        ) => {
+          onPrefetchFailure({ reason, kind: 'error', servedVersion: version });
+          return lastGood;
+        },
+      );
+      mockScoreLottery.mockReturnValue({ ...SCORED, version });
+      stageOneFire([{ id: 42 }]);
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      expect(res._json).toMatchObject({
+        status: 'error',
+        inserted: 1,
+        takeitPrefetchError: reason,
+        takeitPrefetchFailureKind: 'error',
+        takeitScoreFailures: 0,
+      });
+      const binds = extractInsertBinds(mockSql, 'lottery_finder_fires');
+      expect(binds.get('takeit_prob')).toBe(0.42);
+      expect(binds.get('takeit_model_version')).toBe(version);
+      expect(logger.error).toHaveBeenCalledWith(
+        { takeitPrefetchError: reason, takeitPrefetchFailureKind: 'error' },
+        `detect-lottery-fires: bad Take-It manifest entry; scored with last good model ${version}`,
+      );
+      for (const log of [logger.error, logger.warn]) {
+        expect(log).not.toHaveBeenCalledWith(
+          expect.anything(),
+          expect.stringContaining('takeit_prob left null'),
+        );
+      }
+    });
+
     it('writes the fire with takeit_* NULL and reports partial with a counter when scoring its row fails', async () => {
       mockLoadTakeitDetectContext.mockResolvedValue(TAKEIT_CTX);
       mockScoreLottery.mockReturnValue(SCORE_FAILED);
