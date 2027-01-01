@@ -315,11 +315,39 @@ def _start_archive(handlers: dict[str, Handler]) -> PeriscopeArchive | None:
         return None
 
 
+def _report_net_flow_mirror() -> None:
+    """File the boot events about the ``net_flow`` mirror (``WS_REDUNDANT_NET_FLOW``).
+
+    A switch value that is none of the three reads as ``off``, and a mirror that was
+    asked for but has no shard to ride is left out. Neither stops the feeds booting,
+    so each is an error event: a log line alone files none.
+    """
+    if not settings.net_flow_mirror_setting_understood:
+        capture_message(
+            "uw-stream WS_REDUNDANT_NET_FLOW not understood",
+            level="error",
+            tags={"component": "stuck_sockets", "alert": "net_flow_mirror_bad_setting"},
+            context={"value": settings.ws_redundant_net_flow},
+        )
+    if (
+        settings.net_flow_mirror_mode != "off"
+        and settings.net_flow_mirror_tickers < settings.net_flow_mirror_wanted
+    ):
+        shards = settings.channel_shards
+        capture_message(
+            "uw-stream net_flow mirror skipped",
+            level="error",
+            tags={"component": "stuck_sockets", "alert": "net_flow_mirror_skipped"},
+            context={"shard_count": len(shards), "shard_sizes": [len(s) for s in shards]},
+        )
+
+
 async def _run() -> None:
     init_sentry()
     # A short metrics token is a weak lock, not a broken service: report it and
     # keep booting. After init_sentry, so the report files an event.
     report_weak_secrets()
+    _report_net_flow_mirror()
     log.info(
         "uw-stream starting",
         extra={

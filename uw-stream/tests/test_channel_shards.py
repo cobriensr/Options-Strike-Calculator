@@ -2,17 +2,22 @@
 
 UW caps channels at 50 PER CONNECTION, so the universe is sharded across N WS
 connections. These pin the invariants the connector + main wiring rely on:
-every shard <= PER_CONN_MAX, no channel lost or duplicated, deterministic, and
-family-contiguous (a shard holds one per-ticker family so a socket drop degrades
-one family slice, except the ``SNAPSHOT_FAMILIES`` group).
+every shard <= PER_CONN_MAX, no channel lost or duplicated (the mirrored ones
+are joined twice on purpose), deterministic, and family-contiguous (a shard
+holds one per-ticker family so a socket drop degrades one family slice, except
+the ``SNAPSHOT_FAMILIES`` group and the ``net_flow`` mirror group on a trade
+mirror shard).
 """
 
 from __future__ import annotations
 
+from collections import Counter
+
 import pytest
 from pydantic import ValidationError
 
-from config import PER_CONN_MAX, UW_MAX_CONNECTIONS, Settings
+import rollups
+from config import NET_FLOW_MIRROR_TICKERS, PER_CONN_MAX, UW_MAX_CONNECTIONS, Settings
 
 FULL_LOTTERY = (
     "flow-alerts,off_lit_trades,option_trades_lottery,net_flow_lottery,gex_strike_expiry_lottery"
@@ -34,14 +39,22 @@ IV3 = "iv_term_structure:SPX,iv_term_structure:SPXW,interpolated_iv:SPX"
 IV2 = "iv_term_structure:SPX,interpolated_iv:SPX"
 
 
-def _settings(channels_env: str, cap: int | None = None, *, mirrors: bool = False) -> Settings:
-    """Settings for the shard layout. Mirror shards are off unless asked for, so
-    the tests below that predate them keep pinning the base layout."""
+def _settings(
+    channels_env: str,
+    cap: int | None = None,
+    *,
+    mirrors: bool = False,
+    net_flow: str = "off",
+) -> Settings:
+    """Settings for the shard layout. Mirror shards and the net_flow mirror are off
+    unless asked for, so the tests below that predate them keep pinning the base
+    layout."""
     kwargs = {
         "database_url": "postgresql://test",
         "uw_api_key": "test",
         "ws_channels": channels_env,
         "ws_redundant_option_trades": mirrors,
+        "ws_redundant_net_flow": net_flow,
     }
     if cap is not None:
         kwargs["ws_max_channels_per_conn"] = cap
@@ -324,3 +337,140 @@ class TestIvChannelFold:
             ["iv_term_structure:SPX", "iv_term_structure:SPXW"],
             ["interpolated_iv:SPX"],
         ]
+
+
+# The four flow_data tickers' net_flow channels, in the order the group is appended.
+NET_FLOW_FOUR = ["net_flow:QQQ", "net_flow:SPX", "net_flow:SPXW", "net_flow:SPY"]
+# Production as it runs with Periscope and the IV feeds switched on.
+FULL_PRODUCTION = PRODUCTION + ",periscope:SPX," + IV3
+# Five trade channels (one primary and one mirror shard) beside the four, so a cap
+# sets how many free slots the mirror shard has.
+FIVE_TRADES_AND_FOUR = (
+    "option_trades:SPY,option_trades:QQQ,option_trades:IWM,option_trades:TSLA,"
+    "option_trades:NVDA,net_flow:SPY,net_flow:QQQ,net_flow:SPX,net_flow:SPXW"
+)
+
+
+class TestNetFlowMirror:
+    """The second join of the four flow_data ``net_flow`` channels, folded onto a
+    trade mirror shard (spec 2026-12-29-net-flow-mirror-socket-design.md §2)."""
+
+    def test_mirror_tickers_match_the_flow_data_sources(self):
+        # config can't import rollups, so the constant is literal and this pins it:
+        # a new flow_data source can't be added without its mirror.
+        assert set(NET_FLOW_MIRROR_TICKERS) == set().union(*rollups.NET_FLOW_SOURCES.values())
+
+    def test_default_is_off(self, monkeypatch):
+        monkeypatch.delenv("WS_REDUNDANT_NET_FLOW", raising=False)
+        s = Settings(database_url="postgresql://test", uw_api_key="test")
+        assert s.ws_redundant_net_flow == "off"
+        assert s.net_flow_mirror_mode == "off"
+
+    def test_env_var_sets_the_switch(self, monkeypatch):
+        monkeypatch.setenv("WS_REDUNDANT_NET_FLOW", "shadow")
+        s = Settings(database_url="postgresql://test", uw_api_key="test")
+        assert s.net_flow_mirror_mode == "shadow"
+
+    def test_off_mirrors_nothing(self):
+        off = _settings(FULL_PRODUCTION, mirrors=True)
+
+        assert off.net_flow_mirror_wanted == {"QQQ", "SPX", "SPXW", "SPY"}
+        assert off.net_flow_mirror_tickers == frozenset()
+        assert off.net_flow_mirror_shard is None
+        assert off.net_flow_mirror_shards == ()
+
+    def test_production_layout_puts_the_four_on_conn8(self):
+        off = _settings(FULL_PRODUCTION, mirrors=True).channel_shards
+        on = _settings(FULL_PRODUCTION, mirrors=True, net_flow="shadow")
+        shards = on.channel_shards
+
+        assert len(shards) == 9
+        assert len(off[8]) == 41 and all(c.startswith("option_trades:") for c in off[8])
+        assert shards[8] == [*off[8], *NET_FLOW_FOUR]
+        assert shards[:8] == off[:8]
+        assert on.net_flow_mirror_tickers == {"QQQ", "SPX", "SPXW", "SPY"}
+        assert on.net_flow_mirror_shard == 8
+        assert on.net_flow_mirror_shards == (5, 8)  # the primary, then the mirror
+
+    def test_live_gives_the_same_layout_as_shadow(self):
+        shadow = _settings(FULL_PRODUCTION, mirrors=True, net_flow="shadow")
+        live = _settings(FULL_PRODUCTION, mirrors=True, net_flow="live")
+
+        assert live.channel_shards == shadow.channel_shards
+        assert live.net_flow_mirror_tickers == shadow.net_flow_mirror_tickers
+
+    def test_no_trade_mirror_means_no_net_flow_mirror(self):
+        off = _settings(FULL_PRODUCTION)
+        on = _settings(FULL_PRODUCTION, net_flow="shadow")
+
+        assert on.channel_shards == off.channel_shards
+        assert on.net_flow_mirror_tickers == frozenset()
+        assert on.net_flow_mirror_shard is None
+        assert on.net_flow_mirror_shards == ()
+        assert on.net_flow_mirror_wanted == {"QQQ", "SPX", "SPXW", "SPY"}
+
+    def test_group_joins_a_mirror_shard_with_exactly_enough_room(self):
+        # The mirror shard holds five of nine: four slots for the four.
+        s = _settings(FIVE_TRADES_AND_FOUR, cap=9, mirrors=True, net_flow="shadow")
+
+        assert s.net_flow_mirror_shard == 2
+        assert s.channel_shards[2][5:] == NET_FLOW_FOUR
+        assert len(s.channel_shards[2]) == 9
+
+    def test_group_left_out_when_no_mirror_shard_has_room(self):
+        # One slot short: the group is not split, and gets no shard of its own.
+        off = _settings(FIVE_TRADES_AND_FOUR, cap=8, mirrors=True)
+        on = _settings(FIVE_TRADES_AND_FOUR, cap=8, mirrors=True, net_flow="shadow")
+
+        assert on.channel_shards == off.channel_shards
+        assert on.net_flow_mirror_tickers == frozenset()
+        assert on.net_flow_mirror_shard is None
+        assert on.net_flow_mirror_shards == ()
+
+    def test_channels_without_the_four_mirror_nothing(self):
+        s = _settings("flow-alerts", mirrors=True, net_flow="shadow")
+
+        assert s.net_flow_mirror_wanted == frozenset()
+        assert s.net_flow_mirror_tickers == frozenset()
+
+    def test_only_the_joined_channels_of_the_four_are_mirrored(self):
+        s = _settings(
+            "option_trades:SPY,net_flow:SPY,net_flow:TSLA", mirrors=True, net_flow="shadow"
+        )
+
+        assert s.channel_shards == [
+            ["option_trades:SPY"],
+            ["net_flow:SPY", "net_flow:TSLA"],
+            ["option_trades:SPY", "net_flow:SPY"],
+        ]
+        assert s.net_flow_mirror_wanted == {"SPY"}
+        assert s.net_flow_mirror_tickers == {"SPY"}
+
+    @pytest.mark.parametrize(
+        ("raw", "mode", "understood"),
+        [
+            ("LIVE", "live", True),
+            (" shadow ", "shadow", True),
+            ("off", "off", True),
+            ("false", "off", False),
+            ("bogus", "off", False),
+            ("", "off", False),
+        ],
+    )
+    def test_switch_values(self, raw, mode, understood):
+        s = _settings(FULL_PRODUCTION, mirrors=True, net_flow=raw)
+
+        assert s.net_flow_mirror_mode == mode
+        assert s.net_flow_mirror_setting_understood is understood
+        if mode == "off":
+            assert s.channel_shards == _settings(FULL_PRODUCTION, mirrors=True).channel_shards
+
+    def test_no_channel_lost_or_duplicated_with_the_net_flow_mirror(self):
+        s = _settings(FULL_PRODUCTION, mirrors=True, net_flow="shadow")
+        joins = Counter(c for shard in s.channel_shards for c in shard)
+        trades = {c for c in s.channels if c.startswith("option_trades:")}
+
+        assert set(joins) == set(s.channels)
+        assert max(joins.values()) == 2
+        assert {c for c, n in joins.items() if n == 2} == trades | set(NET_FLOW_FOUR)
+        assert all(len(shard) <= PER_CONN_MAX for shard in s.channel_shards)

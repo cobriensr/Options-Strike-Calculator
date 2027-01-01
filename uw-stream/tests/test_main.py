@@ -2465,3 +2465,103 @@ async def test_run_starts_the_archive_before_any_connector_task_and_stops_it_aft
 
     assert started_with == [handlers]
     assert events == ["bind", "archive_start", "connector_task", "drain", "archive.stop"]
+
+
+def _stub_net_flow_mirror_boot(
+    monkeypatch, *, channels: str, mirrors: bool, switch: str
+) -> list[object]:
+    """Stub a boot with the given ``net_flow`` mirror settings; return its event log.
+
+    The log takes ``init_sentry``, every ``capture_message`` call and each connector
+    that starts, in order, so a test sees when an event went out and that the run
+    went on.
+    """
+    _stub_pipeline(monkeypatch)
+    monkeypatch.setattr(main.settings, "ws_channels", channels)
+    monkeypatch.setattr(main.settings, "ws_redundant_option_trades", mirrors)
+    monkeypatch.setattr(main.settings, "ws_redundant_net_flow", switch)
+    events: list[object] = []
+    monkeypatch.setattr(main, "init_sentry", lambda: events.append("init_sentry"))
+    monkeypatch.setattr(main, "capture_message", lambda msg, **kw: events.append((msg, kw)))
+
+    class _RecordingConnector:
+        def __init__(self, *_a, **kwargs) -> None:
+            self.name = kwargs["name"]
+
+        def abort(self) -> None: ...
+
+        async def run(self) -> None:
+            events.append(f"connector:{self.name}")
+            await asyncio.sleep(3600)
+
+    monkeypatch.setattr(main, "Connector", _RecordingConnector)
+    _sigterm_once_run_is_waiting(monkeypatch)
+    return events
+
+
+async def test_run_reports_a_skipped_net_flow_mirror_once(_reset_notify_state, monkeypatch):
+    # No trade mirror, so the group has nowhere to go: one error, and the feeds boot.
+    events = _stub_net_flow_mirror_boot(
+        monkeypatch, channels="net_flow:SPY", mirrors=False, switch="shadow"
+    )
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert events == [
+        "init_sentry",
+        (
+            "uw-stream net_flow mirror skipped",
+            {
+                "level": "error",
+                "tags": {"component": "stuck_sockets", "alert": "net_flow_mirror_skipped"},
+                "context": {"shard_count": 1, "shard_sizes": [1]},
+            },
+        ),
+        "connector:conn0",
+    ]
+
+
+@pytest.mark.parametrize("switch", ["shadow", "live"])
+async def test_run_reports_nothing_when_the_mirror_is_whole(
+    _reset_notify_state, monkeypatch, switch
+):
+    events = _stub_net_flow_mirror_boot(
+        monkeypatch, channels="option_trades:SPY,net_flow:SPY", mirrors=True, switch=switch
+    )
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert events == ["init_sentry", "connector:conn0", "connector:conn1", "connector:conn2"]
+
+
+async def test_run_reports_nothing_when_switch_is_off(_reset_notify_state, monkeypatch):
+    # With no trade mirror there is nowhere to put the group, and off asks for none.
+    events = _stub_net_flow_mirror_boot(
+        monkeypatch, channels="net_flow:SPY", mirrors=False, switch="off"
+    )
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert events == ["init_sentry", "connector:conn0"]
+
+
+async def test_run_reports_a_switch_value_it_does_not_understand(_reset_notify_state, monkeypatch):
+    # It reads as off, so no skipped event although there is no trade mirror.
+    events = _stub_net_flow_mirror_boot(
+        monkeypatch, channels="net_flow:SPY", mirrors=False, switch=" Bogus "
+    )
+
+    await asyncio.wait_for(main._run(), timeout=_RUN_TIMEOUT_S)
+
+    assert events == [
+        "init_sentry",
+        (
+            "uw-stream WS_REDUNDANT_NET_FLOW not understood",
+            {
+                "level": "error",
+                "tags": {"component": "stuck_sockets", "alert": "net_flow_mirror_bad_setting"},
+                "context": {"value": " Bogus "},
+            },
+        ),
+        "connector:conn0",
+    ]

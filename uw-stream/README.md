@@ -1702,6 +1702,7 @@ at boot, not at first use.
 | `WS_CHANNELS`                                  | no             | Comma-separated; default `flow-alerts`. Tokens: exact channels (`flow-alerts`, `off_lit_trades`, `futures_trades`, `futures_blocks`, `iv_term_structure:SPX`, `iv_term_structure:SPXW`, `interpolated_iv:SPX`), per-ticker channels (`option_trades:<T>`, `net_flow:<T>`, `gex_strike_expiry:<T>`, `periscope:SPX`), or the shorthands `option_trades_lottery`, `net_flow_lottery`, `gex_strike_expiry_lottery`. An unknown token or an empty list fails the boot |
 | `WS_MAX_CHANNELS_PER_CONN`                     | no             | Default 45. Channels per socket (UW caps at 50). The socket count, mirrors included, must be 10 or fewer (UW's per-token cap) or the boot fails                                                                                                                                                                                                      |
 | `WS_REDUNDANT_OPTION_TRADES`                   | no             | Default `true`. Kill switch for the mirror sockets (below). `false` restores the sockets from before them (7 with Periscope) and idles the dedupe, with no code change; a redeploy applies it                                                                                                                                                                         |
+| `WS_REDUNDANT_NET_FLOW`                        | no             | Default `off`. `shadow` or `live` (any case) joins `net_flow:QQQ`, `SPX`, `SPXW` and `SPY` a second time, on a trade mirror socket. Any other value reads as `off` and files the `WS_REDUNDANT_NET_FLOW not understood` Sentry error. A change restarts uw-stream: make it in a uw-stream window. It exists so a variable, not a code change, can promote or undo the mirror if UW treats a twice-joined `net_flow` channel unlike an `option_trades` one |
 | `WS_RECEIVE_QUEUE_SIZE`                        | no             | Default 10000. Buffer between connectors and router. Read from the process environment only                                                                                                                                                                                                                                                          |
 | `WS_QUEUE_SIZE`                                | no             | Default 50000 (per handler queue). The shared `option_trades` handler ignores it: 200000, with two writers (see Queue size and writers).                                                                                                                                                                                                             |
 | `WS_BATCH_SIZE`                                | no             | Default 500 rows                                                                                                                                                                                                                                                                                                                                     |
@@ -2564,8 +2565,11 @@ heals it (see Not covered).
   socket, so a `net_flow` mirror would keep `conn5`'s clock fresh after `conn5`
   itself went quiet. They don't re-arm the alarm there either. The IV rule above
   applies first, so a socket whose only channels of its own are IV ones is judged by
-  its shared channels. Today only `option_trades:` channels are on two sockets, and
-  the shard rule does not judge trade sockets.
+  its shared channels. The `option_trades:` mirrors sit on trade sockets, which the
+  shard rule does not judge. With `WS_REDUNDANT_NET_FLOW` at `shadow` or `live`,
+  `net_flow:QQQ`, `SPX`, `SPXW` and `SPY` are on two sockets too (where a trade
+  mirror has room), so `conn5`, their own socket in production, is judged on its
+  other channels only.
 - **The clock for silence** is the newest data frame that counts on any of the
   socket's channels, but never earlier than the start of the process or the start
   of the socket's current connection. So a reconnect restarts it. A socket that was dead

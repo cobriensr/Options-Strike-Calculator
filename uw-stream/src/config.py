@@ -7,6 +7,7 @@ development can override via `.env`.
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Literal
 
 from pydantic import SecretStr, field_validator, model_validator
@@ -161,6 +162,14 @@ PER_CONN_MAX = 45
 UW_MAX_CONNECTIONS = 10
 
 _OPTION_TRADES_PREFIX = "option_trades:"
+_NET_FLOW_PREFIX = "net_flow:"
+
+# The tickers whose ``net_flow:`` channel ``channel_shards`` joins a second time, on a
+# trade mirror shard: the ones ``flow_data`` is summed from. Literal because this module
+# can't import rollups (rollups imports db, which imports config); a test pins it to the
+# union of ``rollups.NET_FLOW_SOURCES``. Spec:
+# docs/superpowers/specs/2026-12-29-net-flow-mirror-socket-design.md.
+NET_FLOW_MIRROR_TICKERS: tuple[str, ...] = ("QQQ", "SPX", "SPXW", "SPY")
 
 # The families of UW's live IV feeds: a few channels, each updated at most every ~5 s.
 # ``iv_term_structure`` sends an expiry only when its values change, ``interpolated_iv``
@@ -205,6 +214,18 @@ class Settings(BaseSettings):
     # restores the pre-mirror shards and leaves the dedupe idle, with no code
     # change. Spec: docs/superpowers/specs/uw-stream-redundant-trade-sockets-2026-11-13.md.
     ws_redundant_option_trades: bool = True
+
+    # Join the ``net_flow:`` channels of NET_FLOW_MIRROR_TICKERS a second time, on a
+    # trade mirror shard, so a drop of their one socket has a second copy. Read through
+    # ``net_flow_mirror_mode``: ``off`` (no second join), ``shadow`` or ``live``. Any
+    # other value reads as ``off`` and main reports it, so a typo never stops the feeds
+    # booting.
+    #
+    # Deploy-free knob (WS_REDUNDANT_NET_FLOW): the mirror is promoted, or undone, by
+    # setting a Railway variable with no code change, if UW handles a net_flow channel
+    # joined on two sockets differently from an option_trades one. Spec §2 of
+    # docs/superpowers/specs/2026-12-29-net-flow-mirror-socket-design.md.
+    ws_redundant_net_flow: str = "off"
 
     # Backpressure tuning.
     ws_queue_size: int = 50_000
@@ -470,7 +491,7 @@ class Settings(BaseSettings):
         # daemon restarts.
         shorthand_prefix: dict[str, str] = {
             _OPTION_TRADES_LOTTERY: _OPTION_TRADES_PREFIX,
-            _NET_FLOW_LOTTERY: "net_flow:",
+            _NET_FLOW_LOTTERY: _NET_FLOW_PREFIX,
             _GEX_STRIKE_EXPIRY_LOTTERY: "gex_strike_expiry:",
         }
         for raw in self.ws_channels.split(","):
@@ -501,7 +522,8 @@ class Settings(BaseSettings):
         - **family-contiguous** — a shard holds channels from a single
           per-ticker family (``option_trades:``/``net_flow:``/...), so a socket
           drop degrades one family's ticker-slice, not "whichever sorts first"
-          (the ``SNAPSHOT_FAMILIES`` group, below, is the exception);
+          (the ``SNAPSHOT_FAMILIES`` group and the ``net_flow:`` mirror group,
+          below, are the exceptions);
         - **deterministic** — derived from the already-sorted ``channels``, so a
           reconnect re-subscribes the exact same set and ops can map a shard to
           a known channel range;
@@ -528,6 +550,14 @@ class Settings(BaseSettings):
         ``test_periscope_gets_its_own_shard_before_the_mirrors``). Each
         mirrored channel is joined on two sockets, so the router sees every
         trade twice; ``OptionTradesHandler.enqueue`` drops the second copy.
+
+        Unless ``net_flow_mirror_mode`` is ``off``, the ``net_flow:`` channels of
+        ``NET_FLOW_MIRROR_TICKERS`` are then joined a second time: as one group,
+        in that order, onto the first mirror shard with room for all of them
+        (``conn8`` in production). With no trade mirror, or no room, they are left
+        out. They get no shard of their own: it would hold only channels that
+        another socket holds too, whose copies would keep its silence clock fresh
+        after it went quiet (``stuck_sockets``). No other shard changes.
 
         ``channels`` is validated non-empty at construction, so this always
         returns at least one shard.
@@ -581,10 +611,69 @@ class Settings(BaseSettings):
 
         if self.ws_redundant_option_trades:
             mirrored = [c for c in per_ticker if c.startswith(_OPTION_TRADES_PREFIX)]
-            for i in range(0, len(mirrored), cap):
-                shards.append(mirrored[i : i + cap])
+            mirrors = [mirrored[i : i + cap] for i in range(0, len(mirrored), cap)]
+            if self.net_flow_mirror_mode != "off":
+                self._join_net_flow_mirror(mirrors)
+            shards.extend(mirrors)
 
         return shards
+
+    def _join_net_flow_mirror(self, mirrors: list[list[str]]) -> None:
+        """Add the wanted ``net_flow:`` channels to the first mirror shard they all fit."""
+        wanted = self.net_flow_mirror_wanted
+        group = [f"{_NET_FLOW_PREFIX}{t}" for t in NET_FLOW_MIRROR_TICKERS if t in wanted]
+        for shard in mirrors:
+            if len(shard) + len(group) <= self.ws_max_channels_per_conn:
+                shard.extend(group)
+                return
+
+    @property
+    def net_flow_mirror_mode(self) -> Literal["off", "shadow", "live"]:
+        """``ws_redundant_net_flow`` read as a mode: ``off`` unless ``shadow`` or ``live``."""
+        match self.ws_redundant_net_flow.strip().lower():
+            case "shadow":
+                return "shadow"
+            case "live":
+                return "live"
+            case _:
+                return "off"
+
+    @property
+    def net_flow_mirror_setting_understood(self) -> bool:
+        """Whether the stripped, lowercased ``ws_redundant_net_flow`` is one of the three modes."""
+        return self.ws_redundant_net_flow.strip().lower() in ("off", "shadow", "live")
+
+    @property
+    def net_flow_mirror_wanted(self) -> frozenset[str]:
+        """The ``NET_FLOW_MIRROR_TICKERS`` whose ``net_flow:`` channel is in ``channels``."""
+        channels = set(self.channels)
+        return frozenset(t for t in NET_FLOW_MIRROR_TICKERS if f"{_NET_FLOW_PREFIX}{t}" in channels)
+
+    @property
+    def net_flow_mirror_tickers(self) -> frozenset[str]:
+        """The tickers whose ``net_flow:`` channel ``channel_shards`` put on two shards."""
+        joins = Counter(c for shard in self.channel_shards for c in shard)
+        return frozenset(
+            t for t in self.net_flow_mirror_wanted if joins[f"{_NET_FLOW_PREFIX}{t}"] > 1
+        )
+
+    @property
+    def net_flow_mirror_shards(self) -> tuple[int, ...]:
+        """Every shard holding a mirrored channel, primaries and the mirror, ascending."""
+        mirrored = {f"{_NET_FLOW_PREFIX}{t}" for t in self.net_flow_mirror_tickers}
+        return tuple(
+            i for i, shard in enumerate(self.channel_shards) if mirrored.intersection(shard)
+        )
+
+    @property
+    def net_flow_mirror_shard(self) -> int | None:
+        """The shard the ``net_flow:`` group was folded onto, or ``None`` if none was.
+
+        The mirror shards come after every other shard, so it is the last one holding a
+        mirrored channel.
+        """
+        shards = self.net_flow_mirror_shards
+        return shards[-1] if shards else None
 
     @property
     def interval_ba_tickers(self) -> frozenset[str]:
