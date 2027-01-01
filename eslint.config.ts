@@ -289,6 +289,34 @@ export default [
       'sonarjs/cognitive-complexity': 'off',
       // Callback nesting in hooks is normal React pattern
       'sonarjs/no-nested-functions': 'off',
+      // sonarjs 4.2 dropped these from `recommended`. They stay on because
+      // each one ran before that upgrade. All but no-commented-code are
+      // deprecated in 4.2.3: a version that removes one makes ESLint fail to
+      // load this file ("Could not find ..."), and then its line goes.
+      'sonarjs/confidential-information-logging': 'error',
+      'sonarjs/frame-ancestors': 'error',
+      'sonarjs/hidden-files': 'error',
+      'sonarjs/no-commented-code': 'error',
+      'sonarjs/no-intrusive-permissions': 'error',
+      'sonarjs/no-ip-forward': 'error',
+      'sonarjs/no-mixed-content': 'error',
+      'sonarjs/os-command': 'error',
+    },
+  },
+  // Off until the existing hits are fixed (Phases 2-4 of
+  // docs/superpowers/specs/2026-12-02-sonarjs-4.2-adoption-design.md). Take a
+  // line out when its hits are gone. scripts/_lib/eslint-sonar-config.test.mjs
+  // finds this block by name and lists the same rules.
+  {
+    name: 'sonarjs/off-until-fixed',
+    rules: {
+      'sonarjs/prefer-specific-assertions': 'off', // Phase 2
+      'sonarjs/explicit-test-skip': 'off', // Phase 3
+      'sonarjs/assertions-in-test-cases': 'off', // Phase 4, as are the rest
+      'sonarjs/no-trivial-assertions': 'off',
+      'sonarjs/hooks-before-test-cases': 'off',
+      'sonarjs/no-forced-browser-interaction': 'off',
+      'sonarjs/testing-library-query-assertion': 'off',
     },
   },
   // Enforce explicit `.js` extensions on relative imports in files that are
@@ -360,6 +388,38 @@ export default [
       'sonarjs/pseudo-random': 'off',
     },
   },
+  // Every test file, those beside their code and under scripts/ included.
+  {
+    files: [
+      'src/__tests__/**',
+      'api/__tests__/**',
+      'e2e/**',
+      '**/__tests__/**',
+      '**/*.test.{ts,tsx,mjs}',
+      '**/*.spec.ts',
+    ],
+    rules: {
+      // Most hits read a fixture value back unchanged, where exact is right.
+      'sonarjs/no-floating-point-equality': 'off',
+      // A regex DoS needs attacker input. These read repo files and test pages.
+      'sonarjs/super-linear-regex': 'off',
+      // Style only, and rewriting the cases into it.each finds no bugs.
+      'sonarjs/parameterized-tests': 'off',
+    },
+  },
+  // `priceMove === 0` there is a deliberate guard: exact zero means no move,
+  // and an epsilon compare would change the score.
+  {
+    files: ['src/utils/gex-target/scorers.ts'],
+    rules: { 'sonarjs/no-floating-point-equality': 'off' },
+  },
+  // sonarjs 4.2 took this out of `recommended` and stopped skipping files by
+  // name, so on every file it flags ordinary source. It matters for e2e:
+  // Vitest fails a test file with no tests, but Playwright passes one.
+  {
+    files: ['**/*.test.{ts,tsx,mjs}', '**/*.spec.ts'],
+    rules: { 'sonarjs/no-empty-test-file': 'error' },
+  },
   {
     files: ['scripts/**'],
     languageOptions: {
@@ -386,6 +446,9 @@ export default [
       'sonarjs/no-hardcoded-ip': 'off',
       'sonarjs/cognitive-complexity': 'off',
       'sonarjs/no-nested-functions': 'off',
+      // The periscope probes are manual Playwright runs against a third-party
+      // site, not tests; the rule takes any Playwright page for a test.
+      'sonarjs/no-fixed-wait-in-tests': 'off',
     },
   },
   // Keep this after every block that can match api/, except the xlsx blocks

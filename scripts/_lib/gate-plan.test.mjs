@@ -92,6 +92,7 @@ const FLOW_BACKFILL_TEST = 'scripts/_lib/flow-data-backfill.test.mjs';
 const GREEK_NOPE_TEST = 'scripts/_lib/greek-nope-backfill.cli.test.mjs';
 const SPAWN_CLOSURE_TEST = 'scripts/_lib/spawn-closure-guard.test.mjs';
 const XLSX_GUARD_TEST = 'scripts/_lib/eslint-xlsx-guard.test.mjs';
+const SONAR_CONFIG_TEST = 'scripts/_lib/eslint-sonar-config.test.mjs';
 const PRIVATE_HOOK_TEST = 'scripts/_lib/private-content.hook.test.mjs';
 // The tests the `global` rows name, beside the ones above.
 const DEPS_SYNC_ENTRY_TEST = 'scripts/_lib/deps-sync-entry.test.mjs';
@@ -1033,6 +1034,7 @@ describe('rulesFor: the global files', () => {
         DEPS_SYNC_ENTRY_TEST,
         API_GUARD_TEST,
         XLSX_GUARD_TEST,
+        SONAR_CONFIG_TEST,
         FORMAT_STAGED_TEST,
         GUARD_TEST,
         REVIEW_GATE_TEST,
@@ -1041,7 +1043,7 @@ describe('rulesFor: the global files', () => {
         GEXBOT_DEPS_TEST,
       ],
     ],
-    ['package-lock.json', [GEXBOT_DEPS_TEST]],
+    ['package-lock.json', [GEXBOT_DEPS_TEST, SONAR_CONFIG_TEST]],
     [
       'eslint.config.ts',
       [
@@ -1049,6 +1051,7 @@ describe('rulesFor: the global files', () => {
         API_GUARD_TEST,
         API_SRC_SCOPE_TEST,
         XLSX_GUARD_TEST,
+        SONAR_CONFIG_TEST,
         GUARD_TEST,
       ],
     ],

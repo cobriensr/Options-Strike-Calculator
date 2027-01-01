@@ -323,6 +323,7 @@ const CI_SPLIT_TEST = 'scripts/_lib/ci-split.test.mjs';
 const DEPS_SYNC_ENTRY_TEST = 'scripts/_lib/deps-sync-entry.test.mjs';
 const ESLINT_API_GUARD_TEST = 'scripts/_lib/eslint-api-guard.test.mjs';
 const ESLINT_XLSX_GUARD_TEST = 'scripts/_lib/eslint-xlsx-guard.test.mjs';
+const ESLINT_SONAR_TEST = 'scripts/_lib/eslint-sonar-config.test.mjs';
 const FORMAT_STAGED_TEST = 'scripts/_lib/format-staged.test.mjs';
 const REVIEW_GATE_TEST = 'scripts/_lib/review-gate.test.mjs';
 const TIME_LIMITS_TEST = 'scripts/_lib/gate-time-limits-reporter.test.mjs';
@@ -562,6 +563,7 @@ export const RULES = Object.freeze(
         DEPS_SYNC_ENTRY_TEST,
         ESLINT_API_GUARD_TEST,
         ESLINT_XLSX_GUARD_TEST,
+        ESLINT_SONAR_TEST,
         FORMAT_STAGED_TEST,
         GUARD_TEST,
         REVIEW_GATE_TEST,
@@ -569,12 +571,12 @@ export const RULES = Object.freeze(
         BUILD_FILE_SET_TEST,
         GEXBOT_DEPS_TEST,
       ],
-      why: 'ci-split, deps-sync-entry, format-staged, gate-plan and review-gate read its scripts; vercel-build-file-set reads its build script; ESLint and TypeScript read it for eslint-api-guard, eslint-xlsx-guard and unchecked-writers; gexbot-parquet-deps reads the installed uuid version, which its overrides set',
+      why: 'ci-split, deps-sync-entry, format-staged, gate-plan and review-gate read its scripts; vercel-build-file-set reads its build script; ESLint and TypeScript read it for eslint-api-guard, eslint-xlsx-guard, eslint-sonar-config and unchecked-writers; gexbot-parquet-deps reads the installed uuid version, which its overrides set',
     },
     {
       pattern: 'package-lock.json',
-      tests: [GEXBOT_DEPS_TEST],
-      why: 'gexbot-parquet-deps.test.ts reads the installed thrift and uuid packages, whose versions it locks',
+      tests: [GEXBOT_DEPS_TEST, ESLINT_SONAR_TEST],
+      why: 'gexbot-parquet-deps.test.ts reads the installed thrift and uuid packages, whose versions it locks; eslint-sonar-config.test.mjs reads the installed eslint-plugin-sonarjs rules',
     },
     {
       pattern: 'eslint.config.ts',
@@ -583,9 +585,10 @@ export const RULES = Object.freeze(
         ESLINT_API_GUARD_TEST,
         API_SRC_SCOPE_TEST,
         ESLINT_XLSX_GUARD_TEST,
+        ESLINT_SONAR_TEST,
         GUARD_TEST,
       ],
-      why: 'ci-split and the three eslint tests run ESLint under it; gate-plan and eslint-api-src-scope hold rows and files to its API_COMPILED_SRC list',
+      why: 'ci-split and the four eslint tests run ESLint under it; gate-plan and eslint-api-src-scope hold rows and files to its API_COMPILED_SRC list',
     },
     ...['.prettierrc*', '.prettierignore'].map((pattern) => ({
       pattern,
