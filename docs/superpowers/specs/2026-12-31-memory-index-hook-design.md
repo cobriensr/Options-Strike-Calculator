@@ -1,6 +1,12 @@
 # Memory index hook: flag long project lines in `MEMORY.md`
 
-Date: 2026-12-31. Status: designed, not built.
+Date: 2026-12-31. Status: built and live since 2027-01-01 00:25 CT (`bd67ae940`).
+
+**As built:**
+
+- The live check passed in a session that was already open. The Edit was flagged at 172 characters and the `sed -i` at 180, each naming only the new line. Both reads and the shortening Edit were quiet, and the index ended byte for byte as it began.
+- A line with several links goes by the title of its first project link in the message, and two or more long lines get a plural wording.
+- `main` gained a test file meanwhile, so the README's count of files that import `node:test` went from 40 to 41, not from 39 to 40.
 
 ## Goal
 
