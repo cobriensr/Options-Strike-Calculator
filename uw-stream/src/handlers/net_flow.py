@@ -20,6 +20,15 @@ skipped or shares its millisecond, the flush also reads those
 milliseconds and inserts again. See
 docs/superpowers/specs/2026-12-30-net-flow-same-ms-ticks-design.md.
 
+With ``WS_REDUNDANT_NET_FLOW`` ``shadow`` or ``live`` the channels of SPX,
+SPXW, SPY and QQQ are joined on a trade mirror socket too
+(``Settings.channel_shards``). In ``live`` ``enqueue`` drops the second copy of
+a tick before the queue. In ``shadow`` the mirror's frames go to
+``run_shadow``, which only compares them with the primary's and writes none.
+Either way a ``mirror_dedupe`` log interval whose copies do not match sends a
+Sentry event. See
+docs/superpowers/specs/2026-12-29-net-flow-mirror-socket-design.md.
+
 Important semantic note (confirmed via UW's reference notebook
 net_prem_ticks_dashboard_v2.ipynb): each emitted value is a per-tick
 DELTA, NOT a running total. Storing raw deltas keeps the truth
@@ -38,12 +47,22 @@ Reference WS payload (from UW docs):
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from zoneinfo import ZoneInfo
+
+import orjson
 
 import db
+import memory_stats
+import mirror_dedupe
+import socket_stats
+from config import settings
 from handlers.base import Handler
 from logger_setup import rate_limited_log
+from market_calendar import session_bounds
+from sentry_setup import capture_message
 from state import state
 from utils import numbers, timestamps, unusable
 
@@ -67,8 +86,21 @@ _COLUMNS: list[str] = [
 # Where the tick stamp sits in a row; `_flush` reads it for `flushed_through`.
 _TS_INDEX = _COLUMNS.index("ts")
 # The spellings UW has used for the tick's time, in the order they are tried:
-# `_transform` stamps the row from the first one that parses.
+# `_tick_time` takes the first one that parses.
 _TIME_KEYS = ("time", "tape_time", "timestamp")
+# The four amounts of a tick, in the mirror key's order.
+_AMOUNT_KEYS = ("net_call_prem", "net_put_prem", "net_call_vol", "net_put_vol")
+
+# The mirror's copy-mismatch alarm judges a dedupe log interval that retired at least
+# this many keys, and fires when this share of them or more came from one socket only.
+_MIRROR_ALARM_MIN_KEYS = 20
+_MIRROR_ALARM_SHARE = 0.01
+_MISMATCH_EVENT = "uw-stream net_flow copies do not match"
+_MISMATCH_EVENT_SHADOW = "uw-stream net_flow copies do not match (shadow)"
+# The interval log lines of the two modes.
+_LIVE_LINE = "net_flow redundant-socket dedupe"
+_SHADOW_LINE = "net_flow mirror shadow"
+_ET = ZoneInfo("America/New_York")
 
 # The same-millisecond rule ``_flush`` applies
 # (docs/superpowers/specs/2026-12-30-net-flow-same-ms-ticks-design.md): a second, different
@@ -102,6 +134,47 @@ JOIN ws_net_flow_per_ticker w
 _KEPT, _REPEAT, _LOST = range(3)
 
 Amounts = tuple[Decimal, int, Decimal, int]  # ncp, ncv, npp, npv, as stored
+
+
+def _tick_time(payload: dict) -> datetime | None:
+    """The tick's time: the first of ``_TIME_KEYS`` that parses, else None.
+
+    WS gives ms-epoch int. UW's docs use `time`; defensive aliases in case the key
+    drifts, each parsed in turn so the first that parses wins. The shared parser
+    returns None for a stamp outside [2000-01-01, now + 5 min] and for non-finite
+    values, so a 0 can't land as a 1970 tick inside a rollup sum and "Infinity"
+    can't raise. Parsing per alias, not the first non-None raw value, keeps an
+    unusable `time` from hiding a valid `tape_time`; the common case (UW sends
+    only `time`) is one call.
+    """
+    for key in _TIME_KEYS:
+        ts = timestamps.parse_timestamp(payload.get(key))
+        if ts is not None:
+            return ts
+    return None
+
+
+def _mirror_key(payload: dict) -> tuple | None:
+    """A mirrored tick's identity: ticker, time and the four amounts as sent.
+
+    None without a usable time, or with an amount that is no string, number or null
+    (a list or dict would not hash): such a tick is never a duplicate, and
+    ``_transform`` rejects it. The two sockets' copies of a tick are identical
+    frames, so the raw values compare; ticks that differ in one of these are two.
+    """
+    ts = _tick_time(payload)
+    amounts = tuple(payload.get(key) for key in _AMOUNT_KEYS)
+    if ts is None or not all(isinstance(a, str | int | float | None) for a in amounts):
+        return None
+    return (payload["ticker"], ts, *amounts)
+
+
+def _in_session(interval: mirror_dedupe.MirrorInterval) -> bool:
+    """Whether the interval's key span, as wall clock, lies inside one regular session."""
+    end = datetime.now(UTC)
+    start = end - timedelta(seconds=interval.ended_at - interval.keys_since)
+    bounds = session_bounds(end.astimezone(_ET).date())
+    return bounds is not None and bounds[0] <= start and end <= bounds[1]
 
 
 def _ms_floor(ts: datetime) -> datetime:
@@ -274,6 +347,189 @@ class NetFlowHandler(Handler):
         # until the first flush, and again after a restart.
         self.flushed_through: datetime | None = None
 
+        # The mirror (WS_REDUNDANT_NET_FLOW), read once.
+        self._shadow = settings.net_flow_mirror_mode == "shadow"
+        # The tickers whose channel is on two sockets. None when the switch is off
+        # or nothing could be joined twice: then nothing is keyed, counted or logged.
+        self._mirror_tickers = settings.net_flow_mirror_tickers
+        # The connectors that hold a mirrored channel.
+        self._mirror_shards: tuple[str, ...] = ()
+        self._mirror: mirror_dedupe.MirrorDedupe | None = None
+        # The drop counters (`_drop_counts`) as last read and as of the last log
+        # line, and the monotonic time a read last found them changed.
+        self._drops_read = self._drop_counts()
+        self._drops_logged = self._drops_read
+        self._drops_seen_at: float | None = None
+        self._mirror_acks = 0  # the mirror socket's join acks since the last line
+        # Set by a mismatch event, cleared by a judged interval that matches.
+        self._mismatch_sent = False
+        if self._mirror_tickers:
+            self._mirror = mirror_dedupe.MirrorDedupe(
+                self.name,
+                _SHADOW_LINE if self._shadow else _LIVE_LINE,
+                on_interval=self._on_mirror_interval,
+            )
+            memory_stats.register_gauge(f"{self.name}.dedupe_keys", self._mirror.key_count)
+            self._mirror_shards = tuple(
+                socket_stats.shard_name(i) for i in settings.net_flow_mirror_shards
+            )
+
+    # ------------------------------------------------------------------
+    # The mirror: drop (live) or compare (shadow) the second copy.
+    # ------------------------------------------------------------------
+    async def enqueue(self, payload: dict) -> None:
+        """Queue a payload unless it is, in ``live``, the second copy of one already queued.
+
+        A mirrored ticker's tick is keyed by ``_mirror_key``. In ``live`` a copy seen
+        before is dropped; in ``shadow`` the key is only recorded as the primary's,
+        and the tick is queued. Every other payload passes through unchanged.
+        """
+        if self._mirror is not None and self._is_mirrored(payload.get("ticker")):
+            self._note_drops()
+            key = _mirror_key(payload)
+            if key is not None:
+                if self._shadow:
+                    self._mirror.observe(key, mirror_dedupe.PRIMARY)
+                elif self._mirror.is_duplicate(key):
+                    return
+        await super().enqueue(payload)
+
+    async def run_shadow(self, shadow_queue: asyncio.Queue) -> None:
+        """Compare the mirror socket's frames with the primary's copies; write none.
+
+        Runs until cancelled. Nothing it receives ends it: a producer task that
+        returns is read as a crash (``main._run``), so a frame that fails is logged
+        and passed over.
+        """
+        while True:
+            raw = await shadow_queue.get()
+            try:
+                self._compare_frame(raw)
+            except Exception as exc:
+                self._warn_frame("mirror_frame_failed", "net_flow mirror frame failed", raw, exc)
+            finally:
+                shadow_queue.task_done()
+
+    def _compare_frame(self, raw: str | bytes) -> None:
+        """Count a join ack, log an error frame, and record any other tick as the mirror's."""
+        self._note_drops()
+        frame = orjson.loads(raw)
+        payload = frame[1] if isinstance(frame, list) and len(frame) == 2 else None
+        if not isinstance(payload, dict):
+            self._warn_frame("mirror_bad_frame", "net_flow mirror frame is no envelope", raw)
+        elif payload.get("status") == "ok" and "response" in payload:
+            self._mirror_acks += 1
+        elif "error" in payload:
+            self._warn_frame("mirror_error_frame", "UW sent the net_flow mirror an error", raw)
+        else:
+            key = _mirror_key(payload) if self._is_mirrored(payload.get("ticker")) else None
+            if key is None:
+                self._warn_frame("mirror_unkeyed_frame", "net_flow mirror tick has no key", raw)
+            else:
+                self._mirror.observe(key, mirror_dedupe.MIRROR)
+
+    def _warn_frame(
+        self, kind: str, message: str, raw: str | bytes, exc: Exception | None = None
+    ) -> None:
+        """Log a mirror frame that could not be compared, at most once a minute per kind."""
+        extra = {"sample": str(raw)[:200]}
+        if exc is not None:
+            extra["err"] = repr(exc)
+        rate_limited_log.warning(scope="net_flow", kind=kind, message=message, extra=extra)
+
+    def _is_mirrored(self, ticker: object) -> bool:
+        # The type first: a list or dict ticker would raise on the set lookup.
+        return isinstance(ticker, str) and ticker in self._mirror_tickers
+
+    def _drop_counts(self) -> tuple[int, int]:
+        """Frames dropped for load: at the shared receive queue, and at the comparison's."""
+        return state.receive_queue_drops, state.handler(self.name).mirror_frames_dropped
+
+    def _note_drops(self) -> None:
+        """Stamp the time a drop counter is first read changed.
+
+        A frame lost to a full queue reads as a mismatch. This runs on each mirrored
+        tick, each mirror frame and each interval, so the stamp can only come after
+        the drop, which only ever skips more intervals.
+        """
+        drops = self._drop_counts()
+        if drops != self._drops_read:
+            self._drops_read = drops
+            self._drops_seen_at = mirror_dedupe.monotonic()
+
+    def _on_mirror_interval(self, interval: mirror_dedupe.MirrorInterval) -> dict:
+        """Judge a dedupe interval, send its mismatch event, and return its line's fields."""
+        self._note_drops()
+        drops = self._drop_counts()
+        judged = self._is_judged(interval)
+        fields = {
+            "judged": judged,
+            "retired_interval": interval.retired,
+            "matched_interval": interval.matched,
+            "receive_queue_drops_interval": drops[0] - self._drops_logged[0],
+        }
+        if self._shadow:
+            fields |= {
+                "primary_only_interval": interval.primary_only,
+                "mirror_only_interval": interval.mirror_only,
+                "shadow_frames_dropped_interval": drops[1] - self._drops_logged[1],
+                "mirror_acks_interval": self._mirror_acks,
+            }
+        self._drops_logged = drops
+        self._mirror_acks = 0
+        if judged:
+            self._check_mismatch(interval)
+        return fields
+
+    def _is_judged(self, interval: mirror_dedupe.MirrorInterval) -> bool:
+        """Whether the interval's one-socket keys can be read as a mismatch.
+
+        It needs enough keys, no frame dropped for load since its oldest key, every
+        shard holding a mirrored channel up for that whole span, and the span inside
+        the regular session.
+        """
+        since = interval.keys_since
+        return (
+            interval.retired >= _MIRROR_ALARM_MIN_KEYS
+            and (self._drops_seen_at is None or self._drops_seen_at < since)
+            and all(self._was_up_since(name, since) for name in self._mirror_shards)
+            and _in_session(interval)
+        )
+
+    def _was_up_since(self, shard: str, since: float) -> bool:
+        """Connected now, on a session that began before ``since``."""
+        started = socket_stats.get(shard).session_started_at
+        return bool(state.connections.get(shard)) and started is not None and started < since
+
+    def _check_mismatch(self, interval: mirror_dedupe.MirrorInterval) -> None:
+        """Send one event when a judged interval mismatches, and none until one matches."""
+        if interval.singles / interval.retired < _MIRROR_ALARM_SHARE:
+            self._mismatch_sent = False
+            return
+        if self._mismatch_sent:
+            return
+        context = {
+            "retired": interval.retired,
+            "matched": interval.matched,
+            "singles": interval.singles,
+            "dupes_dropped": interval.dupes_dropped,
+        }
+        if self._shadow:
+            # Copies that differ raise both sides about equally; a gap in one
+            # socket's delivery raises one.
+            context |= {
+                "primary_only": interval.primary_only,
+                "mirror_only": interval.mirror_only,
+            }
+        capture_message(
+            _MISMATCH_EVENT_SHADOW if self._shadow else _MISMATCH_EVENT,
+            level="error",
+            tags={"component": "stuck_sockets", "alert": "net_flow_mirror_mismatch"},
+            context=context,
+        )
+        # Only now: a send that raised is tried again at the next interval.
+        self._mismatch_sent = True
+
     def _transform(self, payload: dict) -> tuple | None:
         ticker = payload.get("ticker")
         if not isinstance(ticker, str) or not ticker:
@@ -285,19 +541,7 @@ class NetFlowHandler(Handler):
             )
             return None
 
-        # WS gives ms-epoch int. UW's docs use `time`; defensive aliases
-        # in case the key drifts, each parsed in turn so the first that parses
-        # wins. The shared parser returns None for a stamp outside
-        # [2000-01-01, now + 5 min] and for non-finite values, so a 0 can't land
-        # as a 1970 tick inside a rollup sum and "Infinity" can't raise. Parsing
-        # per alias, not the first non-None raw value, keeps an unusable `time`
-        # from hiding a valid `tape_time`; the common case (UW sends only `time`)
-        # is one call.
-        ts = None
-        for key in _TIME_KEYS:
-            ts = timestamps.parse_timestamp(payload.get(key))
-            if ts is not None:
-                break
+        ts = _tick_time(payload)
         if ts is None:
             rate_limited_log.warning(
                 scope="net_flow",

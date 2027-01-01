@@ -135,14 +135,23 @@ class HandlerMetrics:
 
     ``dupes_dropped`` and ``single_copy`` are the redundant-socket counters of
     the option-trade handlers (``option_trades`` and the Interval B/A
-    handlers); they stay 0 for every other handler, and for these too while
-    ``WS_REDUNDANT_OPTION_TRADES`` is off. With every ``option_trades:<TICKER>``
-    channel joined on two sockets, each trade arrives twice:
-    ``dupes_dropped`` counts the second copies the handler dropped before its
-    queue (not backpressure, so never in ``drop_count``), and ``single_copy``
-    counts trades that only one socket delivered; which socket isn't
-    recorded. It is counted when a trade's two-minute window closes, so it
-    lags by up to ~2 minutes.
+    handlers) and of ``net_flow``; they stay 0 for every other handler, and for
+    these too while their switch (``WS_REDUNDANT_OPTION_TRADES``,
+    ``WS_REDUNDANT_NET_FLOW``) is off. With a channel joined on two sockets,
+    each message arrives twice: ``dupes_dropped`` counts the second copies the
+    handler dropped before its queue (not backpressure, so never in
+    ``drop_count``), and ``single_copy`` counts messages that only one socket
+    delivered; which socket isn't recorded here. ``net_flow`` counts them for
+    the ticks of the mirrored tickers. In ``shadow`` it drops nothing, so its
+    ``dupes_dropped`` stays 0. A single is counted when its key's generation
+    retires, which takes a call (rotation is lazy, see ``mirror_dedupe``): up
+    to ~2 minutes after the message under steady calls, just under three when
+    sparse calls run a rotation late, and with no calls at all not until the
+    next one, so a quiet market can hold a count for hours.
+
+    ``mirror_frames_dropped`` counts the mirror socket's frames that
+    ``net_flow``'s shadow comparison had no room for. They are never written,
+    so they are in no other count; it stays 0 for every other handler.
 
     ``filtered`` counts payloads a handler discarded before its queue because
     they can never become rows. Like ``dupes_dropped`` it is not backpressure,
@@ -220,6 +229,7 @@ class HandlerMetrics:
     lost_rows: int = 0
     dupes_dropped: int = 0
     single_copy: int = 0
+    mirror_frames_dropped: int = 0
     filtered: int = 0
     bad_stamps: int = 0
     shape_rejects: int = 0
