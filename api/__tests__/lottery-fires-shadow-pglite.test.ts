@@ -202,8 +202,9 @@ const DEFAULTS = {
 beforeAll(async () => {
   pg = new PGlite();
   await pg.waitReady;
+  // Postgres folds an unquoted name to lower case, so match it in any case.
   const named = MIGRATIONS.filter((m) =>
-    sqlTexts(m).some((text) => text.includes(LIVE)),
+    sqlTexts(m).some((text) => text.toLowerCase().includes(LIVE)),
   ).map((m) => m.id);
   ids = [...new Set([...PREREQUISITES, ...named])].sort((a, b) => a - b);
 }, 120_000);
