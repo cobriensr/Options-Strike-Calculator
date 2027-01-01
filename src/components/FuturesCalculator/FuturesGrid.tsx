@@ -120,7 +120,7 @@ const FuturesGrid = memo(function FuturesGrid({
                     backgroundColor: tint(vol.color, '18'),
                     color: vol.color,
                   }}
-                  title={`Volume: ${s.volumeRatio.toFixed(1)}x 20-day avg`}
+                  title={`Volume: ${s.volumeRatio.toFixed(1)}x 20-day avg for this time of day`}
                 >
                   {s.volumeRatio.toFixed(1)}x
                   <SrHint>{volumeHint(vol.text)}</SrHint>

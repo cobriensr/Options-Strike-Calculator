@@ -1,14 +1,21 @@
 // @vitest-environment node
 
 /**
- * REAL-SQL test for computeSnapshot's closed-bar rule: a 1-minute bar is
- * visible at `at` only once its minute has closed (ts <= at - 60 s), so the
- * bar of the minute `at` falls in is ignored by the latest-bar query, the
- * 20-day volume query and today's volume query, and the bar of the previous
- * minute is used. uw-stream writes a minute's bar only after that minute
- * closes, so this is the set the live cron has always seen.
+ * REAL-SQL tests for computeSnapshot on futures_bars.
  *
- * The session runs in UTC like Neon: the 20-day average groups by DATE(ts).
+ * The closed-bar rule: a 1-minute bar is visible at `at` only once its minute
+ * has closed (ts <= at - 60 s), so the bar of the minute `at` falls in is
+ * ignored by the latest-bar query and by both volume queries, and the bar of
+ * the previous minute is used. uw-stream writes a minute's bar only after that
+ * minute closes, so this is the set the live cron has always seen.
+ *
+ * The volume ratio: today's volume from the 9:30 ET open, over the average
+ * volume of the same stretch (the same number of minutes after each open) in
+ * the 20 full cash sessions before the trade date.
+ *
+ * The session runs in UTC like Neon. Every open is written out here (13:30Z
+ * under EDT, 14:30Z under EST), so a wrong open in the code cannot also move
+ * the bars.
  */
 
 import {
@@ -56,33 +63,88 @@ afterAll(async () => {
   await pg.close();
 });
 
-async function bar(ts: string, close: number, volume: number): Promise<void> {
+async function bar(
+  ts: string,
+  close: number,
+  volume: number,
+  symbol = 'ES',
+): Promise<void> {
   await pg.query(
     `INSERT INTO futures_bars (symbol, ts, open, high, low, close, volume)
-     VALUES ('ES', $1, $2, $2, $2, $2, $3)`,
-    [ts, close, volume],
+     VALUES ($1, $2, $3, $3, $3, $3, $4)`,
+    [symbol, ts, close, volume],
   );
 }
 
-/** 2026-04-14 is EDT: the cash open is 13:30Z. */
-beforeEach(async () => {
-  await pg.query('TRUNCATE futures_bars RESTART IDENTITY');
-  await bar('2026-04-13T15:00:00Z', 6990, 1000); // prior day: volume 1000
-  await bar('2026-04-14T13:30:00Z', 7000, 100); // day-open bar
-  await bar('2026-04-14T13:31:00Z', 7000, 100); // hour-ago reference
-  await bar('2026-04-14T14:30:00Z', 7005, 100); // last closed bar at 14:31:30
-  await bar('2026-04-14T14:31:00Z', 7099, 5000); // the minute `at` is inside
-  await bar('2026-04-14T14:32:00Z', 7200, 7000);
-});
+/** One day's bars as [minutes after the 9:30 ET open, volume] pairs. */
+type Profile = ReadonlyArray<readonly [number, number]>;
 
-async function snapshotAt(at: string): Promise<SnapshotRow> {
-  const result = await computeSnapshot('ES', '2026-04-14', new Date(at));
+/** The bars of `profile` around one cash open, all closing at 7000. */
+async function session(
+  openIso: string,
+  profile: Profile,
+  { symbol = 'ES', scale = 1 } = {},
+): Promise<void> {
+  await pg.query(
+    `INSERT INTO futures_bars (symbol, ts, open, high, low, close, volume)
+     SELECT $1, $2::timestamptz + make_interval(mins => p.m),
+            7000, 7000, 7000, 7000, p.v
+     FROM unnest($3::int[], $4::int[]) AS p(m, v)`,
+    [
+      symbol,
+      openIso,
+      profile.map(([minute]) => minute),
+      profile.map(([, volume]) => volume * scale),
+    ],
+  );
+}
+
+async function snapshot(tradeDate: string, at: string): Promise<SnapshotRow> {
+  const result = await computeSnapshot('ES', tradeDate, new Date(at));
   expect(result.kind).toBe('fresh');
   if (result.kind !== 'fresh') throw new Error('unreachable');
   return result.snapshot;
 }
 
+// ── Closed bars only ────────────────────────────────────────
+
+/**
+ * The 10 full cash sessions before Tuesday 2026-04-14, all EDT. 04-03 is Good
+ * Friday.
+ */
+const SESSIONS_BEFORE_APR_14 = [
+  '2026-04-13',
+  '2026-04-10',
+  '2026-04-09',
+  '2026-04-08',
+  '2026-04-07',
+  '2026-04-06',
+  '2026-04-02',
+  '2026-04-01',
+  '2026-03-31',
+  '2026-03-30',
+];
+
 describe('computeSnapshot on real SQL (pglite): closed bars only', () => {
+  beforeEach(async () => {
+    await pg.query('TRUNCATE futures_bars RESTART IDENTITY');
+    for (const date of SESSIONS_BEFORE_APR_14) {
+      await session(`${date}T13:30:00Z`, [
+        [0, 50],
+        [1, 50],
+        [60, 50],
+        [61, 50],
+      ]);
+    }
+    await bar('2026-04-14T13:30:00Z', 7000, 100); // day-open bar
+    await bar('2026-04-14T13:31:00Z', 7000, 100); // hour-ago reference
+    await bar('2026-04-14T14:30:00Z', 7005, 100); // last closed bar at 14:31:30
+    await bar('2026-04-14T14:31:00Z', 7099, 5000); // the minute `at` is inside
+    await bar('2026-04-14T14:32:00Z', 7200, 7000);
+  });
+
+  const snapshotAt = (at: string) => snapshot('2026-04-14', at);
+
   it('ignores the bar of the minute `at` is inside, in every query', async () => {
     const snap = await snapshotAt('2026-04-14T14:31:30.000Z');
 
@@ -92,9 +154,9 @@ describe('computeSnapshot on real SQL (pglite): closed bars only', () => {
     // Hour-ago bar is the 13:31 bar; the day-open bar is 13:30.
     expect(snap.change1hPct).toBeCloseTo((5 / 7000) * 100, 10);
     expect(snap.changeDayPct).toBeCloseTo((5 / 7000) * 100, 10);
-    // Today's volume 100 + 100 + 100 (not the 5000 of the open minute);
-    // the 20-day average of the daily sums is (1000 + 300) / 2.
-    expect(snap.volumeRatio).toBeCloseTo(300 / 650, 10);
+    // Today's volume 100 + 100 + 100 (not the 5000 of the open minute), over
+    // 3 bars of 50 a session: minutes 0, 1 and 60, not 61.
+    expect(snap.volumeRatio).toBeCloseTo(300 / 150, 10);
   });
 
   it("uses the previous minute's bar from the first instant of the next minute", async () => {
@@ -103,8 +165,8 @@ describe('computeSnapshot on real SQL (pglite): closed bars only', () => {
 
     expect(snap.price).toBe(7099);
     expect(snap.latestTs).toBe('2026-04-14T14:31:00.000Z');
-    // Today's volume 100 + 100 + 100 + 5000, daily sums 1000 and 5300.
-    expect(snap.volumeRatio).toBeCloseTo(5300 / 3150, 10);
+    // Today's volume 100 + 100 + 100 + 5000, over 4 bars of 50 a session.
+    expect(snap.volumeRatio).toBeCloseTo(5300 / 200, 10);
   });
 
   it('still ignores the open minute 59.999 s into it', async () => {
@@ -164,15 +226,240 @@ describe('computeSnapshot on real SQL (pglite): closed bars only', () => {
 
     expect(result).toEqual({ kind: 'missing' });
   });
+});
 
-  it('averages the daily volume over the 20 days before `at`: a bar 30 s outside the window is left out, one 30 s inside is kept', async () => {
-    // at - 20 days is 2026-03-25T14:31:30Z, and both bars fall on that date.
-    await bar('2026-03-25T14:31:00Z', 6900, 5000);
-    await bar('2026-03-25T14:32:00Z', 6900, 200);
+// ── Volume ratio: the same stretch of past sessions ─────────
 
-    const snap = await snapshotAt('2026-04-14T14:31:30.000Z');
+/**
+ * The 20 full cash sessions before Thursday 2026-12-03, nearest first, all
+ * EST. 11-26 (Thanksgiving) and 11-27 (early close) are not among them, so the
+ * 20th is 11-03.
+ */
+const SESSIONS_BEFORE_DEC_3 = [
+  '2026-12-02',
+  '2026-12-01',
+  '2026-11-30',
+  '2026-11-25',
+  '2026-11-24',
+  '2026-11-23',
+  '2026-11-20',
+  '2026-11-19',
+  '2026-11-18',
+  '2026-11-17',
+  '2026-11-16',
+  '2026-11-13',
+  '2026-11-12',
+  '2026-11-11',
+  '2026-11-10',
+  '2026-11-09',
+  '2026-11-06',
+  '2026-11-05',
+  '2026-11-04',
+  '2026-11-03',
+];
 
-    // Daily sums: 03-25 is 200, 04-13 is 1000, today is 300.
-    expect(snap.volumeRatio).toBeCloseTo(300 / 500, 10);
+const estOpen = (date: string): string => `${date}T14:30:00Z`;
+
+/**
+ * A made-up day on a 5-minute grid: thin from 18:00 ET the evening before,
+ * busy in the first half hour, quiet through the middle, busy into the close.
+ */
+const DAY: Profile = Array.from({ length: (390 + 930) / 5 + 1 }, (_, i) => {
+  const minute = -930 + i * 5;
+  let volume = 300;
+  if (minute < 0) volume = 40;
+  else if (minute < 30) volume = 900;
+  else if (minute >= 330) volume = 700;
+  return [minute, volume] as const;
+});
+
+/** Bars before the open only: nothing in any stretch. */
+const OVERNIGHT_ONLY: Profile = [[-601, 1000]];
+
+async function seed(
+  dates: readonly string[],
+  profile: Profile = DAY,
+): Promise<void> {
+  for (const date of dates) await session(estOpen(date), profile);
+}
+
+describe('computeSnapshot on real SQL (pglite): volume ratio', () => {
+  beforeEach(async () => {
+    await pg.query('TRUNCATE futures_bars RESTART IDENTITY');
+  });
+
+  const ratioAt = async (at: string, tradeDate = '2026-12-03') =>
+    (await snapshot(tradeDate, at)).volumeRatio;
+
+  // CT is UTC-6 in December.
+  it.each([
+    ['09:30', '2026-12-03T15:30:00Z'],
+    ['12:00', '2026-12-03T18:00:00Z'],
+    ['15:00', '2026-12-03T21:00:00Z'],
+  ])('reads 1.0 on an ordinary day at %s CT', async (_ct, at) => {
+    await seed(['2026-12-03', ...SESSIONS_BEFORE_DEC_3]);
+
+    expect(await ratioAt(at)).toBeCloseTo(1, 10);
+  });
+
+  it('reads 2.0 on a day with double the volume', async () => {
+    await seed(SESSIONS_BEFORE_DEC_3);
+    await session(estOpen('2026-12-03'), DAY, { scale: 2 });
+
+    expect(await ratioAt('2026-12-03T18:00:00Z')).toBeCloseTo(2, 10);
+  });
+
+  it('takes no notice of overnight and Sunday bars', async () => {
+    await seed(['2026-12-03', ...SESSIONS_BEFORE_DEC_3]);
+    // Heavy prints before today's open and before past opens, and on Sunday
+    // evenings (18:01 ET, just after the reopen).
+    for (const date of ['2026-12-03', '2026-12-02', '2026-11-16']) {
+      await session(estOpen(date), [[-601, 1_000_000]]);
+    }
+    await bar('2026-11-15T23:01:00Z', 7000, 1_000_000);
+    await bar('2026-11-29T23:01:00Z', 7000, 1_000_000);
+
+    expect(await ratioAt('2026-12-03T18:00:00Z')).toBeCloseTo(1, 10);
+  });
+
+  it('leaves out a holiday and an early close, and reaches further back for its 20', async () => {
+    await seed(['2026-12-03', ...SESSIONS_BEFORE_DEC_3.slice(0, 19)]);
+    // The 20th session back counts: twice the volume lifts the average from
+    // 20 parts in 20 to 21.
+    await session(estOpen('2026-11-03'), DAY, { scale: 2 });
+    // None of these three may count: Thanksgiving, the early close after it,
+    // and the 21st session back.
+    for (const date of ['2026-11-26', '2026-11-27', '2026-11-02']) {
+      await session(estOpen(date), DAY, { scale: 100 });
+    }
+
+    expect(await ratioAt('2026-12-03T18:00:00Z')).toBeCloseTo(20 / 21, 10);
+  });
+
+  it('includes the open and the last minute of the stretch on both sides, and neither neighbour', async () => {
+    await seed(SESSIONS_BEFORE_DEC_3, [
+      [-1, 500],
+      [0, 10],
+      [60, 10],
+      [61, 1000],
+    ]);
+    await seed(
+      ['2026-12-03'],
+      [
+        [-1, 500],
+        [0, 10],
+        [60, 30],
+        [61, 1000],
+      ],
+    );
+
+    // 09:31:00 CT: the last closed bar is minute 60 after the open.
+    expect(await ratioAt('2026-12-03T15:31:00Z')).toBeCloseTo(40 / 20, 10);
+  });
+
+  it('lines each session up with its own 9:30 ET open across a clock change', async () => {
+    // The 20 sessions before Tuesday 2026-11-10: six in EST, then fourteen in
+    // EDT (the clocks went back on 11-01).
+    for (const date of [
+      '2026-11-10',
+      '2026-11-09',
+      '2026-11-06',
+      '2026-11-05',
+      '2026-11-04',
+      '2026-11-03',
+      '2026-11-02',
+    ]) {
+      await session(estOpen(date), DAY);
+    }
+    for (const date of [
+      '2026-10-30',
+      '2026-10-29',
+      '2026-10-28',
+      '2026-10-27',
+      '2026-10-26',
+      '2026-10-23',
+      '2026-10-22',
+      '2026-10-21',
+      '2026-10-20',
+      '2026-10-19',
+      '2026-10-16',
+      '2026-10-15',
+      '2026-10-14',
+      '2026-10-13',
+    ]) {
+      await session(`${date}T13:30:00Z`, DAY);
+    }
+
+    expect(await ratioAt('2026-11-10T15:30:00Z', '2026-11-10')).toBeCloseTo(
+      1,
+      10,
+    );
+  });
+
+  it('gives no ratio from 9 sessions with a bar in the stretch, and one from 10', async () => {
+    await seed(['2026-12-03', ...SESSIONS_BEFORE_DEC_3.slice(0, 9)]);
+    // The other eleven traded overnight only, so they do not count.
+    await seed(SESSIONS_BEFORE_DEC_3.slice(9), OVERNIGHT_ONLY);
+
+    expect(await ratioAt('2026-12-03T18:00:00Z')).toBeNull();
+
+    await seed([SESSIONS_BEFORE_DEC_3[9]!]);
+
+    expect(await ratioAt('2026-12-03T18:00:00Z')).toBeCloseTo(1, 10);
+  });
+
+  it('leaves a session with no bar in the stretch out of the average, not in as zero', async () => {
+    await seed(['2026-12-03', ...SESSIONS_BEFORE_DEC_3.slice(1)]);
+    await seed([SESSIONS_BEFORE_DEC_3[0]!], OVERNIGHT_ONLY);
+
+    expect(await ratioAt('2026-12-03T18:00:00Z')).toBeCloseTo(1, 10);
+  });
+
+  it("does not count another symbol's bars", async () => {
+    await seed(['2026-12-03', ...SESSIONS_BEFORE_DEC_3]);
+    for (const date of ['2026-12-03', ...SESSIONS_BEFORE_DEC_3]) {
+      await session(estOpen(date), DAY, { symbol: 'NQ', scale: 100 });
+    }
+
+    expect(await ratioAt('2026-12-03T18:00:00Z')).toBeCloseTo(1, 10);
+  });
+
+  // No cash session, so no open to count from. Globex trades on both.
+  it.each([
+    [
+      'a Sunday evening',
+      '2026-11-29',
+      '2026-11-29T23:29:00Z',
+      '2026-11-30T00:29:00Z',
+      '2026-11-30T00:30:00Z',
+    ],
+    [
+      'Thanksgiving morning',
+      '2026-11-26',
+      '2026-11-26T14:59:00Z',
+      '2026-11-26T15:59:00Z',
+      '2026-11-26T16:00:00Z',
+    ],
+  ])(
+    'gives no ratio on %s, and keeps the price and the 1h change',
+    async (_day, tradeDate, hourAgoTs, latestTs, at) => {
+      // 17 of these are before either day: enough for a ratio otherwise.
+      await seed(SESSIONS_BEFORE_DEC_3);
+      await bar(hourAgoTs, 7000, 100);
+      await bar(latestTs, 7010, 100);
+
+      const snap = await snapshot(tradeDate, at);
+
+      expect(snap.volumeRatio).toBeNull();
+      expect(snap.price).toBe(7010);
+      expect(snap.change1hPct).toBeCloseTo((10 / 7000) * 100, 10);
+    },
+  );
+
+  it("gives no ratio before today's open", async () => {
+    await seed(['2026-12-03', ...SESSIONS_BEFORE_DEC_3]);
+
+    // 08:00 CT, half an hour before the open.
+    expect(await ratioAt('2026-12-03T14:00:00Z')).toBeNull();
   });
 });

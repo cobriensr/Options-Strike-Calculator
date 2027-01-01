@@ -14,7 +14,8 @@
  *   1. latest bar (ts <= at)
  *   2. 1H-ago reference bar (ts <= at - 60m)
  *   3. day-open reference bar (ts >= 9:30 ET)
- *   4. 20-day average daily volume
+ *   4. volume baseline: the average over past sessions' same stretch, and how
+ *      many sessions counted
  *   5. today's volume
  */
 
@@ -43,10 +44,10 @@ import {
 } from '../_lib/futures-derive.js';
 import logger from '../_lib/logger.js';
 
-// 2026-04-03 is EDT, so the 9:30 ET cash open is 13:30 UTC.
-const TRADE_DATE = '2026-04-03';
-const AT = new Date('2026-04-03T16:00:00.000Z');
-const DAY_OPEN_TS = '2026-04-03T13:30:00.000Z';
+// 2026-04-02 is EDT, so the 9:30 ET cash open is 13:30 UTC.
+const TRADE_DATE = '2026-04-02';
+const AT = new Date('2026-04-02T16:00:00.000Z');
+const DAY_OPEN_TS = '2026-04-02T13:30:00.000Z';
 
 function minutesBefore(base: Date, minutes: number): string {
   return new Date(base.getTime() - minutes * 60_000).toISOString();
@@ -72,7 +73,7 @@ function queueRows(rows: Rows = {}) {
       rows.hourAgo ?? [{ close: '5650', ts: minutesBefore(HOUR_AGO, 1) }],
     )
     .mockResolvedValueOnce(rows.dayOpen ?? [{ close: '5600', ts: DAY_OPEN_TS }])
-    .mockResolvedValueOnce(rows.avgVol ?? [{ avg_vol: '100000' }])
+    .mockResolvedValueOnce(rows.avgVol ?? [{ avg_vol: '100000', sessions: 20 }])
     .mockResolvedValueOnce(rows.todayVol ?? [{ today_vol: '120000' }]);
 }
 
@@ -242,7 +243,7 @@ describe('computeSnapshot', () => {
 
   it('accepts a first bar exactly 15 min after the 9:30 ET open', async () => {
     queueRows({
-      dayOpen: [{ close: '5600', ts: '2026-04-03T13:45:00.000Z' }],
+      dayOpen: [{ close: '5600', ts: '2026-04-02T13:45:00.000Z' }],
     });
 
     const snap = expectFresh(await computeSnapshot('ES', TRADE_DATE, AT));
@@ -252,7 +253,7 @@ describe('computeSnapshot', () => {
 
   it('nulls the day change when the first bar is 16 min after the open', async () => {
     queueRows({
-      dayOpen: [{ close: '5600', ts: '2026-04-03T13:46:00.000Z' }],
+      dayOpen: [{ close: '5600', ts: '2026-04-02T13:46:00.000Z' }],
     });
 
     const snap = expectFresh(await computeSnapshot('ES', TRADE_DATE, AT));
@@ -265,7 +266,7 @@ describe('computeSnapshot', () => {
     // Feed was down at 9:30 ET and resumed at 11:00 ET — comparing to
     // the resume bar would mislabel a partial-session move as "day".
     queueRows({
-      dayOpen: [{ close: '5600', ts: '2026-04-03T15:00:00.000Z' }],
+      dayOpen: [{ close: '5600', ts: '2026-04-02T15:00:00.000Z' }],
     });
 
     const snap = expectFresh(await computeSnapshot('ES', TRADE_DATE, AT));
@@ -276,14 +277,14 @@ describe('computeSnapshot', () => {
   it('nulls the day change when `at` is inside the open window but before the open bar', async () => {
     // at = 9:40 ET; the first bar >= 9:30 ET printed at 9:42 ET, which
     // is within 15 min of the open but after `at` (a future bar).
-    const at = new Date('2026-04-03T13:40:00.000Z');
+    const at = new Date('2026-04-02T13:40:00.000Z');
     mockSql
       .mockResolvedValueOnce([{ close: '5700', ts: minutesBefore(at, 1) }])
       .mockResolvedValueOnce([{ close: '5650', ts: minutesBefore(at, 61) }])
       .mockResolvedValueOnce([
-        { close: '5600', ts: '2026-04-03T13:42:00.000Z' },
+        { close: '5600', ts: '2026-04-02T13:42:00.000Z' },
       ])
-      .mockResolvedValueOnce([{ avg_vol: '100000' }])
+      .mockResolvedValueOnce([{ avg_vol: '100000', sessions: 20 }])
       .mockResolvedValueOnce([{ today_vol: '5000' }]);
 
     const snap = expectFresh(await computeSnapshot('ES', TRADE_DATE, at));
@@ -294,14 +295,14 @@ describe('computeSnapshot', () => {
   it('nulls the day change when `at` is before the cash open (no future leak)', async () => {
     // `at` = 9:00 ET. The earliest bar >= 9:30 ET is in the future
     // relative to `at` and must not be used.
-    const preOpen = new Date('2026-04-03T13:00:00.000Z');
+    const preOpen = new Date('2026-04-02T13:00:00.000Z');
     mockSql
       .mockResolvedValueOnce([{ close: '5700', ts: minutesBefore(preOpen, 1) }])
       .mockResolvedValueOnce([
         { close: '5650', ts: minutesBefore(preOpen, 61) },
       ])
       .mockResolvedValueOnce([{ close: '5600', ts: DAY_OPEN_TS }])
-      .mockResolvedValueOnce([{ avg_vol: '100000' }])
+      .mockResolvedValueOnce([{ avg_vol: null, sessions: 0 }])
       .mockResolvedValueOnce([{ today_vol: null }]);
 
     const snap = expectFresh(await computeSnapshot('ES', TRADE_DATE, preOpen));
@@ -363,9 +364,9 @@ describe('computeSnapshot', () => {
     ['zero', '0'],
     ['negative', '-5'],
   ])(
-    'gives no volume ratio when the 20-day average volume is %s, never Infinity or NaN',
+    'gives no volume ratio when the baseline average volume is %s, never Infinity or NaN',
     async (_name, avgVol) => {
-      queueRows({ avgVol: [{ avg_vol: avgVol }] });
+      queueRows({ avgVol: [{ avg_vol: avgVol, sessions: 20 }] });
 
       const snap = expectFresh(await computeSnapshot('ES', TRADE_DATE, AT));
 
@@ -391,5 +392,18 @@ describe('computeSnapshot', () => {
     await expect(computeSnapshot('ES', TRADE_DATE, AT)).rejects.toThrow(
       'statement timeout',
     );
+  });
+
+  it('propagates a DB rejection on the volume baseline query', async () => {
+    mockSql
+      .mockResolvedValueOnce([{ close: '5700', ts: minutesBefore(AT, 1) }])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('canceling statement'));
+
+    await expect(computeSnapshot('ES', TRADE_DATE, AT)).rejects.toThrow(
+      'canceling statement',
+    );
+    expect(mockSql).toHaveBeenCalledTimes(4);
   });
 });

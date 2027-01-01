@@ -250,7 +250,10 @@ describe('FuturesGrid: volume badge', () => {
     );
 
     const badge = screen.getByText('2.5x');
-    expect(badge).toHaveAttribute('title', 'Volume: 2.5x 20-day avg');
+    expect(badge).toHaveAttribute(
+      'title',
+      'Volume: 2.5x 20-day avg for this time of day',
+    );
   });
 
   // The HEAVY / ELEVATED level is otherwise only the badge colour, so a

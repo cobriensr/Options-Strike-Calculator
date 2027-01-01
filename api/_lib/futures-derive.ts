@@ -3,11 +3,16 @@
  *
  * Both the fetch-futures-snapshot cron and the /api/futures/snapshot
  * endpoint compute the same derived metrics (latest price, 1H change,
- * day change, 20-day volume ratio) from the `futures_bars` table. The
+ * day change, volume ratio) from the `futures_bars` table. The
  * cron passes `new Date()`; the endpoint passes a user-supplied
  * historical timestamp. Behavior is otherwise identical.
  *
  * Key invariants:
+ *   - The volume ratio compares like with like: today's volume from the
+ *     9:30 ET cash open, against the average over the same number of minutes
+ *     after the open in the full cash sessions before the trade date. A trade
+ *     date that is not a trading day (a weekend, a holiday) has no cash open,
+ *     so it has no ratio, whatever Globex traded.
  *   - "Latest bar" is the most recent bar that has closed by `at`
  *     (`ts <= at - 60 s`), NOT the absolute latest bar for the symbol.
  *     This is what makes the historical picker correct — walking back in
@@ -27,6 +32,11 @@
 import { getDb } from './db.js';
 import logger from './logger.js';
 import { getETMarketOpenUtcIso } from '../../src/utils/timezone.js';
+import {
+  getEarlyCloseHourET,
+  isTradingDay,
+  priorTradingDay,
+} from '../../src/data/marketHours.js';
 
 // ── Constants ───────────────────────────────────────────────
 
@@ -84,8 +94,14 @@ const MAX_BAR_AGE_MS = 15 * 60 * 1000;
  */
 const BAR_CLOSE_LAG_MS = 60 * 1000;
 
-/** The volume baseline reaches back this far from `at`. */
-const VOLUME_WINDOW_MS = 20 * 24 * 60 * 60 * 1000;
+/** The volume baseline looks at this many full cash sessions. */
+const VOLUME_BASELINE_SESSIONS = 20;
+
+/**
+ * Fewest of those sessions with a bar in the stretch for a volume ratio: an
+ * average of a few days says little.
+ */
+const VOLUME_MIN_SESSIONS = 10;
 
 export type FuturesSymbol = (typeof FUTURES_SYMBOLS)[number];
 
@@ -150,6 +166,23 @@ function pctChange(price: number, ref: number | null): number | null {
   return ref != null && ref !== 0 ? ((price - ref) / ref) * 100 : null;
 }
 
+/**
+ * The 9:30 ET opens, as UTC instants, of the `n` full cash sessions before
+ * `tradeDate`, nearest first. A full session is a trading day that is not an
+ * early close, so the list reaches further back past holidays and half days.
+ */
+function fullSessionOpensBefore(tradeDate: string, n: number): string[] {
+  const opens: string[] = [];
+  let day = tradeDate;
+  while (opens.length < n) {
+    day = priorTradingDay(day);
+    if (getEarlyCloseHourET(day) == null) {
+      opens.push(getETMarketOpenUtcIso(day)!);
+    }
+  }
+  return opens;
+}
+
 // ── computeSnapshot ─────────────────────────────────────────
 
 /**
@@ -157,11 +190,14 @@ function pctChange(price: number, ref: number | null): number | null {
  *
  * @param symbol    Futures symbol (ES, NQ, ZN, etc.)
  * @param tradeDate ET calendar date used for "day change" and today's
- *                  volume (typically `getETDateStr(at)`).
+ *                  volume; the volume baseline is the sessions before it
+ *                  (typically `getETDateStr(at)`). When it is not a trading
+ *                  day the volume ratio is null.
  * @param at        The "now" moment from the caller's perspective. The
  *                  latest bar is the most recent bar that has closed by
- *                  `at` (`ts <= at - 60 s`). The 20-day avg volume window
- *                  and today's volume run through that same bar.
+ *                  `at` (`ts <= at - 60 s`). Today's volume runs from the
+ *                  open through that same bar, and the baseline covers as
+ *                  many minutes after each past open.
  * @returns         `fresh` with the snapshot, `stale` when the latest closed
  *                  bar is more than MAX_BAR_AGE_MS older than `at`, or
  *                  `missing` when there is no such bar. DB errors reject.
@@ -269,20 +305,27 @@ export async function computeSnapshot(
     ),
   );
 
-  // 20-day average daily volume, through the last closed bar.
-  const twentyDaysAgo = new Date(at.getTime() - VOLUME_WINDOW_MS);
-  const avgVolRows = await sql`
-    SELECT
-      AVG(daily_vol) AS avg_vol
-    FROM (
-      SELECT
-        SUM(volume) AS daily_vol
+  // Baseline: the same stretch of each past session, from its own 9:30 ET open
+  // to as many minutes after it as today's runs, both ends included. One index
+  // range scan of (symbol, ts) per session. A session with no bar in its
+  // stretch sums to NULL, which AVG and COUNT skip. Before today's open each
+  // stretch ends before it starts, so no session counts.
+  const elapsedMs = closedMs - dayOpenMs;
+  const opens = fullSessionOpensBefore(tradeDate, VOLUME_BASELINE_SESSIONS);
+  const ends = opens.map((open) =>
+    new Date(new Date(open).getTime() + elapsedMs).toISOString(),
+  );
+  const baselineRows = await sql`
+    SELECT AVG(s.vol) AS avg_vol, COUNT(s.vol)::int AS sessions
+    FROM unnest(${opens}::timestamptz[], ${ends}::timestamptz[])
+      AS w(open_ts, end_ts)
+    CROSS JOIN LATERAL (
+      SELECT SUM(volume) AS vol
       FROM futures_bars
       WHERE symbol = ${symbol}
-        AND ts >= ${twentyDaysAgo.toISOString()}
-        AND ts <= ${closedIso}
-      GROUP BY DATE(ts)
-    ) sub
+        AND ts >= w.open_ts
+        AND ts <= w.end_ts
+    ) s
   `;
 
   // Today's volume, through the last closed bar.
@@ -295,8 +338,15 @@ export async function computeSnapshot(
   `;
 
   let volumeRatio: number | null = null;
-  if (avgVolRows[0]?.avg_vol && todayVolRows[0]?.today_vol) {
-    const avgVol = Number.parseFloat(String(avgVolRows[0].avg_vol));
+  const baseline = baselineRows[0];
+  // A day with no cash session has no open to count from: its overnight volume
+  // would be set against stretches that hold whole cash sessions.
+  if (
+    isTradingDay(tradeDate) &&
+    Number(baseline?.sessions) >= VOLUME_MIN_SESSIONS &&
+    todayVolRows[0]?.today_vol
+  ) {
+    const avgVol = Number.parseFloat(String(baseline!.avg_vol));
     const todayVol = Number.parseFloat(String(todayVolRows[0].today_vol));
     if (avgVol > 0) {
       volumeRatio = todayVol / avgVol;

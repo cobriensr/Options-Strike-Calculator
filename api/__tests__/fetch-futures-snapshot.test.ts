@@ -44,10 +44,10 @@ vi.mock('../_lib/axiom.js', () => ({
 }));
 
 vi.mock('../../src/utils/timezone.js', () => ({
-  getETDateStr: vi.fn(() => '2026-04-03'),
+  getETDateStr: vi.fn(() => '2026-04-02'),
   // computeSnapshot relies on this for DST-aware cash-session open;
-  // 2026-04-03 is EDT so day-open is 13:30 UTC.
-  getETMarketOpenUtcIso: vi.fn(() => '2026-04-03T13:30:00.000Z'),
+  // 2026-04-02 is EDT so day-open is 13:30 UTC.
+  getETMarketOpenUtcIso: vi.fn(() => '2026-04-02T13:30:00.000Z'),
   // Default to "open" so existing tests keep their assumed behavior;
   // tests that need the closed-market skip path override per-test.
   isFuturesMarketOpen: vi.fn(() => true),
@@ -67,7 +67,7 @@ import { isNightSnapshotSkip } from '../_lib/futures-night.js';
 import { getDb } from '../_lib/db.js';
 import { Sentry } from '../_lib/sentry.js';
 
-const MARKET_TIME = new Date('2026-04-03T16:00:00.000Z');
+const MARKET_TIME = new Date('2026-04-02T16:00:00.000Z');
 
 /**
  * A stale feed raises the cron's one warning, and withCronCheckin files one
@@ -125,7 +125,7 @@ const queriedSymbols = new Set<string>();
  *   1. Latest bar:    ts <= ${closedIso}        ORDER BY ts DESC LIMIT 1
  *   2. 1H ago:        ts <= ${oneHourAgoIso}    ORDER BY ts DESC LIMIT 1
  *   3. Day open:      ts >= ${dayOpenTs}        ORDER BY ts ASC  LIMIT 1
- *   4. 20-day avg volume (AVG(daily_vol) subquery)
+ *   4. Volume baseline (AVG(s.vol) AS avg_vol, over past sessions' stretch)
  *   5. Today volume   (SUM(volume) AS today_vol)
  *
  * Because (1) and (2) both match `ts <= X ORDER BY ts DESC LIMIT 1`,
@@ -196,8 +196,10 @@ function setupSqlDispatch(symbolMap: Record<string, SymbolData | null>) {
         return Promise.resolve([]);
       }
 
-      if (query.includes('AVG(daily_vol)')) {
-        return Promise.resolve([{ avg_vol: data.avgVol }]);
+      if (query.includes('AVG(s.vol) AS avg_vol')) {
+        return Promise.resolve([
+          { avg_vol: data.avgVol, sessions: data.avgVol == null ? 0 : 20 },
+        ]);
       }
 
       if (query.includes('SUM(volume) AS today_vol')) {
@@ -209,15 +211,18 @@ function setupSqlDispatch(symbolMap: Record<string, SymbolData | null>) {
   );
 }
 
+/** Each INSERT INTO futures_snapshots call, in order. */
+function insertCalls(): unknown[][] {
+  return mockSql.mock.calls.filter(([strings]) =>
+    (strings as TemplateStringsArray)
+      .join('')
+      .includes('INSERT INTO futures_snapshots'),
+  );
+}
+
 /** Symbols bound into each INSERT INTO futures_snapshots call, in order. */
 function insertedSymbols(): string[] {
-  return mockSql.mock.calls
-    .filter(([strings]) =>
-      (strings as TemplateStringsArray)
-        .join('')
-        .includes('INSERT INTO futures_snapshots'),
-    )
-    .map(([, , , symbol]) => symbol as string);
+  return insertCalls().map(([, , , symbol]) => symbol as string);
 }
 
 function makeSymbolData(overrides: Partial<SymbolData> = {}): SymbolData {
@@ -227,8 +232,8 @@ function makeSymbolData(overrides: Partial<SymbolData> = {}): SymbolData {
     hourAgoClose: '5690',
     hourAgoTs: new Date(MARKET_TIME.getTime() - 60 * 60 * 1000).toISOString(),
     dayOpenClose: '5680',
-    // Matches the mocked getETMarketOpenUtcIso (9:30 ET on 2026-04-03).
-    dayOpenTs: '2026-04-03T13:30:00.000Z',
+    // Matches the mocked getETMarketOpenUtcIso (9:30 ET on 2026-04-02).
+    dayOpenTs: '2026-04-02T13:30:00.000Z',
     avgVol: '50000',
     todayVol: '60000',
     ...overrides,
@@ -247,13 +252,13 @@ describe('fetch-futures-snapshot handler', () => {
 
     vi.mocked(cronGuard).mockReturnValue({
       apiKey: '',
-      today: '2026-04-03',
+      today: '2026-04-02',
     });
     // Cash session closed by default, so data-path tests that seed only
     // ES (NQ absent) don't trip the dead-feed alert. Every alert test —
     // positive and negative — opens the session explicitly via
-    // openCashSession(). isMarketOpen is mocked, so the fixture date
-    // (2026-04-03, actually Good Friday) doesn't matter.
+    // openCashSession(). isMarketOpen is mocked. The fixture date is a trading
+    // day because computeSnapshot gives no volume ratio on any other.
     vi.mocked(isMarketOpen).mockReturnValue(false);
     // Outside the night window: every run goes on.
     vi.mocked(isNightSnapshotSkip).mockReturnValue(false);
@@ -303,6 +308,8 @@ describe('fetch-futures-snapshot handler', () => {
     expect(json.skipped).toBe(0);
     expect(json.symbols).toHaveLength(6);
     expect(insertedSymbols()).toHaveLength(6);
+    // volume_ratio, the seventh bound value: today 60000 over a 50000 baseline.
+    expect(insertCalls().map((call) => call[7])).toEqual(Array(6).fill(1.2));
   });
 
   // ── DX and VX dropped (ICE / Cboe CFE; no UW feed) ────────
@@ -460,7 +467,7 @@ describe('fetch-futures-snapshot handler', () => {
     setupSqlDispatch({
       ES: makeSymbolData({
         latestClose: '7752.75',
-        latestTs: '2026-04-03T15:30:00.000Z',
+        latestTs: '2026-04-02T15:30:00.000Z',
       }),
       NQ: makeSymbolData({ latestClose: '20500' }),
     });
@@ -480,7 +487,7 @@ describe('fetch-futures-snapshot handler', () => {
     const extra = (ctx as { extra: Record<string, unknown> }).extra;
     expect(extra.ES).toEqual({
       kind: 'stale',
-      latestTs: '2026-04-03T15:30:00.000Z',
+      latestTs: '2026-04-02T15:30:00.000Z',
       ageMinutes: 30,
     });
     expect(extra.NQ).toBeUndefined();
@@ -527,7 +534,7 @@ describe('fetch-futures-snapshot handler', () => {
     setupSqlDispatch({
       ES: makeSymbolData({
         latestClose: '7752.75',
-        latestTs: '2026-04-03T15:30:00.000Z',
+        latestTs: '2026-04-02T15:30:00.000Z',
       }),
       NQ: makeSymbolData({ latestClose: '20500' }),
     });
@@ -590,8 +597,8 @@ describe('fetch-futures-snapshot handler', () => {
     // What would have caught the 2026-09-03 → 09-29 frozen-ES outage.
     openCashSession();
     setupSqlDispatch({
-      ES: makeSymbolData({ latestTs: '2026-04-03T15:30:00.000Z' }),
-      NQ: makeSymbolData({ latestTs: '2026-04-03T15:20:00.000Z' }),
+      ES: makeSymbolData({ latestTs: '2026-04-02T15:30:00.000Z' }),
+      NQ: makeSymbolData({ latestTs: '2026-04-02T15:20:00.000Z' }),
       // A still-fresh thin symbol keeps its row despite the alert.
       CL: makeSymbolData({ latestClose: '75.50' }),
     });
@@ -616,12 +623,12 @@ describe('fetch-futures-snapshot handler', () => {
         extra: expect.objectContaining({
           ES: {
             kind: 'stale',
-            latestTs: '2026-04-03T15:30:00.000Z',
+            latestTs: '2026-04-02T15:30:00.000Z',
             ageMinutes: 30,
           },
           NQ: {
             kind: 'stale',
-            latestTs: '2026-04-03T15:20:00.000Z',
+            latestTs: '2026-04-02T15:20:00.000Z',
             ageMinutes: 40,
           },
           ZN: { kind: 'missing' },

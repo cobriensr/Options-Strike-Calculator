@@ -213,8 +213,10 @@ function setupHistoricalDispatch(opts: {
         return Promise.resolve([]);
       }
 
-      if (query.includes('AVG(daily_vol)')) {
-        return Promise.resolve([{ avg_vol: data.avgVol }]);
+      if (query.includes('AVG(s.vol) AS avg_vol')) {
+        return Promise.resolve([
+          { avg_vol: data.avgVol, sessions: data.avgVol == null ? 0 : 20 },
+        ]);
       }
 
       if (query.includes('SUM(volume) AS today_vol')) {
@@ -350,6 +352,7 @@ describe('GET /api/futures/snapshot?at=<ISO>', () => {
         price: number;
         change1hPct: number | null;
         changeDayPct: number | null;
+        volumeRatio: number | null;
       }[];
       vixTermStructure: unknown;
       esSpxBasis: number;
@@ -366,6 +369,11 @@ describe('GET /api/futures/snapshot?at=<ISO>', () => {
     // (5710 - 5690) / 5690 and (5710 - 5680) / 5680, in %.
     expect(es!.change1hPct).toBeCloseTo(0.3515, 3);
     expect(es!.changeDayPct).toBeCloseTo(0.5282, 3);
+    // Today 60000 over a 50000 baseline; ZN has no baseline session.
+    expect(es!.volumeRatio).toBeCloseTo(1.2, 10);
+    expect(
+      json.snapshots.find((s) => s.symbol === 'ZN')!.volumeRatio,
+    ).toBeNull();
 
     // VIX / VIX3M has no history: null for a historical pick, unfetched.
     expect(json.vixTermStructure).toBeNull();
