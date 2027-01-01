@@ -17,7 +17,8 @@
  * .meta.json with the status, the time and the bytes of the first fetch). A
  * re-run reads from there and asks SEC only for what isn't kept, so a fix
  * re-runs from disk. A body that holds a redacted value is never kept, and
- * neither is a frame whose quarter is still filling (FRAME_SETTLE_DAYS).
+ * neither is a frame whose quarter is still filling (FRAME_SETTLE_DAYS). A
+ * quarter still running, by the UTC date, isn't requested at all.
  *
  * No write to production Redis (ruling R9). `.env.local` and `.env` are loaded,
  * then the four Redis variables and SENTRY_DSN are deleted BEFORE anything from
@@ -1452,10 +1453,10 @@ function fromCheck(
 }
 
 /**
- * Of two checks that each decide, the one whose sum is nearer the line (the
- * first on a tie). A check run at the end itself beats one carried from a
- * year-end, whose gap was measured at another end (GOOGL 2018-03-31: the
- * 2017-12-31 check's gap is 0, the one at the end 29).
+ * Of two checks that each decide, one run at the end itself beats one carried
+ * from a year-end, whose gap was measured at another end (GOOGL 2018-03-31: the
+ * 2017-12-31 check's gap is 0, the one at the end 29). Otherwise the one whose
+ * sum is nearer the line decides (the first on a tie).
  */
 function nearer(
   ch: Record<string, CheckOut>,
@@ -1649,7 +1650,8 @@ interface LeaseContain {
 function containLeases(ch: Record<string, CheckOut>): LeaseContain {
   const inside = (): Inside => 'inside';
   const outside = (): Inside => 'outside';
-  // Where both readings fit, the nearer one decides (GOOGL's small lease fits both).
+  // Where both readings fit, the check at the end decides first, else the nearer
+  // (GOOGL's small lease fits both).
   const c3 =
     nearer(
       ch,
@@ -1664,7 +1666,8 @@ function containLeases(ch: Record<string, CheckOut>): LeaseContain {
     ) ?? DEFAULT_OUT;
   // LongTermDebt = its current and non-current parts (with any ShortTermBorrowings
   // or CommercialPaper), so it holds no lease of its own; or it holds the leases.
-  // Where both fit, the nearer decides, as for c3 and n2.
+  // Where both fit, the check at the end decides first, else the nearer, as for
+  // c3 and n2.
   const ltd =
     nearer(
       ch,
@@ -4084,7 +4087,7 @@ interface FrameRow {
   val: number;
 }
 
-/** The calendar quarters to try, newest first, from today's, with each one's last day. */
+/** The calendar quarters to try, newest first, from today's (by the UTC date), with each one's last day. */
 function framePeriods(count: number): { period: string; end: string }[] {
   const now = new Date();
   let year = now.getUTCFullYear();
@@ -4108,13 +4111,22 @@ async function newestFrame(
   const tried: string[] = [];
   const today = new Date().toISOString().slice(0, 10);
   for (const { period, end } of framePeriods(6)) {
+    const age = dayCount(end, today);
+    // A quarter still running has no frame worth a request. framePeriods starts
+    // at today's quarter, which is still running on every day but its last
+    // (after 00:00 UTC on 2027-01-01, CY2027Q1I).
+    if (age < 0) {
+      tried.push(
+        `${period} not requested: it ends ${end}, after today (${today}, UTC)`,
+      );
+      continue;
+    }
     const got = await secJson(
       `/api/xbrl/frames/us-gaap/${tag}/USD/${period}.json`,
       FRAMES_TIMEOUT_MS,
     );
     const data = asArray(got.body?.data).filter(isRecord);
     const err = got.error ? ` (${got.error})` : '';
-    const age = dayCount(end, today);
     const settling = age < FRAME_SETTLE_DAYS;
     const skip = settling
       ? `, skipped: the quarter ended ${age} days ago, under ${FRAME_SETTLE_DAYS}`
@@ -4490,7 +4502,7 @@ log(
   `tolerances: 1M (a gap above $1M differs) and FT, Task 13b's FILING_TOLERANCE (above ${FILING_TOLERANCE.pct * 100}% of the larger and above $${FILING_TOLERANCE.usd / 1e6}M); amounts in $ millions`,
 );
 log(
-  'routes: c1 CMBC; c2 DC; c3 LTDC + current lease; n1 CMB; n2 LTDN + non-current lease; n3 LTD - LTDC + non-current lease, less the STB or CP that LTD holds beyond LTDC and, where LTD holds the leases, the current lease; each pairing c+n; t1 DCLO; t2 CMBT; t3 DLS + lease; t4 LTD + lease; t5 (REIT) NP, SD, UD, LOC, LP, CP. Every current and total route adds STB and CP where tagged and not inside its line, at any depth of the nesting. Read as 0, a pairing needs one of its two lines.',
+  'routes: c1 CMBC; c2 DC; c3 LTDC + current lease; n1 CMB; n2 LTDN + non-current lease; n3 LTD - LTDC + non-current lease, less the STB or CP that LTD holds beyond LTDC and, where LTD holds the leases, the current lease; each pairing c+n; t1 DCLO; t2 CMBT; t3 DLS + lease; t4 LTD + lease; t5 (REIT) NP, SD, UD, LOC, LP, CP. Every current and total route adds STB and CP where tagged and not inside its line, at any depth of the nesting. Read as 0, a pairing needs one of its two lines, and an n3 read as 0 that holds the current line (LTDC missing, LTD holding CMBC or DC) pairs only with a missing current line.',
 );
 log(
   "double-count check: in each reading (last-filed at FT, last-filed at 1M, the end's own filing), every route's addends, built or read as 0, written as what they hold by the checks that hold at the end; a fact counted more than once prints as A FACT COUNTED TWICE (a fact a take-off nets to 0 is not seen); a line whose makeup holds one term twice prints as A MAKEUP HOLDS A TERM TWICE",
