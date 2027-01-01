@@ -18,11 +18,12 @@
 
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -129,7 +130,7 @@ function dueLines(dir, names, today) {
 function stuckLines(running, now) {
   const nowMs = wallMs(centralTime(now));
   return mdNames(running).flatMap((name) => {
-    // Not the file's own time: a rename keeps it, so a check written days ago would look stuck.
+    // Not the file's own time: a move keeps it, so a check written days ago would look stuck.
     const claimed = field(textOf(join(running, name)), 'Claimed');
     const claimedMs = wallMs(claimed);
     if (Number.isNaN(claimedMs)) return [`- ${name} | claim time unknown`];
@@ -193,14 +194,43 @@ function remind(dir, { event, now, refresh }) {
   }
 }
 
-/** Renames a check into its next state's folder, creating it. Refuses a missing file or a taken name. */
+/**
+ * Runs one move at a time across the list. This is what lets only one session have a check:
+ * on Windows two renames of one file, or two unlinks, can both succeed, while only one process
+ * can create a given file. A move that is stopped leaves the lock, and every later move is
+ * refused until a person has looked and deleted it. It never expires: taking over an old one
+ * would need a delete that only one process can win.
+ */
+function locked(dir, work) {
+  const lock = join(dir, '.moving');
+  try {
+    writeFileSync(lock, '', { flag: 'wx' }); // fails when it is already there
+  } catch (err) {
+    if (err.code === 'ENOENT') throw new Error(`there is no ${dir}`);
+    // Not only EEXIST: a create that lands while the other move deletes its lock gives EPERM.
+    throw new Error(
+      `another move is under way, or its lock can't be made (${err.code}). If no move is running, one stopped halfway: see which folders the check is in, then delete ${lock}`,
+    );
+  }
+  try {
+    return work();
+  } finally {
+    unlinkSync(lock);
+  }
+}
+
+/** Moves a check into its next state's folder, creating it. Refuses a missing file or a taken name. */
 function move(source, target) {
   if (!statSync(source, { throwIfNoEntry: false })?.isFile())
     throw new Error(`there is no ${source}`);
-  // A rename would silently replace the file that is there.
-  if (existsSync(target)) throw new Error(`${target} already exists`);
   mkdirSync(dirname(target), { recursive: true });
-  renameSync(source, target); // lets only one session claim a check: the source is then gone
+  try {
+    linkSync(source, target); // unlike a rename, never replaces a file that is there
+  } catch (err) {
+    if (err.code === 'EEXIST') throw new Error(`${target} already exists`);
+    throw err;
+  }
+  unlinkSync(source);
 }
 
 /** The text with "Claimed: <stamp>" under its title, or on top when it opens with none. */
@@ -316,7 +346,8 @@ function main() {
   if (!/^[^/\\:]+$/.test(args[0]))
     throw new Error(`give the file name only, not a path: ${args[0]}`);
   if (dir === null) throw new Error('the main checkout was not found');
-  console.log(`${command}: ${MOVES[command].run(dir, args, now)}`);
+  const path = locked(dir, () => MOVES[command].run(dir, args, now));
+  console.log(`${command}: ${path}`);
 }
 
 try {

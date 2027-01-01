@@ -3,11 +3,12 @@
 // Run: node --test .claude/scripts/tests/follow-ups.test.mjs
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -20,6 +21,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const script = join(here, '..', 'follow-ups.mjs');
@@ -125,6 +127,9 @@ function refused(r, reason) {
 }
 
 const setAge = (path, ms) => utimesSync(path, new Date(ms), new Date(ms));
+
+/** The refusal for a taken name, not Node's own EEXIST text, which says "already exists, link". */
+const TAKEN = /\.md already exists\n$/;
 
 /** The lines that name a check, under any heading. */
 const listed = (stdout) =>
@@ -529,6 +534,9 @@ test('a move of a file that is not there creates no folder', () => {
   refused(move(dir, 'finish', 'nothing.md'), /there is no /);
   refused(move(dir, 'release', 'nothing.md', '2027-03-05'), /there is no /);
   assert.deepEqual(readdirSync(dir), []);
+  const noList = join(temp(), 'no-list-folder');
+  refused(move(noList, 'claim', 'nothing.md'), /there is no /);
+  assert.equal(existsSync(noList), false);
 });
 
 test('finish moves a claimed check to done/, creating it, once it has a ## Result', () => {
@@ -620,7 +628,7 @@ test('a taken name is refused in all three moves, and both files survive', () =>
       [target]: 'the one already there',
     });
     const before = snapshot(dir);
-    refused(move(dir, ...args), / already exists/);
+    refused(move(dir, ...args), TAKEN);
     assert.deepEqual(snapshot(dir), before, args[0]);
   }
 });
@@ -674,13 +682,15 @@ test('a file name with a path in it is refused by all three moves', () => {
 
 test('a Claimed: line that cannot be written: exit 1, and the file stays in running/', () => {
   const dir = list({ '2027-03-01-a.md': check() });
-  chmodSync(join(dir, '2027-03-01-a.md'), 0o444); // renames, but cannot be written
+  chmodSync(join(dir, '2027-03-01-a.md'), 0o444); // moves, but cannot be written
   const target = join(dir, 'running', '2027-03-01-a.md');
   try {
     refused(
       move(dir, 'claim', '2027-03-01-a.md'),
       /in running\/, but the Claimed: line could not be written/,
     );
+    // Two links share the attribute: removing the old one must not have cleared it.
+    assert.equal(statSync(target).mode & 0o222, 0, 'still read-only');
     assert.deepEqual(snapshot(dir), { 'running/2027-03-01-a.md': check() });
     assert.match(remind(dir), /2027-03-01-a\.md \| claim time unknown/);
   } finally {
@@ -703,6 +713,152 @@ test('an unknown command or the wrong number of arguments exits 1 with the usage
     refused(move(dir, ...args), /usage: follow-ups\.mjs /);
   }
   refused(move(dir, 'claim', '2027-03-01-a.md', '--force'), /--force/);
+  assert.deepEqual(snapshot(dir), before);
+});
+
+// ---- two moves at once ------------------------------------------------------
+
+const ROUNDS = 20;
+
+/** The one line a move may give when another one got there first. */
+const BEATEN =
+  /^follow-ups: (another move is under way[^\n]*|there is no [^\n]*|[^\n]*\.md already exists)\n$/;
+
+/**
+ * Preloaded before the script: says so on fd 3, then waits for stdin to close. Starting two
+ * Node processes takes long enough, and varies enough, that they would seldom meet.
+ */
+const GATE = `data:text/javascript,${encodeURIComponent(
+  "import { readFileSync, writeSync } from 'node:fs'; writeSync(3, '.'); readFileSync(0);",
+)}`;
+
+/** Runs the script without waiting for it; it holds at the gate until `go` is called. */
+function start(args) {
+  const child = spawn(process.execPath, ['--import', GATE, script, ...args], {
+    stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+  });
+  const out = { stdout: '', stderr: '' };
+  for (const stream of ['stdout', 'stderr'])
+    child[stream].setEncoding('utf8').on('data', (d) => (out[stream] += d));
+  return {
+    atGate: new Promise((there) => child.stdio[3].once('data', there)),
+    go: () => child.stdin.end(),
+    result: new Promise((done) =>
+      child.on('close', (status) => done({ status, ...out })),
+    ),
+  };
+}
+
+/**
+ * Starts two moves together on a fresh list, ROUNDS times over. A round is good when one
+ * move exits 0, the other is turned down in plain words and `holds` likes what is left.
+ */
+async function race(files, moves, holds) {
+  const bad = [];
+  for (let round = 0; round < ROUNDS; round += 1) {
+    const dir = list(files);
+    const runs = moves.map((args) =>
+      start([...args, '--dir', dir, '--now', NOW]),
+    );
+    await Promise.all(runs.map((run) => run.atGate));
+    for (const run of runs) run.go();
+    const results = await Promise.all(runs.map((run) => run.result));
+    const [won, lost] = results.sort((a, b) => a.status - b.status);
+    const after = snapshot(dir);
+    const good =
+      won.status === 0 &&
+      lost.status === 1 &&
+      BEATEN.test(lost.stderr) &&
+      holds(after);
+    if (!good) bad.push({ round, results, after });
+  }
+  assert.equal(
+    bad.length,
+    0,
+    `${bad.length} of ${ROUNDS} rounds went wrong, the first: ${JSON.stringify(bad[0])}`,
+  );
+}
+
+/** True when the list holds one check and no second copy of it. */
+const oneCheck = (after, name, text) => {
+  const names = Object.keys(after).filter((n) => n.endsWith('.md'));
+  return names.length === 1 && name.test(names[0]) && after[names[0]] === text;
+};
+
+test('two claims started together: one wins, with one Claimed: line', async () => {
+  const claim = ['claim', '2027-03-01-a.md'];
+  const claimed = {
+    'running/2027-03-01-a.md': check({ claimed: '2027-03-01 12:00 CT' }),
+  };
+  await race({ '2027-03-01-a.md': check() }, [claim, claim], (after) =>
+    isDeepStrictEqual(after, claimed),
+  );
+});
+
+test('two releases to different dates started together: one check comes back', async () => {
+  const release = (date) => ['release', '2027-03-01-a.md', date];
+  await race(
+    { 'running/2027-03-01-a.md': check({ claimed: '2027-03-01 09:00 CT' }) },
+    [release('2027-03-05'), release('2027-03-06')],
+    (after) => oneCheck(after, /^2027-03-0[56]-a\.md$/, check()),
+  );
+});
+
+test('a finish and a release started together: done or back, never both', async () => {
+  const text = check({ tail: '\n## Result\n' });
+  await race(
+    { 'running/2027-03-01-a.md': text },
+    [
+      ['finish', '2027-03-01-a.md'],
+      ['release', '2027-03-01-a.md', '2027-03-05'],
+    ],
+    (after) => oneCheck(after, /^(done\/2027-03-01|2027-03-05)-a\.md$/, text),
+  );
+});
+
+// ---- a move that stopped halfway ---------------------------------------------
+
+/** A list where a move stopped between its two steps: one check under two names. */
+function halfMoved(from, to) {
+  const dir = list({ [from]: check({ tail: '\n## Result\n' }) });
+  mkdirSync(dirname(join(dir, to)), { recursive: true });
+  linkSync(join(dir, from), join(dir, to));
+  return dir;
+}
+
+test('a claim stopped halfway leaves the check in both folders, and it is not claimed again', () => {
+  const dir = halfMoved('2027-03-01-a.md', 'running/2027-03-01-a.md');
+  const before = snapshot(dir);
+  refused(move(dir, 'claim', '2027-03-01-a.md'), TAKEN);
+  refused(move(dir, 'release', '2027-03-01-a.md', '2027-03-01'), TAKEN);
+  assert.deepEqual(snapshot(dir), before);
+});
+
+test('a finish stopped halfway: the check is neither claimed nor finished again', () => {
+  const dir = halfMoved('running/2027-03-01-a.md', 'done/2027-03-01-a.md');
+  const before = snapshot(dir);
+  refused(move(dir, 'claim', '2027-03-01-a.md'), /there is no /);
+  refused(move(dir, 'finish', '2027-03-01-a.md'), TAKEN);
+  assert.deepEqual(snapshot(dir), before);
+});
+
+test('the lock a stopped move leaves behind refuses every move until it is deleted', () => {
+  const dir = list({
+    '2027-03-01-a.md': check(),
+    'running/2027-03-01-b.md': check({ tail: '\n## Result\n' }),
+    '.moving': '',
+  });
+  const before = snapshot(dir);
+  for (const args of [
+    ['claim', '2027-03-01-a.md'],
+    ['finish', '2027-03-01-b.md'],
+    ['release', '2027-03-01-b.md', '2027-03-05'],
+  ]) {
+    refused(
+      move(dir, ...args),
+      /another move is under way.*\(EEXIST\).*delete .*\.moving/,
+    );
+  }
   assert.deepEqual(snapshot(dir), before);
 });
 
