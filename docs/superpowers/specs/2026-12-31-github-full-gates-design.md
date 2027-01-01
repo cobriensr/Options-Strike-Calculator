@@ -2,7 +2,7 @@
 
 **Goal:** `npm run review -- --github` runs a branch's full gate on GitHub's Windows machines instead of the owner's PC, and a pass counts like a local one.
 
-**Status:** DRAFT. The trial (Phase 1) is done: the full gate passes on GitHub's Windows machines in about 9 minutes. Nothing else is built, and nothing is on `main`.
+**Status:** APPROVED by the owner on 2026-12-31. The trial (Phase 1) is done: the full gate passes on GitHub's Windows machines in about 9 minutes. Phases 2 to 6 wait for the app-lane branch to reach `main`.
 
 ## Why
 
@@ -172,7 +172,5 @@ The repo is public. A snapshot can be read by anyone who finds its tag or its co
 1. **May unfinished work be public a little earlier?** Yes, all of it, with trade math, database migrations and the research ledger's code included. The files in the table stay on the PC.
 2. **Start now?** Yes: the trial first, and its answers to the owner before anything else is built.
 
-**Open:**
-
-3. **Should every change to server code stay on the PC?** That is `api/`, `sidecar/`, `uw-stream/` and `nightly/`, apart from tests. For a security fix outside the listed files, the spec has only a rule that sessions follow, and no check can recognise one. Default: yes. Of the last 9 full gates the table lets move, 7 still could.
-4. **Build Phases 2 to 6 once the app lane is on `main`?** Default: yes, and use GitHub for every full gate that may move, not only when the PC's queue is busy. The CPU is the point, and one rule is easier to follow.
+3. **Should every change to server code stay on the PC?** No. `api/`, `sidecar/`, `uw-stream/` and `nightly/` may go, apart from the files in the table. For a security fix outside those files, the rule in `CLAUDE.md` is what keeps it here.
+4. **Build Phases 2 to 6 once the app lane is on `main`?** Yes, and use GitHub for every full gate that may move, not only when the PC's queue is busy.
