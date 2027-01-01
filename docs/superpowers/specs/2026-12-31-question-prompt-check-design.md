@@ -1,6 +1,6 @@
 # Ask the owner in a prompt, not in text
 
-**Goal:** a session that ends its turn with a question for the owner in plain text is sent back once to ask it with the `AskUserQuestion` prompt.
+**Goal:** a session that ends its turn with a question for the owner in plain text is sent back to ask it with the `AskUserQuestion` prompt.
 
 **Status:** approved by the owner on 2026-12-31 ("Yes, build the check"). Not built.
 
@@ -21,7 +21,7 @@ A question in text scrolls away when a dozen sessions are open. A prompt stays o
 | File                                           | Change                                                                                                                      |
 | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `.claude/hooks/question-prompt.sh`             | New. A quick test in bash, so that most turns never start Node                                                              |
-| `.claude/hooks/question-prompt.mjs`            | New. Finds the question and blocks. Exports `findAsk`                                                                       |
+| `.claude/hooks/question-prompt.mjs`            | New. Finds the questions and blocks. Exports `findAsks`                                                                     |
 | `.claude/hooks/tests/question-prompt.test.mjs` | New. Its tests, with `node:test`                                                                                            |
 | `.claude/settings.json`                        | One more `Stop` entry, timeout 30                                                                                           |
 | `.claude/README.md`                            | The end-of-turn line under "What opening this repo in Claude Code does", and the counts and commands in "Running the tests" |
@@ -30,24 +30,60 @@ A question in text scrolls away when a dozen sessions are open. A prompt stays o
 
 **The quick test.** `question-prompt.sh` reads the payload and exits unless it holds a `?`, `wait`, `on hold for`, `need your` or `needs your`, in any case. Otherwise it hands the payload to the `.mjs` on stdin, as `pipe-exit-guard.sh` does.
 
-**What counts as a question** (`findAsk`). Only the payload's `last_assistant_message` is read. These parts are taken out first: fenced and inline code, quoted lines (`>`), text in double quotes, table rows, headings (`#`) and URLs. What is left is split into sentences, and one counts when, in any case:
+**What counts as a question** (`findAsks`). Only the payload's `last_assistant_message` is read. These parts are taken out first: fenced and inline code, quoted lines (`>`), text in double quotes, table rows, headings (`#`) and URLs. What is left is split into sentences, and one counts when, in any case:
 
 - it ends in `?`, with any closing `*`, `_` or `)` after it; or
 - it says that something waits for the owner: `wait`, `waits` or `waiting` with `on` or `for`, or `on hold for`, and then `you` or `your`; or
 - it says `need your` or `needs your` and then `yes`, `no`, `go`, `OK`, `answer`, `approval`, `decision`, `read`, `reply`, `choice` or `pick`.
 
-The last two don't count when nothing waits or the need is only a possibility: "nothing is waiting on you", "no prompt is waiting for you", "it doesn't need your yes", "anything that needs your decision", "unless something needs your decision", "no findings need your decision". A bare "no" in the sentence is not enough to let it go: "still waiting for your yes or no" is a real one.
+The last two don't count when nothing waits or the need is only a possibility: "nothing is waiting on you", "it doesn't need your yes", "anything that needs your decision". That is judged one clause at a time, so "nothing is waiting on you for the build, but the migration needs your approval" still counts.
 
-The reason quotes the last question mark sentence, or else the last sentence of the other two kinds. The prototype that gave the numbers above is the starting point for `findAsk`.
+Use this code as it is. It gave the numbers above, and it read five messages of 300 KB in 24 ms.
 
-**What doesn't count.** Two kinds of message, by a phrase anywhere in them:
+````js
+const WAITS = /\b(?:wait(?:s|ing)? (?:on|for)|on hold for) your?\b/i;
+const NEEDS =
+  /\bneeds? your (?:yes|no|go|ok|okay|answers?|approval|decisions?|read|reply|choice|pick)\b/i;
+// Nothing waits, or the need is only a possibility. Tested on one clause.
+const NOT_NOW =
+  /\b(?:nothing|nobody|none|neither)\b|\bno (?:\w+ ){1,2}(?:(?:is|are) )?(?:wait|need)|(?:n['’]t|\bnot|\bwithout) (?:\w+ )?(?:wait|need)|\b(?:something|anything|whatever|any|findings?|ones?|points?|questions?) (?:that )?needs? your\b|\b(?:was|were) waiting\b/i;
+const WAIVER = /`?waive review (?:[^\s`]*\/)?(?:specs|plans)\/[^\s`]+`?/gi;
 
-- `APPROVAL NEEDED`: the banner for a subagent's permission prompt. That prompt is already on the owner's screen, and another one can't answer it.
-- `waive review`: a request to skip a doc's review. `spec-review-waive.sh` takes the waiver only from a typed prompt, and `spec-review-stop.sh` lets such a turn end once per doc.
+/** The sentences of `message` that ask the owner for something, in order. */
+export function findAsks(message) {
+  if (message.includes('APPROVAL NEEDED')) return [];
+  const sentences = message
+    .replace(/```[\s\S]*?(?:```|$)/g, '')
+    .replace(WAIVER, '⟦waiver⟧')
+    .replace(/`[^`\n]*`/g, '…')
+    .replace(/^\s*(?:>|\||#+ ).*$/gm, '')
+    .replace(/"[^"\n]{0,400}"|“[^”\n]{0,400}”/g, '…')
+    .replace(/https?:\/\/\S+/g, '…')
+    .split(/\n+|(?<=[.!?:][*_)]*)\s+/)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean);
+  const asksForWaiver = (sentence) => sentence?.includes('⟦waiver⟧') ?? false;
+  return sentences.filter((sentence, i) => {
+    if (asksForWaiver(sentence) || asksForWaiver(sentences[i + 1]))
+      return false;
+    if (/[\w)*'’…]\?[*_)]*$/.test(sentence)) return true;
+    return sentence
+      .split(/[,;:]\s|\s(?:but|and|so|because)\s/i)
+      .some(
+        (part) => (WAITS.test(part) || NEEDS.test(part)) && !NOT_NOW.test(part),
+      );
+  });
+}
+````
 
-**The block.** The hook prints `{"decision":"block","reason":…}`. The reason quotes the sentence and says:
+**What doesn't count.**
 
-> Your message asks the owner for something in text: "…". They miss questions in text. Ask it with AskUserQuestion now, in plain words that make sense on their own, with your recommendation first. If there is work you can finish in this turn without the answer, do that first. A running agent or build is no reason to leave the question in text. If it isn't a question for the owner, end your turn again as it is.
+- A message that holds `APPROVAL NEEDED`, the banner for a subagent's permission prompt. That prompt is already on the owner's screen, and another one can't answer it. The whole message is let go, so another question in it slips by. In the 4 days 49 messages had the banner, and every question in them was about the approval itself.
+- A sentence that asks for `waive review <specs/… or plans/….md>`, and the one before it. `spec-review-waive.sh` takes the waiver only from a typed prompt, and `spec-review-stop.sh` lets such a turn end once per doc. Any other question in the message counts.
+
+**The block.** The hook prints `{"decision":"block","reason":…}`. The reason quotes each sentence found, up to 5, and says:
+
+> Your message asks the owner for something in text: "…", "…". They miss questions in text. Ask each one with AskUserQuestion now, in plain words that make sense on their own, with your recommendation first. If there is work you can finish in this turn without the answer, do that first. A running agent or build is no reason to leave a question in text. If a sentence isn't a question for the owner, leave it as it is and end your turn again.
 
 When `session_crons` holds a one-time wake (`recurring` is `false`), one more sentence follows, with each such wake's schedule:
 
@@ -55,11 +91,17 @@ When `session_crons` holds a one-time wake (`recurring` is `false`), one more se
 
 A due wake is the only exception the owner has accepted. A recurring one doesn't count: it fires again.
 
-**One block per turn end, and never a loop.** Each block adds a line to `.claude/state/question-prompt.tsv`: the time and the session id. The hook doesn't block a session again within 2 minutes of its last block. So a session that was sent back and ends its turn again is let go.
+**A sentence is sent back once per turn, and never in a loop.** The payload's `prompt_id` names the turn. In a probe on 2026-12-31 (Claude Code 2.1.358) it stayed the same through a chain of blocks, and every new turn has its own, one started by a notification included. Each block adds a line to `.claude/state/question-prompt.tsv`: the time, the session id, the `prompt_id` and a hash of each sentence found. At the next stop with the same session id and `prompt_id`:
 
-- A question that is still in text at a later turn end is blocked again. That is meant: until it is in a prompt, the owner can miss it.
-- It doesn't use the payload's `stop_hook_active`, because another Stop hook sets that too. A question in the message after such a block would slip by.
-- The file is the hook's only memory. If it can't read or write it, it doesn't block, and it says so on stderr. A worktree has no `state` folder, so a session that was started in one isn't checked.
+- When every sentence found was already sent back, the turn ends. So a session can keep a sentence that wasn't for the owner, however long it worked in between.
+- A new sentence is blocked, and the reason quotes only the new ones.
+- After 2 blocks the turn ends, whatever the message holds.
+
+A payload without a `prompt_id` is never blocked, because the hook couldn't tell a retry from a new turn.
+
+- A question that is still in text at the end of a later turn is blocked again. That is meant: until it is in a prompt, the owner can miss it.
+- The hook doesn't use the payload's `stop_hook_active`, because another Stop hook sets that too. A question in the message after such a block would slip by.
+- The file is the hook's only memory. A missing file counts as empty, and the first block creates it. If the file can't be read or written for another reason, the hook doesn't block, and it says so on stderr. It never creates the `state` folder. A worktree has none, so a session that was started in one isn't checked.
 - Claude Code itself ends a turn after 8 blocks in a row.
 
 **It fails open.** A crash, a timeout or a payload it can't read lets the turn end. It always exits 0.
@@ -76,22 +118,27 @@ A due wake is the only exception the owner has accepted. A recurring one doesn't
    - a question at the end, in the middle, in a list and in bold: blocked, with the question in the reason;
    - a `?` only in a code block, inline code, a quoted line, a quoted phrase, a table row, a heading or a URL: not blocked;
    - blocked: "still waiting for your yes or no", "**Waiting on you, no rush**", "The push waits for your go", "Migration 12 is still on hold for your go", "it needs your yes first";
-   - not blocked: each of the six examples above of nothing waiting or a possible need;
-   - a message with `APPROVAL NEEDED`, and one with `waive review`: not blocked;
+   - blocked, because only one clause is excluded: "Nothing is waiting on you for the build, but the migration needs your approval.", "The tests don't need a rerun, and the push needs your yes.", "The migration is still waiting for you, and nothing about it has changed.", "I left it, because that needs your approval and it is late.";
+   - not blocked: "Nothing is waiting on you.", "No prompt is waiting for you.", "It doesn't need your yes.", "I will bring you anything that needs your decision.", "I will write then, unless something needs your decision.", "No findings need your decision so far.";
+   - a message with `APPROVAL NEEDED`: not blocked;
+   - "Should we skip the review? If so, type `waive review specs/a.md`.", in one paragraph and over two: not blocked. "To skip the review, type `waive review specs/a.md`. Separately, should I push it tonight?" and "You don't need to waive review. Should I push the approved changes now?": blocked;
+   - two questions in one message: both are in the reason;
    - a one-time wake in `session_crons`: its schedule is in the reason. A recurring one, or none: no wake sentence;
-   - a second stop within 2 minutes: let go. One after 2 minutes, and one of another session: blocked;
-   - `stop_hook_active` true with no recent block of its own: blocked;
-   - a missing state folder, a state file it can't write, a payload that isn't JSON and one with no message: not blocked, exit 0;
+   - the same sentence again under the same `prompt_id`, an hour after the block: let go. A new sentence under that `prompt_id`: blocked, with only the new one in the reason. A third stop under it with yet another sentence: let go;
+   - the same sentence under a new `prompt_id`, and under another session id: blocked;
+   - `stop_hook_active` true with no earlier block of its own: blocked;
+   - no state file yet: blocked, and the file is there afterwards;
+   - a missing state folder, a state file it can't write, a payload that isn't JSON, one with no message and one with no `prompt_id`: not blocked, exit 0;
    - a message of 300 KB, with and without a question: the right answer within 5 seconds;
    - a headless run: not blocked;
    - the entry in `settings.json`.
 
-   Then replay the built `findAsk` over the same 4 days. It should give the numbers above, within 5 turns.
+   Then replay the built `findAsks` over the same 4 days. It should give the numbers above, within 5 turns.
 
 2. **Check it live,** once it is on `main` and the main checkout has it. Hooks load again when `settings.json` changes, so this session can test it: end a turn with a made-up question and see the block arrive.
-3. **Measure it,** from the follow-up list, after 4 days of sessions, because how sessions react can't be seen sooner. From the transcripts, leaving out the first try of a turn that was sent back:
-   - turns that still end with a hit: at most 30 of about 2,500 (146 before, and about 17 of those would stay);
-   - blocks for something that wasn't for the owner: under a quarter. Each block is in the transcript with its reason, and so with the sentence. If there are more, tighten the rule.
+3. **Measure it,** from the follow-up list, once 1,000 turns have ended with a message (about 2 days), because how sessions react can't be seen sooner. Count from the transcripts, leaving out the first try of a turn that was sent back:
+   - turns that still end with a hit: at most 1.2%. It was 5.9%, and about 0.7% would stay, because those aren't for the owner;
+   - blocks for something that wasn't for the owner: under a quarter. Each block is in the transcript with its reason, and so with the sentences. If there are more, tighten the rule.
 
 **To undo:** take the entry out of `settings.json`.
 
