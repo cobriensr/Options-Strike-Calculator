@@ -268,9 +268,10 @@ function rowEntryMs(entryTime: string, date: string): number | null {
  *
  * With `asOf` (the call's entry time), only a row from earlier in the day
  * counts: an earlier entry time, or the same minute under another mode, so a
- * re-run is never shown the run it repeats. The latest entry time wins, then
- * the newest `created_at`. Without `asOf`, the newest `created_at` wins. A
- * review call prefers a midday over an entry.
+ * re-run at the same entry time is never shown the run it repeats (a live
+ * retry stamped later still is). The latest entry time wins, then the newest
+ * `created_at`. Without `asOf`, the newest `created_at` wins. A review call
+ * prefers a midday over an entry.
  */
 function pickPreviousRow(
   rows: PreviousRecRow[],
