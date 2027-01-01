@@ -439,6 +439,10 @@ class FuturesTradesHandler(NightHoldHandler):
         self._box_cause: tuple[str, str] = ("lookup_timeout", "TimeoutError")
         # product -> the last stale trade date logged for it (one line per date).
         self._stale_logged: dict[str, date] = {}
+        # product -> the monotonic time of its last frame, for the futures-silence watch
+        # (``futures_silence``). Set in ``enqueue`` before the queue, for every frame of a
+        # target root (spreads and blocks included), so at most six keys.
+        self.last_frame_at: dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Producer side.
@@ -463,6 +467,10 @@ class FuturesTradesHandler(NightHoldHandler):
         ``TypeError: unhashable type`` at the set lookup) is a shape reject:
         dropped, counted in ``shape_rejects`` and logged once a window. A
         missing ``product`` stays a silent drop.
+
+        A target root's frame is stamped in ``last_frame_at`` before it is queued,
+        whatever happens to it later (a full queue, a spread or block that never
+        becomes a bar), so a slow flush can't make the root look silent.
         """
         product = payload.get("product")
         if product is None:
@@ -472,6 +480,7 @@ class FuturesTradesHandler(NightHoldHandler):
             return
         if product not in _TARGET_PRODUCTS:
             return
+        self.last_frame_at[product] = time.monotonic()
         await super().enqueue(payload)
 
     # ------------------------------------------------------------------

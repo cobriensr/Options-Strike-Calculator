@@ -3032,6 +3032,65 @@ class TestEnqueueShapeGuard:
         assert state.handler("futures_trades").shape_rejects == 0
 
 
+@pytest.mark.usefixtures("empty_state")
+class TestFrameStamp:
+    """``enqueue`` stamps each target root with the monotonic time of its last frame, for the
+    futures-silence watch (``futures_silence``). The stamp is taken before the queue, so a
+    slow flush or a full queue can't make a root look silent."""
+
+    def test_no_root_is_stamped_before_its_first_frame(self, handler):
+        assert handler.last_frame_at == {}
+
+    @pytest.mark.parametrize("product", sorted(_TARGET_PRODUCTS))
+    @pytest.mark.asyncio
+    async def test_a_target_roots_frame_stamps_it_with_the_monotonic_clock(self, handler, product):
+        before = time.monotonic()
+        await handler.enqueue(_print(product=product, sym=f"{product}U6"))
+        after = time.monotonic()
+
+        assert set(handler.last_frame_at) == {product}
+        assert before <= handler.last_frame_at[product] <= after
+
+    @pytest.mark.asyncio
+    async def test_a_later_frame_moves_the_stamp_on(self, handler):
+        await handler.enqueue(_print(trade_id=1))
+        first = handler.last_frame_at["ES"]
+        await asyncio.sleep(0.01)
+        await handler.enqueue(_print(trade_id=2))
+
+        assert handler.last_frame_at["ES"] > first
+
+    @pytest.mark.asyncio
+    async def test_every_frame_of_a_root_counts_spreads_and_blocks_included(self, handler):
+        """Spreads and blocks never become bars, but they are the root trading: counting them
+        can only make a silence shorter, the safe way."""
+        await handler.enqueue(_print(product="CL", sym="CLF7-CLG7"))
+        await handler.enqueue(_print(product="GC", sym="GCG7", is_block=True))
+
+        assert set(handler.last_frame_at) == {"CL", "GC"}
+
+    @pytest.mark.parametrize("product", ["MES", "ZS", ["ES"], 7, None], ids=repr)
+    @pytest.mark.asyncio
+    async def test_a_micro_another_product_or_a_bad_product_stamps_nothing(self, handler, product):
+        payload = _without(_print(), "product") if product is None else _print(product=product)
+
+        await handler.enqueue(payload)
+
+        assert handler.last_frame_at == {}
+
+    @pytest.mark.asyncio
+    async def test_the_stamp_is_set_even_when_the_queue_is_full(self, handler, monkeypatch):
+        monkeypatch.setattr(handler, "queue", asyncio.Queue(maxsize=1))
+        monkeypatch.setattr(handler, "_policy", "drop_newest")
+        handler.queue.put_nowait(_print(trade_id=99))
+
+        await handler.enqueue(_print(product="NQ", sym="NQU6"))
+
+        assert handler.queue.qsize() == 1  # the frame itself was dropped
+        assert state.handler("futures_trades").drop_count == 1
+        assert "NQ" in handler.last_frame_at
+
+
 # ----------------------------------------------------------------------
 # 8. Duplicate re-delivery — UW sends each print 2-11x (live probe
 #    2026-09-08). Naive volume summing inflated ES by 3.09x.
