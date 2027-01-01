@@ -217,7 +217,10 @@ repair rewrites only short minutes. So the mirror ships in `shadow` (owner decis
   and `mirror_only_interval` are above 0. `live` is recommended only when there are none; with any,
   the owner decides with those intervals in front of them. No count or threshold in code changes.
 - In `shadow`, `conn8` never stamps the four channels (its frames for them don't reach the
-  router), so §4 matters only once `live` is set. It ships anyway, in Phase B.
+  router), so §4 matters only once `live` is set. It ships anyway, in Phase B. As built, §4's
+  rule applies in `shadow` too (`stuck_sockets._shared_channels` reads each connector's channel
+  list), so in `shadow` `conn5`'s silence clock also runs on its 38 other `net_flow` channels
+  only. The final review judged them enough.
 
 The two-generation mechanism (`_seen` / `_seen_prev`, `_rotate`, `_DEDUPE_ROTATE_S` 60 s,
 `_DEDUPE_LOG_INTERVAL_S` 300 s, the `dupes_dropped` / `single_copy` counters on `HandlerMetrics`,
