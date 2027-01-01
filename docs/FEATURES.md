@@ -317,7 +317,7 @@ The centerpiece feature (owner only; guests see the panel with submit disabled):
 - **Analog range forecast** (supplied to the AI analysis; not shown in the UI): cohort-conditional strike-placement hints from the 15 text-embedding-nearest historical mornings, plus a VIX-regime-stratified cohort (same-VIX-bucket mornings only) that adaptively widens on elevated/crisis-VIX days and falls back to the unstratified cohort below 8 matches
 - **Similar days context**: top-k analog sessions from `day_embeddings` (Phase B text-embedding backend) or `day_features` (Phase C engineered-feature backend), switchable via `DAY_ANALOG_BACKEND` env
 - Active lessons from the lessons compendium, formatted with market condition metadata for selective application
-- Previous recommendation (for mid-day/review continuity — auto-fetched from DB via `getPreviousRecommendation()`, with client-side `lastAnalysisRef` fallback for first-run or backtest scenarios)
+- Previous recommendation (for mid-day/review continuity — auto-fetched from DB via `getPreviousRecommendation()`, which reads only earlier runs of the same day; the client-side `lastAnalysisRef` copy is used only when that read fails, and never in a backtest)
 - Data availability notes (VIX1D missing, pre-10AM opening range, backtest mode)
 
 ### What Claude Returns

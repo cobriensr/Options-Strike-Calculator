@@ -48,7 +48,7 @@ Most serious first; [AI_SYSTEMS.md](../AI_SYSTEMS.md), "Known gaps", has the ful
 
 - The calls are graded only by Claude, and those grades raise its confidence.
 - A stored analysis doesn't record which model answered, so a Sonnet fallback looks the same as an Opus answer. `prompt_hash` covers only the cached block, not the user-message template or the pre-check prompt.
-- In a replay, several blocks still read the whole day, among them dark pool, open-interest change and NYSE internals; a midday call's previous recommendation can be a review written after the close; the analog-day and range-forecast searches use the day's full summary; and the lessons, similar-analyses and win-rate blocks have no date bound. Screenshots aren't cut off at all: the prompt tells the model to ignore anything later, and nothing checks that it did.
+- In a replay, several blocks still read the whole day, among them dark pool, open-interest change and NYSE internals; the analog-day and range-forecast searches use the day's full summary; and the lessons, similar-analyses and win-rate blocks have no date bound. Screenshots aren't cut off at all: the prompt tells the model to ignore anything later, and nothing checks that it did.
 - Token counts are logged for the main call, but nothing turns them into cost.
 - Take-It's raw probability is held to 2 float32 steps of XGBoost's, not to an exact match, and XGBoost's result for the production models was measured on Windows only.
 

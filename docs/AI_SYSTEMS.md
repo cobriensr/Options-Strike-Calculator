@@ -110,6 +110,8 @@ What a reviewer should discount, most serious first.
 - Analyze verdicts are graded only by Claude itself. No code grader compares the calls with outcomes yet. The stored entry time, `prompt_hash` and the calculator's strikes would make one possible.
 - The model's confidence is tuned by its own grades. Review mode marks each day correct or wrong, that mark is copied onto every lesson the review writes, and the win-rate hint counts lessons, not days. At a 75% hit rate the hint tells the model to raise its confidence one level. Claude has graded 56 of its 59 reviews correct, and nothing independent checks whether that rate is real. Replayed over the stored lessons at the conditions of 42 past reviews, with the live code's filters (VIX within 5 points, same VIX zone, same weekday), the hint appears in 40 cases: 36 say raise, 4 are neutral and none says lower. Leaving out each review's own lessons, it appears in 36 and says raise in 30. The prompt asks for 10 samples first, and 35 of the 42 cases have 10 or more lessons, but none draws on more than 6 reviews.
 - A stored analysis doesn't record which model answered, so a Sonnet fallback looks the same as an Opus answer. `prompt_hash` covers only the cached system block, not the user-message template or the pre-check prompt.
+- When the server's read of the previous recommendation fails on a live call, the browser's last analysis is used instead. That copy has no time bound: it can come from later the same day or from another day, such as yesterday's review in a tab left open overnight. A backtest never uses it.
+- A live retry can be shown its own first attempt as the previous recommendation. The first attempt is saved before its answer is sent, and during a session the entry time follows the clock, so a retry after a dropped stream can go out with a later time than the attempt it repeats.
 
 ### Affects backtests and calls set to an earlier time
 
@@ -118,8 +120,7 @@ What a reviewer should discount, most serious first.
   - dark pool, OI change, max pain, IV term structure, NYSE internals, and realized vol with IV rank read the whole day;
   - the cross-asset regime, VIX divergence and UW-deltas blocks read today's date, whatever day is being analyzed;
   - the analog-day and range-forecast blocks search with the day's full summary, its close included, so a backtest on or before 2026-04-17 sees the day's outcome;
-  - SPX candles are skipped in backtests, but a live call set to an earlier time reads past it;
-  - the previous recommendation is read in backtests too. In midday mode it is the newest analysis stored for that date, so a replay can read a review written after the close.
+  - SPX candles are skipped in backtests, but a live call set to an earlier time reads past it.
 - The lessons, similar-analyses and win-rate blocks have no date bound, so a backtest can see later days' lessons and grades.
 
 ### Limits and missing pieces
