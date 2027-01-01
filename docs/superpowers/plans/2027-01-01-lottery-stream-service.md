@@ -101,7 +101,7 @@ On `docs/tmp/lottery-tapes/tape-2026-10-26.jsonl.gz`, which was cut from `ws_opt
   - how late flow rows land behind their `ts`, which Task 12's re-read bound rests on (Task 0, step 5; the tapes hold option prints only);
   - how often a row commits after a row with a higher id, and how late, which `SHORT_OVERLAP_MS` and the post-load re-read rest on (Task 0, step 7: a live probe on the first session day; `received_at` can't show it, since a batch's rows all carry their transaction's start).
 
-**Owner question, asked with the plan:** the 15:30 CT redeploy (Task 20) needs a Railway token. Railway has no token scoped to one service. A project token covers one environment of the whole project, so it could also deploy uw-stream, sidecar and nightly. Default: a project token for `production`, held only in a GitHub Actions secret, in a workflow that runs only on `schedule` and `workflow_dispatch` from `main`. Alternative: no scheduled redeploy, and shared-code changes reach the service only when it is redeployed by hand.
+**Owner decision, 2027-01-01 (the Railway token):** the 15:30 CT redeploy (Task 20) needs a Railway token. Railway has no token scoped to one service. A project token covers one environment of the whole project, so it could also deploy uw-stream, sidecar and nightly. The owner chose a project token for `production`, held only in a GitHub Actions secret, in a workflow that runs only on `schedule` and `workflow_dispatch` from `main`. Rejected: no scheduled redeploy.
 
 ## Owner stops and push windows
 
@@ -954,6 +954,7 @@ No new code apart from scratch scripts under `docs/tmp/lottery-stream/`. The res
 **Interfaces:**
 
 - It holds a push to `main` that touches `lottery-stream/` from 08:00 to 15:25 CT on a trading day (`isTradingDay`). The override is `LOTTERY_STREAM_PUSH_WINDOW_OK=1`, for a broken live service. It follows `uw-stream-push-window.mjs`'s shape.
+- The owner chose (2027-01-01) not to add `LOTTERY_STREAM_PUSH_WINDOW_OK` to their auto-mode blocked list (plan review 1, M10). So `no-verify-guard.sh`'s prompt is the only check before a session sets it, and the `implementer` and `code-reviewer` briefs never set it.
 
 - [ ] **Step 1: Write the failing tests.**
   - `blocks 08:00–15:25 CT on a trading day`.
