@@ -3103,7 +3103,12 @@ alone (`err` is `null`).
   writer instead: 0 mirror acks, `matched_interval` 0, every key in
   `primary_only_interval`, and `net_flow`'s `same_ms_repeats` in `/metrics`
   climbing as the writer drops the second copies. Then set
-  `WS_REDUNDANT_NET_FLOW=off` in a uw-stream window.
+  `WS_REDUNDANT_NET_FLOW=off` in a uw-stream window. The same three signs
+  with `same_ms_repeats` flat mean `conn8`'s four joins were refused or lost
+  instead: in `shadow` they are not re-sent, so nothing is compared and
+  nothing extra is written. A restart in a uw-stream window re-joins them;
+  if they fail again, set `off`, since UW then won't send these channels to
+  a second socket.
   Like any push to `uw-stream/`, a deploy drops every socket for a few
   seconds, so push only early in the futures break: 16:00–16:45 CT on a weekday,
   or from Friday 16:00 to Sunday 16:45 CT.
