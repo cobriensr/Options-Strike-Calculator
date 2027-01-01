@@ -5,8 +5,9 @@ Silent Boom alert it defers past that keeps a NULL `round_trip_net_pct` and a
 `round_trip_score_deduct` of 0. This one-off computes both as the cron would have,
 from trades saved outside Neon, and writes them to the rows that are still NULL.
 
-Specs: docs/superpowers/specs/2026-12-30-round-trip-aged-out-backfill.md, and for
-the older days 2026-12-30-round-trip-older-days-backfill.md beside it.
+Specs: docs/superpowers/specs/2026-12-30-round-trip-aged-out-backfill.md, and
+beside it 2026-12-30-round-trip-older-days-backfill.md for the older days and
+2026-12-31-round-trip-may-sept-backfill.md for the May to September days.
 
 Sources:
   --source export    one day's saved ws_option_trades export (.jsonl.gz):
@@ -24,11 +25,12 @@ Modes:
   --apply       the same checks, then write, in one transaction. It refuses when
                 a check misses, a target is not covered, or a backup file exists
 
---reference-dates (fulltape) names the two days around --date. A target hour with
-fewer than JUDGE_MIN covered valued fires of its own is judged pooled with theirs.
-Each lies from REFERENCE_FIRST to REFERENCE_LAST and is not one of TARGET_DAYS.
-A date with a Silent Boom target needs them: V5 pools their alerts with its own,
-so without them it cannot be judged and the whole date is refused (exit 12).
+--reference-dates (fulltape) names two days: one before --date and one after, or,
+for a date in NO_EARLIER_REFERENCE_DAYS, two after it. A target hour with fewer
+than JUDGE_MIN covered valued fires of its own is judged pooled with theirs. Each
+lies from REFERENCE_FIRST to REFERENCE_LAST and is not one of TARGET_DAYS. A date
+with a Silent Boom target needs them: V5 pools their alerts with its own, so
+without them it cannot be judged and the whole date is refused (exit 12).
 
 A source covers a window that ends by its last print. A tape with a print at or
 after 15:59 CT on the tape's own date ran to the close, and covers a later end
@@ -50,7 +52,8 @@ Exit codes: 0 done (a missed bar under --validate is reported, not an error),
   12  V5 cannot be judged: too few Silent Boom alerts, or no reference days
   13  a reference day is outside the window
   14  a reference day is one of the target days
-  15  the reference days are not one before --date and one after
+  15  the reference days are not one before --date and one after, or, for a date
+      in NO_EARLIER_REFERENCE_DAYS, not both after it
 
 Usage, from the repo root (a worktree has no ml/.venv: use the main checkout's):
 
@@ -135,12 +138,32 @@ JUDGE_MIN = 100  # covered valued fires that judge one hour
 DOCKED_MIN = 50  # docked judged fires that (b) needs
 REF_MIN = 30  # covered valued fires of each reference day in an hour it judges
 SB_JUDGE_MIN = 30  # covered valued Silent Boom alerts for V5
-# A reference day lies in this window, both ends in. uw-stream's handler base
-# changed the night of 10-26, and the target days are older than that.
-REFERENCE_FIRST = date(2026, 9, 1)
+# A reference day lies in this window, both ends in. 05-18 is the first weekday the
+# round-trip cron ran: scripts/backfill_round_trip_score.py filled the days before
+# it from the same UW tapes, so as references they would check the recompute against
+# itself. uw-stream's handler base changed the night of 10-26, and the target days
+# are older than that.
+REFERENCE_FIRST = date(2026, 5, 18)
 REFERENCE_LAST = date(2026, 10, 26)
 # The days this repair fills: their own NULL rows rule them out as references.
-TARGET_DAYS = frozenset(date(2026, 10, day) for day in (2, 9, 16, 20, 21, 22))
+TARGET_DAYS = frozenset(
+    date(2026, month, day)
+    for month, days in (
+        (5, (18, 19, 20, 21, 22, 26, 29)),
+        (6, (5, 10, 12, 18, 26, 29)),
+        (7, (1, 2, 10, 17)),
+        (9, (11, 18, 25)),
+        (10, (2, 9, 16, 20, 21, 22)),
+    )
+    for day in days
+)
+# The target days that can have no reference before them: every trading day the
+# window holds ahead of each is itself a target (05-25 was a holiday). So both of
+# their reference days come after them. Every other day takes one before and one
+# after.
+NO_EARLIER_REFERENCE_DAYS = frozenset(
+    date(2026, 5, day) for day in (18, 19, 20, 21, 22, 26)
+)
 
 # Exit codes (see above). 1 is every other refusal; argparse uses 2.
 EXIT_REFUSED = 1
@@ -501,7 +524,8 @@ def load_source(
         (EPOCH + timedelta(milliseconds=ms)).astimezone(CT)
         for ms in (source.first_ms, source.last_ms)
     )
-    # With dates: a tape starts the evening before.
+    # With dates: a session begins the evening before `day` (session_window), so a
+    # time alone would not say which day a print is from.
     print(
         f'{kind} source: {first:%m-%d %H:%M:%S} to {last:%m-%d %H:%M:%S} CT', flush=True
     )
@@ -1178,8 +1202,9 @@ def _dates(text: str) -> list[date]:
 
 
 def _check_reference_dates(day: date, references: list[date]) -> None:
-    """The spec's reference days: one before `day` and one after, each inside the
-    window and neither a day this repair fills."""
+    """The spec's reference days, each inside the window and none a day this repair
+    fills: one before `day` and one after, or both after a `day` in
+    NO_EARLIER_REFERENCE_DAYS."""
     for ref in references:
         if not REFERENCE_FIRST <= ref <= REFERENCE_LAST:
             raise Refusal(
@@ -1190,9 +1215,14 @@ def _check_reference_dates(day: date, references: list[date]) -> None:
         if ref in TARGET_DAYS:
             message = f'--reference-dates: {ref} is a target day of this repair'
             raise Refusal(message, EXIT_REFERENCE_TARGET)
-    if not min(references) < day < max(references):
-        message = f'--reference-dates takes one day before {day} and one after'
-        raise Refusal(message, EXIT_REFERENCE_BRACKET)
+    if day in NO_EARLIER_REFERENCE_DAYS:
+        fits = day < min(references)
+        rule = f'two days after {day}: no trading day before it can be a reference'
+    else:
+        fits = min(references) < day < max(references)
+        rule = f'one day before {day} and one after'
+    if not fits:
+        raise Refusal(f'--reference-dates takes {rule}', EXIT_REFERENCE_BRACKET)
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -1222,15 +1252,17 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action='store_true',
         help='write the unevaluated rows (without it: a dry run)',
     )
+    no_earlier = ', '.join(str(day) for day in sorted(NO_EARLIER_REFERENCE_DAYS))
     parser.add_argument(
         '--reference-dates',
         type=_dates,
         default=[],
         metavar='DATE,DATE',
-        help='the two reference days of --date, one before it and one after: a target '
-        'hour it cannot judge alone is pooled with theirs, and V5 pools their Silent '
-        'Boom alerts. A date with a Silent Boom target needs them, or --apply refuses '
-        'it (exit 12). Only with --source fulltape and --validate or --apply',
+        help='the two reference days of --date, one before it and one after, or both '
+        f'after it when --date is one of {no_earlier}: a target hour it cannot judge '
+        'alone is pooled with theirs, and V5 pools their Silent Boom alerts. A date '
+        'with a Silent Boom target needs them, or --apply refuses it (exit 12). Only '
+        'with --source fulltape and --validate or --apply',
     )
     parser.add_argument(
         '--out',

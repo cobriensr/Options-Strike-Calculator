@@ -2,7 +2,9 @@
 
 Specs: docs/superpowers/specs/2026-12-30-round-trip-aged-out-backfill.md and,
 for the older days (judged hours, reference days, Silent Boom),
-docs/superpowers/specs/2026-12-30-round-trip-older-days-backfill.md.
+docs/superpowers/specs/2026-12-30-round-trip-older-days-backfill.md, and for the
+May to September days
+docs/superpowers/specs/2026-12-31-round-trip-may-sept-backfill.md.
 
 Run:
 
@@ -1277,20 +1279,21 @@ def older_days(
     fires: list[dict] = (),
     alerts: list[dict] = (),
     prints: list[dict] = (),
+    refs: tuple[date, date] = (REF_BEFORE, REF_AFTER),
 ) -> FakeDb:
     """The target day, with two target fires and one target alert at 08:40 CT and
     nothing the cron valued, and its two reference days. `fires`, `alerts` and
-    `prints` add to it; a print goes to the tape of its own CT date."""
+    `prints` add to it; a print goes to the tape of its own CT date. `before` and
+    `sb_before` are what the first of `refs` holds, `after` and `sb_after` the
+    second."""
     all_fires = [fire(id=1), fire(id=2, score=4)]
     all_alerts = [alert()]
     by_day = {
         DAY: target_prints(CHAIN, T0) + target_prints(OTHER_CHAIN, T0),
-        REF_BEFORE: [],
-        REF_AFTER: [],
+        **{ref: [] for ref in refs},
     }
-    for ref, first_id, mix, sb_mix in (
-        (REF_BEFORE, 1000, before, sb_before),
-        (REF_AFTER, 2000, after, sb_after),
+    for ref, first_id, mix, sb_mix in zip(
+        refs, (1000, 2000), (before, after), (sb_before, sb_after), strict=True
     ):
         at = on(ref, 8, 40)
         ref_fires, ref_prints = tape_day(mix, at=at, first_id=first_id, day=ref)
@@ -2287,11 +2290,24 @@ def test_bad_reference_dates_exit_2(args, capsys):
     assert '--reference-dates' in capsys.readouterr().err
 
 
+def days_of_2026(month_days: str) -> set[date]:
+    return {date.fromisoformat(f'2026-{one}') for one in month_days.split()}
+
+
 def test_the_reference_window_and_target_days_are_the_specs():
-    assert script.REFERENCE_FIRST == date(2026, 9, 1)
+    assert script.REFERENCE_FIRST == date(2026, 5, 18)
     assert script.REFERENCE_LAST == date(2026, 10, 26)
-    days = (2, 9, 16, 20, 21, 22)
-    assert {date(2026, 10, day) for day in days} == script.TARGET_DAYS
+    # No day before these can be their reference.
+    no_earlier = '05-18 05-19 05-20 05-21 05-22 05-26'
+    assert days_of_2026(no_earlier) == script.NO_EARLIER_REFERENCE_DAYS
+    may_to_september = days_of_2026(
+        f'{no_earlier} 05-29 06-05 06-10 06-12 06-18 06-26 06-29 07-01 07-02 '
+        '07-10 07-17 09-11 09-18 09-25'
+    )
+    october = days_of_2026('10-02 10-09 10-16 10-20 10-21 10-22')
+    assert (len(may_to_september), len(october)) == (20, 6)
+    assert may_to_september | october == script.TARGET_DAYS
+    assert script.NO_EARLIER_REFERENCE_DAYS <= script.TARGET_DAYS
 
 
 # The made-up reference days are DAY - 1 and DAY + 1.
@@ -2326,13 +2342,69 @@ def test_a_reference_day_must_be_in_the_window_and_no_target_day(
         assert_wrote_nothing(harness, db)
 
 
+def run_with_references_at(harness: Harness, *offsets: int) -> int:
+    """--apply with the reference days that many days from DAY."""
+    refs = ','.join(str(DAY + timedelta(days=offset)) for offset in offsets)
+    return harness.run('--source', 'fulltape', '--apply', '--reference-dates', refs)
+
+
+@pytest.mark.parametrize('targets', [(), (DAY,)], ids=['a plain date', 'a target date'])
 @pytest.mark.parametrize('days', [(-3, -1), (1, 3)], ids=['both before', 'both after'])
-def test_the_reference_days_must_bracket_the_date(harness, capsys, days):
+def test_the_reference_days_must_bracket_the_date(
+    harness, capsys, monkeypatch, days, targets
+):
+    """Being a target changes nothing: only NO_EARLIER_REFERENCE_DAYS does."""
+    monkeypatch.setattr(script, 'TARGET_DAYS', frozenset(targets))
     db = harness.db([fire()])
-    refs = ','.join(str(DAY + timedelta(days=offset)) for offset in days)
-    args = ['--source', 'fulltape', '--apply', '--reference-dates', refs]
-    assert harness.run(*args) == 15
+    assert run_with_references_at(harness, *days) == 15
     assert f'one day before {DAY} and one after' in capsys.readouterr().err
+    assert db.statements == []
+    assert_wrote_nothing(harness, db)
+
+
+def test_a_day_with_no_earlier_reference_is_filled_from_two_later_days(
+    harness, monkeypatch
+):
+    monkeypatch.setattr(script, 'TARGET_DAYS', frozenset({DAY}))
+    monkeypatch.setattr(script, 'NO_EARLIER_REFERENCE_DAYS', frozenset({DAY}))
+    later = (REF_AFTER, DAY + timedelta(days=2))
+    db = older_days(harness, refs=later)
+    assert run_with_references_at(harness, 1, 2) == 0
+    assert db.rows[1]['round_trip_score_deduct'] == -3
+    assert db.alert_rows[1]['round_trip_score_deduct'] == -3
+    assert harness.asked.days == [d.isoformat() for d in (DAY, *later)]
+
+
+@pytest.mark.parametrize(
+    'days', [(-1, 1), (-3, -1)], ids=['one before, one after', 'both before']
+)
+def test_a_day_with_no_earlier_reference_takes_only_later_days(
+    harness, capsys, monkeypatch, days
+):
+    monkeypatch.setattr(script, 'NO_EARLIER_REFERENCE_DAYS', frozenset({DAY}))
+    db = harness.db([fire()])
+    assert run_with_references_at(harness, *days) == 15
+    assert f'two days after {DAY}' in capsys.readouterr().err
+    assert db.statements == []
+    assert_wrote_nothing(harness, db)
+
+
+@pytest.mark.parametrize(
+    ('setting', 'value', 'code', 'why'),
+    [
+        ('TARGET_DAYS', frozenset({REF_AFTER}), 14, f'{REF_AFTER} is a target'),
+        ('REFERENCE_LAST', REF_AFTER, 13, f'{DAY + timedelta(days=2)} is outside'),
+    ],
+    ids=['one is a target day', 'one is past the window'],
+)
+def test_two_later_references_are_still_held_to_the_window_and_targets(
+    harness, capsys, monkeypatch, setting, value, code, why
+):
+    monkeypatch.setattr(script, 'NO_EARLIER_REFERENCE_DAYS', frozenset({DAY}))
+    monkeypatch.setattr(script, setting, value)
+    db = harness.db([fire()])
+    assert run_with_references_at(harness, 1, 2) == code
+    assert why in capsys.readouterr().err
     assert db.statements == []
     assert_wrote_nothing(harness, db)
 
