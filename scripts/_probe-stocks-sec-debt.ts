@@ -1451,13 +1451,21 @@ function fromCheck(
   return { v: decide(c), by: id, yearEnd: c.yearEnd };
 }
 
-/** Of two checks that each decide, the one whose sum is nearer the line (the first on a tie). */
+/**
+ * Of two checks that each decide, the one whose sum is nearer the line (the
+ * first on a tie). A check run at the end itself beats one carried from a
+ * year-end, whose gap was measured at another end (GOOGL 2018-03-31: the
+ * 2017-12-31 check's gap is 0, the one at the end 29).
+ */
 function nearer(
   ch: Record<string, CheckOut>,
   a: Contain | null,
   b: Contain | null,
 ): Contain | null {
   if (!a || !b) return a ?? b;
+  if ((a.yearEnd === null) !== (b.yearEnd === null)) {
+    return a.yearEnd === null ? a : b;
+  }
   const gap = (x: Contain): number => Math.abs(ch[x.by]?.diff ?? 0);
   return gap(b) < gap(a) ? b : a;
 }
@@ -1575,14 +1583,26 @@ const EXTRA_PRIMARY: Record<ExtraLine, Short> = {
 
 /**
  * Checks that put `x` beside a line rather than inside it: the line plus `x`
- * is another line (DC = CMBC + STB shows STB outside CMBC). CMBC=LTDC+FLLC
- * reads as "outside LTDC" whatever its subset: CMBC is LTDC and the lease,
- * plus what sits beside LTDC.
+ * is another line (DC = CMBC + STB shows STB outside CMBC; LTD = LTDC + LTDN
+ * + STB shows it outside LTDC). `with` is a term that must sit in the check's
+ * sum beside `x` (DC = LTDC + STB, not DC = STB alone). CMBC=LTDC+FLLC reads
+ * as "outside LTDC" whatever its subset: CMBC is LTDC and the lease, plus
+ * what sits beside LTDC.
  */
-const BESIDE: Record<ExtraLine, readonly string[]> = {
-  c1: ['DC~CMBC', 'LTDC~CMBC'],
+interface Beside {
+  id: string;
+  with?: Short;
+  anySubset?: boolean;
+}
+
+const BESIDE: Record<ExtraLine, readonly Beside[]> = {
+  c1: [{ id: 'DC~CMBC' }, { id: 'LTDC~CMBC' }],
   c2: [],
-  c3: ['CMBC=LTDC+FLLC'],
+  c3: [
+    { id: 'CMBC=LTDC+FLLC', anySubset: true },
+    { id: 'LTD=LTDC+LTDN' },
+    { id: 'DC~LTDC+STB+CP', with: 'LTDC' },
+  ],
   t1: [],
   t2: [],
   t3: [],
@@ -1603,11 +1623,12 @@ function containExtra(line: ExtraLine, x: 'STB' | 'CP', ctx: Ctx): Contain {
     return { v: 'inside', by, yearEnd: exp.yearEnd };
   }
   if (exp.by.length > 0) return { v: 'outside', by, yearEnd: exp.yearEnd };
-  for (const id of BESIDE[line]) {
-    const c = ctx.ch[id];
+  for (const b of BESIDE[line]) {
+    const c = ctx.ch[b.id];
     if (c?.verdict !== 'holds') continue;
-    if (id !== 'CMBC=LTDC+FLLC' && !c.subset.includes(x)) continue;
-    return { v: 'outside', by: id, yearEnd: c.yearEnd };
+    if (!b.anySubset && !c.subset.includes(x)) continue;
+    if (b.with && !c.subset.includes(b.with)) continue;
+    return { v: 'outside', by: b.id, yearEnd: c.yearEnd };
   }
   return DEFAULT_OUT;
 }
@@ -1763,6 +1784,8 @@ interface Piece {
   parts: Part[];
   leaseWant: 'cur' | 'non' | null;
   leaseHeld: boolean;
+  /** Read as 0, this line holds a current line too (n3 with no LTDC to take off), so it pairs only with a missing current line. */
+  holdsCurrent: boolean;
 }
 
 function startPiece(id: string, primary: Short, ctx: Ctx): Piece {
@@ -1782,6 +1805,7 @@ function startPiece(id: string, primary: Short, ctx: Ctx): Piece {
     parts: ok ? [{ t: primary, sign: 1 }] : [],
     leaseWant: null,
     leaseHeld: false,
+    holdsCurrent: false,
   };
 }
 
@@ -1895,17 +1919,33 @@ function failStrict(p: Piece, why: string, term: string): void {
  * (AMZN: LongTermDebt = the two parts + ShortTermBorrowings), and the current
  * lease where it holds the leases (LTD~withLeases) and LongTermDebtCurrent
  * doesn't hold that lease (GOOGL 2019-12-31). The current route adds those
- * itself.
+ * itself. Where LongTermDebtCurrent is missing and LongTermDebt's makeup
+ * holds the combined current line (FDX 2013-05-31: LTD = CMBC + CMB), n3 read
+ * as 0 is the whole of LongTermDebt: c3 + n3 (and c2 + n3 with no DC) read
+ * that way is the total, while c1 + n3 would count the current line twice, so
+ * a present current line blocks the read-as-0 total.
  */
 function n3TakeOffs(p: Piece, ctx: Ctx): void {
   const ltdc = valueOf(ctx.reading, 'LTDC');
+  const ltd = ctx.expand('LTD');
   p.read.push('LTDC');
   if (ltdc === undefined) {
-    failStrict(p, 'no LTDC to subtract', '− LTDC n/a (read as 0)');
+    const held = (['CMBC', 'DC'] as const).filter(
+      (t) => (ltd.parts.get(t) ?? 0) > 0,
+    );
+    if (held.length === 0) {
+      failStrict(p, 'no LTDC to subtract', '− LTDC n/a (read as 0)');
+    } else {
+      failStrict(
+        p,
+        `no LTDC to subtract; read as 0, n3 is all of LTD, which holds ${held.join(' and ')} (${ltd.by.join(', then ')}), so it pairs only with a missing current line`,
+        '− LTDC n/a (read as 0)',
+      );
+      p.holdsCurrent = true;
+    }
   } else {
     takeOff(p, 'LTDC', ltdc, `− LTDC ${mm(ltdc)}`);
   }
-  const ltd = ctx.expand('LTD');
   const beyond = new Map(ltd.parts);
   addParts(beyond, ctx.expand('LTDC').parts, -1);
   for (const x of ['STB', 'CP'] as const) {
@@ -2046,7 +2086,9 @@ function leaseAddend(
 /**
  * A route's total. Read as 0, a pairing needs one of its two lines (META
  * 2025-03-31 tags `LongTermDebtNoncurrent` and no current line: c3 + n2 reads
- * the missing `LongTermDebtCurrent` as 0); a total route needs its line.
+ * the missing `LongTermDebtCurrent` as 0); a total route needs its line. A
+ * line that, read as 0, holds the current line too (n3 below) pairs only with
+ * a missing current line.
  */
 function routeOut(
   id: string,
@@ -2057,7 +2099,10 @@ function routeOut(
   const strictOk = pieces.every((p) => p.strictOk) && add.strictOk;
   const lenientOk =
     (pieces.length > 1
-      ? pieces.some((p) => p.primaryOk)
+      ? pieces.some((p) => p.primaryOk) &&
+        !pieces.some(
+          (p) => p.holdsCurrent && pieces.some((q) => q !== p && q.primaryOk),
+        )
       : pieces.every((p) => p.lenientOk)) && add.lenientOk;
   const strict = pieces.reduce((a, p) => a + p.value, add.value);
   const lenient = pieces.reduce((a, p) => a + p.lenient, add.lenient);
@@ -2230,11 +2275,27 @@ function buildRoutes(ctx: Ctx, allowed: readonly string[]): RouteOut[] {
 
 // ── The double-count check ────────────────────────────────────────────────────
 
+/** The three readings the routes are built from at an end. */
+type ReadingName = 'last-filed FT' | 'last-filed 1M' | 'own filing';
+
 /** A fact one route's total counts more than once. */
 interface DoubleCount {
+  reading: ReadingName;
   route: string;
+  /** The total checked: built (every addend present), or read as 0 where it can't build. */
+  total: 'built' | 'read as 0';
   /** "STB 380 x2 [accession]" per fact. */
   facts: string[];
+}
+
+/** A line whose makeup, followed down, holds one term more than once. */
+interface RepeatedTerm {
+  reading: ReadingName;
+  line: Short;
+  /** "LeaseT x2, STB x2". */
+  terms: string;
+  /** The checks used, outermost first. */
+  by: string[];
 }
 
 function termAmount(t: Term, ctx: Ctx): number | undefined {
@@ -2245,25 +2306,33 @@ function termAmount(t: Term, ctx: Ctx): number | undefined {
 }
 
 /**
- * Every built route's addends, each written as what it holds by the checks
- * that hold at the end (`makeExpander`): a fact (one tag at the end, so one
+ * Every route's addends, each written as what it holds by the checks that
+ * hold at the end (`makeExpander`): a fact (one tag at the end, so one
  * accession) or lease part that feeds more addends than it is taken off by is
- * printed. An addend holds a fact once, however its checks write it: at
- * DUK 2011-12-31 DCLO = LTD + lease + STB and LTD = its parts + lease + STB
- * both fit within FT, which is the checks' looseness, not the route's sum.
- * ShortTermBorrowings and CommercialPaper count as one fact where STB~CP shows
- * them one figure. This stands in for a test of the route logic (task review
- * finding 15): AMZN's c3 + n3 once counted its ShortTermBorrowings twice, once
- * inside LongTermDebt and once added.
+ * printed. It runs on the built totals and, where a route can't build, on its
+ * read-as-0 total (the same addends, a missing one absent), for each reading
+ * it is given. It flags a fact counted more than once only: a fact that a
+ * take-off nets to 0, so that the total leaves it out, is not seen. An addend
+ * holds a fact once, however its checks write it: where one
+ * line's makeup holds a term twice (`repeatedTerms`, DUK 2011-12-31's
+ * DebtAndCapitalLeaseObligations), the checks can't both be right, and that
+ * is printed apart. ShortTermBorrowings and CommercialPaper count as one fact
+ * where STB~CP shows them one figure. This stands in for a test of the route
+ * logic (task review finding 15): AMZN's c3 + n3 once counted its
+ * ShortTermBorrowings twice, once inside LongTermDebt and once added.
  */
-function doubleCounts(routes: readonly RouteOut[], ctx: Ctx): DoubleCount[] {
+function doubleCounts(
+  routes: readonly RouteOut[],
+  ctx: Ctx,
+  reading: ReadingName,
+): DoubleCount[] {
   const twins =
     ctx.ch['STB~CP']?.verdict === 'holds' &&
     valueOf(ctx.reading, 'STB') !== undefined &&
     valueOf(ctx.reading, 'CP') !== undefined;
   const out: DoubleCount[] = [];
   for (const r of routes) {
-    if (r.strict === null) continue;
+    if (r.strict === null && r.lenient === null) continue;
     const net: Parts = new Map();
     for (const part of r.parts) {
       const held: Parts = new Map();
@@ -2282,13 +2351,53 @@ function doubleCounts(routes: readonly RouteOut[], ctx: Ctx): DoubleCount[] {
       const accn = fact ? ` [${fact.accn}]` : '';
       facts.push(`${t} ${mm(amount)} x${n}${accn}`);
     }
-    if (facts.length > 0) out.push({ route: r.id, facts });
+    if (facts.length === 0) continue;
+    const total = r.strict === null ? 'read as 0' : 'built';
+    out.push({ reading, route: r.id, total, facts });
   }
   return out;
 }
 
 function doubleText(d: readonly DoubleCount[]): string {
-  return d.map((x) => `${x.route}: ${x.facts.join(', ')}`).join('; ');
+  return d
+    .map((x) => {
+      const as = x.total === 'read as 0' ? ', read as 0' : '';
+      return `${x.route} (${x.reading}${as}): ${x.facts.join(', ')}`;
+    })
+    .join('; ');
+}
+
+/**
+ * The tagged lines whose makeup, followed down, holds a term more than once:
+ * two checks that each fit within the tolerance but can't both be right
+ * (DUK 2011-12-31: DCLO = LTD + lease + STB, and LTD = its parts + lease +
+ * STB). `containExtra` still reads such a makeup, so a route resting on one
+ * is listed with it.
+ */
+function repeatedTerms(ctx: Ctx, reading: ReadingName): RepeatedTerm[] {
+  const out: RepeatedTerm[] = [];
+  for (const line of Object.keys(DECOMPOSE) as Short[]) {
+    if (valueOf(ctx.reading, line) === undefined) continue;
+    const exp = ctx.expand(line);
+    const twice = [...exp.parts].filter(([, n]) => n > 1);
+    if (twice.length === 0) continue;
+    out.push({
+      reading,
+      line,
+      terms: twice.map(([t, n]) => `${t} x${n}`).join(', '),
+      by: exp.by,
+    });
+  }
+  return out;
+}
+
+function repeatText(r: readonly RepeatedTerm[]): string {
+  return r
+    .map(
+      (x) =>
+        `${x.line} (${x.reading}) holds ${x.terms}, by ${x.by.join(', then ')}`,
+    )
+    .join('; ');
 }
 
 /** Building routes grouped by total: a new group when a total differs from the group's first at the tolerance. */
@@ -2403,8 +2512,10 @@ interface EndOut {
   gaps: { tag: string; value: number; category: string }[];
   /** Every type-allowed route reads 0 or can't build. */
   noDebt: boolean;
-  /** Built routes that count a fact more than once (the last-filed reading, FT). */
+  /** Routes, built or read as 0, that count a fact more than once, in each of the three readings. */
   doubles: DoubleCount[];
+  /** Lines whose makeup holds a term more than once, in each of the three readings. */
+  repeats: RepeatedTerm[];
 }
 
 interface TagInv {
@@ -2652,13 +2763,14 @@ function analyze(loaded: Loaded): Analysis | null {
     );
     const ctx = ctxOf(e, reading, lease, checks, 'filing');
     const routes = buildRoutes(ctx, allowed);
+    const doubles = doubleCounts(routes, ctx, 'last-filed FT');
+    const repeats = repeatedTerms(ctx, 'last-filed FT');
     const routesTight: Record<string, number | null> = {};
-    for (const r of buildRoutes(
-      ctxOf(e, reading, lease, checksTight, 'tight'),
-      allowed,
-    )) {
-      routesTight[r.id] = r.strict;
-    }
+    const ctxTight = ctxOf(e, reading, lease, checksTight, 'tight');
+    const tight = buildRoutes(ctxTight, allowed);
+    for (const r of tight) routesTight[r.id] = r.strict;
+    doubles.push(...doubleCounts(tight, ctxTight, 'last-filed 1M'));
+    repeats.push(...repeatedTerms(ctxTight, 'last-filed 1M'));
     let ownRoutes: Record<string, number | null> | null = null;
     let ownLease: LeaseFig | null = null;
     let ownConflicts: string[] = [];
@@ -2676,12 +2788,11 @@ function analyze(loaded: Loaded): Analysis | null {
         'filing',
       );
       ownRoutes = {};
-      for (const r of buildRoutes(
-        ctxOf(e, own.reading, ownLease, ownChecks, 'filing'),
-        allowed,
-      )) {
-        ownRoutes[r.id] = r.strict;
-      }
+      const ctxOwn = ctxOf(e, own.reading, ownLease, ownChecks, 'filing');
+      const ownBuilt = buildRoutes(ctxOwn, allowed);
+      for (const r of ownBuilt) ownRoutes[r.id] = r.strict;
+      doubles.push(...doubleCounts(ownBuilt, ctxOwn, 'own filing'));
+      repeats.push(...repeatedTerms(ctxOwn, 'own filing'));
       for (const tag of routeTags) {
         const a = reading.get(tag)?.value ?? null;
         const b = own.reading.get(tag)?.value ?? null;
@@ -2738,7 +2849,8 @@ function analyze(loaded: Loaded): Analysis | null {
       early,
       gaps,
       noDebt: routes.every((r) => r.strict === null || r.strict === 0),
-      doubles: doubleCounts(routes, ctx),
+      doubles,
+      repeats,
     });
   }
   return {
@@ -3026,6 +3138,9 @@ function printEnd(a: Analysis, ev: EndOut): void {
   if (ev.doubles.length > 0) {
     log(`      A FACT COUNTED TWICE: ${doubleText(ev.doubles)}`);
   }
+  if (ev.repeats.length > 0) {
+    log(`      A MAKEUP HOLDS A TERM TWICE: ${repeatText(ev.repeats)}`);
+  }
   const ownRoutes = ev.ownRoutes;
   if (ownRoutes) {
     const changed = ev.routes
@@ -3171,12 +3286,22 @@ function summarizeFiler(a: Analysis, all: boolean): void {
   }
   const doubled = a.evals.filter((e) => e.doubles.length > 0);
   log(
-    `      a built route counts a fact twice at ${doubled.length} of ${a.evals.length} examined ends: ${listEnds(
+    `      a route (built or read as 0, in any of the three readings) counts a fact twice at ${doubled.length} of ${a.evals.length} examined ends: ${listEnds(
       doubled.map((e) => e.end),
       8,
     )}`,
   );
   for (const e of doubled) log(`         ${e.end}: ${doubleText(e.doubles)}`);
+  const repeated = a.evals.filter((e) => e.repeats.length > 0);
+  log(
+    `      a line's makeup holds a term twice at ${repeated.length} of ${a.evals.length} examined ends: ${listEnds(
+      repeated.map((e) => e.end),
+      8,
+    )}`,
+  );
+  for (const e of repeated) {
+    log(`         ${e.end}: ${repeatText(e.repeats)}`);
+  }
   const mixedAll = a.evals.filter((e) => e.accns.length > 1);
   if (mixedAll.length > 0) {
     log(
@@ -3691,12 +3816,14 @@ function cikCoverage(): unknown[] {
  * The tags each route reads, with the checks it reads: the request cost of
  * fetching them one by one. Per route part: the lines whose makeup decides
  * what it adds (each line's DECOMPOSE checks are read, and those of every
- * line they name, as
- * `containExtra` and n3's take-offs follow them down), the other tags it
- * adds, and the lease checks it reads. c1 leaves out DC~CMBC and LTDC~CMBC:
- * they only show ShortTermBorrowings beside the combined line, which changes
- * its mark, not its total. n1 reads no check: the combined line holds the
- * non-current lease by its name.
+ * line they name, as `containExtra` and n3's take-offs follow them down), the
+ * other tags it adds, and the lease checks it reads. The BESIDE checks only
+ * show ShortTermBorrowings beside a line, which changes its mark, not its
+ * total, so no route lists them: c1 lists neither DC~CMBC nor LTDC~CMBC
+ * (LTDC~CMBC still comes in through LTDC's makeup, once CMBC=LTDC+FLLC names
+ * LTDC, and adds no tag), and c3 lists neither LTD=LTDC+LTDN nor
+ * DC~LTDC+STB+CP. n1 reads no check: the combined line holds the non-current
+ * lease by its name.
  */
 const ROUTE_DEPS: Record<
   string,
@@ -4283,6 +4410,14 @@ function writeFiles(): void {
         .map((e) => ({ end: e.end, doubles: e.doubles })),
     ]),
   );
+  summary.repeatedTerms = Object.fromEntries(
+    analyses.map((a) => [
+      a.loaded.filer.label,
+      a.evals
+        .filter((e) => e.repeats.length > 0)
+        .map((e) => ({ end: e.end, repeats: e.repeats })),
+    ]),
+  );
   writeOut(
     'summary.json',
     JSON.stringify({ generatedAt, ...summary }, null, 1),
@@ -4358,7 +4493,7 @@ log(
   'routes: c1 CMBC; c2 DC; c3 LTDC + current lease; n1 CMB; n2 LTDN + non-current lease; n3 LTD - LTDC + non-current lease, less the STB or CP that LTD holds beyond LTDC and, where LTD holds the leases, the current lease; each pairing c+n; t1 DCLO; t2 CMBT; t3 DLS + lease; t4 LTD + lease; t5 (REIT) NP, SD, UD, LOC, LP, CP. Every current and total route adds STB and CP where tagged and not inside its line, at any depth of the nesting. Read as 0, a pairing needs one of its two lines.',
 );
 log(
-  "double-count check: every built route's addends written as what they hold by the checks that hold at the end; a fact counted more than once prints as A FACT COUNTED TWICE",
+  "double-count check: in each reading (last-filed at FT, last-filed at 1M, the end's own filing), every route's addends, built or read as 0, written as what they hold by the checks that hold at the end; a fact counted more than once prints as A FACT COUNTED TWICE (a fact a take-off nets to 0 is not seen); a line whose makeup holds one term twice prints as A MAKEUP HOLDS A TERM TWICE",
 );
 const leaseOk =
   edgar.LEASE_TAGS_ASC842.join() === [TAG.FLL, TAG.FLLC, TAG.FLLN].join() &&
@@ -4404,8 +4539,25 @@ await section('DOUBLE COUNTS', () => {
   const hit = analyses.filter((a) => a.evals.some((e) => e.doubles.length > 0));
   const ends = hit.flatMap((a) => a.evals.filter((e) => e.doubles.length > 0));
   log(
-    `\n=== DOUBLE COUNTS: a built route counting one fact twice, at ${ends.length} examined ends of ${hit.length} filers: ${hit.map((a) => a.loaded.filer.label).join(', ') || 'none'} (each listed in its filer's summary) ===`,
+    `\n=== DOUBLE COUNTS: a route (built or read as 0; last-filed at FT, last-filed at 1M or own filing) counting one fact twice, at ${ends.length} examined ends of ${hit.length} filers: ${hit.map((a) => a.loaded.filer.label).join(', ') || 'none'} (each listed in its filer's summary) ===`,
   );
+  for (const a of hit) {
+    for (const e of a.evals.filter((x) => x.doubles.length > 0)) {
+      log(`   ${a.loaded.filer.label} ${e.end}: ${doubleText(e.doubles)}`);
+    }
+  }
+});
+await section('REPEATED TERMS', () => {
+  const hit = analyses.filter((a) => a.evals.some((e) => e.repeats.length > 0));
+  const ends = hit.flatMap((a) => a.evals.filter((e) => e.repeats.length > 0));
+  log(
+    `\n=== REPEATED TERMS: a tagged line whose makeup, followed down, holds one term twice (two checks that can't both be right), at ${ends.length} examined ends of ${hit.length} filers ===`,
+  );
+  for (const a of hit) {
+    for (const e of a.evals.filter((x) => x.repeats.length > 0)) {
+      log(`   ${a.loaded.filer.label} ${e.end}: ${repeatText(e.repeats)}`);
+    }
+  }
 });
 await section('FMP', () => {
   summary.fmp = fmpComparison();
