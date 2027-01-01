@@ -178,8 +178,9 @@ function describeDriver(nppChange: number, ncpChange: number): string {
  * ratio_surge one at most this much older than its look-back. Without a limit,
  * the first run after a gap compares with a reading from before it and still
  * says "in ~1min" or "in 5min". Why 90 s: runs are a minute apart with a few
- * seconds of jitter, so 90 s always holds a normal previous reading, and a
- * tighter surge bound would drop normal comparisons.
+ * seconds of jitter, so 90 s holds the previous reading of an on-time run, and
+ * a tighter surge bound would drop normal comparisons. A run more than about
+ * 30 s late finds none and writes no ratio_roc.
  */
 const READING_TOLERANCE_SECONDS = 90;
 

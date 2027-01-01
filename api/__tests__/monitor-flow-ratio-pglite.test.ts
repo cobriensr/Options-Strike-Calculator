@@ -201,16 +201,40 @@ describe('monitor-flow-ratio on real SQL: which reading inside the range', () =>
     },
   );
 
+  it('ratio_roc compares with the newest inside the range', async () => {
+    await addReading(40, { npp: 40 }); // ratio 2.0
+    await addReading(65); // ratio 1.0, which would cross too
+
+    expect(await run()).toEqual([
+      {
+        type: 'ratio_roc',
+        title: 'EARLY BEARISH: Ratio accelerating 2.00 -> 5.00',
+      },
+    ]);
+  });
+
+  // The title names the ratio compared with: a reading with no ratio, read as
+  // 0.00, would fire the same type of alert.
   it.each([
-    { type: 'ratio_roc', empty: 40, next: 65 },
-    { type: 'ratio_surge', empty: 310, next: 350 },
+    {
+      type: 'ratio_roc',
+      empty: 40,
+      next: 65,
+      title: 'EARLY BEARISH: Ratio accelerating 1.00 -> 5.00',
+    },
+    {
+      type: 'ratio_surge',
+      empty: 310,
+      next: 350,
+      title: 'BEARISH Ratio Surge: 1.00 -> 5.00',
+    },
   ])(
     '$type passes over a reading with no ratio',
-    async ({ type, empty, next }) => {
+    async ({ type, empty, next, title }) => {
       await addReading(empty, { ncp: 0 });
       await addReading(next);
 
-      expect(types(await run())).toEqual([type]);
+      expect(await run()).toEqual([{ type, title }]);
     },
   );
 });

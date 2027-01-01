@@ -667,7 +667,7 @@ Measures: premium, contracts, prints, and Σ size × delta × 100. Every tide in
 - **Rebuilt fires.** Rebuild `ratio_roc` and `ratio_surge` minute by minute from REST `net-flow/expiry`, the alerts' own input, with the tape's better 0DTE index variant as a cross-check. The rebuild covers the months before logging began, and it gives the alternatives below a like-for-like baseline. The port:
   - **Thresholds:** those in `api/_lib/alert-thresholds.ts`: `RATIO_ROC_MIN_DELTA` 2.0, `RATIO_ROC_PREMIUM_MIN` $500k, `RATIO_LOOKBACK_MINUTES` 5, `RATIO_DELTA_MIN` 0.7 and `RATIO_PREMIUM_MIN` $1M.
   - **Critical cut:** 0.9, which `detectRatioSurge` in `api/cron/monitor-flow-ratio.ts` hard-codes rather than reading from that file.
-  - **Comparison rows:** as the live queries choose them. ROC compares with the latest earlier minute with a non-null ratio, and surge with the latest non-null-ratio minute at least 5 minutes earlier. A reading with |NCP| < 1000 is stored with a NULL ratio, so it is skipped as a comparison row. Ratios are rounded to 4 decimals, as the DECIMAL(8,4) column stores them.
+  - **Comparison rows:** as the live queries choose them. ROC compares with the latest earlier minute with a non-null ratio, and surge with the latest non-null-ratio minute at least 5 minutes earlier. From 2027-01-01, ROC uses only the minute before, and surge only a minute 5 or 6 back. A reading with |NCP| < 1000 is stored with a NULL ratio, so it is skipped as a comparison row. Ratios are rounded to 4 decimals, as the DECIMAL(8,4) column stores them.
   - **Also ported:** `classifyDirection`, the dedupe in `writeAlertIfNew`, and the per-type cooldown (`isOnCooldown` in `api/_lib/alerts.ts`, `COOLDOWN_MINUTES` 5).
 - **Rule versions** (`git log` on `api/_lib/alert-thresholds.ts` and `api/cron/monitor-flow-ratio.ts`):
   - 2026-04-02: the surge alert launched, with a $5M premium floor;
@@ -675,9 +675,10 @@ Measures: premium, contracts, prints, and Σ size × delta × 100. Every tide in
   - 04-14: `ratio_roc` was added;
   - 04-16: the near-zero denominator guard was added;
   - 04-28: `cronJitter` was added;
-  - 11-07 and 11-08: the cron began reading only today's session ticks and the newest tick.
+  - 11-07 and 11-08: the cron began reading only today's session ticks and the newest tick;
+  - 2027-01-01: each comparison got an age limit, 90 s for `ratio_roc` and 6.5 minutes for `ratio_surge`; before that there was none.
 
-  Today's thresholds and guards have been in force since 04-16, so the port matches the logged fires from then on. Fires from 04-02 to 04-15 ran under older rules: they are counted and left out of the grade.
+  Today's thresholds and the denominator guard have been in force since 04-16, and the port applies the age limits only from 2027-01-01, so it matches the logged fires from 04-16 on. Fires from 04-02 to 04-15 ran under older rules: they are counted and left out of the grade.
 
 - **Agreement:** the share of logged fires from 04-16 on that the rebuild reproduces within ±2 minutes, with the same type and direction. It is reported separately for 04-16 to 11-06 and for 11-09 on, because the reading mechanics changed between them. Fires are matched on minute and ratio, not on sign: `flow_ratio_monitor` stores absolute values under wall-clock stamps.
   - **Below 70%:** results on rebuilt fires are labeled "rebuilt alert, not the live one". The verdict on the live alert rests on the logged fires alone, with their n stated.
