@@ -325,7 +325,7 @@ A session is **settled** when every fire it has carries the check's stamp: `outc
 - A hand-run Bot-EOD pass also writes `inversion_version = 2`, and the tape's flow pass then skips that fire. So a Bot-EOD flow value counts as settled.
 - A tape day that is landed again has its `outcome_tape_version` cleared, so a settled session can be pending again. The counted run's rows stand regardless.
 
-A pending session with 10 or more eligible sessions after it is **stuck**: the finish prints it on stderr and lists it in `finish.json`. Nothing is counted on unsettled data, so no run with a set that reaches it can end `ok` until a pass stamps it. If none ever will, the way out is a superseding plan, whose eligible sessions start after its own lock (F15).
+A session still pending at the finish's own query, with 10 or more eligible sessions after it, is **stuck**: the finish prints it on stderr and lists it in `finish.json`. One that was pending at the start alone has settled, so it is not stuck, and a run that ends `incomplete` for it is simply run again. When the finish's query fails, no session is called stuck. Nothing is counted on unsettled data, so no run with a set that reaches it can end `ok` until a pass stamps it. If none ever will, the way out is a superseding plan, whose eligible sessions start after its own lock (F15).
 
 ### How a forward run ends
 

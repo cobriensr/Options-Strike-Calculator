@@ -912,10 +912,11 @@ def test_a_pending_session_inside_the_set_ends_incomplete(short, fill_stub):
 
 
 def test_a_session_pending_at_the_start_stays_pending_though_settled_later(
-    short, fill_stub
+    short, fill_stub, capsys
 ):
     # Its fires are provisional when the study reads them, and a tape pass settles
-    # them before the run ends.
+    # them before the run ends. 17 sessions closed after it, yet it is not stuck:
+    # the next run will use it.
     fill_stub.at_start = (ELIGIBLE[2],)
 
     with forward_run() as run:
@@ -926,13 +927,15 @@ def test_a_session_pending_at_the_start_stays_pending_though_settled_later(
     assert (finish["status"], finish["error"]) == ("incomplete", None)
     assert finish["forward"]["pending"] == ["2027-01-14"]
     assert finish["forward"]["fill_error"] is None
+    assert finish["forward"]["stuck"] == []
+    assert "stuck" not in capsys.readouterr().err
 
 
-def test_the_finish_lists_the_union_of_both_answers_and_its_stuck_sessions(
+def test_the_finish_lists_both_answers_as_pending_and_only_its_own_as_stuck(
     short, fill_stub, capsys
 ):
-    # 20, 10 and 9 sessions closed after these: 01-27 is stuck and was pending at
-    # the start alone, 01-28 at the finish alone and is not stuck yet.
+    # 20, 10 and 9 sessions closed after these. 01-27 was pending at the start
+    # alone, so it has settled; 01-28 is pending now and is not stuck yet.
     fill_stub.at_start = (ELIGIBLE[10], ELIGIBLE[0])
     fill_stub.pending = (ELIGIBLE[0], ELIGIBLE[11])
 
@@ -942,8 +945,10 @@ def test_the_finish_lists_the_union_of_both_answers_and_its_stuck_sessions(
     start, finish = the_forward_records(short.fake)
     assert start["forward"]["pending_at_start"] == ["2027-01-12", "2027-01-27"]
     assert finish["forward"]["pending"] == ["2027-01-12", "2027-01-27", "2027-01-28"]
-    assert finish["forward"]["stuck"] == ["2027-01-12", "2027-01-27"]
-    assert "2027-01-27 has fires not settled" in capsys.readouterr().err
+    assert finish["forward"]["stuck"] == ["2027-01-12"]
+    err = capsys.readouterr().err
+    assert "2027-01-12 has fires not settled" in err
+    assert "2027-01-27 has fires not settled" not in err
 
 
 def test_a_session_pending_at_the_start_is_listed_when_the_finish_check_fails(
@@ -961,7 +966,8 @@ def test_a_session_pending_at_the_start_is_listed_when_the_finish_check_fails(
         "FillsUnavailable",
     )
     assert finish["forward"]["pending"] == ["2027-01-12"]
-    assert finish["forward"]["stuck"] == ["2027-01-12"]
+    # The finish got no answer, so nothing is known to be pending still.
+    assert finish["forward"]["stuck"] == []
 
 
 # ── the start: the fill check ───────────────────────────────────────────────

@@ -1962,7 +1962,8 @@ class Run:
     ) -> None:
         """For a forward run with no daily gap: walk each candidate's set, ask the
         fill check again, and keep what finish.json shows in `forward`. A session
-        pending at the start or now is pending.
+        pending at the start or now is pending. Only one pending now can be stuck:
+        one that settled since the start is used by the next run.
 
         The run is `incomplete` while a set is growing, while a session of a set
         is pending, or when the fill check could not run (`FillsUnavailable`). Any
@@ -1979,10 +1980,10 @@ class Run:
                 n_sessions=plan.n_sessions,
                 min_trades=plan.min_trades,
             )
-        pending = frozenset(started.pending_at_start)
+        pending_now: frozenset[date] = frozenset()
         fill_error = None
         try:
-            pending |= fills.pending_sessions(plan.fill_check, started.eligible)
+            pending_now = fills.pending_sessions(plan.fill_check, started.eligible)
         except BaseException as failure:
             fill_error = type(failure).__name__
             if isinstance(failure, fills.FillsUnavailable):
@@ -1997,13 +1998,14 @@ class Run:
                 self._mark_late(error, fill_error, why)
                 if not isinstance(failure, Exception):
                     self._interrupt = failure
+        pending = pending_now | frozenset(started.pending_at_start)
         # A set's sessions are the eligible ones up to its end, so a pending
         # session past the furthest end changes nothing.
         self._incomplete = fill_error is not None or any(
             chosen.state == "growing" or not pending.isdisjoint(chosen.sessions)
             for chosen in sets.values()
         )
-        stuck = forward.stuck(pending, started.eligible)
+        stuck = forward.stuck(pending_now, started.eligible)
         for session in stuck:
             after = forward.sessions_after(session, started.eligible)
             with suppress(Exception):  # the line must not cost the finish
