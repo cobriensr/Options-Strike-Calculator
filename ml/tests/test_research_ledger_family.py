@@ -48,6 +48,7 @@ EPOCH = date(2026, 1, 1)
 LOCKED_AT = datetime(2026, 7, 1, 14, 0, tzinfo=UTC)
 NOW = datetime(2026, 8, 1, 14, 0, tzinfo=UTC)
 STARTED = LOCKED_AT + timedelta(days=1)
+FINISHED = STARTED + timedelta(minutes=30)
 # The records of a confirmatory run that ran the plan exactly as locked.
 START: dict[str, Any] = {
     "mode": "confirmatory",
@@ -97,7 +98,9 @@ def a_run(run_id: str = "run-1", **changes: Any) -> RunFacts:
         "clean": True,
         "code_check": "unreadable",
     }
-    return RunFacts(**{**facts, **changes})
+    facts |= changes
+    facts.setdefault("finished", facts["started"])
+    return RunFacts(**facts)
 
 
 def own_run(run_id: str = "own-1", **changes: Any) -> RunFacts:
@@ -135,6 +138,7 @@ def a_view(
     start: dict[str, Any] | Literal["missing", "unreadable", "unread"] = START,
     finish: dict[str, Any] | Literal["missing", "unreadable"] = FINISH,
     started: datetime = STARTED,
+    finished: datetime = FINISHED,
 ) -> records.RunView:
     """A run as `read_run` returns it. `start` and `finish` are a record, or the
     state of one that has none."""
@@ -142,6 +146,7 @@ def a_view(
         study=STUDY,
         run_id="run-1",
         started=None if start == "missing" else started,
+        finished=None if finish == "missing" else finished,
         start=None if isinstance(start, str) else start,
         start_state=start if isinstance(start, str) else "present",
         finish=None if isinstance(finish, str) else finish,
@@ -539,24 +544,92 @@ def test_the_reasons_a_run_is_not_accountable(changes, lock, reasons):
     assert found == reasons
 
 
-def test_counted_run_takes_the_first_ok_passed_accountable_run_in_start_order():
-    def at(hours: int) -> datetime:
-        return STARTED + timedelta(hours=hours)
+def minutes(count: int) -> datetime:
+    return STARTED + timedelta(minutes=count)
 
-    errored = own_run("own-1", started=at(0), status="error")
-    unchecked = own_run("own-2", started=at(1), code_check="failed: load.py")
-    first = own_run("own-9", started=at(2))
-    later = own_run("own-4", started=at(3))
-    dirty = own_run("own-0", started=at(0), clean=False)  # not accountable
-    # Listed and named out of order: the start alone decides.
-    runs = [later, first, unchecked, errored, dirty]
 
-    found = family.counted_run(runs, STUDY, PLAN_ID, locked(a_plan()), LOCKED_AT)
+def counted_of(*runs: RunFacts) -> RunFacts | None:
+    return family.counted_run(list(runs), STUDY, PLAN_ID, locked(a_plan()), LOCKED_AT)
 
-    assert found is first
-    none = [errored, unchecked, dirty]
-    assert family.counted_run(none, STUDY, PLAN_ID, locked(a_plan()), LOCKED_AT) is None
+
+def test_counted_run_takes_the_first_ok_passed_accountable_run_to_finish():
+    errored = own_run("own-1", started=minutes(0), finished=minutes(1), status="error")
+    unchecked = own_run(
+        "own-2", started=minutes(0), finished=minutes(2), code_check="failed: load.py"
+    )
+    # Not accountable.
+    dirty = own_run("own-0", started=minutes(0), finished=minutes(1), clean=False)
+    slower = own_run("own-4", started=minutes(0), finished=minutes(60))
+    # It started later and finished first: the finish alone decides.
+    first = own_run("own-9", started=minutes(5), finished=minutes(10))
+    runs = [slower, unchecked, errored, dirty, first]
+
+    assert counted_of(*runs) is first
+    assert counted_of(errored, unchecked, dirty) is None
     assert family.counted_run(runs, STUDY, PLAN_ID, None, None) is None
+
+
+def test_a_later_finish_never_replaces_the_counted_run():
+    # A starts at 0 and finishes at 60; B starts at 5 and finishes at 10.
+    b = own_run("own-b", started=minutes(5), finished=minutes(10))
+    still_running = own_run(
+        "own-a", started=minutes(0), finished=None, status="running"
+    )
+    assert counted_of(still_running, b) is b
+
+    landed = own_run("own-a", started=minutes(0), finished=minutes(60))
+
+    assert counted_of(landed, b) is b
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param(("own-9", 0), ("own-1", 1), id="by-start"),
+        pytest.param(("own-1", 0), ("own-2", 0), id="by-run-id"),
+    ],
+)
+def test_a_tie_in_the_finish_is_broken_by_the_start_then_the_run_id(first, second):
+    one, other = (
+        own_run(run_id, started=minutes(started), finished=minutes(30))
+        for run_id, started in (first, second)
+    )
+
+    assert counted_of(other, one) is one
+    assert counted_of(one, other) is one
+
+
+def test_a_run_with_no_finish_is_never_counted():
+    # `status` comes from the finish, so a run with none is never `ok`; the check
+    # stands on its own all the same.
+    assert counted_of(own_run(status="ok", finished=None)) is None
+
+
+@pytest.mark.parametrize(
+    ("finished", "later"),
+    [
+        pytest.param(minutes(9), False, id="before"),
+        pytest.param(minutes(10), False, id="at-it-and-started-first"),
+        pytest.param(minutes(11), True, id="after"),
+        pytest.param(None, True, id="no-finish"),
+    ],
+)
+def test_finished_after_is_a_finish_that_landed_later_or_not_yet(finished, later):
+    counted = own_run("own-b", started=minutes(5), finished=minutes(10))
+    run = own_run("own-a", started=minutes(0), finished=finished)
+
+    assert family.finished_after(run, counted) is later
+    assert family.finished_after(counted, counted) is False
+
+
+def test_the_holdout_is_cut_at_the_counted_runs_start_not_its_finish():
+    counted = own_run(started=minutes(5), finished=minutes(60))
+    # It read the holdout while the counted run was running: after the cut.
+    meanwhile = a_run("look", started=minutes(10))
+    before = a_run("early", started=minutes(4))
+
+    assert looks(status_of([counted, meanwhile])) == []
+    assert looks(status_of([counted, before])) == ["early"]
 
 
 def test_a_run_started_before_the_lock_is_not_accountable():
@@ -581,8 +654,9 @@ def test_before_the_lock_every_run_of_the_family_is_a_look():
 
 NOT_CLOSED = "its declared end had not closed when it started"
 NO_COUNTED_RUN = "the plan has no counted confirmatory run"
-BEFORE_COUNTED = "started before the plan's counted confirmatory run"
-# The counted confirmatory run's start, which a forward run must come after.
+BEFORE_COUNTED = "started before the plan's counted confirmatory run finished"
+# The moment the counted confirmatory run's finish landed, which a forward run
+# must start after.
 COUNTED_AT = STARTED
 
 
@@ -687,9 +761,10 @@ def test_counted_run_in_forward_mode_takes_the_first_forward_run_after_the_other
     confirmatory = own_run(started=COUNTED_AT)
     early = forward_run("fwd-0", started=at(-1), declared_end=closed)
     incomplete = forward_run("fwd-1", started=at(1), status="incomplete")
-    first = forward_run("fwd-2", started=at(2), declared_end=closed)
-    later = forward_run("fwd-3", started=at(3), declared_end=closed)
-    runs = [confirmatory, early, incomplete, first, later]
+    # It started first and finished last, so it does not count.
+    slower = forward_run("fwd-2", started=at(2), finished=at(5), declared_end=closed)
+    first = forward_run("fwd-3", started=at(3), finished=at(4), declared_end=closed)
+    runs = [confirmatory, early, incomplete, slower, first]
     given = (runs, STUDY, PLAN_ID, locked(a_plan()), LOCKED_AT)
 
     found = family.counted_run(*given, mode="forward", after=COUNTED_AT)
@@ -811,6 +886,7 @@ def test_run_facts_reads_the_start_and_the_finish():
         mode="confirmatory",
         plan_id=PLAN_ID,
         started=STARTED,
+        finished=FINISHED,
         status="ok",
         window=(date(2026, 4, 6), date(2026, 4, 10)),
         declared_end=date(2026, 4, 17),
@@ -824,6 +900,10 @@ def test_run_facts_reads_the_start_and_the_finish():
 
 def test_run_facts_needs_a_start_in_the_listing():
     assert family.run_facts(a_view(start="missing"), now=NOW) is None
+
+
+def test_run_facts_of_a_run_with_no_finish_has_no_finish_time():
+    assert facts_of(a_view(finish="missing")).finished is None
 
 
 @pytest.mark.parametrize(
@@ -977,14 +1057,16 @@ def seed_confirmatory(
     run_id: str = COUNTED_ID,
     *,
     at: datetime = STARTED,
+    finished_at: datetime | None = None,
     hits: dict[str, int] = HITS,
     listed: bytes | None = None,
     status: str = "ok",
     variants: list[dict[str, Any]] | None = None,
 ) -> None:
-    """A confirmatory run's three objects, stamped `at`. Its finish lists the
-    sha256 of `listed`, by default that of the daily file it holds, and
-    `variants`, by default each of RECORDED with no params."""
+    """A confirmatory run's three objects, its start stamped `at` and its finish
+    `finished_at` (by default `at`). The finish lists the sha256 of `listed`, by
+    default that of the daily file it holds, and `variants`, by default each of
+    RECORDED with no params."""
     body = daily_file(hits)
     digest = hashlib.sha256(body if listed is None else listed).hexdigest()
     if variants is None:
@@ -1001,9 +1083,11 @@ def seed_confirmatory(
     for name, content in (
         ("start.json", json.dumps(START).encode("utf-8")),
         (f"files/{constants.DAILY_NAME}", body),
-        ("finish.json", json.dumps(finish).encode("utf-8")),
     ):
         fake.seed(records.run_key(STUDY, run_id, name), content)
+    fake.now = finished_at or at
+    key = records.run_key(STUDY, run_id, "finish.json")
+    fake.seed(key, json.dumps(finish).encode("utf-8"))
 
 
 def test_forward_candidates_reads_the_counted_runs_daily_file(ledger_store):
@@ -1025,12 +1109,49 @@ def test_forward_candidates_reads_the_counted_runs_daily_file(ledger_store):
         at=STARTED + timedelta(hours=1),
         hits=other,
     )
+    # It started before the counted run and finished after it.
+    seed_confirmatory(
+        fake,
+        "20260702T135000000Z-0000000e",
+        at=STARTED - timedelta(minutes=30),
+        finished_at=STARTED + timedelta(hours=2),
+        hits=other,
+    )
 
     found = family.forward_candidates(ledger_store, locked(picking_plan()), LOCKED_AT)
 
     assert (found.run.run_id, found.run.mode) == (COUNTED_ID, "confirmatory")
     # By historical p, neither the recorded order nor the names', and no rival.
     assert found.names == ("c-strong", "b-mid")
+
+
+def test_forward_candidates_takes_the_counted_run_it_is_given(ledger_store):
+    fake = ledger_store.client
+    seed_confirmatory(fake)
+    seed_confirmatory(
+        fake,
+        "20260702T135000000Z-0000000e",
+        at=STARTED + timedelta(hours=1),
+        hits={"a-weak": 5, "b-mid": 0, "c-strong": 0, "current-rule": 0},
+    )
+    [keys] = [
+        keys
+        for keys in records.list_runs(ledger_store, study=STUDY).runs
+        if keys.run_id.endswith("000e")
+    ]
+    given = facts_of(records.read_run(ledger_store, keys))
+    before = len(fake.calls)
+
+    found = family.forward_candidates(
+        ledger_store, locked(picking_plan()), LOCKED_AT, counted=given
+    )
+
+    # Its own finish and daily file, with no listing and no other run's record.
+    assert found.run == given
+    assert found.names == ("a-weak", "b-mid")
+    after = fake.calls[before:]
+    assert "list_objects_v2" not in [operation for operation, _, _ in after]
+    assert all(COUNTED_ID not in key for _, key, _ in after)
 
 
 def recorded_as(params: dict[str, Any]) -> list[dict[str, Any]]:

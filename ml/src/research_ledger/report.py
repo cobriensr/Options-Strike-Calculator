@@ -16,18 +16,21 @@ with it the holdout and the verdict. A counted plan shows its text, lock time,
 locked SHA and signature, its family's plans, m and the forward threshold, the
 holdout register and the historical verdict. That verdict is computed from the
 daily file of the plan's counted run (`family.counted_run`: the first accountable
-run that ended `ok` with `code_check` passed), which also cuts the holdout (rulings
-R11 and R12). A confirmatory run the report cannot account for is listed with why,
-is never the verdict's run, and is a problem.
+run to finish `ok` with `code_check` passed, which no later finish replaces), and
+its start cuts the holdout (rulings R11 and R12). A confirmatory run the report
+cannot account for is listed with why, is never the verdict's run, and is a
+problem.
 
 A counted plan also has a Forward part: the candidates and the confirmatory run
 they came from (`family.forward_candidates`), every forward run that names the
 plan, and the forward verdict. The verdict's run is the first accountable forward
-run that ended `ok` with `code_check` passed. Each candidate's set is recomputed
+run to finish `ok` with `code_check` passed. Each candidate's set is recomputed
 from the plan's lock time, the calendar and that run's daily file, and judged at
-the family's threshold (`verdict.forward_verdict`). A later `ok` forward run is
-flagged when its rows under the verdict differ. A forward run the report cannot
-account for is a problem. So is one that records a variant that is no candidate or
+the family's threshold (`verdict.forward_verdict`). An `ok` forward run that
+finished later is flagged when its rows under the verdict differ. A forward run the
+report cannot account for is a problem. So is one whose start names another run
+than the counted confirmatory one as the source of its candidates, or none. So is
+one that records a variant that is no candidate or
 rival, or a candidate or rival with params other than the counted confirmatory
 run's, and an `ok` or `incomplete` one that does not record them all: a run that
 died part-way declared only what it had got to. Where the run that counts is one of
@@ -416,6 +419,8 @@ class _PlanRun:
     daily_sha256: str | None  # of the finish's daily file entry; None = no entry
     params_digests: tuple[tuple[str, str], ...]  # (name, digest); empty if none read
     recorded: _Recorded | None  # of a forward run's sets; None = none read
+    # The run a forward run's start says its candidates came from; None = none.
+    took_from: str | None
 
 
 @dataclass
@@ -445,6 +450,14 @@ class _Section:
             self.unreadable = True
             text = records.UNREADABLE
         self.lines.append(f"- {label}: {text}")
+
+
+def _took_from(start: dict[str, Any] | None) -> str | None:
+    """The run a forward run's start says its candidates came from; None when it
+    names none."""
+    block = records.field_of(start, "forward")
+    value = block.get("counted_run_id") if isinstance(block, dict) else None
+    return value if isinstance(value, str) else None
 
 
 def _render_run(
@@ -559,7 +572,14 @@ def _render_run(
             kept = runs.confirmatory if facts.mode == "confirmatory" else runs.forward
             recorded = _recorded_of(records.field_of(finish, "forward"))
             kept.append(
-                _PlanRun(facts, names, digest, tuple(found or ()), recorded=recorded)
+                _PlanRun(
+                    facts,
+                    names,
+                    digest,
+                    tuple(found or ()),
+                    recorded=recorded,
+                    took_from=_took_from(start),
+                )
             )
     return section.lines
 
@@ -669,8 +689,8 @@ def _unaccounted_lines(
 
 
 def _later_lines(first: _PlanRun, later: list[_PlanRun]) -> list[str]:
-    """The accountable runs after the verdict's run, each flagged when its daily
-    file is not the same."""
+    """The accountable runs that did not finish before the verdict's run, each
+    flagged when its daily file is not the same."""
     if not later:
         return []
     lines = ["- later confirmatory runs:"]
@@ -678,9 +698,9 @@ def _later_lines(first: _PlanRun, later: list[_PlanRun]) -> list[str]:
         if first.daily_sha256 is None or run.daily_sha256 is None:
             same = "no daily.parquet to compare"
         elif run.daily_sha256 == first.daily_sha256:
-            same = "same daily.parquet as the first run's"
+            same = "same daily.parquet as the counted run's"
         else:
-            same = "daily.parquet differs from the first run's"
+            same = "daily.parquet differs from the counted run's"
         lines.append(f"  - {_run_label(run.facts)}: {same}")
     return lines
 
@@ -966,6 +986,20 @@ def _compared(
     return "rows under the verdict differ from the verdict's run", False
 
 
+def _source_faults(run: _PlanRun, confirmed: _PlanRun | None) -> list[str]:
+    """What is wrong with the run that the start of `run` says its candidates came
+    from, beside `confirmed`, the plan's counted confirmatory run: one clause, to
+    follow the run's name; none when they agree, or the plan has none."""
+    if confirmed is None or run.took_from == confirmed.facts.run_id:
+        return []
+    said = (
+        "does not say which run its candidates came from"
+        if run.took_from is None
+        else f"took its candidates from run {inline(run.took_from)}"
+    )
+    return [f"{said}, not the counted run `{confirmed.facts.run_id}`"]
+
+
 def _variant_faults(run: _PlanRun, wanted: Mapping[str, str | None]) -> list[str]:
     """What is wrong with the variants `run` records, beside `wanted`: each
     candidate and rival with the digest of the params the counted confirmatory run
@@ -1032,7 +1066,9 @@ def _forward_part(
         )
     else:
         try:
-            found = family.forward_candidates(ledger_store, locked, locked_at)
+            found = family.forward_candidates(
+                ledger_store, locked, locked_at, counted=confirmed.facts
+            )
         except store.LedgerUnavailable:
             raise
         except store.LedgerError as error:
@@ -1049,16 +1085,17 @@ def _forward_part(
     if not runs:
         return _Forward([*lines, "- no forward run yet"], problems, 0)
 
-    after = None if confirmed is None else confirmed.facts.started
+    after = None if confirmed is None else confirmed.facts.finished
     named = (view.study, view.plan_id, locked, locked_at)
     counted = family.counted_run(
         [run.facts for run in runs], *named, mode="forward", after=after
     )
     first = next((run for run in runs if run.facts is counted), None)
-    faults: dict[str, list[str]] = {}
+    faults = {run.facts.run_id: _source_faults(run, confirmed) for run in runs}
     if found is not None:
         wanted = {name: records.params_key(one) for name, one in found.params.items()}
-        faults = {run.facts.run_id: _variant_faults(run, wanted) for run in runs}
+        for run in runs:
+            faults[run.facts.run_id] += _variant_faults(run, wanted)
     judged: _Judged | None = None
     if first is None:
         outcome = ["- forward verdict: none yet: no forward run counts"]
@@ -1090,7 +1127,6 @@ def _forward_part(
                 outcome = [_no_verdict(first, result)]
 
     lines.append("- forward runs:")
-    after_first = False
     for run in runs:
         why = family.unaccountable_reasons(
             run.facts, *named, mode="forward", after=after
@@ -1098,13 +1134,18 @@ def _forward_part(
         notes = [f"cannot be accounted for: {'; '.join(why)}"] if why else []
         if run.facts.status == "ok" and run.facts.code_check != "passed":
             notes.append("code check not passed")
-        own = faults.get(run.facts.run_id, [])
+        own = faults[run.facts.run_id]
         notes.extend(f"it {fault}" for fault in own)
         problems += bool(why or own)
         if run is first:
             notes.append("the verdict's run")
-            after_first = True
-        elif after_first and judged and not why and run.facts.status == "ok":
+        elif (
+            judged
+            and counted is not None
+            and not why
+            and run.facts.status == "ok"
+            and family.finished_after(run.facts, counted)
+        ):
             note, failed = _compared(ledger_store, run, judged)
             notes.append(note)
             problems += failed
@@ -1170,8 +1211,15 @@ def _counted_plan(
         [run.facts for run in accounted], view.study, view.plan_id, locked, locked_at
     )
     first = next((run for run in accounted if run.facts is counted), None)
-    # `accounted` is in start order, so the later runs are the ones after it.
-    later = [] if first is None else accounted[accounted.index(first) + 1 :]
+    later = (
+        []
+        if counted is None
+        else [
+            run
+            for run in accounted
+            if run is not first and family.finished_after(run.facts, counted)
+        ]
+    )
     history, failed = _verdict_lines(
         ledger_store,
         locked,

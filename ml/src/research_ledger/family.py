@@ -56,6 +56,7 @@ class RunFacts:
     mode: str | None
     plan_id: str | None
     started: datetime  # the start.json object's LastModified (UTC)
+    finished: datetime | None  # the finish.json object's; None = no finish
     status: str  # records.run_status
     window: tuple[date, date] | None  # None = all history up to the day it started
     # The end the run declared in its start; None = none to read. Not `window`'s
@@ -133,6 +134,7 @@ def run_facts(view: records.RunView, *, now: datetime) -> RunFacts | None:
         mode=records.word(view.start, "mode"),
         plan_id=_text(records.field_of(view.start, "plan_id")),
         started=view.started,
+        finished=view.finished,
         status=records.run_status(view, now),
         window=_window(view.finish),
         declared_end=_declared_end(view.start),
@@ -184,11 +186,12 @@ def unaccountable_reasons(
     locked, after the lock; empty when it is one (`accountable`). The report prints
     these, so a clause added here is named there.
 
-    A forward run must also start after `after`, the start of the plan's counted
-    confirmatory run (None = it has none), and after the New York close of the end
-    it declared: an end still open would count as a session with no trade.
+    A forward run must also start after `after`, the moment the finish of the
+    plan's counted confirmatory run landed (None = it has none), and after the New
+    York close of the end it declared: an end still open would count as a session
+    with no trade.
 
-    The lock time and the start time are R2's. The other fields are JSON that
+    The lock, start and finish times are R2's. The other fields are JSON that
     anyone with the R2 key could write before the lock, from the plan's file.
     """
     if locked is None or locked_at is None:
@@ -210,7 +213,7 @@ def unaccountable_reasons(
             (after is None, "the plan has no counted confirmatory run"),
             (
                 after is not None and run.started <= after,
-                "started before the plan's counted confirmatory run",
+                "started before the plan's counted confirmatory run finished",
             ),
             (
                 end is None or _new_york_close(end) >= run.started,
@@ -240,6 +243,19 @@ def accountable(
 # ── a plan's counted run ────────────────────────────────────────────────────
 
 
+def _finish_order(run: RunFacts) -> tuple[datetime, datetime, str]:
+    """Where a run with a finish stands: by its finish, then its start, then its
+    run id."""
+    assert run.finished is not None
+    return run.finished, run.started, run.run_id
+
+
+def finished_after(run: RunFacts, counted: RunFacts) -> bool:
+    """Whether the finish of `run` landed after that of `counted`, or has not
+    landed at all: `counted_run` could not have taken `run` before it."""
+    return run.finished is None or _finish_order(run) > _finish_order(counted)
+
+
 def counted_run(
     runs: Sequence[RunFacts],
     study: str,
@@ -250,21 +266,23 @@ def counted_run(
     mode: PlanMode = "confirmatory",
     after: datetime | None = None,
 ) -> RunFacts | None:
-    """The plan's run of `mode` that counts: the first by start that is
-    accountable, ended `ok` and has `code_check` passed; None when there is none
-    yet. The historical verdict reads the confirmatory one's daily file, and its
-    start cuts the holdout. `after` is that start, for `mode` forward."""
+    """The plan's run of `mode` that counts: of those accountable that ended `ok`
+    with `code_check` passed, the first whose finish landed in R2, so that a later
+    finish never replaces a result already seen. None when there is none yet. The
+    historical verdict reads the confirmatory one's daily file, and its start cuts
+    the holdout. `after` is its finish, for `mode` forward."""
     return min(
         (
             run
             for run in runs
             if run.status == "ok"
             and run.code_check == "passed"
+            and run.finished is not None
             and accountable(
                 run, study, plan_id, locked, locked_at, mode=mode, after=after
             )
         ),
-        key=lambda run: (run.started, run.run_id),  # as a listing orders them
+        key=_finish_order,
         default=None,
     )
 
@@ -348,52 +366,62 @@ class Candidates:
     params: dict[str, dict[str, Any]]
 
 
-def forward_candidates(
+def _listed_counted_run(
     ledger_store: store.LedgerStore, locked: LockedPlan, locked_at: datetime
-) -> Candidates:
-    """The plan's forward candidates, picked from its counted confirmatory run's
-    recorded variants (rivals aside) by their historical results
-    (`verdict.pick_candidates`), and the params that run recorded with them and
-    with the rivals. Reads every run of the study. With no counted run, a verdict
-    it cannot compute, or a candidate or rival whose params that run's finish does
-    not give, it raises a `LedgerError`; `LedgerUnavailable` means R2 failed.
-    """
+) -> RunFacts:
+    """The plan's counted confirmatory run, from a listing of its study's runs,
+    each read in turn; a `LedgerError` when none counts."""
     plan = locked.plan
     # Only a run with no finish has a status that depends on the time, and it is
     # never `ok`, so the clock cannot change which run counts.
     now = datetime.now(UTC)
     runs: list[RunFacts] = []
-    # Of each confirmatory run, one of which may be the counted one.
-    listed: dict[str, tuple[tuple[str, ...] | None, str | None]] = {}
-    recorded_params: dict[str, dict[str, dict[str, Any]]] = {}
     for keys in records.list_runs(ledger_store, study=plan.study).runs:
         if keys.started is None:  # a folder with no start is a stray, not a run
             continue
-        view = records.read_run(ledger_store, keys)
-        facts = run_facts(view, now=now)
+        facts = run_facts(records.read_run(ledger_store, keys), now=now)
         assert facts is not None  # the listing showed a start
         runs.append(facts)
-        if facts.mode == "confirmatory":
-            names = records.variant_names(records.variants_of(view.finish))
-            listed[facts.run_id] = (names, records.daily_sha256_of(view.finish))
-            recorded_params[facts.run_id] = records.variant_params_of(view.finish)
     counted = counted_run(runs, plan.study, plan.plan_id, locked, locked_at)
     if counted is None:
         raise store.LedgerError("the plan has no counted confirmatory run")
-    variants, daily_sha256 = listed[counted.run_id]
+    return counted
+
+
+def forward_candidates(
+    ledger_store: store.LedgerStore,
+    locked: LockedPlan,
+    locked_at: datetime,
+    *,
+    counted: RunFacts | None = None,
+) -> Candidates:
+    """The plan's forward candidates, picked from its counted confirmatory run's
+    recorded variants (rivals aside) by their historical results
+    (`verdict.pick_candidates`), and the params that run recorded with them and
+    with the rivals. `counted` is that run, when the caller has already chosen it;
+    with none, every run of the study is read to find it. With no counted run, a
+    verdict it cannot compute, or a candidate or rival whose params that run's
+    finish does not give, it raises a `LedgerError`; `LedgerUnavailable` means R2
+    failed.
+    """
+    plan = locked.plan
+    if counted is None:
+        counted = _listed_counted_run(ledger_store, locked, locked_at)
+    finish = records.read_finish(ledger_store, counted.study, counted.run_id)
+    variants = records.variant_names(records.variants_of(finish))
     result = historical_verdict_of(
         ledger_store,
         plan,
         study=counted.study,
         run_id=counted.run_id,
-        daily_sha256=daily_sha256,
+        daily_sha256=records.daily_sha256_of(finish),
         variants=variants,
         seen=False,  # it only caps the label; the p values are the same
     )
     assert variants is not None  # the verdict refuses a list it cannot read
     recorded = plan_module.candidates(plan, variants)
     picked = verdict.pick_candidates(result, recorded, plan.forward_candidates)
-    of_counted = recorded_params[counted.run_id]
+    of_counted = records.variant_params_of(finish)
     params = {}
     for name in (*picked, *(rival for rival, _ in plan.rivals)):
         if name not in of_counted:

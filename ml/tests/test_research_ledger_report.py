@@ -1121,6 +1121,8 @@ def test_list_runs_reads_no_body_and_orders_runs_oldest_first(seeded, fake):
     add_note(fake, older, "second", at=NOTE_AT + timedelta(minutes=5))
     first_key = add_note(fake, older, "first", at=NOTE_AT)
     del fake.objects[run_key(newer, "finish.json")]
+    fake.now = T0 + timedelta(minutes=7)  # the finish landed after the start
+    fake.seed(run_key(older, "finish.json"), b"{}")
     fake.calls.clear()
 
     listing = records.list_runs(store.open_store(), study=STUDY)
@@ -1134,6 +1136,7 @@ def test_list_runs_reads_no_body_and_orders_runs_oldest_first(seeded, fake):
         (True, True),
         (True, False),
     ]
+    assert [keys.finished for keys in listing.runs] == [T0 + timedelta(minutes=7), None]
     assert listing.strays == 0
     notes = listing.runs[0].note_keys
     assert [name for name, _ in notes][0] == first_key
@@ -1440,10 +1443,13 @@ def seed_run(
     declared_end: date | None = None,
     forward_block: Any = None,
     variant_params: dict[str, Any] | None = None,
+    finished_at: datetime | None = None,
+    start_forward: Any = None,
 ) -> str:
-    """Put a run's records and daily file, its start stamped `at`: a confirmatory
-    run unless `mode` says not. A forward run declares `declared_end`, and its
-    finish holds `forward_block` when one is given. Each of `variants` has its
+    """Put a run's records and daily file, its start stamped `at` and its finish
+    `finished_at` (by default `at`): a confirmatory run unless `mode` says not. A
+    forward run declares `declared_end`, its start holds `start_forward` and its
+    finish `forward_block` when one is given. Each of `variants` has its
     `variant_params`, or none."""
     run_id = run_id or ledger.mint_run_id(at)
     body = daily() if body is None else body
@@ -1492,9 +1498,12 @@ def seed_run(
         finish["code_check"] = code_check
     if forward_block is not None:
         finish["forward"] = forward_block
+    if start_forward is not None:
+        start["forward"] = start_forward
     fake.now = at
     fake.seed(run_key(run_id, "start.json", study), canonical(start))
     fake.seed(run_key(run_id, "files/daily.parquet", study), body)
+    fake.now = finished_at or at
     fake.seed(run_key(run_id, "finish.json", study), canonical(finish))
     return run_id
 
@@ -1755,9 +1764,9 @@ def test_the_historical_verdict_comes_from_the_first_ok_confirmatory_run(
     later = block.index("- later confirmatory runs:")
     assert block[later + 1 : later + 3] == [
         f"  - run `{second}`, started 2027-01-12 10:00 CT, status ok: "
-        "daily.parquet differs from the first run's",
+        "daily.parquet differs from the counted run's",
         f"  - run `{third}`, started 2027-01-12 11:00 CT, status ok: "
-        "same daily.parquet as the first run's",
+        "same daily.parquet as the counted run's",
     ]
 
 
@@ -2035,7 +2044,7 @@ def test_a_later_run_is_called_unreadable_only_when_its_finish_is(fake, verifies
 
     assert (
         f"  - run `{unchecked}`, started 2027-01-12 10:00 CT, status ok: "
-        "same daily.parquet as the first run's" in block
+        "same daily.parquet as the counted run's" in block
     )
     assert (
         f"  - run `{broken}`, started 2027-01-12 11:00 CT, status unreadable: "
@@ -2522,7 +2531,7 @@ def test_a_plan_with_no_forward_candidate_never_counts(counts, shown, fake, veri
 def test_a_family_report_reads_each_run_once(fake, verifies):
     digest = seed_plan(fake, text=plan_text(related_studies=[OTHER]))
     third = seed_plan(fake, study="third-study", text=plan_text("third-study"))
-    seed_run(fake, digest)
+    run_id = seed_run(fake, digest)
     seed_run(fake, "c" * 64, study=OTHER, plan_id=None, mode="exploratory")
     seed_run(fake, third, study="third-study")
     seed_run(fake, "c" * 64, study="fourth-study", plan_id=None, mode="exploratory")
@@ -2538,11 +2547,10 @@ def test_a_family_report_reads_each_run_once(fake, verifies):
         and key.endswith(".json")
     )
     assert sum(key.endswith("/finish.json") for key in reads) == 4
-    # Picking a counted plan's forward candidates reads its study's runs a second
-    # time (ruling R9). Only `STUDY` has such a plan among the studies reported.
-    second = {key for key, count in reads.items() if count != 1}
-    assert second == {key for key in reads if f"/{STUDY}/" in key}
-    assert {reads[key] for key in second} == {2}
+    # Picking a counted plan's forward candidates reads the counted run's finish a
+    # second time (ruling R9). Only `STUDY` has such a plan among those reported.
+    second = {key: count for key, count in reads.items() if count != 1}
+    assert second == {run_key(run_id, "finish.json"): 2}
 
 
 def test_a_family_report_takes_code_links_from_every_planned_studys_runs(
@@ -2649,6 +2657,12 @@ def forward_plan(
     return plan_text(study, plan_id, **(data | changes))
 
 
+def counted_id(plan_id: str = PLAN_ID) -> str:
+    """The run id of the confirmatory run `counted_plan` seeds for `plan_id`."""
+    suffix = hashlib.sha256(plan_id.encode()).hexdigest()[:8]
+    return f"20270112T150000000Z-{suffix}"
+
+
 def counted_plan(
     fake: FakeS3,
     *,
@@ -2656,6 +2670,7 @@ def counted_plan(
     plan_id: str = PLAN_ID,
     candidates: tuple[str, ...] = ("v1",),
     at: datetime = RUN_AT,
+    finished_at: datetime | None = None,
     variant_params: dict[str, Any] | None = None,
     **changes: Any,
 ) -> tuple[str, str]:
@@ -2666,7 +2681,9 @@ def counted_plan(
     run_id = seed_run(
         fake,
         digest,
+        run_id=counted_id(plan_id),
         at=at,
+        finished_at=finished_at,
         study=study,
         plan_id=plan_id,
         variants=names,
@@ -2727,14 +2744,19 @@ def seed_forward(
     **changes: Any,
 ) -> str:
     """A forward run that ended `ok` with its code check passed, unless `changes`
-    say not, with a daily file of `names` through `end` and the `forward` block the
-    ledger would write from that file."""
+    say not, with a daily file of `names` through `end`, the `forward` block the
+    ledger would write from that file and, in its start, the run `counted_plan`
+    seeds as the one its candidates came from."""
     if body is None:
         # A file needs a row, even for a run that declares an end before any session.
         body = forward_daily(max(end or THROUGH, ELIGIBLE[0]), names=names)
     key = plan_key(changes.get("study", STUDY), changes.get("plan_id", PLAN_ID))
     block = recorded_block(fake, key, body, end or THROUGH, names)
     changes.setdefault("forward_block", block)
+    changes.setdefault(
+        "start_forward",
+        {"counted_run_id": counted_id(changes.get("plan_id", PLAN_ID))},
+    )
     return seed_run(
         fake,
         plan_sha,
@@ -3064,7 +3086,7 @@ def test_a_starved_set_is_inconclusive_and_counts_its_sessions_with_trades(
     [
         (
             {"at": RUN_AT - timedelta(hours=1), "end": date(2027, 1, 11)},
-            "started before the plan's counted confirmatory run",
+            "started before the plan's counted confirmatory run finished",
         ),
         (
             {"at": datetime(2027, 1, 20, 15, 0, tzinfo=UTC)},
@@ -3447,7 +3469,13 @@ def test_a_declared_end_with_no_session_after_the_lock_gets_no_verdict(fake, ver
     # before the lock, so it is not eligible.
     digest = seed_plan(fake, text=forward_plan(windows=windows(None, None)))
     rival = ("current",)
-    seed_run(fake, digest, variants=rival, body=daily(variants=rival))
+    seed_run(
+        fake,
+        digest,
+        run_id=counted_id(),
+        variants=rival,
+        body=daily(variants=rival),
+    )
     run_id = seed_forward(fake, digest, names=rival, end=date(2027, 1, 11))
 
     result = study_report_now()
@@ -3608,7 +3636,13 @@ def test_candidates_that_cannot_be_picked_are_a_problem(fake, verifies):
     text = forward_plan(windows=windows(None, None))
     digest = seed_plan(fake, text=text)
     names = ("current", "v1")
-    counted = seed_run(fake, digest, variants=names, body=daily(variants=names))
+    counted = seed_run(
+        fake,
+        digest,
+        run_id=counted_id(),
+        variants=names,
+        body=daily(variants=names),
+    )
     fake.seed(run_key(counted, "files/daily.parquet"), daily(-1.0, variants=names))
     run_id = seed_forward(fake, digest)
 
@@ -3690,7 +3724,7 @@ def test_an_outage_while_picking_candidates_exits_2(
 ):
     counted_plan(fake)
 
-    def down(*args: Any) -> None:
+    def down(*args: Any, **kwargs: Any) -> None:
         raise store.LedgerUnavailable("R2 is down")
 
     monkeypatch.setattr("research_ledger.family.forward_candidates", down)
@@ -3699,3 +3733,143 @@ def test_an_outage_while_picking_candidates_exits_2(
 
     assert (code, out) == (2, "")
     assert "R2 is down" in err
+
+
+# ── the run that counts: the first to finish ────────────────────────────────
+
+
+def test_the_historical_verdict_comes_from_the_ok_run_that_finished_first(
+    fake, verifies
+):
+    digest = seed_plan(fake)
+    # It starts first and finishes last, so it does not replace the quicker run.
+    slower = seed_run(
+        fake, digest, finished_at=RUN_AT + timedelta(hours=1), body=daily(-1.0)
+    )
+    quicker = seed_run(
+        fake,
+        digest,
+        at=RUN_AT + timedelta(minutes=5),
+        finished_at=RUN_AT + timedelta(minutes=10),
+    )
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    block = plan_block(result.text)
+    assert "- historical verdict: pass" in block
+    assert f"- verdict from run `{quicker}`, started 2027-01-12 09:05 CT" in block
+    later = block.index("- later confirmatory runs:")
+    assert block[later + 1] == (
+        f"  - run `{slower}`, started 2027-01-12 09:00 CT, status ok: "
+        "daily.parquet differs from the counted run's"
+    )
+
+
+def test_the_forward_verdict_comes_from_the_forward_run_that_finished_first(
+    fake, verifies
+):
+    digest, _ = counted_plan(fake)
+    loses = forward_daily(changed={("v1", day): -1.0 for day in ELIGIBLE})
+    slower = seed_forward(fake, digest, finished_at=LATER_AT, body=loses)
+    quicker = seed_forward(
+        fake,
+        digest,
+        at=FORWARD_AT + timedelta(minutes=5),
+        finished_at=FORWARD_AT + timedelta(minutes=10),
+    )
+
+    result = study_report_now()
+
+    assert result.problems == 0
+    part = forward_part(result.text)
+    assert listed(part, quicker).endswith(": the verdict's run")
+    assert listed(part, slower).endswith(
+        ": rows under the verdict differ from the verdict's run"
+    )
+    assert f"- forward verdict from run `{quicker}`, eligible sessions through " in (
+        "\n".join(part)
+    )
+
+
+def test_a_forward_run_that_started_before_the_counted_run_finished_is_unaccountable(
+    fake, verifies
+):
+    digest, _ = counted_plan(fake, finished_at=FORWARD_AT + timedelta(hours=1))
+    run_id = seed_forward(fake, digest)
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    part = forward_part(result.text)
+    assert listed(part, run_id).endswith(
+        ": cannot be accounted for: started before the plan's counted confirmatory "
+        "run finished"
+    )
+    assert "- forward verdict: none yet: no forward run counts" in part
+
+
+@pytest.mark.parametrize(
+    ("start_forward", "why"),
+    [
+        pytest.param(
+            {"counted_run_id": "20270112T150000000Z-0000abcd"},
+            "took its candidates from run 20270112T150000000Z-0000abcd, not the "
+            "counted run `{counted}`",
+            id="another-run",
+        ),
+        pytest.param(
+            {"counted_run_id": "a\nb"},
+            "took its candidates from run a\\x0ab, not the counted run `{counted}`",
+            id="forged",
+        ),
+        pytest.param(
+            {},
+            "does not say which run its candidates came from, not the counted run "
+            "`{counted}`",
+            id="no-id",
+        ),
+        pytest.param(
+            {"counted_run_id": 7},
+            "does not say which run its candidates came from, not the counted run "
+            "`{counted}`",
+            id="id-not-text",
+        ),
+        pytest.param(
+            "complete",
+            "does not say which run its candidates came from, not the counted run "
+            "`{counted}`",
+            id="block-not-an-object",
+        ),
+    ],
+)
+def test_a_forward_run_that_took_its_candidates_elsewhere_gets_no_verdict(
+    start_forward, why, fake, verifies
+):
+    digest, counted = counted_plan(fake)
+    run_id = seed_forward(fake, digest, start_forward=start_forward)
+    why = why.format(counted=counted)
+
+    result = study_report_now()
+
+    assert result.problems == 1
+    part = forward_part(result.text)
+    assert f"- forward verdict: not computed: run `{run_id}` {why}" in part
+    assert listed(part, run_id).endswith(f": it {why}; the verdict's run")
+    assert not any(line.startswith("- candidate ") for line in part)
+
+
+def test_the_report_lists_a_studys_runs_once(fake, verifies):
+    digest, _ = counted_plan(fake)
+    seed_forward(fake, digest)
+    before = len(fake.calls)
+
+    result = study_report_now()
+
+    assert "- forward verdict from run " in "\n".join(forward_part(result.text))
+    prefixes = [
+        key
+        for operation, key, _ in fake.calls[before:]
+        if operation == "list_objects_v2"
+    ]
+    assert prefixes.count(records.runs_prefix(STUDY)) == 1

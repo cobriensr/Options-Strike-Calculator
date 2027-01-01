@@ -73,6 +73,9 @@ class RunKeys:
     )  # the start.json object's LastModified (UTC); None = no start
     has_start: bool
     has_finish: bool
+    finished: (
+        datetime | None
+    )  # the finish.json object's LastModified (UTC); None = no finish
     note_keys: tuple[tuple[str, datetime], ...]  # (key, LastModified), oldest first
 
 
@@ -134,7 +137,7 @@ class _Folder:
     study: str
     run_id: str
     started: datetime | None = None
-    finished: bool = False
+    finished: datetime | None = None
     notes: list[tuple[str, datetime]] = field(default_factory=list)
     objects: int = 0  # every object of the folder, whatever its name
     strays: int = 0  # the objects whose name the helper never writes
@@ -169,7 +172,7 @@ def list_runs(
         elif name == "start.json":
             folder.started = info.last_modified
         elif name == "finish.json":
-            folder.finished = True
+            folder.finished = info.last_modified
         elif name.startswith("notes/"):
             folder.notes.append((info.key, info.last_modified))
     strays = loose + sum(
@@ -183,7 +186,8 @@ def list_runs(
                 run_id=folder.run_id,
                 started=folder.started,
                 has_start=folder.started is not None,
-                has_finish=folder.finished,
+                has_finish=folder.finished is not None,
+                finished=folder.finished,
                 note_keys=tuple(
                     sorted(folder.notes, key=lambda note: (note[1], note[0]))
                 ),
@@ -210,6 +214,7 @@ class RunView:
     study: str
     run_id: str
     started: datetime | None
+    finished: datetime | None
     start: dict[str, Any] | None
     start_state: Literal["present", "missing", "unreadable", "unread"]
     finish: dict[str, Any] | None
@@ -235,6 +240,13 @@ def _read_record(ledger_store: store.LedgerStore, key: str) -> dict[str, Any] | 
     except (ValueError, RecursionError):  # not JSON, not UTF-8, or nested too deep
         return None
     return record if isinstance(record, dict) else None
+
+
+def read_finish(
+    ledger_store: store.LedgerStore, study: str, run_id: str
+) -> dict[str, Any] | None:
+    """The finish record of a run that has one; None when it cannot be trusted."""
+    return _read_record(ledger_store, run_key(study, run_id, "finish.json"))
 
 
 def read_run(
@@ -268,9 +280,7 @@ def read_run(
     finish: dict[str, Any] | None = None
     finish_state: Literal["present", "missing", "unreadable"] = "missing"
     if keys.has_finish:
-        finish = _read_record(
-            ledger_store, run_key(keys.study, keys.run_id, "finish.json")
-        )
+        finish = read_finish(ledger_store, keys.study, keys.run_id)
         finish_state = "present" if finish is not None else "unreadable"
     notes: tuple[NoteView, ...] = ()
     if read_notes:
@@ -282,6 +292,7 @@ def read_run(
         study=keys.study,
         run_id=keys.run_id,
         started=keys.started,
+        finished=keys.finished,
         start=start,
         start_state=start_state,
         finish=finish,
