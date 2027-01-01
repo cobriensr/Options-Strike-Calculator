@@ -90,6 +90,7 @@ from . import (
     constants,
     envfiles,
     family,
+    forward,
     ledger,
     records,
     redact,
@@ -773,11 +774,30 @@ def _check_commit(sha: str, plan: plan_module.Plan) -> list[str]:
     return tracked
 
 
+def _check_forward_room(plan: plan_module.Plan, now: datetime) -> None:
+    """The holiday table holds, after a lock at `now`, every session a forward set
+    may walk. A forward run reads the table of the locked commit, which never
+    changes, so a table that ends too soon would refuse every later forward run."""
+    last = sessions.table_last_year()
+    needed = forward.STARVED_FACTOR * plan.n_sessions
+    after_lock = sessions.trading_days(forward.lock_day(now), date(last, 12, 31))
+    count = len(forward.eligible_sessions(now, after_lock))
+    if count < needed:
+        raise _refusal(
+            "windows.forward: the holiday table (nightly/src/calendar_nyse.py) ends "
+            f"in {last} and holds only {count} sessions after the lock, fewer than "
+            f"the {needed} a forward set may walk, so extend the table on main before "
+            "this plan is locked"
+        )
+
+
 def _check_history(plan: plan_module.Plan, now: datetime) -> None:
-    """Both history windows end before the lock day in New York, and the holdout
-    holds enough sessions to judge: each gives at most one observation."""
+    """Both history windows end before the lock day in New York, the holiday table
+    covers the forward test (`_check_forward_room`), and the holdout holds enough
+    sessions to judge: each gives at most one observation."""
     lock_day = now.astimezone(ZoneInfo("America/New_York")).date()
     plan_module.check_lock_windows(plan, lock_day)
+    _check_forward_room(plan, now)
     holdout = plan.holdout
     if holdout is None:
         return

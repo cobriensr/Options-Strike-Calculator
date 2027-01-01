@@ -57,6 +57,8 @@ Every field is required unless it says otherwise, and no other field is accepted
 
 `tune` and `holdout` must both end before the day of the lock (New York date).
 
+The NYSE holiday table (`nightly/src/calendar_nyse.py`) must also reach far enough: `lock` refuses a plan unless the table holds 2 × `n_sessions` sessions after the lock, the most a forward set may walk ([lock check 9](../src/research_ledger/README.md#signing-and-locking-a-plan)). If it doesn't, extend the table on `main` first.
+
 ## Outcomes
 
 | `definition`           | Meaning                                        | Verdicts accept it |

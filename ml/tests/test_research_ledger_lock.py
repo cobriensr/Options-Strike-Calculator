@@ -1173,6 +1173,69 @@ def test_lock_takes_a_plan_with_no_holdout(
     assert "Holdout: n/a\n" in out
 
 
+# The holiday table ends with 2028. A lock before Thu 2028-09-07 opens leaves 80
+# sessions in it, the 2 x n_sessions a set of the template's 40 may walk. 13:30
+# UTC is 09:30 in New York.
+EVENING_BEFORE = datetime(2028, 9, 6, 21, 0, tzinfo=UTC)
+BEFORE_THE_OPEN = datetime(2028, 9, 7, 13, 29, tzinfo=UTC)
+AT_THE_OPEN = datetime(2028, 9, 7, 13, 30, tzinfo=UTC)
+AFTER_THE_CLOSE = datetime(2028, 9, 7, 21, 0, tzinfo=UTC)
+
+
+def with_n_sessions(n_sessions: int) -> str:
+    data = yaml.safe_load(plan_text())
+    data["windows"]["forward"]["n_sessions"] = n_sessions
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+@pytest.mark.parametrize(
+    "now", [EVENING_BEFORE, BEFORE_THE_OPEN], ids=["evening-before", "before-the-open"]
+)
+def test_lock_takes_a_plan_the_holiday_table_has_room_for(
+    now, monkeypatch, capsys, fake, signer, signed, fake_git, checkout_dir, typed
+):
+    monkeypatch.setattr("research_ledger.cli._now", lambda: now)
+    typed(PLAN_ID, "yes")
+
+    code, _, err = lock(capsys, checkout_dir)
+
+    assert code == 0, err
+
+
+@pytest.mark.parametrize(
+    "now, text, left, needed",
+    [
+        pytest.param(AT_THE_OPEN, plan_text(), 79, 80, id="at-the-open"),
+        pytest.param(AFTER_THE_CLOSE, plan_text(), 79, 80, id="after-the-close"),
+        pytest.param(
+            AFTER_THE_CLOSE, plan_text(holdout=None), 79, 80, id="with-no-holdout"
+        ),
+        pytest.param(BEFORE_THE_OPEN, with_n_sessions(50), 80, 100, id="a-longer-set"),
+        pytest.param(
+            datetime(2029, 1, 2, 15, 0, tzinfo=UTC),
+            plan_text(),
+            0,
+            80,
+            id="a-year-past-the-table",
+        ),
+    ],
+)
+def test_lock_refuses_a_plan_the_holiday_table_has_no_room_for(
+    now, text, left, needed, monkeypatch, capsys, fake, signed, fake_git, checkout_dir
+):
+    monkeypatch.setattr("research_ledger.cli._now", lambda: now)
+    lay_out(checkout_dir, text)
+
+    err = refused(capsys, fake, checkout_dir, signed)
+
+    assert (
+        f"windows.forward: the holiday table ({CALENDAR}) ends in 2028 and holds "
+        f"only {left} sessions after the lock, fewer than the {needed} a forward "
+        "set may walk" in err
+    )
+    assert "extend the table on main before this plan is locked" in err
+
+
 def test_lock_refuses_with_no_signer_stored(
     capsys, fake, signed, fake_git, checkout_dir
 ):

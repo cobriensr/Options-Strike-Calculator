@@ -41,6 +41,11 @@ def _calendar() -> ModuleType:
     return _loaded[1]
 
 
+def table_last_year() -> int:
+    """The last year the holiday table covers."""
+    return _calendar().TABLE_LAST_YEAR
+
+
 def trading_days(start: date, end: date) -> list[date]:
     """Every NYSE trading day from `start` to `end`, both included."""
     calendar = _calendar()
