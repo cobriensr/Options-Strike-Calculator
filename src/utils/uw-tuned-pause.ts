@@ -10,8 +10,14 @@
  * on GEXBot data until GEXBot-specific rules exist. Nothing is deleted: the
  * code, the tables and the historical fires stay.
  *
- * Before the Periscope lottery filters are un-paused, close the GEX lookup gap
- * described at `fetchGexTarget` in api/_lib/periscope-lottery-finder.ts.
+ * The GEX lookup gap described at `fetchGexTarget`
+ * (api/_lib/periscope-lottery-finder.ts) is closed by checkGexReadingCurrent
+ * and the strike rule. One part stays open (row (d) there), so don't re-run
+ * the backfill (scripts/backfill-periscope-lottery-fires.ts) over
+ * 2026-05-01 – 07-17 (owner decision 3, 2026-12-31) or the September days of
+ * the 2026-12-31 cleanup (owner decision 5): it could re-create deleted fires
+ * if those days' option trades were restored. Un-pausing the Periscope lottery
+ * filters stays an owner decision.
  *
  * No runtime imports beyond periscope-source, so `api/` can pull it in under
  * Node's strict ESM resolver.

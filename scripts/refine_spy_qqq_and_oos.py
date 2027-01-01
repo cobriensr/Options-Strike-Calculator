@@ -230,7 +230,8 @@ def compute_R(trades: dict, strike: float, ts_ns: int,
     return out
 
 
-# Research copy of the live lookup: unlike fetchGexTarget (api/_lib/periscope-lottery-finder.ts), a gex_dollars = 0 row counts.
+# Research copy of the live lookup (fetchGexTarget in api/_lib/periscope-lottery-finder.ts)
+# with neither the feed check nor the strike rule: a gex_dollars = 0 row counts.
 def fetch_gex_target(strike: float, ts: pd.Timestamp) -> dict:
     df = db_query(
         f"""
