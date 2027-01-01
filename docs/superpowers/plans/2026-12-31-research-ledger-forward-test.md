@@ -24,7 +24,7 @@
 - Plan 1 (`docs/superpowers/plans/2026-12-22-research-ledger-run-log.md`) landed 1a–2d.
 - Plan 2 (`docs/superpowers/plans/2026-12-27-research-ledger-verdicts-plans-lock.md`) landed 3–4d.
 - The transcript audit, the gate and the rules text (6a–6c) are a later plan.
-- Decisions this plan makes where the spec is silent, or departs from its wording, are F1–F18 at the end. **F1–F4 and F14–F18 are the owner's**: the owner chose F1, F2, F4 and F14–F18 on 2026-12-31, and F3 stands as written.
+- Decisions this plan makes where the spec is silent, or departs from its wording, are F1–F20 at the end. **F1–F4 and F14–F20 are the owner's**: the owner chose F1, F2, F4 and F14–F20 on 2026-12-31 (F19 and F20 after the final review and the second reader), and F3 stands as written.
 
 ## Global Constraints
 
@@ -680,9 +680,9 @@ def forward_candidates(ledger_store, locked: LockedPlan, locked_at: datetime) ->
   4. `test_image_layout.py` (`IMAGE_IMPORT_CHECK` gains `research_forward_step`), `ci.yml` ("Import the steps in the image" gains it) and the rest of `nightly/README.md` (step list, reserve, alert meanings): `build(nightly): Import the forward check in the image test, and describe it`. The module exists only from commit 3, so this goes last.
 - [ ] **Step 6: Before the push,** the owner says yes to adding `ml/src/research_ledger/forward.py` to the Railway `nightly` service's watch paths. Push in the nightly window, then watch the next run's `research-forward-check` outcome.
 
-## Plan decisions F1–F18 (2026-12-31)
+## Plan decisions F1–F20 (2026-12-31)
 
-**The owner's (F1, F2, F4 and F14–F18 chosen by the owner on 2026-12-31; F3 stands as written):**
+**The owner's (F1, F2, F4 and F14–F20 chosen by the owner on 2026-12-31; F3 stands as written):**
 
 - **F1: what "filled" means.** A session's fires are **settled** once the Full Tape pass has examined them at the version the plan was locked under: `outcome_tape_version >= 1` for the four price columns, `inversion_version >= 2` for the flow column. A fire the pass could not price counts as settled, with no outcome or with the feed's value it kept. No fire was settled on a kept feed value in the 80 sessions with fires from 2026-09-01 to 2026-12-30 (Task 3).
   - The five lottery fill checks name their column, because no plan field names one today.
