@@ -1,0 +1,496 @@
+"""Tests for the `research-forward-check` step: which locked plans are told that their
+forward test is due or overdue (plan decisions F4, F11, F12, F13 and F16).
+
+The ledger is a moto bucket, and each object's LastModified is set by patching moto's
+clock around its write, because that time is when a plan was locked and when a run
+started. Sentry is patched at `capture_message`.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from datetime import UTC, date, datetime, time, timedelta
+from time import monotonic
+from typing import Any
+from unittest.mock import create_autospec, patch
+
+import boto3
+import pytest
+import sentry_sdk
+from botocore.exceptions import ClientError
+from moto import mock_aws
+from research_ledger import constants as ledger_constants
+from research_ledger.store import LedgerStore, LedgerUnavailable
+
+import calendar_nyse
+import main
+import research_forward_step
+from config import load_settings
+from constants import FORWARD_CHECK_BUDGET_SECONDS, FORWARD_CHECK_STEP_NAME
+from steps import Step, StepContext, StepResult, run_steps
+
+BUCKET = "ledger-test"
+STUDY = "example-study"
+PLAN_KEY = f"{ledger_constants.PLANS_PREFIX}{STUDY}/plan-a.json"
+LOCKED_AT = datetime(2027, 1, 5, 23, 0, tzinfo=UTC)  # a Tuesday, 18:00 in New York
+FIRST_SESSION = date(2027, 1, 6)  # the first session that opens after LOCKED_AT
+DUE = "research forward test due"
+OVERDUE = "research forward test overdue"
+
+
+# --- the rig ---------------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _isolated_home(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """boto3 reads ~/.aws and may cache under the home dir; keep it off the real one."""
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+
+
+@pytest.fixture
+def ledger(monkeypatch: pytest.MonkeyPatch) -> Iterator[LedgerStore]:
+    with mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket=BUCKET)
+        opened = LedgerStore(client, BUCKET)
+        monkeypatch.setattr("research_ledger.store.open_store", lambda: opened)
+        yield opened
+
+
+@pytest.fixture
+def notices(monkeypatch: pytest.MonkeyPatch):
+    capture = create_autospec(sentry_sdk.capture_message)
+    monkeypatch.setattr(sentry_sdk, "capture_message", capture)
+    return capture
+
+
+def _as_of(at: datetime):
+    """moto stamps an object's LastModified from its own clock, as naive UTC."""
+    return patch("moto.s3.models.utcnow", return_value=at.replace(tzinfo=None))
+
+
+def _put(ledger: LedgerStore, key: str, body: object, at: datetime) -> None:
+    """Write `body` (a record, or raw bytes) at `key` as of `at`."""
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    with _as_of(at):
+        ledger.put_new(key, raw, content_type="application/json")
+
+
+def _plan_record(
+    plan_id: str = "plan-a",
+    *,
+    study: str = STUDY,
+    n_sessions: int = 40,
+    supersedes: str | None = None,
+) -> dict[str, Any]:
+    terms = {"n_sessions": n_sessions, "min_trades": 30, "fill_check": "example-check"}
+    return {
+        "study": study,
+        "plan_id": plan_id,
+        "plan": {"supersedes": supersedes, "windows": {"forward": terms}},
+    }
+
+
+def _plan(
+    ledger: LedgerStore, plan_id: str = "plan-a", *, at: datetime = LOCKED_AT, **fields: Any
+) -> None:
+    record = _plan_record(plan_id, **fields)
+    key = f"{ledger_constants.PLANS_PREFIX}{record['study']}/{plan_id}.json"
+    _put(ledger, key, record, at)
+
+
+def _run_key(run: int, name: str) -> str:
+    return f"{ledger_constants.RUNS_PREFIX}{STUDY}/20270301T071500000Z-{run:08x}/{name}"
+
+
+def _run(
+    ledger: LedgerStore,
+    run: int = 1,
+    *,
+    at: datetime = LOCKED_AT + timedelta(days=1),
+    mode: str = "forward",
+    plan_id: str = "plan-a",
+    status: str | None = "ok",
+    eligible_through: str | None = None,
+) -> None:
+    """One run folder written at `at`. `status=None` leaves it without a finish record."""
+    start = {"study": STUDY, "mode": mode, "plan_id": plan_id}
+    _put(ledger, _run_key(run, "start.json"), start, at)
+    if status is not None:
+        finish = {"status": status, "forward": {"eligible_through": eligible_through}}
+        _put(ledger, _run_key(run, "finish.json"), finish, at)
+
+
+def _session(n: int) -> date:
+    """The nth session that opens after LOCKED_AT, counting from 1."""
+    return calendar_nyse.trading_days(FIRST_SESSION, FIRST_SESSION + timedelta(days=2 * n + 10))[
+        n - 1
+    ]
+
+
+def _morning_after(day: date) -> datetime:
+    """The scheduled run that follows `day`: 07:15 UTC on the next calendar day."""
+    return datetime.combine(day + timedelta(days=1), time(7, 15, 30), UTC)
+
+
+def _check(at: datetime) -> StepResult:
+    """Run the step as the nightly run that starts at `at` does."""
+    return research_forward_step.run(
+        StepContext(
+            settings=load_settings(),
+            now_utc=at,
+            last_session=calendar_nyse.last_completed_session(at),
+            deadline=monotonic() + FORWARD_CHECK_BUDGET_SECONDS,
+            tape=(),
+        )
+    )
+
+
+def _counts(**found: int) -> dict[str, int]:
+    names = ("plans", "due", "overdue", "quiet", "done", "superseded", "unreadable")
+    return dict.fromkeys(names, 0) | found
+
+
+def _sent(notices) -> list[tuple[str, str]]:
+    """(title, plan id) of every notice, in order."""
+    return [
+        (call.args[0], call.kwargs["contexts"]["research_forward"]["plan_id"])
+        for call in notices.call_args_list
+    ]
+
+
+# --- due -------------------------------------------------------------------------------------
+
+
+def test_a_plan_reaching_n_sessions_sends_due_once(ledger: LedgerStore, notices) -> None:
+    _plan(ledger)
+
+    assert _check(_morning_after(_session(39))) == StepResult("ok", _counts(plans=1))
+    assert _check(_morning_after(_session(40))) == StepResult("ok", _counts(plans=1, due=1))
+    assert _check(_morning_after(_session(41))) == StepResult("ok", _counts(plans=1))
+
+    assert _sent(notices) == [(DUE, "plan-a")]
+    assert notices.call_args.kwargs["contexts"]["research_forward"] == {
+        "study": STUDY,
+        "plan_id": "plan-a",
+        "eligible": 40,
+        "n_sessions": 40,
+    }
+
+
+def test_due_is_not_repeated_the_night_after_a_weekday_holiday(
+    ledger: LedgerStore, notices
+) -> None:
+    # Good Friday 2027-03-26 has no session, so Saturday's run sees the same last session
+    # as Friday's and the same count of eligible sessions.
+    reached = calendar_nyse.trading_days(FIRST_SESSION, date(2027, 3, 25))
+    friday = datetime(2027, 3, 26, 7, 15, 30, tzinfo=UTC)
+    saturday = friday + timedelta(days=1)
+    assert {calendar_nyse.last_completed_session(at) for at in (friday, saturday)} == {
+        date(2027, 3, 25)
+    }
+    _plan(ledger, n_sessions=len(reached))
+
+    assert _check(friday).counts == _counts(plans=1, due=1)
+    assert _check(saturday).counts == _counts(plans=1)
+
+    assert _sent(notices) == [(DUE, "plan-a")]
+
+
+# --- overdue ---------------------------------------------------------------------------------
+
+
+def test_overdue_goes_on_tuesdays_until_an_ok_forward_run(ledger: LedgerStore, notices) -> None:
+    mondays = {47: date(2027, 3, 15), 52: date(2027, 3, 22), 56: date(2027, 3, 29)}
+    assert {n: _session(n) for n in mondays} == mondays
+    _plan(ledger)
+
+    assert _check(_morning_after(_session(47))).counts == _counts(plans=1, overdue=1)
+    assert _check(_morning_after(_session(48))).counts == _counts(plans=1, quiet=1)
+    assert _check(_morning_after(_session(52))).counts == _counts(plans=1, overdue=1)
+    _run(ledger, at=datetime(2027, 3, 24, 15, 0, tzinfo=UTC))
+    assert _check(_morning_after(_session(56))).counts == _counts(plans=1, done=1)
+
+    assert _sent(notices) == [(OVERDUE, "plan-a")] * 2
+
+
+def test_overdue_stops_past_the_horizon(ledger: LedgerStore, notices) -> None:
+    # Both runs are Tuesdays. A set can run 80 sessions, and overdue ends 5 after that.
+    assert (_session(81), _session(86)) == (date(2027, 5, 3), date(2027, 5, 10))
+    _plan(ledger)
+
+    assert _check(_morning_after(_session(81))).counts == _counts(plans=1, overdue=1)
+    assert _check(_morning_after(_session(86))).counts == _counts(plans=1)
+
+    assert _sent(notices) == [(OVERDUE, "plan-a")]
+
+
+@pytest.mark.parametrize(
+    ("status", "eligible_through", "held_off"),
+    [
+        # The run is on Tuesday 03-16: the last 5 sessions are 03-09 to 03-12 and 03-15.
+        pytest.param("incomplete", "2027-03-15", True, id="through-the-last-session"),
+        pytest.param("incomplete", "2027-03-09", True, id="the-fifth-last-session"),
+        pytest.param("incomplete", "2027-03-08", False, id="the-sixth-last-session"),
+        pytest.param("incomplete", None, False, id="no-eligible-session"),
+        pytest.param("error", "2027-03-15", False, id="an-error-run"),
+    ],
+)
+def test_overdue_is_quiet_while_a_recent_forward_run_covers_the_plan(
+    ledger: LedgerStore, notices, status: str, eligible_through: str | None, held_off: bool
+) -> None:
+    _plan(ledger)
+    _run(ledger, status=status, eligible_through=eligible_through)
+
+    result = _check(_morning_after(_session(47)))
+
+    expected = {"quiet": 1} if held_off else {"overdue": 1}
+    assert result == StepResult("ok", _counts(plans=1, **expected))
+    assert _sent(notices) == ([] if held_off else [(OVERDUE, "plan-a")])
+
+
+# --- which runs count ------------------------------------------------------------------------
+
+
+def test_only_runs_started_after_the_lock_are_read(ledger: LedgerStore, notices) -> None:
+    _plan(ledger)
+    _run(ledger, at=LOCKED_AT - timedelta(hours=1))
+
+    assert _check(_morning_after(_session(40))).counts == _counts(plans=1, due=1)
+    assert _sent(notices) == [(DUE, "plan-a")]
+
+
+def test_an_ok_forward_run_ends_the_notices(ledger: LedgerStore, notices) -> None:
+    _plan(ledger)
+    _run(ledger)
+
+    assert _check(_morning_after(_session(40))) == StepResult("ok", _counts(plans=1, done=1))
+    assert _sent(notices) == []
+
+
+def test_an_incomplete_forward_run_does_not(ledger: LedgerStore, notices) -> None:
+    _plan(ledger)
+    _run(ledger, status="incomplete")
+
+    assert _check(_morning_after(_session(40))).counts == _counts(plans=1, due=1)
+    assert _sent(notices) == [(DUE, "plan-a")]
+
+
+def test_a_folder_that_is_not_a_run_is_not_read(ledger: LedgerStore, notices) -> None:
+    _plan(ledger)
+    folder = f"{ledger_constants.RUNS_PREFIX}{STUDY}/a-copy"
+    written = LOCKED_AT + timedelta(days=1)
+    start = {"study": STUDY, "mode": "forward", "plan_id": "plan-a"}
+    _put(ledger, f"{folder}/start.json", start, written)
+    _put(ledger, f"{folder}/finish.json", {"status": "ok"}, written)
+
+    assert _check(_morning_after(_session(40))).counts == _counts(plans=1, due=1)
+    assert _sent(notices) == [(DUE, "plan-a")]
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        pytest.param({"mode": "confirmatory"}, id="a-confirmatory-run"),
+        pytest.param({"plan_id": "plan-z"}, id="another-plan"),
+        pytest.param({"status": None}, id="an-unfinished-run"),
+    ],
+)
+def test_other_runs_do_not_end_the_notices(
+    ledger: LedgerStore, notices, run: dict[str, Any]
+) -> None:
+    _plan(ledger)
+    _run(ledger, **run)
+
+    assert _check(_morning_after(_session(40))) == StepResult("ok", _counts(plans=1, due=1))
+    assert _sent(notices) == [(DUE, "plan-a")]
+
+
+# --- which plans count -----------------------------------------------------------------------
+
+
+def test_a_superseded_plan_gets_no_notice(ledger: LedgerStore, notices) -> None:
+    _plan(ledger)
+    _plan(ledger, "plan-b", supersedes="plan-a", at=LOCKED_AT + timedelta(days=7))
+
+    result = _check(_morning_after(_session(40)))
+
+    assert result == StepResult("ok", _counts(plans=2, superseded=1))
+    assert _sent(notices) == []
+
+
+def test_a_plan_of_another_study_supersedes_nothing_here(ledger: LedgerStore, notices) -> None:
+    _plan(ledger)
+    _plan(ledger, "plan-b", study="other-study", n_sessions=99, supersedes="plan-a")
+
+    assert _check(_morning_after(_session(40))).counts == _counts(plans=2, due=1)
+    assert _sent(notices) == [(DUE, "plan-a")]
+
+
+def test_the_lock_canary_and_other_keys_are_not_plans(ledger: LedgerStore, notices) -> None:
+    written = LOCKED_AT
+    _put(ledger, ledger_constants.CANARY_KEYS[1], {"canary": "lock check"}, written)
+    _put(ledger, f"{ledger_constants.PLANS_PREFIX}{STUDY}/notes.txt", b"not a plan", written)
+
+    assert _check(_morning_after(_session(40))) == StepResult("ok", _counts())
+    assert _sent(notices) == []
+
+
+# --- unreadable objects ----------------------------------------------------------------------
+
+BROKEN_KEY = f"{ledger_constants.PLANS_PREFIX}{STUDY}/plan-broken.json"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b"{", id="not-json"),
+        pytest.param(b"\xff\xfe\x00", id="not-text"),
+        pytest.param(b"[]", id="not-an-object"),
+        pytest.param(b"[" * 100_000, id="nested-past-the-recursion-limit"),
+        pytest.param(
+            json.dumps(_plan_record("plan-broken", n_sessions="40")).encode(),
+            id="bad-forward-terms",
+        ),
+    ],
+)
+def test_a_new_malformed_plan_object_is_partial_and_the_rest_still_checked(
+    ledger: LedgerStore, notices, body: bytes
+) -> None:
+    _plan(ledger)
+    run_at = _morning_after(_session(40))
+    _put(ledger, BROKEN_KEY, body, run_at - timedelta(hours=6))
+
+    result = _check(run_at)
+
+    assert result == StepResult(
+        "partial",
+        _counts(plans=2, due=1, unreadable=1),
+        "a new ledger record is unreadable",
+    )
+    assert _sent(notices) == [(DUE, "plan-a")]
+
+
+def test_an_object_with_no_checksum_is_unreadable(ledger: LedgerStore, notices) -> None:
+    run_at = _morning_after(_session(40))
+    with _as_of(run_at - timedelta(hours=6)):
+        ledger.client.put_object(Bucket=BUCKET, Key=BROKEN_KEY, Body=b"{}")
+
+    assert _check(run_at).counts == _counts(plans=1, unreadable=1)
+
+
+@pytest.mark.parametrize(
+    ("written", "run_day", "status"),
+    [
+        # Tuesday's run: the one before it was Saturday 03-13 07:15 UTC.
+        pytest.param(datetime(2027, 3, 13, 6, 0), 16, "ok", id="before-saturdays-run"),
+        pytest.param(datetime(2027, 3, 13, 8, 0), 16, "partial", id="after-saturdays-run"),
+        pytest.param(datetime(2027, 3, 15, 12, 0), 16, "partial", id="monday-for-tuesday"),
+        # Wednesday's run: Tuesday 07:15 UTC has already seen Monday's object.
+        pytest.param(datetime(2027, 3, 15, 12, 0), 17, "ok", id="monday-for-wednesday"),
+    ],
+)
+def test_an_old_malformed_object_is_only_counted(
+    ledger: LedgerStore, notices, written: datetime, run_day: int, status: str
+) -> None:
+    _put(ledger, BROKEN_KEY, b"{", written.replace(tzinfo=UTC))
+
+    result = _check(datetime(2027, 3, run_day, 7, 15, 30, tzinfo=UTC))
+
+    assert (result.status, result.counts) == (status, _counts(plans=1, unreadable=1))
+
+
+@pytest.mark.parametrize(
+    ("name", "body"),
+    [
+        pytest.param("start.json", b"{", id="start-not-json"),
+        pytest.param("start.json", b"[]", id="start-not-an-object"),
+        pytest.param("finish.json", b"{", id="finish-not-json"),
+        pytest.param(
+            "finish.json",
+            b'{"status": "incomplete", "forward": "soon"}',
+            id="forward-not-an-object",
+        ),
+        pytest.param(
+            "finish.json",
+            b'{"status": "incomplete", "forward": {"eligible_through": 20270301}}',
+            id="eligible-through-not-text",
+        ),
+        pytest.param(
+            "finish.json",
+            b'{"status": "incomplete", "forward": {"eligible_through": "soon"}}',
+            id="eligible-through-not-a-date",
+        ),
+    ],
+)
+def test_an_unreadable_run_record_is_partial_and_silences_nothing(
+    ledger: LedgerStore, notices, name: str, body: bytes
+) -> None:
+    _plan(ledger)
+    run_at = _morning_after(_session(40))
+    written = run_at - timedelta(hours=6)
+    if name == "finish.json":
+        start = {"study": STUDY, "mode": "forward", "plan_id": "plan-a"}
+        _put(ledger, _run_key(1, "start.json"), start, written)
+    _put(ledger, _run_key(1, name), body, written)
+
+    result = _check(run_at)
+
+    assert result.status == "partial"
+    assert result.counts == _counts(plans=1, due=1, unreadable=1)
+    assert _sent(notices) == [(DUE, "plan-a")]
+
+
+# --- R2 failures and the schedule ------------------------------------------------------------
+
+
+def _refuse(**_request: object) -> None:
+    error = {"Error": {"Code": "InternalError"}, "ResponseMetadata": {"HTTPStatusCode": 500}}
+    raise ClientError(error, "GetObject")
+
+
+def _no_store() -> None:
+    raise LedgerUnavailable("no store")
+
+
+@pytest.mark.parametrize("failing", ["open", "list_objects_v2", "get_object"])
+def test_an_r2_outage_fails_the_step(
+    ledger: LedgerStore, notices, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    # Through run_steps, as the run does it: the step is `failed`, never `ok` or `partial`.
+    _plan(ledger)
+    if failing == "open":
+        monkeypatch.setattr("research_ledger.store.open_store", _no_store)
+    else:
+        monkeypatch.setattr(ledger.client, failing, _refuse)
+    monkeypatch.setattr(
+        sentry_sdk, "capture_exception", create_autospec(sentry_sdk.capture_exception)
+    )
+    run_at = _morning_after(_session(40))
+
+    (outcome,) = run_steps(
+        [Step(FORWARD_CHECK_STEP_NAME, research_forward_step.run, FORWARD_CHECK_BUDGET_SECONDS)],
+        settings=load_settings(),
+        now_utc=run_at,
+        last_session=calendar_nyse.last_completed_session(run_at),
+        run_deadline=monotonic() + FORWARD_CHECK_BUDGET_SECONDS + 1,
+        tape=(),
+        on_outcome=lambda _outcome: None,
+    )
+
+    assert (outcome.status, outcome.error) == ("failed", "LedgerUnavailable")
+    assert _sent(notices) == []
+
+
+def test_the_previous_run_is_read_from_the_same_schedule_as_the_cron() -> None:
+    minute, hour, _month_day, _month, week_days = main.MONITOR_CONFIG["schedule"]["value"].split()
+    first, last = (int(day) for day in week_days.split("-"))
+
+    assert time(int(hour), int(minute), tzinfo=UTC) == research_forward_step._RUN_AT
+    # cron counts Sunday as 0 and Python counts Monday as 0.
+    assert set(range(first - 1, last)) == research_forward_step._RUN_WEEKDAYS

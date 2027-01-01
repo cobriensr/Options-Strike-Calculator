@@ -28,10 +28,12 @@ import outcome_check
 import refit_step
 import research_db_steps
 import research_derive
+import research_forward_step
 import research_reports
 from config import Settings, load_settings
 from constants import (
     ENRICH_DAY_BUDGET_SECONDS,
+    FORWARD_CHECK_BUDGET_SECONDS,
     INTERVAL_BA_DAY_BUDGET_SECONDS,
     LARGE_REPORT_BUDGET_SECONDS,
     OUTCOME_CHECK_BUDGET_SECONDS,
@@ -101,7 +103,8 @@ def test_pipeline_order_and_reserve() -> None:
     # the long steps that could squeeze it, the refit trains on tonight's fresh outcomes,
     # and the research steps come last: the derive step keeps the per-day state the reports
     # read, so it runs before them, and all of them read the outcomes the enrichment just
-    # filled.
+    # filled. The forward check runs last: it reads only the ledger, which the reports'
+    # runs write to, and it is the cheapest to lose on a night that runs out of time.
     expected = [
         ("enrich-outcomes", ENRICH_DAY_BUDGET_SECONDS),
         ("outcome-check", OUTCOME_CHECK_BUDGET_SECONDS),
@@ -118,12 +121,13 @@ def test_pipeline_order_and_reserve() -> None:
         ("lottery-tracking", REPORT_BUDGET_SECONDS),
         ("quality-sim", REPORT_BUDGET_SECONDS),
         ("takeit-drift", REPORT_BUDGET_SECONDS),
+        ("research-forward-check", FORWARD_CHECK_BUDGET_SECONDS),
     ]
 
     assert [(step.name, step.min_seconds) for step in STEPS] == expected
     # Phase 2's two, the Interval B/A step's, the refit's, the derive step's, eight steps at the
-    # report budget and two at the large one (D2's budget table; 8,400 s today). The sum is
-    # spelled out, never a literal total.
+    # report budget, two at the large one and the forward check's (D2's budget table; 8,520 s
+    # today). The sum is spelled out, never a literal total.
     assert reserve_seconds(STEPS) == (
         ENRICH_DAY_BUDGET_SECONDS
         + OUTCOME_CHECK_BUDGET_SECONDS
@@ -132,6 +136,7 @@ def test_pipeline_order_and_reserve() -> None:
         + RESEARCH_DAY_BUDGET_SECONDS
         + 8 * REPORT_BUDGET_SECONDS
         + 2 * LARGE_REPORT_BUDGET_SECONDS
+        + FORWARD_CHECK_BUDGET_SECONDS
     )
     # A promotion starts only with PROMOTION_MIN_SECONDS left (the step's deadline counts),
     # so the refit's reserve must cover one.
@@ -158,6 +163,7 @@ def test_each_steps_minimum_is_read_from_its_named_constant() -> None:
         ("lottery-tracking", "REPORT_BUDGET_SECONDS"),
         ("quality-sim", "REPORT_BUDGET_SECONDS"),
         ("takeit-drift", "REPORT_BUDGET_SECONDS"),
+        ("research-forward-check", "FORWARD_CHECK_BUDGET_SECONDS"),
     ]
     patched = {name: 7_001 + index for index, name in enumerate(sorted({c for _, c in table}))}
     code = (
@@ -252,6 +258,21 @@ def test_the_registered_refit_runs_the_refit_step_module(
     fake.assert_called_once_with(ctx)
 
 
+def test_the_registered_forward_check_runs_the_forward_step_module(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    # The module is named by a string: a typo there would only fail at 07:15 UTC.
+    (step,) = (s for s in STEPS if s.name == "research-forward-check")
+    result = StepResult("ok", {"plans": 1})
+    fake = create_autospec(research_forward_step.run, return_value=result)
+    monkeypatch.setattr(research_forward_step, "run", fake)
+    ctx = _ctx(settings)
+
+    assert step.run(ctx) is result
+
+    fake.assert_called_once_with(ctx)
+
+
 def test_pipeline_imports_no_step_module_at_load() -> None:
     # The child puts src/, scripts/ and ml/src/ on sys.path in the Dockerfile's order,
     # so a module of ml/src that something did load would import; it needs no database,
@@ -300,6 +321,8 @@ def test_pipeline_imports_no_step_module_at_load() -> None:
         "daily_tracker",
         "whale_plots",
         "takeit_drift_monitor",
+        "research_forward_step",
+        "research_ledger",
         "duckdb",
         "matplotlib",
     )
@@ -498,6 +521,7 @@ def test_every_group_step_name_is_registered() -> None:
         "interval-ba-tape",
         "lottery-refit",
         "research-derive",
+        "research-forward-check",
     }
     assert (
         registered - own_module_steps == research_reports.STEP_NAMES | research_db_steps.STEP_NAMES

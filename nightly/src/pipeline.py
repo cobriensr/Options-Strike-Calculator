@@ -20,6 +20,8 @@ import importlib
 
 from constants import (
     ENRICH_DAY_BUDGET_SECONDS,
+    FORWARD_CHECK_BUDGET_SECONDS,
+    FORWARD_CHECK_STEP_NAME,
     INTERVAL_BA_DAY_BUDGET_SECONDS,
     LARGE_REPORT_BUDGET_SECONDS,
     OUTCOME_CHECK_BUDGET_SECONDS,
@@ -71,4 +73,7 @@ STEPS: tuple[Step, ...] = (
     lazy_group_step("lottery-tracking", "research_db_steps", REPORT_BUDGET_SECONDS),
     lazy_group_step("quality-sim", "research_db_steps", REPORT_BUDGET_SECONDS),
     lazy_group_step("takeit-drift", "research_db_steps", REPORT_BUDGET_SECONDS),
+    # Last: it reads only the research ledger, which the reports' runs write to, and it is
+    # the cheapest step to lose on a night that runs out of time.
+    lazy_step(FORWARD_CHECK_STEP_NAME, "research_forward_step", FORWARD_CHECK_BUDGET_SECONDS),
 )
