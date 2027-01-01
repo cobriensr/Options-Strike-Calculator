@@ -183,6 +183,7 @@ describe('a question blocks the turn end', { concurrency: true }, () => {
     ['in the middle', `I built it. ${ASK} The tests pass.`, ASK],
     ['in a list', `Done:\n\n- the hook\n- ${ASK}\n- the tests`, `- ${ASK}`],
     ['in bold', `All green.\n\n**${ASK}**`, `**${ASK}**`],
+    ['after a bold sentence', `**All green.** ${ASK}`, ASK],
   ]) {
     test(where, async () => {
       const { r } = await once(message);
@@ -205,6 +206,8 @@ describe('a question blocks the turn end', { concurrency: true }, () => {
     );
     assert.deepEqual([session, turn], ['session-a', 'turn-1']);
     assert.match(hashes, /^[0-9a-f]{16}$/);
+    // The line break goes before a line, not after it.
+    assert.equal(readFileSync(lay.log, 'utf8'), `\n${lines[0].join('\t')}`);
   });
 
   test('two questions are both in the reason, as they were written', async () => {
@@ -215,6 +218,18 @@ describe('a question blocks the turn end', { concurrency: true }, () => {
     const { r } = await once(`${first} ${second}`);
     assert.equal(blocked(r, 'two'), reasonFor(first, second));
   });
+
+  for (const [name, sentence, expected = sentence] of [
+    ['a code fence inside it', 'Should I run ```\nnpm run review\n``` again?'],
+    ['what looks like a mark of the hook', 'Should I keep ⟦0⟧ in `a.md`?'],
+    // A NUL is what the marks are made of, so one in the message is dropped.
+    ['NULs of its own', 'Should I keep `\u00000\u0000`?', 'Should I keep `0`?'],
+  ]) {
+    test(`a question with ${name} is quoted`, async () => {
+      const { r } = await once(sentence);
+      assert.equal(blocked(r, name), reasonFor(expected));
+    });
+  }
 
   test('the reason quotes 5 sentences, each once, and the sixth is new at the next stop', async () => {
     const six = [1, 2, 3, 4, 5, 6].map((n) => `Is number ${n} right?`);
@@ -241,6 +256,7 @@ describe('the ways a question can end', { concurrency: true }, () => {
     ['Ship it today!?'],
     ['Is it done??'],
     ['Lint, types, etc.?'],
+    ['Keep the old file (or not?)'],
     [`${ASK}\r\nThe tests pass.`, ASK],
   ]) {
     test(`blocked: ${JSON.stringify(message)}`, async () => {
@@ -269,6 +285,7 @@ describe(
       ['a table row', `| Text | Kept |\n| --- | --- |\n| ${ASK} | yes |`],
       ['a heading', '## Why did it fail?\n\nIt was a path bug.'],
       ['a URL', 'Read https://example.com/search?q=hooks. It has the details.'],
+      ['a lone "(?)"', 'The last row is from the old run (?) and I kept it.'],
     ]) {
       test(where, async () => {
         const { r } = await once(message);
@@ -354,6 +371,18 @@ describe('what does not count', { concurrency: true }, () => {
       'in capitals, for a plan by its full path',
       'Should I start? Waive review docs/superpowers/plans/b.md first if you like.',
     ],
+    [
+      'with the words and the path in two code spans',
+      'To skip the review, type `waive review` and then `specs/a.md`. Should I start?',
+    ],
+    [
+      'with a path in backslashes ahead of the words',
+      'Should I start on Docs\\Specs\\a.md? Or type `waive review` for it.',
+    ],
+    [
+      'with a path in doubled backslashes',
+      'Should I start? Type waive review specs\\\\a.md to skip it.',
+    ],
   ]) {
     test(`a request for a review waiver, ${name}`, async () => {
       const { r } = await once(message);
@@ -361,11 +390,17 @@ describe('what does not count', { concurrency: true }, () => {
     });
   }
 
-  test('the words without a path are no request for a waiver', async () => {
-    const sentence = 'Should I push the approved changes now?';
-    const { r } = await once(`You don't need to waive review. ${sentence}`);
-    assert.deepEqual(quoted(blocked(r, 'no path')), [sentence]);
-  });
+  const PUSH = 'Should I push the approved changes now?';
+  for (const [name, before] of [
+    ['the words without a path', "You don't need to waive review."],
+    ['the words beside a bare folder', 'Nobody has to waive review in specs/.'],
+    ['a path without the words', 'I updated docs/superpowers/specs/a.md.'],
+  ]) {
+    test(`${name}: no request for a waiver`, async () => {
+      const { r } = await once(`${before} ${PUSH}`);
+      assert.deepEqual(quoted(blocked(r, name)), [PUSH]);
+    });
+  }
 });
 
 // --- scheduled wakes ----------------------------------------------------------------------------------------------------
@@ -459,6 +494,13 @@ describe('a sentence is sent back once per turn', { concurrency: true }, () => {
     blocked(await run(lay, stop(ASK)), 'first');
     const line = logLines(lay)[0].join('\t');
     writeFileSync(lay.log, `\r\nnot a line\r\n${line}\r\n`);
+    passed(await run(lay, stop(ASK)), 'sent back already');
+  });
+
+  test('a last line that was cut off does not swallow the next block', async () => {
+    const lay = project();
+    writeFileSync(lay.log, '\n1800000000\tsession-z\ttu');
+    blocked(await run(lay, stop(ASK)), 'first');
     passed(await run(lay, stop(ASK)), 'sent back already');
   });
 });
@@ -592,6 +634,15 @@ describe('a message of 300 KB', () => {
   test('of blank lines, with a question at the end: blocked within 5 seconds', async () => {
     const { r } = await once(`${'\n'.repeat(300_000)}${ASK}`);
     assert.deepEqual(quoted(blocked(r, 'blank lines')), [ASK]);
+    assert.ok(r.ms < 5000, `${r.ms} ms`);
+  });
+
+  // The same, for a search that looks back over a run of closing marks. A letter outside Latin-1 makes Node
+  // hold the message in the form where that search is slow.
+  test('of "*", with a letter outside Latin-1: blocked within 5 seconds', async () => {
+    const sentence = 'Should I rename it to Łódź?';
+    const { r } = await once(`${'*'.repeat(300_000)}\n${sentence}`);
+    assert.deepEqual(quoted(blocked(r, 'stars')), [sentence]);
     assert.ok(r.ms < 5000, `${r.ms} ms`);
   });
 });

@@ -21,29 +21,30 @@ const NEEDS =
 // Nothing waits, or the need is only a possibility. Tested on one clause.
 const NOT_NOW =
   /^\W*(?:if|once|when|until)\b|\b(?:nothing|nobody|none|neither)\b|\bno (?:\w+ ){1,2}(?:(?:is|are) )?(?:wait|need)|(?:n['’]t|\bnot|\bwithout) (?:\w+ )?(?:wait|need)|\b(?:something|anything|whatever|any|findings?|ones?|points?|questions?) (?:that )?needs? your\b|\b(?:was|were) waiting\b/i;
-const WAIVER = /waive review (?:[^\s`]*\/)?(?:specs|plans)\/[^\s`]/i;
+// Both somewhere in the message: what asks_for in spec-review-stop.sh takes for a waiver request.
+const WAIVER = [/waive review/i, /(?:specs|plans)[\\/]+\w/i];
 
 /** The sentences of `message` that ask the owner for something, in order. */
 export function findAsks(message) {
-  if (message.includes('APPROVAL NEEDED') || WAIVER.test(message)) return [];
-  // Code, quoted text and links can't ask. Each becomes ⟦n⟧ until the end.
+  if (message.includes('APPROVAL NEEDED')) return [];
+  if (WAIVER.every((part) => part.test(message))) return [];
+  // Code, quoted text and links can't ask. Each is a number between two NULs until the end.
   const taken = [];
-  const take = (text) => `⟦${taken.push(text) - 1}⟧`;
-  const putBack = (text, below = taken.length) =>
-    text.replace(/⟦(\d+)⟧/g, (mark, n) =>
-      Number(n) < below ? putBack(taken[n], Number(n)) : mark,
-    );
+  const take = (text) => `\0${taken.push(text) - 1}\0`;
+  const putBack = (text) =>
+    text.replace(/\0(\d+)\0/g, (_mark, n) => putBack(taken[n]));
   return message
-    .replace(/```[\s\S]*?(?:```|$)/g, '')
+    .replaceAll('\0', '')
+    .replace(/```[\s\S]*?(?:```|$)/g, take)
     .replace(/`[^`\n]*`/g, take)
     .replace(/^[ \t]*(?:>|\||#+ ).*$/gm, '')
     .replace(/"[^"\n]{0,400}"|“[^”\n]{0,400}”/g, take)
     .replace(/https?:\/\/\S*[^\s?!.,;:)*_]/g, take)
-    .split(/\n+|(?<=[.!?:][*_)]*)\s+/)
+    .split(/\n+|(?<=[.!?:][*_)]{0,9})\s+/)
     .map((sentence) => sentence.trim())
     .filter(
       (sentence) =>
-        /[^\s?!]!*\?[?!]*[*_)]*$/.test(sentence) ||
+        /[^\s?!(]!*\?[?!]*[*_)]*$/.test(sentence) ||
         sentence
           .split(/[,;:]\s|\s(?:but|and|so|because)\s/i)
           .some(
@@ -112,10 +113,11 @@ function check() {
   const quoted = fresh.slice(0, QUOTE_LIMIT);
 
   // The line goes first: a block that left none would come again at every stop.
+  // The line break is ahead of it, so that a line cut off by a crash or an edit can't swallow this one.
   const now = Math.floor(Date.now() / 1000);
   appendFileSync(
     LOG,
-    `${now}\t${session}\t${turn}\t${quoted.map(hashOf).join(',')}\n`,
+    `\n${now}\t${session}\t${turn}\t${quoted.map(hashOf).join(',')}`,
   );
   process.stdout.write(
     `${JSON.stringify({ decision: 'block', reason: reasonFor(quoted, crons) })}\n`,
