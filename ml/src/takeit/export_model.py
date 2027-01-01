@@ -3,7 +3,7 @@
 Bundle layout (single JSON file):
 
     {
-      "version": "v2026-05-16",              # ISO date, used as bundle filename
+      "version": "v2026-12-31T224501Z",      # UTC time of the export; names the file
       "alert_type": "lottery" | "silentboom",
       "trained_on_date": "2026-05-16",
       "win_label_threshold_pct": 20.0,
@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, is_dataclass
-from datetime import date
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -139,8 +139,10 @@ def build_bundle(
             "xgb_params": {...},
         }
     """
+    # To the second, so two exports on one day name two files: a versioned path
+    # is written once, and the scorers cache a model by it.
     if version is None:
-        version = f"v{date.today().isoformat()}"
+        version = datetime.now(UTC).strftime("v%Y-%m-%dT%H%M%SZ")
 
     bundle = {
         "version": version,

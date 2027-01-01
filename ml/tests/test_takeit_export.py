@@ -8,6 +8,8 @@ the TS scorer produces silently wrong outputs. These tests gate that.
 from __future__ import annotations
 
 import json
+import re
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import joblib
@@ -22,6 +24,11 @@ from takeit.export_model import (
     export_bundle,
 )
 from takeit.train import prepare_features, train_one_alert_type
+
+# A copy of `VERSION_PATTERN` in sidecar/src/takeit_bundles.py: the sidecar loads
+# a model only when its version matches, and the fill-shap cron holds the same
+# pattern. Not imported, because the sidecar is a separate deployable.
+SIDECAR_VERSION_PATTERN = r"[A-Za-z0-9._-]{1,64}"
 
 
 def _fixture_lottery_frame(n: int = 600, seed: int = 42) -> pd.DataFrame:
@@ -60,10 +67,8 @@ def test_build_bundle_emits_supported_schema_version(tmp_path: Path) -> None:
     assert out["xgb_json_schema"] == SUPPORTED_XGB_JSON_SCHEMA
 
 
-def test_build_bundle_feature_constants_match_config() -> None:
-    """The bundle pins the constants used during training so the TS feature
-    builder cannot drift silently. Verifies the keys + ranges."""
-    # Round-trip a minimal bundle (no model needed — exercises the constants block).
+def _minimal_train_bundle() -> dict:
+    """The smallest thing `build_bundle` takes: a 3-tree model on random data."""
     import xgboost as xgb
     from sklearn.isotonic import IsotonicRegression
 
@@ -75,7 +80,7 @@ def test_build_bundle_feature_constants_match_config() -> None:
     iso = IsotonicRegression(out_of_bounds="clip")
     iso.fit(model.predict_proba(X)[:, 1], y)
 
-    train_bundle = {
+    return {
         "model": model,
         "calibrator": iso,
         "feature_cols": ["a", "b", "c"],
@@ -86,7 +91,13 @@ def test_build_bundle_feature_constants_match_config() -> None:
         "win_label_threshold_pct": 20.0,
         "xgb_params": {},
     }
-    out = build_bundle(train_bundle, metrics={})
+
+
+def test_build_bundle_feature_constants_match_config() -> None:
+    """The bundle pins the constants used during training so the TS feature
+    builder cannot drift silently. Verifies the keys + ranges."""
+    # Round-trip a minimal bundle (no full training run: the constants block).
+    out = build_bundle(_minimal_train_bundle(), metrics={})
     constants = out["feature_derivation_constants"]
     for key in [
         "AGGRESSIVE_ASK_PCT_THRESHOLD",
@@ -146,12 +157,57 @@ def test_export_bundle_writes_valid_json(tmp_path: Path) -> None:
         assert k in reloaded
 
 
-def test_export_bundle_version_defaults_to_today(tmp_path: Path) -> None:
-    from datetime import date
+def _freeze_export_clock(monkeypatch: pytest.MonkeyPatch, instant: datetime) -> None:
+    """Make the exporter's clock read `instant`.
 
-    bundle = _train_and_load(tmp_path)
-    out = build_bundle(bundle, metrics={})
-    assert out["version"] == f"v{date.today().isoformat()}"
+    A `now()` with no zone answers in Central time, so a version taken from the
+    local clock differs from the UTC one on any machine.
+    """
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                central = timezone(timedelta(hours=-6))
+                return instant.astimezone(central).replace(tzinfo=None)
+            return instant.astimezone(tz)
+
+    monkeypatch.setattr("takeit.export_model.datetime", _FrozenDatetime, raising=False)
+
+
+def test_export_version_defaults_to_the_utc_time_to_the_second(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 22:45:01 UTC is 16:45:01 in Central time.
+    _freeze_export_clock(monkeypatch, datetime(2026, 12, 31, 22, 45, 1, tzinfo=UTC))
+    out_path = tmp_path / "lottery_classifier.json"
+
+    out = export_bundle(_minimal_train_bundle(), metrics={}, out_path=out_path)
+
+    assert out["version"] == "v2026-12-31T224501Z"
+    assert json.loads(out_path.read_text())["version"] == "v2026-12-31T224501Z"
+
+
+def test_default_version_matches_the_pattern_the_sidecar_accepts() -> None:
+    out = build_bundle(_minimal_train_bundle(), metrics={})
+    assert re.fullmatch(SIDECAR_VERSION_PATTERN, out["version"])
+
+
+def test_two_exports_at_different_seconds_of_one_day_get_different_versions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    train_bundle = _minimal_train_bundle()
+    _freeze_export_clock(monkeypatch, datetime(2026, 12, 31, 22, 45, 1, tzinfo=UTC))
+    first = build_bundle(train_bundle, metrics={})["version"]
+    _freeze_export_clock(monkeypatch, datetime(2026, 12, 31, 22, 45, 2, tzinfo=UTC))
+    second = build_bundle(train_bundle, metrics={})["version"]
+
+    assert first != second
+
+
+def test_build_bundle_keeps_an_explicit_version() -> None:
+    out = build_bundle(_minimal_train_bundle(), metrics={}, version="v-fixture")
+    assert out["version"] == "v-fixture"
 
 
 def test_build_bundle_metrics_snapshot_excludes_fold_metrics(tmp_path: Path) -> None:

@@ -7,7 +7,7 @@
  *
  * Layout in Blob (private store):
  *   takeit/latest.json          — manifest: {"lottery": "...v2026-05-23.json", "silentboom": "..."}
- *   takeit/{at}_classifier_v{ISO_DATE}.json  — immutable bundle, ~3.5MB
+ *   takeit/{at}_classifier_{version}.json  — immutable bundle, ~3.5MB
  *
  * Resolution path on every getBundle() call:
  *   1. If a fresh bundle is in module-scope cache (TTL not expired), return it.
