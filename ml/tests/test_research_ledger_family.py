@@ -980,15 +980,19 @@ def seed_confirmatory(
     hits: dict[str, int] = HITS,
     listed: bytes | None = None,
     status: str = "ok",
+    variants: list[dict[str, Any]] | None = None,
 ) -> None:
     """A confirmatory run's three objects, stamped `at`. Its finish lists the
-    sha256 of `listed`, by default that of the daily file it holds."""
+    sha256 of `listed`, by default that of the daily file it holds, and
+    `variants`, by default each of RECORDED with no params."""
     body = daily_file(hits)
     digest = hashlib.sha256(body if listed is None else listed).hexdigest()
+    if variants is None:
+        variants = [{"name": name, "params": {}} for name in RECORDED]
     finish = {
         **FINISH,
         "status": status,
-        "variants": [{"name": name, "params": {}} for name in RECORDED],
+        "variants": variants,
         "attachments": [
             {"name": constants.DAILY_NAME, "size": len(body), "sha256": digest}
         ],
@@ -1027,6 +1031,56 @@ def test_forward_candidates_reads_the_counted_runs_daily_file(ledger_store):
     assert (found.run.run_id, found.run.mode) == (COUNTED_ID, "confirmatory")
     # By historical p, neither the recorded order nor the names', and no rival.
     assert found.names == ("c-strong", "b-mid")
+
+
+def recorded_as(params: dict[str, Any]) -> list[dict[str, Any]]:
+    """RECORDED as a finish lists it, each with its `params` or none."""
+    return [{"name": name, "params": params.get(name, {})} for name in RECORDED]
+
+
+def test_forward_candidates_gives_the_recorded_params_of_candidates_and_rivals(
+    ledger_store,
+):
+    params = {"c-strong": {"b": 2, "a": [1]}, "current-rule": {"k": 0}, "a-weak": {}}
+    seed_confirmatory(ledger_store.client, variants=recorded_as(params))
+
+    found = family.forward_candidates(ledger_store, locked(picking_plan()), LOCKED_AT)
+
+    # The candidates in pick order, then the rivals; `a-weak` was not picked.
+    assert list(found.params.items()) == [
+        ("c-strong", {"a": [1], "b": 2}),
+        ("b-mid", {}),
+        ("current-rule", {"k": 0}),
+    ]
+
+
+@pytest.mark.parametrize(
+    "variants, name",
+    [
+        pytest.param(
+            [entry for entry in recorded_as({}) if entry["name"] != "current-rule"],
+            "current-rule",
+            id="a-rival-not-recorded",
+        ),
+        pytest.param(
+            [*recorded_as({}), {"name": "current-rule", "params": {"k": 1}}],
+            "current-rule",
+            id="a-rival-recorded-twice-apart",
+        ),
+    ],
+)
+def test_forward_candidates_refuses_a_name_whose_params_cannot_be_read(
+    ledger_store, variants, name
+):
+    # The daily file has every row, so the historical verdict itself computes.
+    seed_confirmatory(ledger_store.client, variants=variants)
+
+    refusal = (
+        f"^variant '{name}' has no readable params in the counted confirmatory "
+        "run's finish record$"
+    )
+    with pytest.raises(store.LedgerError, match=refusal):
+        family.forward_candidates(ledger_store, locked(picking_plan()), LOCKED_AT)
 
 
 def test_forward_candidates_never_reads_a_folder_with_no_start(ledger_store):

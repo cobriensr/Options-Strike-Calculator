@@ -343,6 +343,9 @@ class Candidates:
 
     run: RunFacts  # the plan's counted confirmatory run
     names: tuple[str, ...]  # the forward candidates, in pick order
+    # What that run recorded with each candidate, in pick order, then with each
+    # rival, in the plan's order: a forward run's variants, params and all.
+    params: dict[str, dict[str, Any]]
 
 
 def forward_candidates(
@@ -350,16 +353,19 @@ def forward_candidates(
 ) -> Candidates:
     """The plan's forward candidates, picked from its counted confirmatory run's
     recorded variants (rivals aside) by their historical results
-    (`verdict.pick_candidates`). Reads every run of the study. With no counted run,
-    or a verdict it cannot compute, it raises a `LedgerError`; `LedgerUnavailable`
-    means R2 failed.
+    (`verdict.pick_candidates`), and the params that run recorded with them and
+    with the rivals. Reads every run of the study. With no counted run, a verdict
+    it cannot compute, or a candidate or rival whose params that run's finish does
+    not give, it raises a `LedgerError`; `LedgerUnavailable` means R2 failed.
     """
     plan = locked.plan
     # Only a run with no finish has a status that depends on the time, and it is
     # never `ok`, so the clock cannot change which run counts.
     now = datetime.now(UTC)
     runs: list[RunFacts] = []
+    # Of each confirmatory run, one of which may be the counted one.
     listed: dict[str, tuple[tuple[str, ...] | None, str | None]] = {}
+    recorded_params: dict[str, dict[str, dict[str, Any]]] = {}
     for keys in records.list_runs(ledger_store, study=plan.study).runs:
         if keys.started is None:  # a folder with no start is a stray, not a run
             continue
@@ -367,8 +373,10 @@ def forward_candidates(
         facts = run_facts(view, now=now)
         assert facts is not None  # the listing showed a start
         runs.append(facts)
-        names = records.variant_names(records.variants_of(view.finish))
-        listed[facts.run_id] = (names, records.daily_sha256_of(view.finish))
+        if facts.mode == "confirmatory":
+            names = records.variant_names(records.variants_of(view.finish))
+            listed[facts.run_id] = (names, records.daily_sha256_of(view.finish))
+            recorded_params[facts.run_id] = records.variant_params_of(view.finish)
     counted = counted_run(runs, plan.study, plan.plan_id, locked, locked_at)
     if counted is None:
         raise store.LedgerError("the plan has no counted confirmatory run")
@@ -385,7 +393,16 @@ def forward_candidates(
     assert variants is not None  # the verdict refuses a list it cannot read
     recorded = plan_module.candidates(plan, variants)
     picked = verdict.pick_candidates(result, recorded, plan.forward_candidates)
-    return Candidates(counted, picked)
+    of_counted = recorded_params[counted.run_id]
+    params = {}
+    for name in (*picked, *(rival for rival, _ in plan.rivals)):
+        if name not in of_counted:
+            raise store.LedgerError(
+                f"variant {name!r} has no readable params in the counted "
+                "confirmatory run's finish record"
+            )
+        params[name] = of_counted[name]
+    return Candidates(counted, picked, params)
 
 
 # ── families ────────────────────────────────────────────────────────────────

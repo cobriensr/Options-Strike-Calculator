@@ -511,6 +511,23 @@ def variant_names(found: list[tuple[str, str]] | None) -> tuple[str, ...] | None
     return None if found is None else tuple(name for name, _ in found)
 
 
+def variant_params_of(finish: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """The params the finish records for each variant, by name. A name it records
+    twice with different params has none, and a list `variants_of` cannot read
+    gives none at all."""
+    found = variants_of(finish)
+    if found is None:
+        return {}
+    digests: dict[str, set[str]] = {}
+    for name, digest in found:
+        digests.setdefault(name, set()).add(digest)
+    return {
+        item["name"]: item["params"]
+        for item in field_of(finish, "variants")
+        if len(digests[item["name"]]) == 1
+    }
+
+
 def daily_sha256_of(finish: dict[str, Any] | None) -> str | None:
     """The sha256 the finish lists for the daily file; None when it lists none."""
     value = field_of(finish, "attachments")

@@ -30,6 +30,7 @@ from test_research_ledger_confirmatory import (
     PLAN_ID,
     PLAN_KEY,
     RIVAL,
+    SESSIONS,
     START_FIELDS,
     STUDY,
     TUNE,
@@ -600,6 +601,149 @@ def test_forward_refuses_a_variant_outside_the_candidates_and_rivals(
     assert [entry["name"] for entry in finish["variants"]] == [RIVAL, CANDIDATE]
 
 
+# ── variants: the counted run's params ──────────────────────────────────────
+
+# A second rival, later in the plan and earlier in the alphabet than RIVAL.
+OTHER_RIVAL = "always-flat"
+# What the counted run records with each variant.
+COUNTED_PARAMS: dict[str, dict[str, Any]] = {
+    RIVAL: {"stop": 2},
+    OTHER_RIVAL: {},
+    "b": {"k": 1},
+    "a": {"k": 2, "grid": [1, 2]},
+}
+
+
+@pytest.fixture
+def with_params(locked: Checkout, monkeypatch: pytest.MonkeyPatch) -> Checkout:
+    """A plan of two rivals and two candidates, its counted run with COUNTED_PARAMS;
+    the clock is NOW."""
+    rivals = [{"variant": name, "tuning_budget": 0} for name in (RIVAL, OTHER_RIVAL)]
+    lock_plan(
+        locked,
+        short_plan(
+            forward_candidates=2,
+            rivals=rivals,
+            variants={"space": {"k": [1]}, "max_variants": 4},
+        ),
+    )
+    with confirm() as run:
+        for name in (OTHER_RIVAL, "b", RIVAL, "a"):
+            run.variant(name, params=COUNTED_PARAMS[name])
+            run.add_daily(name, rows_for(SESSIONS))
+    set_clock(monkeypatch, locked.fake)
+    return locked
+
+
+def test_forward_variants_gives_each_candidate_and_rival_its_counted_params(
+    with_params,
+):
+    # Candidates in pick order (a tie, so by name), then rivals in plan order.
+    wanted = [(name, COUNTED_PARAMS[name]) for name in ("a", "b", RIVAL, OTHER_RIVAL)]
+
+    with forward_run() as run:
+        given = run.forward_variants
+        assert given is not None
+        assert list(given.items()) == wanted
+        # A study that edits what it was given changes nothing the run holds.
+        given["a"]["grid"].append(3)
+        given["a"]["k"] = 99
+        del given[RIVAL]
+        assert list(run.forward_variants.items()) == wanted
+        for name, params in run.forward_variants.items():
+            record(run, name, params=params)
+
+    finish = finish_of(with_params)
+    assert (finish["status"], finish["error"]) == ("ok", None)
+    recorded = {entry["name"]: entry["params"] for entry in finish["variants"]}
+    assert recorded == COUNTED_PARAMS
+
+
+def test_forward_variants_is_none_outside_forward_mode(locked):
+    lock_plan(locked)
+    with confirm() as confirmed:
+        assert confirmed.forward_variants is None
+        record_days(confirmed, *RECORDED)
+    with research_run(
+        STUDY, params={}, declared_window=(None, None), seed=None
+    ) as exploratory:
+        assert exploratory.forward_variants is None
+
+
+@pytest.mark.parametrize(
+    "name, params",
+    [
+        pytest.param("a", {"k": 999, "grid": [1, 2]}, id="another-value"),
+        pytest.param("a", {"k": 2.0, "grid": [1, 2]}, id="a-float-for-a-whole-number"),
+        pytest.param("a", {"k": 2, "grid": [2, 1]}, id="a-list-reordered"),
+        pytest.param("a", None, id="no-params"),
+        pytest.param(RIVAL, {"stop": 3}, id="a-rival"),
+        pytest.param(OTHER_RIVAL, {"stop": 2}, id="params-where-there-were-none"),
+    ],
+)
+def test_forward_refuses_params_other_than_the_counted_runs(with_params, name, params):
+    first = "b"
+
+    with forward_run() as run:
+        record(run, first, params=COUNTED_PARAMS[first])
+        with pytest.raises(LedgerError) as caught:
+            run.variant(name, params=params)
+
+    said = f"variant '{name}' has params other than the counted confirmatory run's"
+    assert str(caught.value) == said
+    finish = finish_of(with_params)
+    # Caught, and still marked: the run never counts.
+    assert (finish["status"], finish["error"]) == (
+        "error",
+        {"type": "LedgerError", "message": said},
+    )
+    assert [entry["name"] for entry in finish["variants"]] == [first]
+
+
+def test_forward_takes_the_counted_params_whatever_their_key_order(with_params):
+    with forward_run() as run:
+        record(run, "a", params={"grid": (1, 2), "k": 2})
+        record(run, "b", params=COUNTED_PARAMS["b"])
+        record(run, RIVAL, params=COUNTED_PARAMS[RIVAL])
+        record(run, OTHER_RIVAL)
+
+    assert finish_of(with_params)["status"] == "ok"
+
+
+def unlist_the_rival(variants: list[dict[str, Any]]) -> None:
+    variants[:] = [one for one in variants if one["name"] != RIVAL]
+
+
+def break_the_candidates_params(variants: list[dict[str, Any]]) -> None:
+    next(one for one in variants if one["name"] == CANDIDATE)["params"] = "k=1"
+
+
+@pytest.mark.parametrize(
+    "broken, match",
+    [
+        pytest.param(
+            unlist_the_rival,
+            f"variant '{RIVAL}' has no readable params",
+            id="a-rival-not-listed",
+        ),
+        pytest.param(
+            break_the_candidates_params,
+            "the variants of its finish record cannot be read",
+            id="params-that-are-no-mapping",
+        ),
+    ],
+)
+def test_forward_refused_when_the_counted_run_gives_a_name_no_params(
+    counted, planned, broken, match
+):
+    key = records.run_key(STUDY, counted, "finish.json")
+    finish = json.loads(planned.fake.objects[key].body)
+    broken(finish["variants"])
+    planned.fake.seed(key, ledger._canonical_json(finish))
+
+    refused_forward(planned.fake, match)
+
+
 # ── the finish ──────────────────────────────────────────────────────────────
 
 
@@ -643,8 +787,9 @@ def record(
     name: str,
     trades: dict[date, int] | None = None,
     days: Sequence[date] = ELIGIBLE,
+    params: dict[str, Any] | None = None,
 ) -> None:
-    run.variant(name)
+    run.variant(name, params=params)
     run.add_daily(name, rows_for(days, trades))
 
 

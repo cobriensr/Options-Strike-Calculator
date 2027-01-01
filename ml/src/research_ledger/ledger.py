@@ -66,6 +66,7 @@ run reaches: the nightly image copies none of them.
 
 from __future__ import annotations
 
+import copy
 import functools
 import hashlib
 import io
@@ -1008,6 +1009,8 @@ class _ForwardStart:
     locked_at: datetime  # R2's time of the plan object
     counted_run_id: str  # the confirmatory run the candidates were picked from
     candidates: tuple[str, ...]
+    # Each candidate, then each rival, with the params that run recorded for it.
+    params: Mapping[str, dict[str, JsonValue]]
     # The sessions that opened after the lock, through the window's end.
     eligible: tuple[date, ...]
 
@@ -1203,6 +1206,7 @@ def _forward_start(
         locked_at=locked_at,
         counted_run_id=picked.run.run_id,
         candidates=picked.names,
+        params=picked.params,
         eligible=forward.eligible_sessions(locked_at, days),
     )
 
@@ -1540,28 +1544,45 @@ class Run:
         )
         known = self._variants.get(name)
         if known is None:
-            self._check_room_for(name)
+            self._check_room_for(name, recorded)
             self._variants[name] = recorded
         elif known != recorded:
             raise LedgerError(f"variant {name!r} is already recorded with other params")
 
-    def _check_room_for(self, name: str) -> None:
+    @property
+    def forward_variants(self) -> dict[str, dict[str, JsonValue]] | None:
+        """In a forward run, what the study is to record: each candidate, in pick
+        order, then each rival, in the plan's order, with the params the counted
+        confirmatory run recorded for it. A fresh copy at each read; None in any
+        other mode."""
+        confirmation = self._confirmation
+        if confirmation is None or confirmation.forward is None:
+            return None
+        return copy.deepcopy(dict(confirmation.forward.params))
+
+    def _check_room_for(self, name: str, params: Mapping[str, JsonValue]) -> None:
         """A confirmatory run records at most the plan's `max_variants` names, and
         at most `max_variants - len(rivals)` that are not rivals, so that a skipped
         rival cannot give its slot to one more candidate. A forward run records only
-        its candidates and the rivals, so it tries nothing new on forward
-        sessions."""
+        its candidates and the rivals, each with the counted confirmatory run's
+        params (compared as canonical JSON, so 2 and 2.0 differ), so it tries
+        nothing new on forward sessions."""
         if self._confirmation is None:
             return
         plan = self._confirmation.plan
         rivals = dict(plan.rivals)
         forward = self._confirmation.forward
         if forward is not None:
-            if name in rivals or name in forward.candidates:
-                return
-            raise LedgerError(
-                f"variant {name!r} is not a forward candidate or rival of the plan"
-            )
+            if name not in forward.params:
+                raise LedgerError(
+                    f"variant {name!r} is not a forward candidate or rival of the plan"
+                )
+            if _canonical_json(params) != _canonical_json(forward.params[name]):
+                raise LedgerError(
+                    f"variant {name!r} has params other than the counted "
+                    "confirmatory run's"
+                )
+            return
         if len(self._variants) >= plan.max_variants:
             raise LedgerError(
                 f"variant {name!r} is one too many: the plan's max_variants is "
