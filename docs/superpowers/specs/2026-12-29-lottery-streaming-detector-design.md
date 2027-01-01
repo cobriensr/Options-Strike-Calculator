@@ -24,6 +24,7 @@ Replace the per-minute `detect-lottery-fires` Vercel cron with an always-on Type
   - retires the cron.
 
   uw-stream stays unchanged. The owner's 11-13 rule bars lottery detection from the Python uw-stream, and the TypeScript port of uw-stream has no spec.
+
 - **Take-It's inputs (owner decision, 2026-12-29, re-asked as question 2).** `trigger_vol_to_oi_cum` keeps the trailing 7-minute value Take-It learned on, and the day count goes in a new column.
 
 ## What happens today
@@ -69,22 +70,22 @@ Recon 2026-12-29. A fact marked † comes from the recon or review reports and w
 
 Everything else is computed by the cron's code, unchanged.
 
-| What | Today (cron) | Service |
-|---|---|---|
-| The "volume since the open" gate | 7-minute slice | the day's count (the study's `streaming`) |
-| Cooldown | seeded each minute from stored fires | continuous over the day, always from stored fires (a blocked trigger starts none) |
-| `trigger_vol_to_oi_day` | none | new column, the gate's day count / OI |
-| `trigger_vol_to_oi_cum`, `spot_at_first`, the sequence fields | the slice's | the same values, from a virtual slice (Phase 2; owner questions 2 and 6) |
-| `open_interest` | max over the slice | running max over the chain-day |
-| Entry | next print if the run sees it (0–60 s after the trigger, about 30 s on average), else the trigger print | the same rule: next print if it executed by the fire's cutoff, the scan end of the cron run that would have found it; provisional after 10 s, final at the cutoff (owner question 3) |
-| Macro, flow, GexBot, net flow context | as of the trigger, read 40–105 s later | as of the trigger, read after it (the flow series is extended past the trigger first), so a row not yet written is missing |
-| Take-It's same-type and co-fire lookbacks | back from the run time | back from the trigger |
-| `range_pos` (research only) | before the insert | a deferred fill; skipped in shadow |
-| SPXW/NDXP spot (once the index spec's Phase 1 ships) | the newest index bar stored by the run | the newest stored at processing, often one bar older |
-| Burst-storm inputs (the same-type lottery fires) | stored before the run, so same-run fires don't see each other | every fire stored before this one |
-| Co-fire inputs | `silent_boom_alerts`, back from the run time | `silent_boom_alerts`, back from the trigger (the service writes none) |
-| `cluster_bonus` (no reader) | symmetric within a run | symmetric over ±5 min, filled 6 min after the trigger |
-| Silent Boom's lottery co-fire inputs | see fires 40–105 s late | see them seconds later |
+| What                                                          | Today (cron)                                                                                            | Service                                                                                                                                                                              |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The "volume since the open" gate                              | 7-minute slice                                                                                          | the day's count (the study's `streaming`)                                                                                                                                            |
+| Cooldown                                                      | seeded each minute from stored fires                                                                    | continuous over the day, always from stored fires (a blocked trigger starts none)                                                                                                    |
+| `trigger_vol_to_oi_day`                                       | none                                                                                                    | new column, the gate's day count / OI                                                                                                                                                |
+| `trigger_vol_to_oi_cum`, `spot_at_first`, the sequence fields | the slice's                                                                                             | the same values, from a virtual slice (Phase 2; owner questions 2 and 6)                                                                                                             |
+| `open_interest`                                               | max over the slice                                                                                      | running max over the chain-day                                                                                                                                                       |
+| Entry                                                         | next print if the run sees it (0–60 s after the trigger, about 30 s on average), else the trigger print | the same rule: next print if it executed by the fire's cutoff, the scan end of the cron run that would have found it; provisional after 10 s, final at the cutoff (owner question 3) |
+| Macro, flow, GexBot, net flow context                         | as of the trigger, read 40–105 s later                                                                  | as of the trigger, read after it (the flow series is extended past the trigger first), so a row not yet written is missing                                                           |
+| Take-It's same-type and co-fire lookbacks                     | back from the run time                                                                                  | back from the trigger                                                                                                                                                                |
+| `range_pos` (research only)                                   | before the insert                                                                                       | a deferred fill; skipped in shadow                                                                                                                                                   |
+| SPXW/NDXP spot (once the index spec's Phase 1 ships)          | the newest index bar stored by the run                                                                  | the newest stored at processing, often one bar older                                                                                                                                 |
+| Burst-storm inputs (the same-type lottery fires)              | stored before the run, so same-run fires don't see each other                                           | every fire stored before this one                                                                                                                                                    |
+| Co-fire inputs                                                | `silent_boom_alerts`, back from the run time                                                            | `silent_boom_alerts`, back from the trigger (the service writes none)                                                                                                                |
+| `cluster_bonus` (no reader)                                   | symmetric within a run                                                                                  | symmetric over ±5 min, filled 6 min after the trigger                                                                                                                                |
+| Silent Boom's lottery co-fire inputs                          | see fires 40–105 s late                                                                                 | see them seconds later                                                                                                                                                               |
 
 ## Goals
 
@@ -121,6 +122,7 @@ The owner picked the first on 2026-12-29.
 ### The fire, end to end (example)
 
 A made-up SPY 0DTE call, on a full day:
+
 - 10:02:41.300 CT, a print takes the chain's day count over 10% of OI while the 5-minute gates pass.
 - uw-stream commits it by about 10:02:43, and the service reads it on its next poll.
 - The chain's next print is at 10:02:44.100. That is the entry, as the detector rules today.
@@ -135,11 +137,13 @@ Today the cron's 7-minute count may not pass at all. If it does, the fire lands 
 ### Phase 1: extract the per-fire pipeline (no change in behavior)
 
 The cron's handler holds Pass 1 (enrich, flow, score), the anchor lookup and Pass 2 (macro, `range_pos`, cluster bonus, direction gate, Take-It, GexBot, INSERT). Move them out of the handler:
+
 - `api/_lib/lottery-macro-snapshot.ts` gets `fetchMacroSnapshot`. That is the name `2026-12-27-lottery-index-live-fires-design.md` Phase 3 already uses.
 - `api/_lib/lottery-fire-pipeline.ts` gets Pass 1, the anchor lookup and Pass 2. It is also that spec's "shared Pass 1 function".
 - The cron and the service call the same functions.
 
 **A scoring context.** The run-scoped caches (`tickerFlowCache`, `candleCache`, the Take-It context, `priorByChain`) and the run-age cutoffs (`CANDLE_RUN_CUTOFF_MS`, the flow deadline) move into a context object.
+
 - The cron builds one per run, as today.
 - The service rebuilds the context every minute, so a cached failure expires within a minute. The flow series are the exception: they live for the session day, outside the per-minute context, because the data only grows.
 - A cache never serves a fire from data read before that fire's trigger. Before it serves such a fire, the service extends the ticker's flow series (`fetchTickerFlowSeries`, per-tick `ws_net_flow_per_ticker`) with a re-read that overlaps the last 60 s. Rows are merged by their key, so a row that committed late is added, not lost, and the running sums are recomputed in memory. The plan reads `fetchTickerFlowSeries` to settle how its SQL sums move into the cache.
@@ -153,6 +157,7 @@ The cron's handler holds Pass 1 (enrich, flow, score), the anchor lookup and Pas
 **Where the constants go.** `PER_CHAIN_MIN_PRINTS` and `PRIOR_FIRE_LOOKBACK_MIN` move to `api/_lib/lottery-tick-scan.ts`, beside `SCAN_WINDOW_MIN`, since they describe the 7-minute walk, which the TypeScript replay scripts keep.
 
 **Tests.** Behavior is unchanged, but three tests move with the code:
+
 - `api/__tests__/detect-lottery-fires.test.ts` moves its `uwFetch` mock from `../_lib/api-helpers.js` to `../_lib/uw-fetch.js`, so its four "null range_pos" cases still exercise the real `fetchStockCandles1m`.
 - `api/__tests__/lottery-finder.test.ts`, and its `scripts/_lib/gate-plan.mjs` rule, read `TICKERS_WITH_GEX_STRIKE` from wherever `fetchMacroSnapshot` lands.
 - `scripts/test_cumvol_engine.py::test_walk_constants_are_lives` reads the two constants from `lottery-tick-scan.ts`.
@@ -163,6 +168,7 @@ The cron's handler holds Pass 1 (enrich, flow, score), the anchor lookup and Pas
 ### Phase 2: the streaming detector core (pure TypeScript)
 
 **One loop.** Turn `detectChainFires`' loop into a stepper in `api/_lib/lottery-finder.ts`:
+
 - `createChainDetector(config)` returns an object with `push(tick, oi)`, `expire(nowMs)` and `finish()`. The config gives the DTE, the cooldown check and a mode:
   - `slice`, the batch path with today's semantics: the volume count runs from the first pushed tick, `spotAtFirst` is the first tick's spot, and a seeded fire's cooldown skips every tick before it ends.
   - `streaming`, for the service and the TypeScript replays: the semantics below. The stepper is pushed every kept print. Prints before the chain's first usable-spot print add to the day count only, and the detector's ticks start at that print, as in `streaming_fires` (`chain.day_cum[first:]`).
@@ -171,6 +177,7 @@ The cron's handler holds Pass 1 (enrich, flow, score), the anchor lookup and Pas
 - `detectChainFires` becomes "push every tick in `slice` mode, then finish", with unchanged output and unchanged tests.
 
 **Entry.** The entry follows the cron's rule (owner question 3, decided 2027-01-01). A fire's **cutoff** is the first of `cronScanEnds(date)` at or after its trigger: the scan end of the cron run that would have found it, 0–60 s after the trigger. The chain's next print is the entry if it executed at or before the cutoff. Otherwise, whether it came later or not at all, the trigger print is the entry. In `streaming`:
+
 - a next print pushed while the fire waits settles it at once, with that print or, if it executed after the cutoff, the trigger print;
 - `expire(nowMs)` with `nowMs` at or past the cutoff settles a waiting fire with the trigger print as final;
 - `expire(nowMs)` 10 s after the trigger, with the cutoff still ahead, emits the fire with the trigger print as a provisional entry;
@@ -183,6 +190,7 @@ The cron's handler holds Pass 1 (enrich, flow, score), the anchor lookup and Pas
 The replays (`finish()`) keep today's rule, the trigger print when it is the last.
 
 **Streaming semantics (the study's `streaming_fires`).** Per chain-day:
+
 - **Start:** the chain's first kept print with a usable spot. A kept print is uncanceled, with price > 0, in `(executed_at, id)` order.
 - **The volume gate:** it reads the day count, the sum of `size` over every kept print of the chain that day, pre-market included. It counts only inside the reach and is 0 outside it, so a trigger outside the reach can't fire or start a cooldown.
 - **The reach:** from the cron's first run that day less 7 minutes (that is, `open − 5 min + 16 s − 7 min`) through its last run (`close + 5 min + 16 s`). On a full day that is 08:18:16 → 15:05:16 CT. Open and close come from the market calendar, so a half day ends early.
@@ -191,16 +199,19 @@ The replays (`finish()`) keep today's rule, the trigger print when it is the las
   - (b) the config's check `canFire(t)` passes. In the service that is the write rule: the chain has no stored fire later than t − 5 min (Phase 4). In a replay it always passes.
 
   Every emitted fire starts the stepper's own cooldown from its trigger, as `detectChainFires` does (`lastFireTs = tsMs`), whatever happens to it next. That covers a fire waiting for its entry, written, queued for a retry, too old to write after a restart, or dropped as out of universe, which the study's `streaming_fires` and the cron both let hold the cooldown. A trigger that (b) blocks is not emitted: it starts no cooldown and waits for no entry. A fire the database blocks makes the service re-derive the chain (Phase 4).
+
 - **OI:** the running maximum of the chain's `open_interest` so far that day. The study used the chain-day's whole maximum, which looks ahead. Open interest is set before the open, so the two should agree; Phase 6 counts disagreements.
 - **No print floor** at the day level (owner, 2026-12-28). The detector's own minimum of 5 prints in the window stays.
 
 **What the stepper computes, per fire, against a virtual 7-minute slice.** Take the virtual scan end `vscan` to be the first of the cron's scan ends at or after the trigger (the study's `cron_scan_ends` with `bisect_left`). On a full day the first scan end is 08:25:16, so a trigger between 08:18:16 and 08:25:16 takes 08:25:16. The slice is `[vscan − 7 min, trigger]`. Then:
+
 - `trigger_vol_to_oi_cum` = the slice's size / OI. This is what Take-It learned on, by the owner's decision (question 2).
 - the new column `trigger_vol_to_oi_day` = the day count / OI. This is what the gate used.
 - `spot_at_first` = the spot of the first usable-spot print at or after `vscan − 7 min` (never past the trigger). The mode is classified against it, as the study did.
 - `alert_seq`, `minutes_since_prev_fire`, `burst_ratio_vs_prev`, `entry_drop_pct_vs_prev`, `reload_tagged`: what the cron would have written, the first-of-run values (owner question 6).
 
 **Tests.**
+
 - An input/output table for the stepper.
 - The loop as it is before this phase is kept as a frozen test oracle, a test-only copy. A property test on made-up tick streams checks that `slice` mode, pushed one tick at a time, gives exactly what the oracle gives.
 - A parity fixture for `streaming` mode: a made-up tick stream, committed with the fires the Python `streaming_fires` gives on it. A script that ships with the fixture generates them. Vitest checks the TypeScript against it.
@@ -212,6 +223,7 @@ The replays (`finish()`) keep today's rule, the trigger print when it is the las
 ### Phase 3: the migration
 
 One numbered migration in `api/_lib/db-migrations.ts`, with its `api/__tests__/db.test.ts` updates:
+
 - `lottery_finder_fires.trigger_vol_to_oi_day NUMERIC NULL`. Old rows stay NULL.
 - `lottery_finder_fires.entry_provisional BOOLEAN NOT NULL DEFAULT false` (owner question 3).
 - `lottery_finder_fires.fills_pending TEXT[] NULL`: the deferred fills still to run on the fire (Phase 4). The cron writes NULL.
@@ -228,6 +240,7 @@ The code and its tests, run locally against pglite. Nothing deploys in this phas
 Its first commit also brings its tsconfig, the vitest include, ESLint and a gate area (`AREA_PATTERNS` in `scripts/_lib/gate-plan.mjs`), so the gate checks the code from the start. The same goes for `LOTTERY_STREAM_TARGET` (`shadow` | `live`, a deploy-free switch for cutover and rollback, which R7 allows). It is read in `env.ts` and listed in `docs/ENVIRONMENT.md` and `.env.example` in that commit.
 
 **The day.** Each session day (market calendar in `src/data/marketHours.ts`; no SQL on weekends or holidays), the service:
+
 - reads the day's stored fires (target table) and loads the day's universe prints so far, paged under the HTTP driver's 64 MiB cap;
 - polls from 08:10 CT;
 - stops reading prints at the end of the reach, and runs the deferred fills and the sweep for 15 more minutes (to 15:20:16 on a full day);
@@ -235,21 +248,25 @@ Its first commit also brings its tsconfig, the vitest include, ESLint and a gate
 - is idle, with no connection or query, until the next session. Neon sleeps 18:00–05:00 CT.
 
 **Memory.** Prints are kept per chain in typed column arrays, as the Python `ChainDay` does, not one object per print.
+
 - Budget: about 2 GB resident at 5.1 million universe prints, the study's largest day.
 - A cold load of a full day should take at most 3 minutes.
 - The plan measures both before Phase 5.
 
 **The universe.** It reads only the tickers in `LOTTERY_V3_TICKERS ∪ LOTTERY_EXTENDED_TICKERS`, at DTE ≤ 3.
+
 - A chain outside that set can never classify into a mode (`classifyMode`), and a chain's cooldown is its own, so dropping it early leaves the fire set unchanged.
 - The cron reads every ticker today.
 
 **The poller.**
+
 - Every second it reads full rows for `id > high_water`.
 - Every 10 s it reads only the ids above the high-water mark of L ago (at least 60 s), and fetches full rows for any it hasn't seen.
 - L is set above the longest uw-stream write transaction, which the plan measures (`interval_flush_max_s`), plus the 10 s between overlap reads and the 1 s poll. Example: id 100 is assigned at 5.5 s and commits at 60.5 s, while id 101 commits at 6 s. The overlap read at 70 s starts from the high-water mark at the 10 s mark, which already includes 101, so with L = 60 s id 100 is lost.
 - So each row is read in full about once, plus a cheap id overlap. The cron reads each row seven times.
 
 **Late prints and the write rule.** A print older than its chain's last processed tick is a late print. The chain is re-derived from its stored day in `streaming` mode.
+
 - **The write rule** is the cron's (owner question 1, decided): no fire on a chain earlier than, or within 5 minutes of, one already stored. So a trigger at t is allowed only when the chain has no stored fire that day later than t − 5 min.
 - The rule is the stepper's check (b), so a re-derived chain takes its cooldown from its stored fires, as the cron's seed does. A derived trigger the rule blocks starts no cooldown. An emitted fire holds the cooldown from its trigger through its entry wait and its pipeline (check (a)), so a later print in the same burst can't fire while the first is unstored.
 - A chain has at most one INSERT in flight. The INSERT enforces the rule in SQL: `INSERT … SELECT … WHERE NOT EXISTS` a stored fire on the chain that day with `trigger_time_ct > t − 5 min`, plus `ON CONFLICT … DO NOTHING`. Inside one writer that is race-free. It doesn't serialize two writers, and the lease (below) is the only guard across instances.
@@ -261,12 +278,14 @@ Its first commit also brings its tsconfig, the vitest include, ESLint and a gate
 **One writer.** The service takes an Upstash lease before it reads or writes, like uw-stream's (`uw-stream/src/ws_lease.py`). A new instance in a deploy overlap waits for it. The plan sets the TTL and renewal under R6. An instance that fails to renew stops writing before its lease can expire, then exits. Railway restarts it, and the restart path, which takes the lease first, recovers the day.
 
 **SPXW and NDXP.** Their 0DTE chains take their spot from Schwab index bars, using `fillIndexSpots` from `2026-12-27-lottery-index-live-fires-design.md` Phase 1.
+
 - Live, the rule is the newest bar stored when the print is processed, with no age cap (that spec's decision 4), refreshed every few seconds.
 - On a re-derivation, the newest bar stored now would look ahead. So a print takes the newest bar that ends at or before its own time, less the usual storage delay. The plan measures that delay from `index_candles_1m`; the memo puts it near 64 s. A rebuilt fire then sees about what live saw.
 - A print before the day's first bar waits for it.
 - Until that module exists, the two stay silent, as today.
 
 **Per fire.**
+
 - It runs the Phase 1 pipeline with the current minute's scoring context, with a bounded number at once.
 - It inserts into the target table with `ON CONFLICT (option_chain_id, trigger_time_ct) DO NOTHING`.
 - It calls `addStoredFire`.
@@ -278,9 +297,11 @@ Its first commit also brings its tsconfig, the vitest include, ESLint and a gate
   - `range_pos`, which is research only and not a Take-It input, off the alert path. It is skipped in shadow, so the service doesn't share the UW candle limiter with the cron.
 
   The INSERT writes NULL explicitly in each deferred column, since `cluster_bonus` defaults to 0, and lists the fire's deferred fills in `fills_pending`. A fill removes its name when it is done, whether its value is a value or NULL (a fire with no anchor print, or `range_pos` on a cash-index root, is done). A minute sweep runs the fills still pending on fires past their fill time and under 15 min old, which covers a crash. A fill still failing at 15 minutes is removed from the list and counted.
+
 - Data stamped at or before the trigger but not yet written (net flow, macro, GexBot) is read as missing. That is what a real-time system can know. It can move `direction_gated` and the score on some fires; Phase 6 counts how many.
 
 **A restart** works in this order:
+
 1. take the lease, then read the day's stored keys and each chain's stored fire times;
 2. re-derive every universe chain's day in `streaming` mode, with the write rule over the stored fire times as its cooldown check;
 3. run the pipeline only for derived fires that the write rule allows, that aren't stored, and that fall inside owner question 7's limit. An allowed fire past the limit is not written, but it holds the cooldown like any emitted fire (Phase 2), so the next fire lands where live's would have;
@@ -290,6 +311,7 @@ Its first commit also brings its tsconfig, the vitest include, ESLint and a gate
 The run report counts late fires and skipped ones.
 
 **Operations.**
+
 - **Health:** `/healthz`, with no database call.
 - **Heartbeat:** a new Sentry cron monitor on the cron's schedule (`* 13-21 * * 1-5` UTC), routed by the existing cron-alert rule. The service checks in every minute of that schedule. Idle minutes send `ok` with no database call, like the cron's skip check-ins: before polling starts, after the reach and fills, holidays and half-day afternoons. In session, the status is `ok` when the minute's polls and every fire's pipeline finished, and `error` when a poll failed or a pipeline threw. `sentryCheckInDirect` (`api/_lib/cron-instrumentation.ts`) returns early unless `VERCEL_ENV === 'production'`, so Phase 5a changes it too. The cron's degraded counters (`macroSnapshotFailures`, the `flowSeries*`, `takeit*`, `gex*` and `anchors*` counts) are logged per minute.
 - **The feed-tier monitor:** the cron's `feedTier1..3` counts and its "completed" log line move to the service. The zero-tier-1 Sentry alert keyed on `message:"detect-lottery-fires completed" feedTier1:0` is re-pointed to the service's message at cutover (Phase 7). The cron's line is pino output on Vercel. The plan first reads that alert's query and data source, then sends the service's line through the same path. That path is unverified: the Sentry SDK's logs or a log drain.
@@ -298,6 +320,7 @@ The run report counts late fires and skipped ones.
 - **No-trades warning:** a Sentry warning when no prints are read for 2 minutes inside the session, like the cron's empty-scan warning.
 
 **Tests.** pglite and unit tests, with no real database or host:
+
 - the poller, including a late-committing row caught by the id re-read;
 - a late print and the write rule: the example's blocked trigger starts no cooldown, and the conditional INSERT blocks a fire inside a stored fire's cooldown;
 - the lease: a second instance writes nothing until the first lets go;
@@ -315,6 +338,7 @@ The run report counts late fires and skipped ones.
 ### Phase 5: deploy plumbing
 
 Split so each piece ships on its own:
+
 - **5a, shared modules:**
   - `api/_lib/sentry.ts` is enabled when `RAILWAY_ENVIRONMENT === 'production'` too, with `environment` from that variable, the production trace rate and server name `lottery-stream`;
   - the direct check-in moves out of `api/_lib/cron-instrumentation.ts`, which imports `@vercel/functions` and the `api-helpers.js` barrel, into its own module that both use. It sends on `RAILWAY_ENVIRONMENT === 'production'` too;
@@ -332,12 +356,14 @@ Split so each piece ships on its own:
   - deploy in shadow.
 
 **Environment.**
+
 - Existing values: `DATABASE_URL`, `UW_API_KEY`, the Upstash `KV_REST_API_URL` and `KV_REST_API_TOKEN` (so it shares the UW limiters with Vercel), `BLOB_READ_WRITE_TOKEN` (the Take-It bundle), `SENTRY_DSN`, `AXIOM_*`, `LOG_LEVEL`.
 - New: `LOTTERY_STREAM_TARGET` (Phase 4) and `RAILWAY_ENVIRONMENT` (5a, set by Railway). The redeploy job's Railway token lives in that job's secrets, not in the service.
 
 ### Phase 6: shadow (owner question 8 sets the bar)
 
 The service writes `lottery_finder_fires_shadow` while the cron keeps writing live. After each session's Full Tape lands, a comparison reports:
+
 - **Who runs it:** it runs unattended each shadow morning, once the Full Tape has landed. It is preferably a nightly step, since nightly already lands the tape, with the report in R2 like nightly's others. A scheduled job is the fallback if nightly's memory can't hold the replay, which peaked at 7.4 GiB in the study. The plan picks by nightly's memory limit.
 - **Fire set:** the shadow table against the study's `replay` `streaming` fires for that day, main group, contract-day Jaccard. No day is left out for the service's own trouble: its failed minutes, missed polls and restarts are reported and count against it. Only a day whose Full Tape is incomplete is left out. The tooling extends the study's `fidelity` with a target table and version, or adds a small script beside it (builder's call). Either way it is an owner read.
 - **The index group** (SPXW and NDXP, once the index spec's Phase 1 ships): reported apart from the main group, by root, with each side's fire count. A root with zero fires on either side over the shadow sessions is flagged for the owner, never counted as agreement.
@@ -370,6 +396,7 @@ The service writes `lottery_finder_fires_shadow` while the cron keeps writing li
 ### Phase 8: faster delivery to the feed (owner question 4)
 
 The default is a light "newest fire id" read every 5 s while the market is open, and a new id fetches the full feed at once. The 30 s full poll stays. So updates to stored rows still show as fast as today: a replaced provisional entry and its Take-It value, the SHAP flags, the anchor and spread badge, `cluster_bonus` and the wave-2 labels. It needs:
+
 - a small API change, a since-id mode on `api/lottery-finder.ts` or a tiny endpoint beside it, behind the same owner-or-guest guard (UW-derived data);
 - the hook change in `useLotteryFinder`.
 
@@ -408,11 +435,13 @@ Phases 1–4, 6 (the comparison tooling) and 7 are owner reads: trade math, a mi
 ## Rollout and checks
 
 Each phase ships on its own:
+
 - Phases 1–4 change nothing live. Phase 1 is a refactor, Phase 2 a pure library, Phase 3 a nullable column and an empty table, and Phase 4 code that isn't deployed.
 - Phase 5 deploys in shadow.
 - Phase 7 waits for Phase 6's report and the owner's go.
 
 **Unchecked, for the plan:**
+
 - the live `alert_seq` distribution (read-only SQL after 05:00 CT);
 - whether OI changes during the day;
 - uw-stream's longest write transaction;
@@ -449,16 +478,17 @@ Each phase ships on its own:
      - Alternatives: a 60 s or 30 s cap, or no limit.
 4. **Delivery to the feed.** **Decided 2026-12-29: the 5 s check (Phase 8), with the 30 s full poll kept.** Seconds from trigger to when the owner sees a fire:
 
-   | Delivery | When the owner sees it |
-   |---|---|
-   | Cron today | 40–105 s median to insert, plus 0–30 s |
+   | Delivery                | When the owner sees it                           |
+   | ----------------------- | ------------------------------------------------ |
+   | Cron today              | 40–105 s median to insert, plus 0–30 s           |
    | Service + the 30 s poll | about 10 s plus 0–30 s, so about 25 s on average |
-   | Service + a 5 s check | about 10 s plus 0–5 s, so about 12 s on average |
-   | Study's assumption | 5 s |
+   | Service + a 5 s check   | about 10 s plus 0–5 s, so about 12 s on average  |
+   | Study's assumption      | 5 s                                              |
 
    The owner's own reaction time comes on top of every line.
    - Default: Phase 8, the 5 s check.
    - Alternatives: keep the 30 s poll; or a web push for tier-1 fires.
+
 5. **Deploys of shared code.** **Decided 2026-12-29: an automatic redeploy after the close.** The service bundles shared `api/_lib` and `src/` files, and through `db.ts` that reaches the migration and `db-*` modules. A guard on those files would hold most backend pushes until after the close.
    - Default: the service watches only its own folder. Shared-code changes reach it in an automatic redeploy after the close each session day. A fix for a broken live feed is redeployed by hand at once. Until the close, the service runs the code it started with. A migration that changes `lottery_finder_fires` is applied after the close.
    - Alternatives: watch the shared files with no window, so each daytime push restarts the service and delays alerts while it rebuilds (time measured in Phase 6); or a push window on all of them.
@@ -495,6 +525,7 @@ Each phase ships on its own:
 ## Review log
 
 **Adversarial review 1, 2026-12-29 (verdict "revise").** Changes:
+
 - **Late prints (blocker):** a write rule (owner question 1), the end-of-day "fires the complete data doesn't give" check, and an end-of-session reconciliation.
 - **Take-It's 7-minute value (blocker):** added fires fall below 0.10. Re-asked as owner question 2, with how a tree model treats it.
 - **Entry wait:** measured from the study's day files and made owner question 3, with the provisional entry and `entry_provisional`.
@@ -520,6 +551,7 @@ Each phase ships on its own:
 **Owner decisions after review 1, 2026-12-29.** Questions 1, 2, 3 and 5 were decided as their defaults: the cron's write rule for late prints; the 7-minute `trigger_vol_to_oi_cum`; a 10 s entry wait, then a provisional entry; an automatic redeploy after the close. Questions 4, 6, 7 and 8 stand on their defaults until the owner says otherwise.
 
 **Adversarial review 2, 2026-12-29 (verdict "revise").** Changes:
+
 - **The cooldown after a blocked trigger (blocker):** the cooldown always comes from stored fires, through the stepper's cooldown check. A blocked trigger starts none. The example and both cases are in Phase 4's tests.
 - **One writer:** an Upstash lease, and the write rule inside the INSERT. The cutover retires the cron the evening before and checks the deployment. The rollback has an order.
 - **Stale flow series:** a cache never serves a fire from data read before its trigger. The series is extended incrementally and warmed at the start, which takes the cold read off the alert path.
@@ -542,6 +574,7 @@ Each phase ships on its own:
   - the lag measure is owner question 8's open part.
 
 **Adversarial review 3, 2026-12-29 (verdict "revise", the last review allowed).** Changes:
+
 - **Fires waiting to be stored (blocker):** every emitted fire holds the cooldown from its trigger, as `detectChainFires` does. There is one INSERT in flight per chain, and the lease is named as the only guard across instances.
 - **A failed INSERT:** a retry queue until 15 minutes, holding the cooldown.
 - **Too-old fires after a restart** hold the cooldown without being written. Out-of-universe fires hold it too, as in the study.
@@ -565,6 +598,7 @@ Each phase ships on its own:
 **Owner decisions after review 3, 2026-12-29 ~23:40 CT.** Every remaining question took its default: the 60 s replacement cap (3); the 5 s check (4); the cron's sequence values (6); late fires written within 15 minutes (7); and the shadow bar with the lag from trigger to insert, median ≤ 10 s, on the main group only (8). No owner question is open.
 
 **Corrections before Plan B, 2027-01-01.** From a peer read of the spec (2026-12-30, each point checked by a verifier) and Plan A's final review. None changes an owner decision.
+
 - **A re-derivation keeps the entry cap** (Phase 4, "Late prints"): it calls `expire(print time)` before each push, and finishes the chain's stored provisional fires afterwards.
 - **The poller's overlap** (Phase 4, question 9): L also covers the 10 s between overlap reads and the 1 s poll. The anchor fill moves with it, to trigger + 30 s + L.
 - **`addStoredFire`** (Phase 1) feeds only the burst-storm list. The lottery's co-fire inputs come from `silent_boom_alerts`, which the service doesn't write ("What changes for a fire", Phase 4, Data dependencies).

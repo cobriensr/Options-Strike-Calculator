@@ -74,25 +74,26 @@ On `docs/tmp/lottery-tapes/tape-2026-10-26.jsonl.gz`, which was cut from `ws_opt
   - It can't miss canceled rows here, because the tape already excludes them. The SQL filter is pinned by Task 9's pglite test. The websocket sends no `canceled` field, so the filter removes nothing from rows it wrote; it can remove rows reloaded from the Full Tape (checked by a verifier, 2027-01-01, against the earlier rulings in `docs/superpowers/specs/uw-api-ws-alignment-2026-10-23.md`).
 - **Task 0 step 1, run 2027-01-01** (`docs/tmp/lottery-stream/tape-measure.mjs`, same fix):
 
-  | Day | Kept | Chains | Largest 5-min window, one chain | Chain-days whose OI changes | 10 × f64 columns |
-  | --- | --- | --- | --- | --- | --- |
-  | 10-26 | 5,594,812 | 7,721 | 6,864 | 0 | 427 MiB |
-  | 10-27 | 6,159,127 | 15,720 | 11,640 | 0 | 470 MiB |
-  | 10-28 | 5,726,411 | 14,330 | 7,000 | 0 | 437 MiB |
+  | Day   | Kept      | Chains | Largest 5-min window, one chain | Chain-days whose OI changes | 10 × f64 columns |
+  | ----- | --------- | ------ | ------------------------------- | --------------------------- | ---------------- |
+  | 10-26 | 5,594,812 | 7,721  | 6,864                           | 0                           | 427 MiB          |
+  | 10-27 | 6,159,127 | 15,720 | 11,640                          | 0                           | 470 MiB          |
+  | 10-28 | 5,726,411 | 14,330 | 7,000                           | 0                           | 437 MiB          |
 
   The tapes were pulled `ORDER BY executed_at`, so they can't show rows out of time order; how often that happens live is Task 0 step 5's and step 7's to measure (plan review 2, M-i). The largest window is under 20,000, so no head-index task. OI is constant within a chain-day on the tapes.
+
 - **Entry rules against the cron** (owner question 3; `docs/tmp/lottery-stream/entry-gaps-exact.ts`, on the streaming fires of the three tapes). Fires whose entry changes after they are shown: 60 s cap 21–27%, 30 s cap 14–18%, the cutoff 12–15%. Fires whose entry differs from the cron's: 11–14%, 8–10% and none, the last by construction, since that script models the cron as the cutoff. The owner chose the cutoff.
 - **Task 17 step 2's comparison, run early** (`docs/tmp/lottery-stream/cron-replay.ts`, output in `cron-replay-2027-01-01.txt`). It replays the cron's own functions at each scan end (`detectChainFires` and `enrichFires` on `[E − 7 min, E)`, the 12-minute seed, the write rule, the first row per chain and trigger), and compares the result with Plan A's stepper plus the cutoff rule, standing in for `ChainEngine` (on a tape with no late rows the engine adds nothing to the stepper). Its cron counts, 3,676, 4,998 and 6,263, are within 1.5% of the study's port-parity counts for the 7-minute version (3,722, 5,026 and 6,334).
 
-  | Day | Cron | Stepper | Both (chain + trigger ms) | `trigger_vol_to_oi_cum` differs | Entry differs | `alert_seq > 1` in both |
-  | --- | --- | --- | --- | --- | --- | --- |
-  | 10-26 | 3,676 | 4,039 | 2,551 | 38 | 13 | 18 |
-  | 10-27 | 4,998 | 5,983 | 3,403 | 60 | 15 | 16 |
-  | 10-28 | 6,263 | 7,367 | 4,177 | 100 | 24 | 20 |
-
+  | Day   | Cron  | Stepper | Both (chain + trigger ms) | `trigger_vol_to_oi_cum` differs | Entry differs | `alert_seq > 1` in both |
+  | ----- | ----- | ------- | ------------------------- | ------------------------------- | ------------- | ----------------------- |
+  | 10-26 | 3,676 | 4,039   | 2,551                     | 38                              | 13            | 18                      |
+  | 10-27 | 4,998 | 5,983   | 3,403                     | 60                              | 15            | 16                      |
+  | 10-28 | 6,263 | 7,367   | 4,177                     | 100                             | 24            | 20                      |
   - Every `trigger_vol_to_oi_cum` and entry difference is a fire the two trigger on different prints of the same millisecond. The stepper's day count passes 0.10 on an earlier print than the cron's 7-minute count, so the stepper's next print sits at the trigger ms, and the cron's value is the higher one (198 of 198). It missed none of these: each difference fell in that class.
   - `spot_at_first`, OI and `minutes_since_prev_fire` are equal on every fire both make. No fire the cron stores only on a later run (395–697 a day) is among them, so the later-run entry exception never shows there.
   - The fire sets overlap by a Jaccard of 0.44–0.49 at the fire key. That is the gate change the owner chose ("go with streaming"; the study measured it by contract-day), not a fault; the shadow bar compares against the study's streaming fires (spec Phase 6).
+
 - **A rejected rule: finding a stored fire's trigger print by price.** 1,201,558 of the kept prints (21.5%; `rerun-2027-01-01.txt`) are followed, on the same chain, by a print at the same millisecond and the same price. A rule of "the last print at the trigger ms with the entry price" would pick the wrong print about that often. Decision 2 replaces it, and needs no print matching.
 - **Not on disk:**
   - the start-id margin (Task 9; Task 0's step 2 measures it on prod);
@@ -170,6 +171,7 @@ Read-only. No code is committed. The results go in this plan's ledger and in the
   - the bytes a store of 10 float64 columns would take.
 
   Use a scratch script under `docs/tmp/lottery-stream/`.
+
 - [ ] **Step 2: Cold-load probe (prod, read-only, 05:00–18:00 CT, by 2027-01-02 18:00 CT).** A scratch script reads `DATABASE_URL` from `.env.local` without printing it. It runs Task 9's load query for 2026-12-31, paging by id with 20,000 rows a page, and reports:
   - pages and rows;
   - the largest page's bytes;
@@ -177,6 +179,7 @@ Read-only. No code is committed. The results go in this plan's ledger and in the
   - the start-id query's time.
 
   It gives up after 10 minutes.
+
 - [ ] **Step 3: The longest uw-stream write.** Read `flush_max_s` in uw-stream's `uw-stream pipeline minute` log lines (`uw-stream/src/pipeline_stats.py`) over the last sessions Railway's log history keeps. Use read-only `railway logs` on the uw-stream service; `railway run` is never used. Report the maximum and the p99.
 - [ ] **Step 4: Live `alert_seq` (prod, read-only).** Over the last 20 sessions of `lottery_finder_fires`, count fires by `alert_seq`. If more than 1% have `alert_seq > 1`, stop: owner question 6's premise that live fires are first of their run doesn't hold, and the owner hears it before Task 12.
 - [ ] **Step 5: Late rows (prod, read-only, by 2027-01-02 18:00 CT).** On 2026-12-31's `ws_option_trades`, over the store's chains (Global Constraints):
@@ -199,10 +202,12 @@ Read-only. No code is committed. The results go in this plan's ledger and in the
 ### Task 1: Cron follow-ups from Plan A (owner read 1)
 
 **Files:**
+
 - Modify: `api/_lib/lottery-fire-pipeline.ts`, `api/cron/detect-lottery-fires.ts`, `api/_lib/ticker-flow-snapshot.ts`
 - Test: `api/__tests__/lottery-fire-pipeline.test.ts`, `api/__tests__/detect-lottery-fires.test.ts`
 
 **Interfaces:**
+
 - Produces:
   - `export function isEligibleChain(group: ChainGroup): boolean`, which is `group.ticks.length >= PER_CHAIN_MIN_PRINTS && group.oi > 0`. It is the one rule the cron's seed filter and `prepareFires` both call (final review, minor 3).
   - `export interface ChainMeta { ticker: string; optionChain: string; optionType: 'C' | 'P'; strike: number; expiry: string }`. A `ChainGroup` fits it, and so does the service's `ChainDay.meta` (Task 8).
@@ -225,10 +230,12 @@ Read-only. No code is committed. The results go in this plan's ledger and in the
 The owner's decision of 2027-01-01 (spec question 3 and "Entry" in Phase 1). `slice` mode, and so the cron, doesn't change.
 
 **Files:**
+
 - Modify: `api/_lib/lottery-finder.ts`; the parity tools `scripts/gen_streaming_parity_fixture.py`, `scripts/streaming_parity_check.py` and `scripts/_lib/streaming-parity-tape.ts`; the fixture `api/__tests__/fixtures/lottery-streaming-parity.json`, regenerated
 - Test: `api/__tests__/lottery-chain-detector-streaming.test.ts`, `api/__tests__/lottery-finder.test.ts`, `api/__tests__/lottery-streaming-parity.test.ts`, `scripts/_lib/streaming-parity-tape.test.ts`, `scripts/test_streaming_parity_check.py`
 
 **Interfaces:**
+
 - Produces:
   - `export function entryCutoffMs(scanEndsMs: readonly number[], triggerMs: number): number`: the first scan end at or after the trigger. `asStreamingFire` already finds it this way, and the service calls it for the wall-clock rule (Task 10).
   - `export function chainModePossible(ticker: string, dte: number): boolean`: whether `classifyMode` could ever give this ticker and DTE a mode. True for DTE 0 on a `LOTTERY_V3_TICKERS` name, and for DTE 1–3 on a `LOTTERY_EXTENDED_TICKERS` name other than SPY and IWM, upper-cased as `classifyMode` does.
@@ -257,10 +264,12 @@ The owner's decision of 2027-01-01 (spec question 3 and "Entry" in Phase 1). `sl
 ### Task 2: The fire row, the INSERT and the feed-tier count move out of the cron (owner read 1)
 
 **Files:**
+
 - Modify: `api/_lib/lottery-fire-pipeline.ts`, `api/cron/detect-lottery-fires.ts`
 - Test: `api/__tests__/lottery-fire-pipeline.test.ts`, a new `api/__tests__/lottery-fire-insert-pglite.test.ts`
 
 **Interfaces:**
+
 - Consumes: `LotteryFiresTable` (pipeline module).
 - Produces:
   - `export interface FireRow` holds one value for each column of the cron's INSERT, in its order, plus `trigger_vol_to_oi_day`, `entry_provisional` and `fills_pending`. Keys are column names.
@@ -295,10 +304,12 @@ The owner's decision of 2027-01-01 (spec question 3 and "Entry" in Phase 1). `sl
 ### Task 3: Flow rows for a series that extends (owner read 1)
 
 **Files:**
+
 - Modify: `api/_lib/ticker-flow-snapshot.ts`
 - Test: `api/__tests__/ticker-flow-snapshot.test.ts`, a new `api/__tests__/ticker-flow-rows-pglite.test.ts`
 
 **Interfaces:**
+
 - Produces:
   - `export interface FlowRow { id: number; tsText: string; tsMs: number; netCallPrem: number; netPutPrem: number }`. `tsText` is `to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US')`, so two ticks 1 µs apart stay two rows (the net-flow same-ms spec, `2026-12-30-net-flow-same-ms-ticks-design.md`).
   - `export async function fetchTickerFlowRows(db: DbClient, ticker: string, date: string, sinceTsText: string | null): Promise<FlowRow[]>`. It reads `ws_net_flow_per_ticker` over the same session window as `fetchTickerFlowSeries`, with `ts >= sinceTsText` when given, ordered by `ts, id`.
@@ -316,10 +327,12 @@ The owner's decision of 2027-01-01 (spec question 3 and "Entry" in Phase 1). `sl
 ### Task 4: `takeit-fill-shap` writes flags only for the vector it explained (owner read 1)
 
 **Files:**
+
 - Modify: `api/cron/takeit-fill-shap.ts`
 - Test: `api/__tests__/takeit-fill-shap.test.ts`
 
 **Interfaces:**
+
 - `writeTopFeatures` takes the `takeit_features` text it explained, for each id. Its UPDATE adds `AND t.takeit_features = u.explained::jsonb`, with a third `unnest` array. This holds for both alert types.
 
 - [ ] **Step 1: Write the failing test.** `a vector replaced between the select and the update gets no flags`: the select returns vector A, the row then holds B, and the UPDATE writes 0 rows. Assert the statement carries the explained array.
@@ -333,11 +346,13 @@ Then comes owner read 1: a Strict review of Tasks 1–4, Astra `diff`, and the o
 ### Task 5: Shared modules outside Vercel (spec Phase 5a)
 
 **Files:**
+
 - Create: `api/_lib/sentry-check-in.ts`
 - Modify: `api/_lib/cron-instrumentation.ts`, `api/_lib/sentry.ts`, `api/_lib/env.ts`, `docs/ENVIRONMENT.md`, `.env.example`
 - Test: `api/__tests__/sentry-check-in.test.ts`, `api/__tests__/sentry.test.ts` (or the existing Sentry init test)
 
 **Interfaces:**
+
 - Produces:
   - `export async function sendCheckIn(input: SentryCheckInInput): Promise<string>`. It is `sentryCheckInDirect`'s body, moved. It sends when `VERCEL_ENV === 'production'` or `RAILWAY_ENVIRONMENT === 'production'`.
   - `SentryCheckInInput`, `toMonitorConfigPayload` and `SentryMonitorConfigPayload` move with it, so a check-in can still carry `monitorConfig: CronMonitorConfig` (`api/_lib/cron-schedules.ts`).
@@ -361,6 +376,7 @@ Then comes owner read 1: a Strict review of Tasks 1–4, Astra `diff`, and the o
 It touches about 15 files, over the five-file guide. It stays one task, because `npm run review` can't plan a file in a folder `gate-plan.mjs` doesn't know, and `tsc` fails on a config with no inputs (plan review 1, M5).
 
 **Files:**
+
 - Create: `lottery-stream/tsconfig.json`, `lottery-stream/src/config.ts`, `lottery-stream/__tests__/config.test.ts`
 - Modify:
   - `api/_lib/env.ts` (`LOTTERY_STREAM_TARGET: z.enum(['shadow', 'live']).optional()`, and `PORT: z.coerce.number().int().positive().optional()`, which the health server reads, default 8080; plan review 2, M-j), `docs/ENVIRONMENT.md` and `.env.example`, in this commit (R7);
@@ -374,6 +390,7 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
   - The esbuild devDependency waits for Task 18, which first uses it.
 
 **Interfaces:**
+
 - Produces:
   - `export interface StreamConfig { target: 'shadow' | 'live'; table: LotteryFiresTable; dryRun: boolean; dryRunDate: string | null }`.
   - `export function loadConfig(env: NodeJS.ProcessEnv, argv: readonly string[]): StreamConfig`. A missing `LOTTERY_STREAM_TARGET` is `shadow`, and a bad value throws at boot.
@@ -400,9 +417,11 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
 ### Task 7: Session clock
 
 **Files:**
+
 - Create: `lottery-stream/src/session.ts`, `lottery-stream/__tests__/session.test.ts`
 
 **Interfaces:**
+
 - Consumes: `cronScanEnds(date)`, `isTradingDay`, `getMarketCloseHourET` (`src/data/marketHours.ts`).
 - Produces:
   - `export interface SessionPlan { date: string; pollStartMs: number; reachStartMs: number; reachEndMs: number; readEndMs: number; fillsEndMs: number; scanEndsMs: readonly number[] }`.
@@ -427,9 +446,11 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
 ### Task 8: Chain store
 
 **Files:**
+
 - Create: `lottery-stream/src/chain-store.ts`, `lottery-stream/__tests__/chain-store.test.ts`
 
 **Interfaces:**
+
 - Produces:
   - `export interface PrintRow { id: number; ticker: string; optionChain: string; optionType: 'C' | 'P'; strike: number; expiry: string; executedAtMs: number; price: number; size: number; underlyingPrice: number | null; side: 'ask' | 'bid' | 'mid' | 'no_side'; iv: number | null; delta: number | null; gamma: number | null; openInterest: number | null }`.
   - `export type AppendOrder = 'in-order' | 'late' | 'duplicate'`.
@@ -466,9 +487,11 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
 ### Task 9: Prints source: the day load, the poll, the overlap re-read and reconciliation
 
 **Files:**
+
 - Create: `lottery-stream/src/prints-source.ts`, `lottery-stream/__tests__/prints-source-pglite.test.ts`
 
 **Interfaces:**
+
 - Consumes: `PrintRow`; `OVERLAP_MS`, `SHORT_OVERLAP_MS`, `PAGE_ROWS`, `LOAD_CONCURRENCY` and `SPOTLESS_ROOTS` from `config.ts`; `chainModePossible` (Task 1a) and `chainDte` (Task 1).
 - Produces:
   - `export function keepRow(row: PrintRow, date: string): boolean`: the store's filter, `chainModePossible(row.ticker, chainDte(date, row.expiry))`. The SQL's `$universe` already leaves out `SPOTLESS_ROOTS`.
@@ -533,9 +556,11 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
 ### Task 10: Held fires and the chain engine
 
 **Files:**
+
 - Create: `lottery-stream/src/held-fires.ts`, `lottery-stream/src/chain-engine.ts`, `lottery-stream/__tests__/held-fires.test.ts`, `lottery-stream/__tests__/chain-engine.test.ts`
 
 **Interfaces:**
+
 - Consumes: `createChainDetector` (streaming mode: `{ mode: 'streaming'; dte; scanEndsMs; canFire }`), `ChainDetectorEvent`, `entryCutoffMs` (Task 1a); `ChainStore`, `PrintRow`, `keepRow` (Task 9).
 - Produces:
   - `export interface HeldFire { optionChain: string; triggerMs: number; entryTimeMs: number; entryPrice: number; entry: 'provisional' | 'final'; state: 'pending' | 'stored' | 'dropped'; storedId: number | null; storedFeaturesJson: string | null }`. `entryTimeMs` and `entryPrice` are the entry last emitted or stored for the fire; a passed-on `'entry'` updates them (plan review 2, M-a).
@@ -590,9 +615,11 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
 ### Task 11: Fire writer
 
 **Files:**
+
 - Create: `lottery-stream/src/fire-writer.ts`, `lottery-stream/__tests__/fire-writer-pglite.test.ts`
 
 **Interfaces:**
+
 - Consumes: `insertFire(…, 'write-rule')`, `FireRow`, `HeldFires` (with `loadStored`), `DB_ATTEMPT_TIMEOUT_MS`, `Lease.assertWritable()` (Task 14 defines it; this task takes a `{ assertWritable(): void }` argument).
 - Produces:
   - `export interface EntryReplacement { entryPrice: number; entryTimeCt: string; cheapCallPmTagged: boolean; takeitFeaturesJson: string | null; takeitProb: number | null; takeitModelVersion: string | null; expectedFeaturesJson: string | null }`.
@@ -640,10 +667,12 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
 ### Task 12: Flow series, the burst-storm list and the fire runner
 
 **Files:**
+
 - Create: `lottery-stream/src/flow-series.ts`, `lottery-stream/src/same-type-fires.ts`, `lottery-stream/src/fire-runner.ts`, and a test for each
 - Modify: none outside the service
 
 **Interfaces:**
+
 - Consumes:
   - from the pipeline: `toFireRecord`, `scoreFireRecord`, `scorePreparedFire`, `fireRecordFromRow`, `fetchFireMacro`, `fetchFireGexbot`, `scoreFireTakeit`, `lotteryTakeitLookbacks`, `buildFireRow`, `LotteryScoringContext`, `createLotteryRunCounters`;
   - `isCheapCallPm(optionType, entryPrice, tod)` (`api/_lib/lottery-finder.ts`), with the record's own `tod`;
@@ -721,9 +750,11 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
 ### Task 13: Deferred fills and the sweep
 
 **Files:**
+
 - Create: `lottery-stream/src/deferred-fills.ts`, `lottery-stream/__tests__/deferred-fills-pglite.test.ts`
 
 **Interfaces:**
+
 - Consumes: `lookupAnchorLegs` and `anchorKey` (through the same request `lookupFireAnchors` builds: read it and build the request from the stored row's columns), `computeClusterSize`, `applyClusterBonus`, `fetchFireRangePos`, `FillName`.
 - Produces: `export function createDeferredFills(deps: { db; table; target: 'shadow' | 'live'; lease; minuteContext(): LotteryScoringContext }): { runDue(nowMs: number): Promise<{ anchors: number; cluster: number; rangePos: number; expired: number; failures: number }> }`. No clock in the deps: `runDue` takes the time, and the tests use `vi.useFakeTimers` where they need more (M1).
 - **Rules:**
@@ -755,9 +786,11 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
 ### Task 14: Writer lease
 
 **Files:**
+
 - Create: `lottery-stream/src/lease.ts`, `lottery-stream/__tests__/lease.test.ts`
 
 **Interfaces:**
+
 - Consumes: `createRedis` (`api/_lib/redis.ts`).
 - Produces:
   - `export const LEASE_KEY = 'lottery-stream:writer-lease'`, `LEASE_TTL_MS = 30_000`, `LEASE_RENEW_MS = 5_000`, `LEASE_HTTP_TIMEOUT_MS = 3_000`, `LEASE_WRITE_MARGIN_MS = 10_000`.
@@ -794,9 +827,11 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
 ### Task 15: Health, heartbeat and the minute report
 
 **Files:**
+
 - Create: `lottery-stream/src/health.ts`, `lottery-stream/src/heartbeat.ts`, `lottery-stream/src/minute-report.ts`, and a test for each
 
 **Interfaces:**
+
 - Consumes: `sendCheckIn` (Task 5), `reportCronRun`, `countFeedTiers`, `countCooldownRepeats` (Task 2), `Sentry`, `logger`, `MONITOR_SLUG` (Task 6's `config.ts`), `SCHEDULE_MAP` (`api/_lib/cron-schedules.ts`).
 - Produces:
   - `export function startHealthServer(port: number, state: () => { phase: string; leaseHeld: boolean }): Server`. `GET /healthz` returns 200 with that state and makes no database call; anything else is 404.
@@ -832,10 +867,12 @@ It touches about 15 files, over the five-file guide. It stays one task, because 
 ### Task 16: Day runner, restart and the entry point
 
 **Files:**
+
 - Create: `lottery-stream/src/day-runner.ts`, `lottery-stream/src/main.ts`, `lottery-stream/__tests__/day-runner.test.ts`, `lottery-stream/__tests__/main.test.ts`, `lottery-stream/__tests__/import-walk.test.ts`
 - Modify: `scripts/_lib/value-imports.mjs` (`valueImports`; M-c)
 
 **Interfaces:**
+
 - Consumes: every module above.
 - Produces:
   - `export async function runSession(plan: SessionPlan, deps: SessionDeps, signal: AbortSignal): Promise<SessionReport>`;
@@ -888,10 +925,12 @@ No new code apart from scratch scripts under `docs/tmp/lottery-stream/`. The res
 ### Task 18: Bundle and image (spec Phase 5b)
 
 **Files:**
+
 - Create: `lottery-stream/build.mjs`, `lottery-stream/Dockerfile`, `lottery-stream/Dockerfile.dockerignore`, `lottery-stream/__tests__/image-layout.test.ts`
 - Modify: `.github/workflows/ci.yml`: a `lottery-stream` job behind the `changes` filter that runs `docker build -f lottery-stream/Dockerfile .`
 
 **Interfaces:**
+
 - `build.mjs` runs `esbuild.build({ entryPoints: ['lottery-stream/src/main.ts'], bundle: true, platform: 'node', target: 'node24', format: 'esm', outfile: 'lottery-stream/dist/main.mjs', banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" }, sourcemap: 'linked' })`.
 - The Dockerfile has two stages on `node:24-slim`:
   - **build:** copy `package.json`, `package-lock.json`, `api/`, `src/` and `lottery-stream/`; run `npm ci --ignore-scripts` and `node lottery-stream/build.mjs`;
@@ -907,11 +946,13 @@ No new code apart from scratch scripts under `docs/tmp/lottery-stream/`. The res
 ### Task 19: Push guard (spec Phase 5b)
 
 **Files:**
+
 - Create: `scripts/_lib/lottery-stream-push-window.mjs`, `scripts/_lib/lottery-stream-push-window.test.mjs`
 - Modify: `scripts/_lib/pre-push.mjs` (`PUSH_GUARDS`), `.claude/hooks/no-verify-guard.sh` (it prompts before the new override, as for the other two)
 - Test: `.claude/hooks/tests/no-verify-guard.test.mjs`, with a case for `LOTTERY_STREAM_PUSH_WINDOW_OK` beside the other two overrides (plan review 2, M-j)
 
 **Interfaces:**
+
 - It holds a push to `main` that touches `lottery-stream/` from 08:00 to 15:25 CT on a trading day (`isTradingDay`). The override is `LOTTERY_STREAM_PUSH_WINDOW_OK=1`, for a broken live service. It follows `uw-stream-push-window.mjs`'s shape.
 
 - [ ] **Step 1: Write the failing tests.**
@@ -927,9 +968,11 @@ No new code apart from scratch scripts under `docs/tmp/lottery-stream/`. The res
 ### Task 20: Redeploy after the close (spec Phase 5b)
 
 **Files:**
+
 - Create: `.github/workflows/lottery-stream-redeploy.yml`, `scripts/_lib/newest-green-main.mjs`, `scripts/_lib/newest-green-main.test.mjs`
 
 **Interfaces:**
+
 - **The workflow:**
   - It runs on `schedule: '30 20 * * 1-5'` and `'30 21 * * 1-5'`, plus `workflow_dispatch`, on `main` only.
   - It exits when the Chicago time is from 07:55 to 15:25 on a weekday. The service is idle from the fills' end (15:20:16 on a full day) to the next poll start (08:10), so a schedule GitHub delays by hours still deploys (plan review 1, M6). In daylight time both schedules land in the idle span, and the second redeploys the same commit: one restart of an idle service. In standard time the first lands at 14:30 CT and exits. `isInRedeployWindow(nowMs): boolean` in `newest-green-main.mjs` holds the rule, so it is tested.
@@ -952,6 +995,7 @@ No new code apart from scratch scripts under `docs/tmp/lottery-stream/`. The res
 ### Task 21: Repo integration (spec Phase 5c)
 
 **Files:**
+
 - Create: `lottery-stream/README.md`: what the service does, the day, the restart order, the env, the push window, the redeploy, and the rollback.
 - Modify:
   - `CLAUDE.md`: one line in Architecture, and one in Deployment with the push window.
