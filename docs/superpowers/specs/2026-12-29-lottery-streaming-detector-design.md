@@ -76,7 +76,7 @@ Everything else is computed by the cron's code, unchanged.
 | `trigger_vol_to_oi_day` | none | new column, the gate's day count / OI |
 | `trigger_vol_to_oi_cum`, `spot_at_first`, the sequence fields | the slice's | the same values, from a virtual slice (Phase 2; owner questions 2 and 6) |
 | `open_interest` | max over the slice | running max over the chain-day |
-| Entry | next print if the run sees it (0–60 s after the trigger, about 30 s on average), else the trigger print | next print; provisional after 10 s, replaced if the print comes within the cap (owner question 3) |
+| Entry | next print if the run sees it (0–60 s after the trigger, about 30 s on average), else the trigger print | the same rule: next print if it executed by the fire's cutoff, the scan end of the cron run that would have found it; provisional after 10 s, final at the cutoff (owner question 3) |
 | Macro, flow, GexBot, net flow context | as of the trigger, read 40–105 s later | as of the trigger, read after it (the flow series is extended past the trigger first), so a row not yet written is missing |
 | Take-It's same-type and co-fire lookbacks | back from the run time | back from the trigger |
 | `range_pos` (research only) | before the insert | a deferred fill; skipped in shadow |
@@ -128,7 +128,7 @@ A made-up SPY 0DTE call, on a full day:
 - At 10:04:11, 90 s after the trigger, it fills the anchor-leg columns. At 10:08:41 it fills `cluster_bonus`.
 - The feed shows the fire at its next check.
 
-If the next print hadn't come by 10:02:51, the fire would have gone in with the trigger print as a provisional entry, and been updated if the print came within the cap (owner question 3).
+If the next print hadn't come by 10:02:51, the fire would have gone in with the trigger print as a provisional entry. It would have been updated if the next print executed by 10:03:16, the fire's cutoff, and been final after that (owner question 3).
 
 Today the cron's 7-minute count may not pass at all. If it does, the fire lands with the 10:03 run, at a median 40–105 s after the trigger.
 
@@ -170,9 +170,13 @@ The cron's handler holds Pass 1 (enrich, flow, score), the anchor lookup and Pas
 - `expire(nowMs)` is the only thing that ends a wait for an entry print by time, and the batch path never calls it.
 - `detectChainFires` becomes "push every tick in `slice` mode, then finish", with unchanged output and unchanged tests.
 
-**Entry.** A triggered fire waits for the chain's next print, which becomes its entry, as today. In the service:
-- if the print hasn't come within 10 s by the wall clock (`expire`), the fire is emitted with the trigger print as a provisional entry;
-- when the next print comes within the cap (owner question 3), the entry is replaced and Take-It is rescored. Past the cap, the provisional entry is final.
+**Entry.** The entry follows the cron's rule (owner question 3, decided 2027-01-01). A fire's **cutoff** is the first of `cronScanEnds(date)` at or after its trigger: the scan end of the cron run that would have found it, 0–60 s after the trigger. The chain's next print is the entry if it executed at or before the cutoff. Otherwise, whether it came later or not at all, the trigger print is the entry. In `streaming`:
+- a next print pushed while the fire waits settles it at once, with that print or, if it executed after the cutoff, the trigger print;
+- `expire(nowMs)` with `nowMs` at or past the cutoff settles a waiting fire with the trigger print as final;
+- `expire(nowMs)` 10 s after the trigger, with the cutoff still ahead, emits the fire with the trigger print as a provisional entry;
+- a provisional fire's next print replaces its entry, and Take-It is rescored, if it executed at or before the cutoff. At the cutoff the provisional entry is final.
+- The service passes `expire` the start time of its last completed poll, so a print committed before the cutoff is seen, as the cron's query at the cutoff would see it. A print the service sees only after the cutoff, such as a late commit caught by the overlap re-read, never changes a final entry. It is counted.
+- Example: a trigger at 10:00:05 has its cutoff at 10:00:16. A next print at 10:00:09 is the entry. If none has come by 10:00:16, the trigger price is final then, and a print at 10:00:40 changes nothing. A trigger at 10:00:20 (cutoff 10:01:16) with no print by 10:00:30 goes out provisional, and a print at 10:00:55 replaces its entry.
 - The replacement rewrites every column that depends on the entry: `entry_price` and the entry's time and id columns, `cheap_call_pm_tagged` (`isCheapCallPm` checks `entryPrice < 1`), `takeit_features`, `takeit_prob` and `entry_provisional = false`. It sets `takeit_top_features` back to NULL, so `takeit-fill-shap` explains the new vector.
 - A replaced entry can cross the feed's two price filters, `MIN_ALERT_ENTRY_PRICE` and `entry_price * trigger_window_size * 100 >= minPremium` (`api/lottery-finder.ts`). So the fire can appear in or leave the feed at that moment, and Phase 6 counts how often for each.
 
@@ -250,7 +254,7 @@ Its first commit also brings its tsconfig, the vitest include, ESLint and a gate
 - The rule is the stepper's check (b), so a re-derived chain takes its cooldown from its stored fires, as the cron's seed does. A derived trigger the rule blocks starts no cooldown. An emitted fire holds the cooldown from its trigger through its entry wait and its pipeline (check (a)), so a later print in the same burst can't fire while the first is unstored.
 - A chain has at most one INSERT in flight. The INSERT enforces the rule in SQL: `INSERT … SELECT … WHERE NOT EXISTS` a stored fire on the chain that day with `trigger_time_ct > t − 5 min`, plus `ON CONFLICT … DO NOTHING`. Inside one writer that is race-free. It doesn't serialize two writers, and the lease (below) is the only guard across instances.
 - A fire the database blocks means the chain holds a stored fire the service didn't know of. The block is counted and logged, the fire is dropped, and the chain is re-derived from its stored fires.
-- **A re-derivation keeps the entry cap.** It calls `expire(print time)` before it pushes each print, so a fire waiting for its entry goes provisional at 10 s of trade time and the 60 s cap holds, as live. Without it, a trigger at 10:00:00 with the next print at 10:08:00, re-derived at 10:10, would be stored with the 10:08 price as final. After every re-derivation, as at a restart, each stored `entry_provisional` fire on the chain is finished from the chain's prints: the first print after the trigger if it came within 60 s, else the trigger print is final. Check (b) blocks such a fire in the re-derivation itself, so it would otherwise never get its entry.
+- **A re-derivation keeps the cutoff.** It calls `expire(print time)` before it pushes each print, so each fire's entry follows the cutoff rule in trade time, as live. Without it, a trigger at 10:00:00 with the next print at 10:08:00, re-derived at 10:10, would be stored with the 10:08 price. After every re-derivation, as at a restart, each stored `entry_provisional` fire on the chain whose cutoff the wall clock hasn't passed is finished from the chain's prints: its next print if it executed by the cutoff, else the trigger print. One whose cutoff has passed is final, and a re-derived entry that differs from it is counted, not written. Check (b) blocks such a fire in the re-derivation itself, so it would otherwise never get its entry.
 - **A failed INSERT** (one that `withDbRetry` gives up on) goes to a retry queue, retried each minute until 15 minutes after its trigger (owner question 7's limit). While queued it holds the cooldown. Past the limit it is dropped, logged and counted, and it still holds the cooldown for the rest of the day.
 - Example: F1 is stored at 10:00:05.0. A print at 10:00:04.2 commits 3 s late, and re-derivation triggers at 10:00:04.2, which the rule blocks. A passing tick at 10:05:04.5 doesn't fire. The first passing tick at or after 10:05:05.0 does.
 
@@ -280,7 +284,7 @@ Its first commit also brings its tsconfig, the vitest include, ESLint and a gate
 1. take the lease, then read the day's stored keys and each chain's stored fire times;
 2. re-derive every universe chain's day in `streaming` mode, with the write rule over the stored fire times as its cooldown check;
 3. run the pipeline only for derived fires that the write rule allows, that aren't stored, and that fall inside owner question 7's limit. An allowed fire past the limit is not written, but it holds the cooldown like any emitted fire (Phase 2), so the next fire lands where live's would have;
-4. finish provisional entries still inside the cap;
+4. finish provisional entries whose cutoff the wall clock hasn't passed; the rest are final;
 5. run the sweep.
 
 The run report counts late fires and skipped ones.
@@ -297,7 +301,7 @@ The run report counts late fires and skipped ones.
 - the poller, including a late-committing row caught by the id re-read;
 - a late print and the write rule: the example's blocked trigger starts no cooldown, and the conditional INSERT blocks a fire inside a stored fire's cooldown;
 - the lease: a second instance writes nothing until the first lets go;
-- a provisional entry replaced inside the cap, with the SHAP reset, and one left final past it;
+- a provisional entry replaced by a print executed by its cutoff, with the SHAP reset; one left final by a print after it; and a fire whose cutoff comes before its 10 s wait, settled final with the trigger print at the cutoff;
 - a fire served from a flow series extended past its trigger;
 - the heartbeat's idle check-ins;
 - the day load and the restart order;
@@ -432,13 +436,17 @@ Each phase ships on its own:
 2. **`trigger_vol_to_oi_cum` for Take-It (re-asked with a new fact).** **Decided 2026-12-29: keep the 7-minute value.** A fire streaming adds where the cron has none usually carries a 7-minute value below 0.10, since otherwise the cron would have fired on it. Some don't, such as a later fire on a chain where the cron's own cooldown fell differently. Every live training row is at or above 0.10.
    - Take-It is a tree model, so it scores those fires as it scores its lowest-volume ones.
    - Default: keep the 7-minute value. Fires the cron also makes score exactly as today.
+     - **Measured 2027-01-01** (`docs/tmp/lottery-stream/cron-replay.ts`, a replay of the cron's own functions at each scan end against Plan A's stepper, on the three October tapes). "Exactly" holds on 97.6–98.5% of the fires both make, matched by chain and trigger millisecond. On the rest (38, 60 and 100 fires, 1.5–2.4%), the stepper triggers on an earlier print of the same millisecond than the cron: the day's count has passed 0.10 there, while the cron's 7-minute count passes it one print later. Those fires carry a lower 7-minute value than the cron's (198 of 198), and their entry can differ too (below).
    - Alternative: the day count, which stays at or above 0.10 but raises the value, and moves Take-It, on the fires the cron also makes.
 3. **The entry print.** **Decided 2026-12-29: wait up to 10 s, then a provisional entry.** Measured on the study's streaming first fires: the chain's next print comes within 5 s for 52%, within 10 s for 62%, within 30 s for 76% and within 60 s for 84%.
-   - Default: wait up to 10 s, then write the fire with the trigger print as a provisional entry (`entry_provisional`), and replace it and rescore Take-It once when the next print comes. The feed's entry and Take-It value can change once on about 38% of first fires.
+   - Default: wait up to 10 s, then write the fire with the trigger print as a provisional entry (`entry_provisional`), and replace it and rescore Take-It once when the next print comes. With no limit, the feed's entry and Take-It value could change once on about 38% of first fires.
    - Alternatives: always wait for the next print, which costs a quarter of first fires more than 30 s; or never wait.
-   - **A time cap on the replacement (review 2). Decided 2026-12-29: 60 s.** Only 84% of first fires get a next print within 60 s, so with no cap some entries and Take-It values would change tens of minutes after the owner saw the fire.
-     - Default: replace only when the next print comes within 60 s of the trigger. After that, the provisional entry is final. 60 s is the longest the cron waits today: the first run after the trigger reads up to 0–60 s past it, about 30 s on average. (Corrected 2027-01-01: this line first said the run reads the slice 16–76 s after the trigger.)
-     - Alternatives: a shorter cap such as 30 s, or no cap.
+   - **A limit on the replacement (review 2). Decided 2026-12-29: a 60 s cap. Replaced 2027-01-01 by the cron's cutoff** ("Entry", Phase 1). Only 84% of first fires get a next print within 60 s, so with no limit some entries and Take-It values would change tens of minutes after the owner saw the fire.
+     - What the cron does: a fire the first run after its trigger finds takes the next print only if that run can see it, and that run reads 0–60 s past the trigger, about 30 s on average. Otherwise the trigger print is its final entry. A fire the cron finds only on a later run, once older prints leave its 7-minute read, takes a next print up to about 7 minutes after the trigger (373 s at most over 10-29 to 11-12, `docs/tmp/fire-insert-lag-results-2026-11-12.md`). The streaming detector triggers each fire at its own print, so it has no such later-run fires.
+     - Measured on the three October tapes (4,000–7,400 streaming fires a day; `docs/tmp/lottery-stream/entry-gaps-exact.ts`), by the share of fires whose entry changes after it is shown, and the share whose entry differs from the cron's: a 60 s cap, 21–27% and 11–14%; a 30 s cap, 14–18% and 8–10%; the cutoff, 12–15% and none by construction. A fixed cap can't match the cron, whose limit falls at a different point in the minute for each fire.
+     - Against a replay of the cron itself (`docs/tmp/lottery-stream/cron-replay.ts`, 2027-01-01), the cutoff's entry differs from the cron's on 13, 15 and 24 of the fires both make (0.4–0.6%). Every one is a fire triggered on a different print of the same millisecond (question 2's measurement), and none comes from the later-run exception: no fire the cron stores only on a later run is among the fires both make.
+     - The cutoff keeps `entry_price`, a Take-It feature, as the cron would store it, for the reason question 2 keeps the 7-minute value. Its cost: the rule follows the cron's minute even after the cron retires.
+     - Alternatives: a 60 s or 30 s cap, or no limit.
 4. **Delivery to the feed.** **Decided 2026-12-29: the 5 s check (Phase 8), with the 30 s full poll kept.** Seconds from trigger to when the owner sees a fire:
 
    | Delivery | When the owner sees it |
@@ -561,3 +569,12 @@ Each phase ships on its own:
 - **The poller's overlap** (Phase 4, question 9): L also covers the 10 s between overlap reads and the 1 s poll. The anchor fill moves with it, to trigger + 30 s + L.
 - **`addStoredFire`** (Phase 1) feeds only the burst-storm list. The lottery's co-fire inputs come from `silent_boom_alerts`, which the service doesn't write ("What changes for a fire", Phase 4, Data dependencies).
 - **The cron's entry wait** (question 3, "What changes for a fire") is 0–60 s after the trigger, not 16–76 s. The 60 s cap is the cron's longest wait, not its typical one.
+
+**Owner decision after the corrections, 2027-01-01.** Told that the cron waits 0–60 s, not 16–76 s, the owner kept the 60 s replacement cap (question 3).
+
+**Owner decision, 2027-01-01 ~02:10 CT.** Asked to check the cron's wait again, then shown the tape counts for three rules, the owner replaced the 60 s cap with the cron's cutoff (question 3, "Entry" in Phase 1). Two facts were corrected with it:
+
+- "60 s is the longest the cron waits" holds only for a fire the first run after the trigger finds.
+- The 38% of first fires whose entry can change is the figure with no limit; a 60 s cap gives about 22%.
+
+The rule changes the `streaming` stepper in `api/_lib/lottery-finder.ts`: Plan B's owner read 1 carries it, and `ENTRY_REPLACE_CAP_MS` goes.
