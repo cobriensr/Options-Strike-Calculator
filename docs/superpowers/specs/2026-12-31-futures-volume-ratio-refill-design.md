@@ -72,3 +72,12 @@ _The alternative, not taken:_ find the thin sessions root by root and keep the r
 6. The stored-values check: read `futures_snapshots` again with `stored_values_cli --table futures_snapshots --refilled <first> <last>` and a new `--out` folder, because the sweep's folders answer from their saved files. No nightly history of that check exists on 2026-12-31. If one does by the time of the apply, the column also needs a `Restart` from 2026-08-25 in `nightly/src/stored_values_accepted.py`.
 
 **Numbers I picked:** batches of 500, 20 sampled rows a root, about 20 days a query, and half the median volume for the list of thin sessions.
+
+## As built (2027-01-01)
+
+- The fix went live at 02:28 CT (`be6cd8844`). The owner approved an overnight run, so the tool got `--allow-night`, and they approved the rewrite again with that change and the dry run's counts in front of them.
+- The first dry run and its repeat used `--before 2027-01-01T08:28:00Z`, the moment the fix went live, so one plan served both runs of step 4. The two plan files were byte-identical.
+- Applied from 02:54:57 to 02:55:17 CT: 130,826 rows, all at the new value. 72,871 hold a new ratio and 57,955 went to NULL: 49,852 before 08-25, 8,097 on Sundays and holidays, and 6 at 2026-09-30 17:00:21 CT, whose newest bar was an hour old.
+- After it, a dry run planned 0 rows, its 120 sampled rows agreed with `computeSnapshot`, four rows worked out by SQL matched, and a hash over every other column was the same as before.
+- Undo file: `docs/tmp/futures-volume-ratio-refill/plan-1.json` in the main checkout.
+- Still to do: step 6, the stored-values check's second read of `futures_snapshots`.
