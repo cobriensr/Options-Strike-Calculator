@@ -1871,7 +1871,7 @@ class Run:
     def _daily_gap(self) -> tuple[str, str] | None:
         """(type, message) for the first thing a verdict would miss in the daily
         rows of a run under a plan, or None. A run with a gap ends `error`, so it is
-        never the first `ok` run that a verdict reads."""
+        never the counted run, the one a verdict reads."""
         confirmation = self._confirmation
         assert confirmation is not None
         if confirmation.forward is not None:

@@ -127,7 +127,7 @@ as for a study of where the index closed.
   then skips that fire. So for the flow column, "settled" means a final value was
   written, not always by the tape.
 - A tape day that is landed again has its `outcome_tape_version` cleared, so a settled
-  session can become incomplete again. The rows of the first `ok` run stand regardless.
+  session can become incomplete again. The rows of the counted run stand regardless.
 
 A new fill check is a change to `research_ledger/plan.py` and
 `research_ledger/fills.py`.

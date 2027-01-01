@@ -253,7 +253,7 @@ def test_a_forward_start_is_accountable_to_its_plan(counted, planned, ledger_sto
         plan,
         LOCKED_AT,
         mode="forward",
-        after=facts[counted].started,
+        after=facts[counted].finished,
     )
     assert why == []
 
