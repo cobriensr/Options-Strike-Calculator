@@ -1,6 +1,6 @@
 # Round-trip backfill for 20 days, May to September 2026
 
-**Status (2026-12-31):** draft. The owner chose the scope at 18:01 CT (AskUserQuestion, "Fridays + 11 days"). Spec review (opus) 18:30 CT: revise, 9 findings for the author, all settled here. Nothing is written to production before the owner's yes on Phase 3.
+**Status (2026-12-31):** approved by the owner at 19:00 CT (AskUserQuestion). The owner chose the scope at 18:01 CT (AskUserQuestion, "Fridays + 11 days"). Spec review (opus) 18:30 CT: revise, 9 findings for the author, all settled here. Second read (Astra run `20261231-183232-5f14`): 2 real claims, both fixed. Open questions decided: (1) hold 05-26; (2) allow 05-18..05-22 against later references. Next: Phase 0 from 05:00 CT on 2027-01-01. Nothing is written to production before the owner's yes on Phase 3.
 
 **Parents:**
 
@@ -165,12 +165,14 @@ Order: September Fridays, then June–July, then late May.
    - That repair (reload, delete, re-replay, re-enrich) inserts new rows with NULL round-trip, which the cron's 24 h floor will never value. So a repaired 05-26 comes back to this script as an all-NULL day either way, under the bracket exception (Script changes, item 3).
    - **Default:** hold 05-26 out of this job. Fill it with this script after the duplicate repair, as that repair's last step.
    - Alternative: fill it now as it stands. It would then need filling again after a repair.
+   - **Decided (owner, 2026-12-31 19:00 CT): hold.** 05-26 stays in `TARGET_DAYS` but gets no `--apply` in this job.
 2. **05-18 to 05-22 can only be judged against later days.** The default is references after only, keyed to these five days plus 05-26. Drift before 05-27 can't be bracketed there.
    - These are also the days with the most live-stream trouble (detectors down 08:30–09:40 CT on 05-18, `54d66db14`).
    - The code between 05-17 20:26 CT and 05-28 supports the default. `_derive_side` has not changed since `82077ec8e` (05-04). `evaluate-round-trip.ts` saw only timeout changes between `1b7ed08cf` and `dbc29ebcc`.
    - One risk: the first uw-stream handler or config change after 05-17 is `143504a9e` / `a10637c97`, at 13:03–13:04 CT on 05-28. If they shipped then, 05-28 had a mid-session redeploy and probably a short afternoon gap. Phase 0 (e) then takes the next clean day after it as the second reference.
    - **Default:** allow it, with the usual gates. A date that fails a gate is refused, as always.
    - Alternative: drop the five from this job. They stay in `TARGET_DAYS` either way.
+   - **Decided (owner, 2026-12-31 19:00 CT): allow**, with the usual gates.
 
 ## Author calls
 
