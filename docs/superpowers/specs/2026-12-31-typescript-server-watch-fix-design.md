@@ -2,7 +2,7 @@
 
 **Goal:** a Claude session's TypeScript server uses almost no CPU between edits, even after a folder it watches is deleted, and Claude keeps its type hints.
 
-**Status:** approved by the owner on 2026-12-31 as "just the small fix". Phase 1 is built, and the first half of Phase 2 passed ("As built" at the end).
+**Status:** approved by the owner on 2026-12-31 as "just the small fix". Phases 1 and 2 are done: it has been on since 2027-01-01, 00:01 CT. Phase 3 is in the follow-up list for 2027-01-02.
 
 ## Why
 
@@ -106,9 +106,10 @@ None. The Python plugin (`pyright-lsp`) also runs on Node. It wasn't among the b
 
 ## As built
 
-Differences from the design, and what the first real-session check showed (2026-12-31, Claude Code 2.1.358, before the push):
+Differences from the design, and what the real-session checks showed (Claude Code 2.1.358, on 2026-12-31 before the push and on 2027-01-01 with the installed plugin):
 
 - **The names are compared with the prefix on, not off.** Both go through `path.toNamespacedPath`, which is what Node itself does to a path before it watches it. Taking the prefix off would miss a network folder, whose event says `\\?\UNC\…`. A folder watched by a URL is handled too.
 - **The fix works on a whole worktree.** 30 seconds after the delete, the server held 0.98 of a core with the official plugin and 0.07 with ours. Both errors, in `a.ts` and `b.ts`, were reported.
 - **The limit of 0.05 was too tight, so it is now 0.15 after 90 seconds.** It came from a tiny project. In a whole worktree the server settles at about 0.08 of a core within about a minute, and a session without a delete at about 0.00. A count inside the server showed why: TypeScript looks for each deleted file twice a second, about 1,000 files here. That is its own design, and a Node without the bug would get the same. It adds up by about 0.08 for each removed worktree that a session had a file open in, and a restart ends it.
 - **One thing was seen once and not explained:** in one of five sessions the server stayed busy, at 0.3 to 0.9 of a core, for a minute after the delete. Then it settled like the others. The last two sessions had counters inside the server, and neither showed a repeated event.
+- **The installed plugin passed the same checks:** 0.07 of a core 90 seconds after the delete, and both errors reported.
