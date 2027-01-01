@@ -270,6 +270,15 @@
             "timeout": 30
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/scripts/follow-ups.mjs\" remind --event prompt",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "SessionStart": [
@@ -285,6 +294,16 @@
           {
             "type": "command",
             "command": "node \"$CLAUDE_PROJECT_DIR/.claude/scripts/weekly-review/reminder.mjs\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "startup|resume|clear|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/scripts/follow-ups.mjs\" remind --event start",
             "timeout": 10
           }
         ]

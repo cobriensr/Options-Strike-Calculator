@@ -66,6 +66,9 @@ npm run format       # prettier --write
 
 ## Development Workflow (Get It Right)
 
+- **Run it now; every wait names its blocker (owner rule, 2026-12-31).** Run a job, test, check or push as soon as it can go. A step that waits for a later day, or for N sessions, says what makes it impossible today: market data that doesn't exist yet, a push or run window, an owner decision, or a sample size the owner agreed to. "Let it settle" isn't one. N is the smallest number that answers the question.
+- **A check due on a later day goes in the follow-up list, not in an open session.** Write the file and hand it over (`.claude/README.md`, "Follow-up list"), then tell the owner the session can close. If an alert could cover it, propose that too; the file stays until the alert is live. Why: a scheduled wake runs only while its session is open.
+
 Every code change, by the main session or a subagent, follows the loop below.
 
 ### Execution Mode — Always Subagent-Driven

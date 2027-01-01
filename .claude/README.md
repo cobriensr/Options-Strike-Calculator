@@ -6,14 +6,14 @@ Run every command below from the repo root.
 
 ## What each folder holds
 
-| Path                | What it holds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agents/`           | The instructions. Twelve subagent definitions, one Markdown file each (`implementer`, `verifier`, `code-reviewer`, `spec-reviewer`, `security-reviewer` and others). `CLAUDE.md` at the repo root points at `implementer`, `verifier`, `code-reviewer` and `spec-reviewer`.                                                                                                                                                                                                                                                                                                                                      |
-| `hooks/`            | The enforcement. Bash and Node scripts that Claude Code runs around tool calls, prompts and the end of a turn. Some deny or ask about a command, some block the end of a turn, some inject context or print a reminder. Each script's header says what it does, and most name the spec that has its design.                                                                                                                                                                                                                                                                                                      |
-| `hooks/tests/`      | The hooks' tests. `fixtures/` holds made-up hook payloads and a stub script.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `scripts/`          | What watches. `watch-agent.mjs` follows a background subagent's transcript and reports stalls. `weekly-review/` reads session transcripts and writes a weekly report and proposals (it applies nothing; see its own README). `ct-to-utc.mjs` converts a Central time to UTC. `astra-review.mjs` is a second reader on trial: it sends a spec or a change to OpenAI's Astra and a fresh Claude and merges their findings (its prompts are in `astra-review/`; design in `docs/superpowers/specs/2026-12-29-astra-second-reader-design.md`). `scripts/tests/` and `scripts/weekly-review/tests/` hold their tests. |
-| `settings.json`     | Wires the hooks to Claude Code's events. Its one permission rule denies Edit under `.claude/state/`. It has no allow list, `env` block or plugin settings.                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `skills/periscope/` | The one skill that is tracked.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Path                | What it holds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agents/`           | The instructions. Twelve subagent definitions, one Markdown file each (`implementer`, `verifier`, `code-reviewer`, `spec-reviewer`, `security-reviewer` and others). `CLAUDE.md` at the repo root points at `implementer`, `verifier`, `code-reviewer` and `spec-reviewer`.                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `hooks/`            | The enforcement. Bash and Node scripts that Claude Code runs around tool calls, prompts and the end of a turn. Some deny or ask about a command, some block the end of a turn, some inject context or print a reminder. Each script's header says what it does, and most name the spec that has its design.                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `hooks/tests/`      | The hooks' tests. `fixtures/` holds made-up hook payloads and a stub script.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `scripts/`          | What watches. `watch-agent.mjs` follows a background subagent's transcript and reports stalls. `weekly-review/` reads session transcripts and writes a weekly report and proposals (it applies nothing; see its own README). `ct-to-utc.mjs` converts a Central time to UTC. `follow-ups.mjs` keeps the list of checks due on a later day and reminds you of them ("Follow-up list" below). `astra-review.mjs` is a second reader on trial: it sends a spec or a change to OpenAI's Astra and a fresh Claude and merges their findings (its prompts are in `astra-review/`; design in `docs/superpowers/specs/2026-12-29-astra-second-reader-design.md`). `scripts/tests/` and `scripts/weekly-review/tests/` hold their tests. |
+| `settings.json`     | Wires the hooks to Claude Code's events. Its one permission rule denies Edit under `.claude/state/`. It has no allow list, `env` block or plugin settings.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `skills/periscope/` | The one skill that is tracked.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 
 ## What it needs
 
@@ -34,7 +34,7 @@ CI runs the files in `hooks/tests/` on Linux: the `Hook Tests` job in `.github/w
 The commit gate (`npm run review`) runs Prettier and a syntax check over the hooks, the scripts and `settings.json`, but none of their tests. Prettier reads the JavaScript. The syntax check runs `bash -n`, `node --check`, a Python compile or a JSON parse, by file type, and skips the `tests/` folders. So after changing one of those files, run the tests that read it, from Git Bash:
 
 - The comment on the `hooks` path filter in `.github/workflows/ci.yml` maps which hook test reads which file outside `hooks/`.
-- `scripts/ct-to-utc.mjs`, `scripts/astra-review.mjs` (with its prompts) and `scripts/weekly-review/` have their own tests, in `scripts/tests/` and `scripts/weekly-review/tests/`; run those too. The `astra-review` tests use stand-ins for `codex` and `claude`, and take about a minute and a half.
+- `scripts/ct-to-utc.mjs`, `scripts/follow-ups.mjs`, `scripts/astra-review.mjs` (with its prompts) and `scripts/weekly-review/` have their own tests, in `scripts/tests/` and `scripts/weekly-review/tests/`; run those too. The `astra-review` tests use stand-ins for `codex` and `claude`, and take about a minute and a half.
 - For a shared file (`hooks/_hook-lib.sh`, `hooks/_spec-review-lib.sh` or `settings.json`), run every hook test.
 - For `agents/implementer.md`, run `claim-gate.test.mjs`, which checks its deny-text bullet against that file.
 
@@ -42,7 +42,7 @@ Three cases check Windows-only path rules and run only on Windows, so CI never r
 
 Run them from Git Bash. Most hook tests start `bash`, and from PowerShell that resolves to WSL; several test headers say so (for example `hooks/tests/market-hours.test.mjs`).
 
-38 test files import `node:test`: 30 in `scripts/weekly-review/tests/`, 6 in `hooks/tests/` and 2 in `scripts/tests/`. Six more files in `hooks/tests/` don't import it. They are plain scripts that print an `ok` or `FAIL` line per case, then `all N passed`, and exit 1 if any case failed.
+39 test files import `node:test`: 30 in `scripts/weekly-review/tests/`, 6 in `hooks/tests/` and 3 in `scripts/tests/`. Six more files in `hooks/tests/` don't import it. They are plain scripts that print an `ok` or `FAIL` line per case, then `all N passed`, and exit 1 if any case failed.
 
 Node 24 rejects a bare folder path (`node --test .claude/scripts/tests` fails with `Cannot find module`). Give it file paths, or a quoted glob so Node expands it on every shell.
 
@@ -95,13 +95,68 @@ Once you accept Claude Code's folder trust prompt for a clone, `settings.json` r
 - The env guards are set to block when they fail to start, crash or time out. For `env-shell-guard.sh`, a failure to start blocks every shell call: on a machine with no bash, none runs until `settings.json` is fixed.
 - Before an Edit or Write, `env-guard.sh` asks first for a `.env` file, and `claim-gate.mjs` stops an `implementer` subagent from editing before it has written a claims list. To judge that list it reads the subagent's own transcript and its `.meta.json` file, which Claude Code keeps under `~/.claude/projects/`.
 - After a Write or Edit, reminders and checks print a warning (tests, bot protection, cron registration, migrations, spec review). Only the spec-review one also writes a line to the review log.
-- On every prompt, hooks inject a live git snapshot, the market status and a one-line reminder. `spec-review-waive.sh` and `agent-watch.sh` also read and append to logs in `.claude/state/`: the first to the review log, where it records the owner's review waiver, the second to its own agent-watch log. Both warn about a gate that let a turn end.
+- On every prompt, hooks inject a live git snapshot, the market status and a one-line reminder. At most once every 3 hours across all sessions, a prompt also gets the follow-up list's reminder, when a check is due, stuck or misnamed. `spec-review-waive.sh` and `agent-watch.sh` also read and append to logs in `.claude/state/`: the first to the review log, where it records the owner's review waiver, the second to its own agent-watch log. Both warn about a gate that let a turn end.
 - After an Agent call, when a subagent stops and when a teammate goes idle, `spec-review-record.sh` logs `spec-reviewer` runs in the review log. After an Agent or SendMessage call, `agent-watch-remind.mjs` prints the Monitor command to arm for a background agent. Both it and `agent-watch.sh` put instructions in Claude's context: arm that Monitor, and on a pending approval prompt send a push notification and lead the reply with an approval banner.
 - At the end of a turn, `spec-review-stop.sh` and `agent-watch.sh` can block it: a spec or plan was written without a review, or a background subagent runs with no watcher.
-- At session start, two things run:
+- At session start, three things run. The first two run only for a new session; the third also on resume, clear and fork:
   - `node scripts/prune-merged-worktrees.mjs`, in the background. It removes finished worktrees under `.worktrees/` (not locked, every commit already in local `main`, clean, idle for 24 hours or more; the rules are in `scripts/_lib/prune-worktrees.mjs`). For each one it removes, it also deletes the local branch (`git branch -D`, only if the branch still points at the commit it checked). Removing a worktree deletes that worktree's ignored files with it (for example a `.env.local`, or a `node_modules` folder; a `node_modules` junction is unlinked, never followed). Only the gitignored `.superpowers/` ledger is copied out first, if the worktree has one, into `docs/tmp/worktree-ledgers/`; a worktree with ignored files under `docs/tmp/` is kept instead. At the end of a run it also runs `git worktree prune`, which clears the admin entry of any unlocked worktree whose folder is already gone. It appends its output to `.claude/worktree-prune.log`.
   - The weekly-review reminder, which prints one line when no report under `docs/tmp/weekly-review/` is newer than 7 days, but only in a checkout that has the weekly-review skill (`.claude/skills/weekly-review/SKILL.md`). That skill isn't published, so a fresh clone or a worktree gets nothing from it.
+  - The follow-up reminder (`scripts/follow-ups.mjs remind`), which lists the checks that are due, stuck or misnamed and otherwise prints nothing. When it prints, it also writes the empty file `docs/tmp/follow-ups/.reminded` in the main checkout, whose time holds the prompt reminder back for 3 hours.
 - After a shell command that ran `git push`, `main-ff-after-push.sh` fast-forwards the folder the session started in to `origin/main`. It does so only when that folder is on `main`, its tracked files are clean and the update is a pure fast-forward. After a fast-forward it starts `scripts/sync-deps.mjs`, which runs `npm ci` when `node_modules` is out of step with `package-lock.json`. It logs to `.claude/main-ff.log`.
+
+## Follow-up list
+
+Checks that are due on a later day, written down so that the session that booked one can be closed. The list is `docs/tmp/follow-ups/` in the main checkout: gitignored, on this machine only and not backed up. A worktree session sees the same list. Nothing runs by itself: a check waits until a session starts or gets a prompt, so anything urgent needs a Sentry alert instead. Design: `docs/superpowers/specs/2026-12-31-follow-up-list-design.md`.
+
+### A check file
+
+One file per check, named `<YYYY-MM-DD>-<slug>.md`. The date is the first Central-time day the check can run. If the name is taken, use another slug. The file holds, in this order:
+
+```markdown
+# <title>
+
+Window: <CT times, or "any time">
+If missed: <what to do once that day's window has closed>
+Blocker: <why it can't run today>
+
+## Steps
+
+## Pass
+
+## If it fails
+```
+
+- **`Window:`** is the widest window in which the check still works. Most checks can read stored data after the close, so a market-hours window is only for something that can't be seen later.
+- **`If missed:`** is, for example, "run it anyway", "same window, next trading day" or "the data is gone, close it".
+- **`## Steps`** has exact commands and paths, because the reader has none of the first session's context. The steps run from the main checkout and name a commit that is on `main`: `scripts/prune-merged-worktrees.mjs` can remove a merged, idle worktree and its branch after a day. If a worktree is needed, lock it with `git worktree lock` and say so.
+- **`## Pass`** says what a good result looks like, in numbers.
+- **`## If it fails`** says what to do, and quotes any go the owner already gave, with its date and limits.
+
+### Handing a check over
+
+1. Write the file.
+2. Cancel the session's own `CronCreate` job for it, or the check runs twice.
+3. Point any memory note about it at the file.
+
+### Moving a check
+
+A check's state is its folder: waiting in `follow-ups/`, claimed in `running/`, finished in `done/`. Move it only with the script, never with a hand-typed `mv`: in Git Bash, `mv -n x.md done` with no `done` folder turns the check into a file called `done`, and the next one then silently stays put. Give each command the file's name, not a path.
+
+```bash
+node .claude/scripts/follow-ups.mjs claim <file>
+node .claude/scripts/follow-ups.mjs finish <file>
+node .claude/scripts/follow-ups.mjs release <file> <YYYY-MM-DD>
+```
+
+- **`claim`**, before the first step: from waiting to `running/`, then adds `Claimed: <CT date and time>` under the title. A second session's claim fails, so a check runs once.
+- **`finish`**, after adding a `## Result` section: from `running/` to `done/`. It refuses a file with no `## Result`.
+- **`release`**, when a claimed check turns out to be too early or needs another look: from `running/` back to waiting under the new date, without its `Claimed:` line. Add a note of what already ran first.
+
+A move that is refused, for example because the name is taken, changes nothing, says why and exits 1. If `claim` moves the file but can't write `Claimed:`, it says so, and the file stays in `running/`, listed as `claim time unknown`.
+
+### A stuck check
+
+A check claimed over 24 hours ago and never finished may have died halfway. Read the file, work out which steps ran, and ask the owner before running any step that writes. To take it over, `release` it to today and `claim` it again, so only one session can.
 
 ## Credit
 
