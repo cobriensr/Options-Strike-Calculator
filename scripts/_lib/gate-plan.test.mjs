@@ -789,6 +789,8 @@ describe('rulesFor: the app rules', () => {
     ['api/__tests__/fixtures/new.json', FIXTURE_TESTS],
     ['src/components/X/Panel.tsx', ARIA_TESTS],
     ['src/utils/export/helpers.ts', [XLSX_GUARD_TEST]],
+    // eslint-sonar-config lints this file for its one inline directive
+    ['src/utils/gex-target/scorers.ts', [SONAR_CONFIG_TEST]],
     // the tests a src/ or api/ test file adds: the guard, and for api/ the
     // environment-line check
     ['api/__tests__/new-reader.test.ts', [GUARD_TEST, SPAWN_GROUP_TEST]],

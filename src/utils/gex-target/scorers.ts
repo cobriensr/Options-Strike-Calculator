@@ -145,6 +145,7 @@ export function priceConfirm(
     0.2 * priceCtx.deltaSpot_5m +
     0.3 * priceCtx.deltaSpot_20m;
 
+  // eslint-disable-next-line sonarjs/no-floating-point-equality -- exact zero means no move
   if (priceMove === 0) {
     return 0;
   }

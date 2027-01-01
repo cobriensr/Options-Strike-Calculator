@@ -1,16 +1,15 @@
 // @vitest-environment node
 import path from 'node:path';
 import { ESLint } from 'eslint';
-import sonarjs from 'eslint-plugin-sonarjs';
 import { beforeAll, describe, expect, it } from 'vitest';
-import config from '../../eslint.config.ts';
 
 /**
  * Guard for the sonarjs settings in eslint.config.ts. An upgrade of
  * eslint-plugin-sonarjs can drop rules from `recommended` or rename them, and
  * ESLint says nothing about an unknown rule that a config turns off, so both
- * losses are silent. These tests read the resolved config for virtual paths, so
- * an upgrade that drops or renames a rule named here fails. A rule not named
+ * losses are silent. Most of these tests read the resolved config for virtual
+ * paths, so an upgrade that drops or renames a rule named here fails. The
+ * scorers.ts ones read the real file's config and lint it. A rule not named
  * here can still leave `recommended` unnoticed, so compare the two sets when
  * upgrading.
  * Spec: docs/superpowers/specs/2026-12-02-sonarjs-4.2-adoption-design.md.
@@ -38,11 +37,10 @@ const OFF_IN_TESTS = [
   'super-linear-regex',
 ];
 
-/** Off everywhere until the existing hits are fixed. */
-const OFF_UNTIL_FIXED = [
+/** About how a test asserts. Off until their hits were fixed, now on. */
+const ASSERTION_RULES = [
   'assertions-in-test-cases',
   'hooks-before-test-cases',
-  'no-forced-browser-interaction',
   'no-trivial-assertions',
   'prefer-specific-assertions',
   'testing-library-query-assertion',
@@ -123,22 +121,22 @@ describe('rules that are off in test files', () => {
 });
 
 describe('the scorers.ts exception', () => {
-  it('turns off the float rule there, and only that rule', async () => {
-    expect(
-      await severities('src/utils/gex-target/scorers.ts', OFF_IN_TESTS),
-    ).toEqual({
-      'no-floating-point-equality': 0,
-      'parameterized-tests': 2,
-      'super-linear-regex': 2,
-    });
+  const SCORERS = 'src/utils/gex-target/scorers.ts';
+
+  it('is not in the config: the float rule is on for the file', async () => {
+    expect(await severities(SCORERS, OFF_IN_TESTS)).toEqual(
+      all(OFF_IN_TESTS, 2),
+    );
   });
 
-  it('does not reach the files beside it', async () => {
-    expect(
-      await severities('src/utils/gex-target/x.ts', [
-        'no-floating-point-equality',
-      ]),
-    ).toEqual({ 'no-floating-point-equality': 2 });
+  it('is an inline directive, so the file lints clean of that rule', async () => {
+    const [result] = await eslint.lintFiles([SCORERS]);
+    const ofFloatRule = (messages) =>
+      messages.filter((m) => m.ruleId === 'sonarjs/no-floating-point-equality');
+    expect(ofFloatRule(result.messages)).toEqual([]);
+    // One suppressed hit: there is still a comparison to report, and the
+    // directive is what keeps it quiet.
+    expect(ofFloatRule(result.suppressedMessages)).toHaveLength(1);
   });
 });
 
@@ -166,28 +164,27 @@ describe('explicit-test-skip', () => {
   });
 });
 
-describe('rules that are off until their hits are fixed', () => {
-  const block = config.find((c) => c.name === 'sonarjs/off-until-fixed');
-
-  it('lists exactly these', () => {
-    expect(block?.rules).toEqual(
-      Object.fromEntries(
-        OFF_UNTIL_FIXED.map((name) => [`sonarjs/${name}`, 'off']),
-      ),
+describe('the assertion rules', () => {
+  it.each([
+    'src/__tests__/x.test.ts',
+    'src/components/X/x.test.tsx',
+    'api/__tests__/x.test.ts',
+    'e2e/x.spec.ts',
+    'scripts/_lib/x.test.mjs',
+  ])('are on for %s', async (file) => {
+    expect(await severities(file, ASSERTION_RULES)).toEqual(
+      all(ASSERTION_RULES, 2),
     );
   });
+});
 
-  // ESLint accepts `off` for a rule the plugin no longer has, so a renamed
-  // rule would stay listed while its new name ran unnoticed.
-  it.each(OFF_UNTIL_FIXED)('%s exists in the installed plugin', (name) => {
-    expect(Object.keys(sonarjs.rules)).toContain(name);
-  });
-
-  it.each(['api/_lib/x.ts', 'src/__tests__/x.test.ts', 'e2e/x.spec.ts'])(
-    '%s has them off',
+describe('no-forced-browser-interaction', () => {
+  // Specs, their helpers, and the Playwright probes under scripts/.
+  it.each(['e2e/x.spec.ts', 'e2e/helpers/x.ts', 'scripts/periscope-probe.mjs'])(
+    'is on for %s',
     async (file) => {
-      expect(await severities(file, OFF_UNTIL_FIXED)).toEqual(
-        all(OFF_UNTIL_FIXED, 0),
+      expect(await severities(file, ['no-forced-browser-interaction'])).toEqual(
+        { 'no-forced-browser-interaction': 2 },
       );
     },
   );

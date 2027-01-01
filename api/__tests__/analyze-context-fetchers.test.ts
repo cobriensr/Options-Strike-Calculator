@@ -756,6 +756,7 @@ describe('fetchEconomicCalendarContext — zero rows for the date', () => {
   it('says UNKNOWN for a later date without querying the coverage', async () => {
     // 2026-11-13 is today in UTC but tomorrow in ET: reading "today" in UTC
     // would let it through as today.
+    // eslint-disable-next-line sonarjs/no-trivial-assertions -- guards the fixture: with equal dates this case could not tell a UTC reading from an ET one
     expect(UTC_TODAY).not.toBe(ET_TODAY);
     for (const date of [UTC_TODAY, '2026-11-16']) {
       const sql = vi.fn().mockResolvedValueOnce([]);

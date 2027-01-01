@@ -303,21 +303,6 @@ export default [
       'sonarjs/os-command': 'error',
     },
   },
-  // Off until the existing hits are fixed (Phases 2 and 4 of
-  // docs/superpowers/specs/2026-12-02-sonarjs-4.2-adoption-design.md). Take a
-  // line out when its hits are gone. scripts/_lib/eslint-sonar-config.test.mjs
-  // finds this block by name and lists the same rules.
-  {
-    name: 'sonarjs/off-until-fixed',
-    rules: {
-      'sonarjs/prefer-specific-assertions': 'off', // Phase 2
-      'sonarjs/assertions-in-test-cases': 'off', // Phase 4, as are the rest
-      'sonarjs/no-trivial-assertions': 'off',
-      'sonarjs/hooks-before-test-cases': 'off',
-      'sonarjs/no-forced-browser-interaction': 'off',
-      'sonarjs/testing-library-query-assertion': 'off',
-    },
-  },
   // Enforce explicit `.js` extensions on relative imports in files that are
   // part of the api/ Vercel Functions compile graph. Node ESM's strict
   // resolution requires the extension at runtime; TypeScript's `bundler`
@@ -405,12 +390,6 @@ export default [
       // Style only, and rewriting the cases into it.each finds no bugs.
       'sonarjs/parameterized-tests': 'off',
     },
-  },
-  // `priceMove === 0` there is a deliberate guard: exact zero means no move,
-  // and an epsilon compare would change the score.
-  {
-    files: ['src/utils/gex-target/scorers.ts'],
-    rules: { 'sonarjs/no-floating-point-equality': 'off' },
   },
   // sonarjs 4.2 took this out of `recommended` and stopped skipping files by
   // name, so on every file it flags ordinary source. It matters for e2e:

@@ -788,6 +788,11 @@ export const RULES = Object.freeze(
       why: 'eslint-xlsx-guard.test.mjs lints three real export files (exportPnLComparison, exportBWBComparison, helpers) to check the xlsx rule leaves them clean',
     },
     {
+      pattern: 'src/utils/gex-target/scorers.ts',
+      tests: [ESLINT_SONAR_TEST],
+      why: "eslint-sonar-config.test.mjs lints the real file to check that its one inline directive suppresses the float rule's one hit",
+    },
+    {
       pattern: 'api/__tests__/fixtures/*.json',
       tests: [
         'api/__tests__/day-analog-builder.test.ts',

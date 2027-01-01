@@ -189,7 +189,6 @@ function pipeNameFor(prefix, rawDir, cwd) {
   // `C:` from `c:`; lowercasing too keeps the name from depending on that.
   const key = windows ? real.toLowerCase() : real;
   // A name, not a secret: sha1 is only a short stable spelling of the path.
-  // eslint-disable-next-line sonarjs/hashing
   const id = createHash('sha1').update(key).digest('hex').slice(0, 12);
   const name = `${prefix}${id}`;
   return windows ? `\\\\.\\pipe\\${name}` : `\0${name}`;
