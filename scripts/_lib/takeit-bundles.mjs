@@ -4,9 +4,9 @@
  * are accepted, whether a file is the model asked for, and how to read a blob
  * by its exact path.
  *
- * Only `list` and Node built-ins may be imported here, because the retrain job
- * installs nothing but @vercel/blob. Nothing here writes: the uploads stay in
- * the two scripts.
+ * Only `list` and Node built-ins may be imported here, so the retrain job
+ * needs no other package for this module. Nothing here writes: the uploads
+ * stay in the two scripts.
  *
  * Spec: docs/superpowers/specs/2026-12-31-takeit-model-identity-design.md
  * (D3, D4, D6)

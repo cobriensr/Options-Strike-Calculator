@@ -25,7 +25,7 @@ While it is bad:
   (`takeit:last-good:v1:lottery` or `takeit:last-good:v1:silentboom`);
 - a detect cron run that has ticks reports `error` and its check-in goes red (a
   run with no ticks reports `skipped`). Sentry gets an event, and the log line
-  `bad Take-It manifest entry; scored with last good model <version>` names the
+  `bad Take-It manifest entry; scoring with last good model <version>` names the
   version;
 - with no last good model, such a run still reports `error`, and its rows get a
   NULL `takeit_prob`.

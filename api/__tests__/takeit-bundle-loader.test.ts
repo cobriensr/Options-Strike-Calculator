@@ -1576,7 +1576,7 @@ describe('getBundle: a bad manifest entry', () => {
   const LOAD_WARNING = 'takeit.bundle.last_good_load_failed';
   const blobUrl = (pathname: string) => `https://blob.example/${pathname}`;
 
-  type Answer = () => Response;
+  type Answer = () => Response | Promise<Response>;
   const json =
     (body: unknown): Answer =>
     () =>
@@ -1791,6 +1791,36 @@ describe('getBundle: a bad manifest entry', () => {
     const fixed = await load();
     expect(fixed.bundle?.version).toBe('v2026-05-16');
     expect(fixed.onUnavailable).not.toHaveBeenCalled();
+  });
+
+  it('keeps the model another run cached while the recorded one was still downloading', async () => {
+    store[MANIFEST_PATH] = manifest(SILENTBOOM_PATH);
+    vi.mocked(readLastGood).mockResolvedValue(RECORDED_PATH);
+    let finishDownload = () => {};
+    const held = new Promise<void>((resolve) => {
+      finishDownload = resolve;
+    });
+    store[RECORDED_PATH] = async () => {
+      await held;
+      return model('lottery', 'v2026-05-09')();
+    };
+
+    // Run A: a bad entry with nothing cached, held on the recorded model.
+    const runA = getBundle('lottery', vi.fn());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(downloads(RECORDED_PATH)).toBe(1);
+
+    // Run B: the entry is repaired, and it caches the entry's model.
+    store[MANIFEST_PATH] = manifest(LOTTERY_PATH);
+    expect((await load()).bundle?.version).toBe('v2026-05-16');
+
+    finishDownload();
+    expect((await runA)?.version).toBe('v2026-05-09');
+
+    // The next run gets no answer from Blob, so the cached model serves.
+    expire();
+    vi.mocked(list).mockRejectedValue(new BlobServiceNotAvailable());
+    expect((await load()).bundle?.version).toBe('v2026-05-16');
   });
 
   it.each([

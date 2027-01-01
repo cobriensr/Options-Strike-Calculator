@@ -3432,7 +3432,7 @@ describe('detect-silent-boom handler', () => {
       expect(binds.get('takeit_model_version')).toBe(version);
       expect(logger.error).toHaveBeenCalledWith(
         { takeitPrefetchError: reason, takeitPrefetchFailureKind: 'error' },
-        `detect-silent-boom: bad Take-It manifest entry; scored with last good model ${version}`,
+        `detect-silent-boom: bad Take-It manifest entry; scoring with last good model ${version}`,
       );
       for (const log of [logger.error, logger.warn]) {
         expect(log).not.toHaveBeenCalledWith(

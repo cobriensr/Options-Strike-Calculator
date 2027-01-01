@@ -418,8 +418,9 @@ function recordLastGood(alertType: AlertType, blobPath: string): void {
  * The model at the path recorded as last good, through the same two checks,
  * or null: nothing recorded, the record names `failedPath` (the entry's,
  * which just failed), or its file can't be loaded (a Sentry warning). Cached
- * as already expired, so every later call asks the manifest again and the
- * corrected entry takes over at once. It isn't recorded again.
+ * only if no other run has cached a model meanwhile, and as already expired,
+ * so every later call asks the manifest again and the corrected entry takes
+ * over at once. It isn't recorded again.
  */
 async function loadRecordedBundle(
   alertType: AlertType,
@@ -437,7 +438,7 @@ async function loadRecordedBundle(
     const bundle = await withRetry(`fetchLastGood:${alertType}`, signal, () =>
       fetchBundleByPath(alertType, recorded, signal),
     );
-    CACHE[alertType] = { bundle, fetchedAt: 0 };
+    CACHE[alertType] ??= { bundle, fetchedAt: 0 };
     return bundle;
   } catch (err) {
     Sentry.captureMessage('takeit.bundle.last_good_load_failed', {

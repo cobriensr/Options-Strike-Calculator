@@ -516,7 +516,7 @@ export default withCronInstrumentation(
         { takeitPrefetchError, takeitPrefetchFailureKind },
         takeitServedVersion == null
           ? 'detect-silent-boom: Take-It prefetch error; takeit_prob left null'
-          : `detect-silent-boom: bad Take-It manifest entry; scored with last good model ${takeitServedVersion}`,
+          : `detect-silent-boom: bad Take-It manifest entry; scoring with last good model ${takeitServedVersion}`,
       );
     } else if (takeitPrefetchFailureKind != null) {
       ctx.logger.warn(

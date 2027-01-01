@@ -4424,7 +4424,7 @@ describe('detect-lottery-fires handler', () => {
       expect(binds.get('takeit_model_version')).toBe(version);
       expect(logger.error).toHaveBeenCalledWith(
         { takeitPrefetchError: reason, takeitPrefetchFailureKind: 'error' },
-        `detect-lottery-fires: bad Take-It manifest entry; scored with last good model ${version}`,
+        `detect-lottery-fires: bad Take-It manifest entry; scoring with last good model ${version}`,
       );
       for (const log of [logger.error, logger.warn]) {
         expect(log).not.toHaveBeenCalledWith(
