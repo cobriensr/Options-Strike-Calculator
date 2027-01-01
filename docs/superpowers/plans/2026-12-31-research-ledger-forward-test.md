@@ -391,7 +391,8 @@ def forward_candidates(ledger_store, locked: LockedPlan, locked_at: datetime) ->
   - The report keeps its own no-holdout line before the call, so its output does not change.
 - **`unaccountable_reasons(..., mode="forward", after=...)`** keeps every confirmatory clause, but with `"not a forward run"` in place of `"not a confirmatory run"`. It adds two clauses:
   - `"started before the plan's counted confirmatory run"` when `run.started <= after`, and `"the plan has no counted confirmatory run"` when `after` is None;
-  - `"its declared end had not closed when it started"` when the 16:00 New York close of `run.window[1]` is not before `run.started`.
+  - `"its declared end had not closed when it started"` when the 16:00 New York close of `run.declared_end` is not before `run.started`. A missing or unreadable declared end is refused the same way.
+    - As built (2026-12-31): `RunFacts.declared_end` is new, read from `start.json`'s `declared_window.end`. `run.window` is the finish's observed window, which can stop a day short of the declared end, so the first draft's `run.window[1]` would have let an unclosed end through.
     - `run.started` is R2's LastModified time of `start.json`, so this rests on the server's clock.
     - The start check in Task 5 reads the client's clock. A skewed or replaced one could otherwise declare today as the end; today has no fires yet, so it would enter the set as a no-trade session.
 - **`forward_candidates(ledger_store, locked, locked_at)`** proceeds in order:
