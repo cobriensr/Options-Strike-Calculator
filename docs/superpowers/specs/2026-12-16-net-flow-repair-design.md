@@ -547,6 +547,8 @@ Gate: the owner's yes to this diff, because it changes code the owner read for P
 
 ### Phase 3d: an answer with a hole can't undo a repair (owner, 2026-12-31; owner read)
 
+**As built, 2027-01-01.** Owner's yes at 17:33 CT, pushed at 17:43 CT (80cb76437 to 360bb539d), live at 17:56 CT with CI green. uw-stream restarted on the README commits and came back healthy. The first run with this code is Monday 2027-01-04, 15:25 CT. It checks that day and 12-29 to 12-31.
+
 Gate: the owner's yes to this diff, because it changes code the owner read for Phases 3 and 3c. There is no history to repair: on 2026-12-31 `flow_data_revisions` held no row for the three sources, so the repair had never written and nothing had been undone.
 
 Two tasks, in this order, each with its tests in the same commit, pushed together.
