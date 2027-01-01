@@ -159,8 +159,11 @@ function holdsPackage(folder) {
   }
 }
 
-/** The nearest node_modules at or above `dir` that holds a package, or null. */
-function findInstall(dir) {
+/**
+ * The nearest node_modules at or above `dir` that holds a package, or null. The
+ * gate's warm check (review-gate.mjs) judges this one too.
+ */
+export function findInstall(dir) {
   for (let at = dir; ; at = path.dirname(at)) {
     const candidate = path.join(at, NODE_MODULES);
     if (holdsPackage(candidate)) return candidate;

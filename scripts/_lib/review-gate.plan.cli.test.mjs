@@ -595,14 +595,16 @@ function appChain(repo) {
 }
 
 /**
- * Leave `repo`'s caches as a passing app chain leaves them: an install's lock
- * file, older than the stamp of a chain that ran in `repo`.
+ * Leave `repo`'s caches as a passing app chain leaves them: an install (a
+ * package and npm's lock file), the lock file older than the stamp of a chain
+ * that ran in `repo`.
  */
 function warmCaches(repo) {
   appendFileSync(
     path.join(adminDir(repo), 'info', 'exclude'),
     'node_modules/\n',
   );
+  write(repo, 'node_modules/made-up/package.json', '{}\n');
   write(repo, 'node_modules/.package-lock.json', '{}\n');
   const anHourAgo = new Date(Date.now() - 3_600_000);
   utimesSync(
@@ -2158,11 +2160,12 @@ describe('review-gate run', () => {
       expect(code).toBe(0);
       expect(gateRun.out.stderr).not.toContain('(small lane)');
       expect(ran()).toEqual([MAIN_RUN]);
-      // A gate that could not use the lane never tried the gate lock.
+      // A gate that could not use the lane never tried the gate lock, and its
+      // line says that its caches are why.
       expect(ledger(repo)).toEqual([
         expect.objectContaining({
           holds: [held('main', 'main')],
-          mainHolder: null,
+          mainHolder: 'cold',
         }),
       ]);
     });
@@ -2375,9 +2378,12 @@ describe('review-gate run', () => {
       ]);
     });
 
-    it('says so, and keeps the exit code, when the request to leave cannot be cleared', async () => {
+    // A chain that passed asked nothing, so a request that outlived the failed
+    // clear is an old one: gate-select exits 1 after it writes one.
+    it('says so, keeps the exit code and does not move for a stale request, when the request to leave cannot be cleared', async () => {
       const { env, ran } = warmApp();
       await holdMain({ full: true });
+      writeFileSync(requestFile(), JSON.stringify(REQUEST));
 
       const gateRun = start(env, { PRELOAD_FAIL_RM: LEAVE_LANE_FILE }, [
         '--require',
@@ -2389,7 +2395,19 @@ describe('review-gate run', () => {
       expect(gateRun.out.stderr).toMatch(
         /^review-gate: could not clear the leave request: EBUSY/m,
       );
+      // The stale request outlived the clear, so the gate had it to read.
+      expect(existsSync(requestFile())).toBe(true);
+      expect(gateRun.out.stdout).not.toContain('moving to the main lock');
       expect(ran()).toEqual([LANE_RUN]);
+      // The chain's seal is still there: no second chain cleared it.
+      expect(existsSync(markerFile(repo))).toBe(true);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [held('lane', 'app')],
+          moved: null,
+          code: 0,
+        }),
+      ]);
     });
 
     it('runs as app in the lane when its plan grew from small to app while it waited there', async () => {

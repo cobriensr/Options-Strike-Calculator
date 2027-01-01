@@ -54,6 +54,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findInstall } from './deps-sync.mjs';
 import { changedPaths } from './gate-changes.mjs';
 import {
   AREAS,
@@ -178,10 +179,11 @@ export function clearCaches(worktreeRoot) {
  * @property {{ reason: string, at: string } | null} moved Why and when (ISO)
  *   the gate gave up the small lane for the gate lock; null when it did not.
  * @property {'free' | 'full' | 'branch' | 'not-full' | 'no-full-field'
- *   | 'unknown' | 'gone' | 'error' | null} mainHolder What an `app` gate with
- *   warm caches was told of the gate lock before it queued (mainHolderOf in
- *   gate-plan.mjs); null for any other gate. Lines written before these two
- *   have neither key.
+ *   | 'unknown' | 'gone' | 'error' | 'cold' | null} mainHolder What an `app`
+ *   gate with warm caches was told of the gate lock before it queued
+ *   (mainHolderOf in gate-plan.mjs); `cold` for an `app` gate whose caches were
+ *   cold, so it asked no one; null for a gate that queued first as anything but
+ *   `app`. Lines written before these two have neither key.
  */
 
 /** The gate-runs ledger's name in the git common dir: one JSON line a gate. */
@@ -315,10 +317,13 @@ export function writeWarmStamp({ worktree, cwd }) {
 
 /**
  * Whether the caches of `worktree` are warm for a chain run in `cwd`: the
- * stamp parses, names exactly that folder, and is newer than the install's
- * `node_modules/.package-lock.json` (read through a link, as a worktree's
- * junction is). Anything that can't be read counts as cold, which only sends
- * the gate the slower way.
+ * stamp parses, names exactly that folder, and is newer than
+ * `.package-lock.json` in the install Node uses, which is the nearest
+ * node_modules at or above the worktree that holds a package (findInstall in
+ * deps-sync.mjs). A worktree with no node_modules, or with only tool caches in
+ * it, is judged by the one above it, and a junction is read through. No install
+ * counts as cold, and so does anything that can't be read, the lock file of
+ * that install included; cold only sends the gate the slower way.
  *
  * @param {{ worktree: string, cwd: string }} chain
  * @returns {boolean}
@@ -328,9 +333,9 @@ export function cachesWarm({ worktree, cwd }) {
   let installedMs;
   try {
     stamp = JSON.parse(readFileSync(warmStampPath(worktree), 'utf8'));
-    installedMs = statSync(
-      path.join(worktree, 'node_modules', '.package-lock.json'),
-    ).mtimeMs;
+    const install = findInstall(worktree);
+    if (install === null) return false;
+    installedMs = statSync(path.join(install, '.package-lock.json')).mtimeMs;
   } catch {
     return false;
   }

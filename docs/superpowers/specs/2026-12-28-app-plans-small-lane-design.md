@@ -22,6 +22,7 @@
    - **What happens instead:** the change ships and the first week measures it (Phase 8).
    - **The way back:** if full gates suffer, reverting one commit switches it off.
      - Each worktree runs its own `review-gate.mjs`, so a worktree branched before the revert keeps using the app lane until it rebases.
+     - **Revert the rest with it (final review, 2027-01-01):** the docs commit `870ea1a29` and the final review's fix commit ("As built") go back too, newest first, in one push, so no doc describes a lane that is off.
 3. **Main first, lane if busy** ("Main first, lane if busy"). An eligible `app` gate takes the main lock when it is free, and runs there as today: 15 workers, the 75 min cap. It uses the lane only when the main lock is held, and decision 5 narrows that to a full gate holding it.
 4. **A gate that moves from the lane to the main lock keeps its arrival time** ("Keep its arrival time"). It joins main's line at the time it first queued, not at the back.
 5. **The lane only behind a full gate** ("Only behind a full gate", answering review 2).
@@ -139,7 +140,8 @@ From a read-only scan of 113 gate logs: 47 app gates, plus waiting-line fragment
   - The tsc build info lives at `.cache/tsc/{src,api,scripts}.tsbuildinfo` and Prettier's cache at `.cache/prettier/.prettier-cache`.
   - **Their dates say nothing about freshness.** TypeScript (`emitBuildInfo`) and Prettier (`save()`) rewrite their cache only when something changed. In the main checkout, `src.tsbuildinfo` dates from 12-18 while `scripts.tsbuildinfo` dates from 12-22, written by the same run.
   - **ESLint keys its cache by working folder.** It writes one file per folder string in `.cache/eslint/`, named `.cache_<hash>` (`getCacheFile` in ESLint's `eslint-helpers.js`). The main checkout holds two, which fits its `f:` and `F:` spellings. A gate started under the other spelling runs ESLint cold.
-  - **A dependency bump makes them stale.** Five of 23 worktrees share the main checkout's `node_modules` through a link. After sync-deps' `npm ci` with a bump, every cache in those worktrees goes stale at once, while its files still exist.
+  - **A dependency bump makes them stale.** Many worktrees use the main checkout's `node_modules`. After sync-deps' `npm ci` with a bump, every cache in those worktrees goes stale at once, while its files still exist.
+    - **How many (corrected by the final review, 2027-01-01):** of 65 worktrees, 21 share it through a link, 18 hold a real install, 7 hold only dot folders (`.vite`, `.vite-temp`, `.cache`) and 19 have no `node_modules`. The last two kinds use the main checkout's install through Node's parent lookup.
   - **Cost:** cold, then warm, the tools take: tsc 47.7 s then 9.5 s, ESLint 170.7 s then 5.5 s, Prettier 41.3 s then 2.0 s.
 - **sync-deps** takes the main lock, then the lane, around `npm ci` (`sync` in `scripts/sync-deps.mjs`, `jointLock`). While it waits for the lane it holds main idle.
 - **Order:** each pipe keeps its own first-come line (`queuedAt` and `rank` in `scripts/_lib/gate-lock.mjs`). `acquireGateLock` can't be cancelled.
@@ -203,9 +205,22 @@ That rule says to show the time saved, from existing numbers, before building.
      - **The test:** `cachesWarm(worktree)` in `scripts/_lib/review-gate.mjs`, so `gate-plan.mjs` stays pure and the function can be unit-tested. Warm means all of these:
        - the stamp exists;
        - its folder string equals this run's `process.cwd()` exactly, so ESLint's per-folder cache matches;
-       - it is newer than the worktree's `node_modules/.package-lock.json`, read through a link where there is one;
-       - a missing lock file counts as cold.
+       - it is newer than `.package-lock.json` in the install Node uses: the nearest `node_modules` at or above the worktree that holds a package (`findInstall` in `scripts/_lib/deps-sync.mjs`), read through a link where there is one;
+       - a missing install or lock file counts as cold.
      - **Why it doesn't stick cold:** a gate sent to main for cold caches rewrites the stamp when it passes. So after a dependency bump only the first gate in each worktree goes to main.
+     - **Run on every worktree (2027-01-01, 02:34 CT),** each judged with the folder its own stamp names. Until the final review's fix, the test read only the worktree's own `node_modules/.package-lock.json`. There were 67 worktrees (23 link, 18 real install, 7 dot folders only, 19 none), two linked ones more than the Facts count, added in between.
+
+       | Verdict | Old rule | New rule |
+       | --- | --- | --- |
+       | warm | 13 | 15 |
+       | cold: no stamp | 44 | 44 |
+       | cold: stamp older than the install | 7 | 8 |
+       | cold: no lock file | 3 | 0 |
+       | cold: spelling | 0 | 0 |
+
+       - **What changed:** 3 worktrees, each with only dot folders and a stamp. 2 are now warm, and 1 is cold on its stamp's age.
+       - **What the run can't show:** spelling, since each stamp is judged with its own folder (all 23 stamps were written under `F:`). The 19 with no `node_modules` have no stamp yet; the unit tests cover them.
+       - **What it can take wrongly:** a worktree whose own install is deleted after a passing gate is judged by the install above it, so it can read warm with caches built against the deleted one. At worst that is a slow lane gate, and one that passes 8 min is moved to main.
    - **`'app'` with warm caches:** try the main lock once, without waiting, through a new `tryGateLock({ pipeName, holder })` in `gate-lock.mjs`.
      - **What it resolves:** `{ lock }`, the same lock object `acquireGateLock` gives, when the listen succeeds. When the pipe is held, it resolves `{ holder }`: it connects, reads the holder's line as `acquireGateLock` does, and hangs up without sending a ticket. It never joins the line.
      - **What the holder says:** a gate's holder info gains `full`, true for a full plan and false for any other. sync-deps holds both locks, so a gate behind it waits either way.
@@ -351,7 +366,7 @@ That rule says to show the time saved, from existing numbers, before building.
      - the lane-wait comment in `sync` in `sync-deps.mjs`.
 
      That is about nine files, over the soft five, on purpose: this is the one commit that switches the change on.
-   - **Ship:** push. Reverting this commit switches it off, and Phases 1–5 stay inert. Owner decision 2 notes how worktrees branched before a revert behave.
+   - **Ship:** push. Reverting this commit switches it off, and Phases 1–5 stay inert. The docs commit `870ea1a29` and the final review's fix commit ("As built") are reverted with it, newest first, in one push, so no doc describes a lane that is off. Owner decision 2 notes how worktrees branched before a revert behave.
 7. **Docs:**
    - the `CLAUDE.md` commit-gate sentence;
    - `scripts/README.md`;
@@ -465,7 +480,8 @@ Built by subagent-driven execution of `docs/superpowers/plans/2026-12-29-app-pla
   - Task 3, the lock tries once, says whether the holder is full and keeps an arrival time: pushed as `739de0501..09120fe88`.
   - Task 4, gate-select asks to leave: pushed as `f52499cfd..f0a5bfce8`.
   - Task 5, review-summary reads a moved gate: `8fe451d92`.
-  - Task 6, app plans take the lane: `239fcacac`, pushed 2027-01-01 00:58 CT. It is the switch-on commit: revert it to switch the lane off for app gates.
+  - Task 6, app plans take the lane: `239fcacac`, pushed 2027-01-01 00:58 CT. It is the switch-on commit: revert it to switch the lane off for app gates, with the two commits Phase 6's "Ship" names.
+  - Final-review fixes, one commit: `cachesWarm` judges the install Node uses (Design 2), a passing lane chain no longer reads a leave request (a stale one could run the gate again in main), and the ledger's `mainHolder` is `cold` for an app gate with cold caches.
 - **Task 6's picks where the plan was silent:**
   - two move reasons, `its plan no longer fits the small lane` and `its caches are cold`;
   - the lane's label, `small lane`, for an app gate too;

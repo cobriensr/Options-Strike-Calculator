@@ -405,7 +405,8 @@ async function queueAndRecordHold(pipeName, worktree, holds, ticket) {
  * the file. Nothing in a reporter's file is then trusted, so the ledger goes
  * without it. A request to leave cannot be told from an old one, so when the
  * clear before an `app` chain in the small lane fails, a stale request can make
- * the gate move to the gate lock once for nothing.
+ * a failing chain's gate move to the gate lock once for nothing; a passing
+ * chain's gate reads none.
  *
  * @param {() => void} clearFile
  * @param {string} what What the file records, for the warning.
@@ -539,7 +540,7 @@ function recordGateRun(commonDir, run) {
  * @property {{ holds: Hold[], plan: Plan, moved: GateRun['moved'],
  *   mainHolder: GateRun['mainHolder'] }} record What the gate-runs line says:
  *   each lock held, the plan of the last chain run (the early plan until then),
- *   why it moved, and what an `app` gate was told of the gate lock.
+ *   why it moved, and what an `app` gate was told of the gate lock, or `cold`.
  */
 
 /**
@@ -589,17 +590,21 @@ async function takeFirstLock({
   });
   const kind = laneKind(record.plan);
   if (kind === 'small') return queueOn(lanePipe, kind);
-  // The lane's cap for an app gate allows for warm caches only.
-  if (kind === 'app' && cachesWarm({ worktree, cwd: process.cwd() })) {
-    const holder = holderOf(mainPipe, worktree, ticket('main'));
-    const tried = await tryMainLock(mainPipe, holder);
-    record.mainHolder = mainHolderOf(tried);
-    const route = appRoute(tried);
-    if (route === 'hold') {
-      const lock = recordHold(tried.lock, mainPipe, 'main', record.holds);
-      return { pipe: mainPipe, lock };
+  if (kind === 'app') {
+    // The lane's cap for an app gate allows for warm caches only.
+    if (cachesWarm({ worktree, cwd: process.cwd() })) {
+      const holder = holderOf(mainPipe, worktree, ticket('main'));
+      const tried = await tryMainLock(mainPipe, holder);
+      record.mainHolder = mainHolderOf(tried);
+      const route = appRoute(tried);
+      if (route === 'hold') {
+        const lock = recordHold(tried.lock, mainPipe, 'main', record.holds);
+        return { pipe: mainPipe, lock };
+      }
+      if (route === 'lane') return queueOn(lanePipe, kind);
+    } else {
+      record.mainHolder = 'cold';
     }
-    if (route === 'lane') return queueOn(lanePipe, kind);
   }
   return queueOn(mainPipe, 'main');
 }
@@ -702,7 +707,7 @@ async function runOnMain(run, held, planned) {
  * there when the plan still takes the lane, as the kind the plan is now. Gives
  * the chain's exit code, or why the gate has to move to the gate lock: before
  * any chain (the plan no longer fits, or its caches are cold), or after an
- * `app` chain that asked to leave or that its cap stopped.
+ * `app` chain that failed having asked to leave, or that its cap stopped.
  *
  * @param {QueuedRun} run
  * @param {Held} held Holds the lane.
@@ -743,6 +748,9 @@ async function runInLane(run, held, planned) {
       move: `the app gate hit the ${minutes} min hold cap in the small lane`,
     };
   }
+  // gate-select exits 1 once it has written a request, and the chain stops
+  // there, so one that passed asked nothing: a request on file is an old one.
+  if (code === 0) return { code };
   const request = readLeaveRequest();
   if (request === null) return { code };
   return {
@@ -840,25 +848,27 @@ async function runQueued(run) {
  * 2. Otherwise the gate takes a first lock (takeFirstLock), by what laneKind
  *    says it is. A `small` one queues for the small lane and a `main` one for
  *    the gate lock. An `app` one whose caches are cold queues for the gate
- *    lock too. A warm one tries that lock once (tryGateLock, which never
- *    waits) and holds it when it is free. Held by a full gate, a branch gate,
- *    or one that does not say what it is, it queues for the lane, and stays in
- *    that line even if the gate lock frees; held by any other, it queues for
- *    the gate lock. Once it holds a lock the plan is made again, since a wait
- *    of up to 120 min can leave the first one stale. If the changes now leave
- *    nothing to check, the run seals and gives the lock back.
+ *    lock too, and its ledger line says `cold`. A warm one tries that lock
+ *    once (tryGateLock, which never waits) and holds it when it is free. Held
+ *    by a full gate, a branch gate, or one that does not say what it is, it
+ *    queues for the lane, and stays in that line even if the gate lock frees;
+ *    held by any other, it queues for the gate lock. Once it holds a lock the
+ *    plan is made again, since a wait of up to 120 min can leave the first one
+ *    stale. If the changes now leave nothing to check, the run seals and gives
+ *    the lock back.
  * 3. The move. A gate in the lane moves to the gate lock when its new plan no
  *    longer takes the lane (or is `app` and the caches are cold), and, for an
- *    `app` chain, when the chain asked to leave (gate-select's request, one it
- *    cannot read included) or was killed at the hold cap with the kill
- *    confirmed. An unconfirmed kill ends the run with exit 1: the old chain may
- *    still run in this worktree. A move gives the lane back first, and only
- *    then queues for the gate lock, where it plans again (and seals there,
- *    should nothing be left to check) and runs the chain from the start. The
- *    lane is never held while the gate waits for the gate lock: sync-deps
- *    holds the gate lock while it waits for the lane, so the other order
- *    could leave each waiting for the other. A gate that holds the gate lock
- *    stays there, whatever its plan becomes, and ignores a request to leave.
+ *    `app` chain, when the chain failed having asked to leave (gate-select's
+ *    request, one it cannot read included) or was killed at the hold cap with
+ *    the kill confirmed. An unconfirmed kill ends the run with exit 1: the old
+ *    chain may still run in this worktree. A move gives the lane back first,
+ *    and only then queues for the gate lock, where it plans again (and seals
+ *    there, should nothing be left to check) and runs the chain from the
+ *    start. The lane is never held while the gate waits for the gate lock:
+ *    sync-deps holds the gate lock while it waits for the lane, so the other
+ *    order could leave each waiting for the other. A gate that holds the gate
+ *    lock stays there, whatever its plan becomes, and ignores a request to
+ *    leave.
  *    The second wait has its own 120 min cap. Before it, the lane wait is
  *    usually seconds; at worst one `npm ci` (up to its 75 min hold cap) plus
  *    up to 5 min for each small gate queued ahead, or 8 for each `app` one.
@@ -887,11 +897,11 @@ async function runQueued(run) {
  *    one line to the gate-runs ledger as its run returns or throws, with the
  *    commit checked out then, each lock it held and, under the ones a chain
  *    ran, its cap, its time-limit failures and its other failures, and why it
- *    moved (`moved`) and what an `app` gate was told of the gate lock
- *    (`mainHolder`). A gate killed first (Ctrl+C while queued, or a closed
- *    terminal) adds none, nor
- *    does one refused its worktree, or sealed with nothing to check before it
- *    queued. Neither record can change the exit code.
+ *    moved (`moved`) and what an `app` gate was told of the gate lock, or that
+ *    its caches were cold (`mainHolder`). A gate killed first (Ctrl+C while
+ *    queued, or a closed terminal) adds none, nor does one refused its
+ *    worktree, or sealed with nothing to check before it queued. Neither
+ *    record can change the exit code.
  *
  * The lock rules (R6): each lock is the OS's, tied to this process, so it is
  * freed however the process ends. Even so, a lock is given back as soon as the

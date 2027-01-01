@@ -104,15 +104,18 @@ import {
   setupScratchGit,
 } from './scratch-git.fixtures.mjs';
 
-// Wraps the real rmSync and renameSync, so every other test here deletes and
-// renames for real. The clearCaches tests and the ledger's rotation tests
-// queue one call (mockImplementationOnce) to see what it asks of the file
-// system, and to fail the way a file another process holds open, or has just
-// moved, does, which a real disk won't do on demand.
+// Wraps the real rmSync, renameSync and readdirSync, so every other test here
+// deletes, renames and lists for real. The clearCaches tests and the ledger's
+// rotation tests queue one call (mockImplementationOnce) to see what it asks of
+// the file system, and to fail the way a file another process holds open, or
+// has just moved, does, which a real disk won't do on demand. One warm-stamp
+// test makes every listing fail, as on a machine with no install above the
+// temp folder.
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
+    readdirSync: vi.fn(actual.readdirSync),
     renameSync: vi.fn(actual.renameSync),
     rmSync: vi.fn(actual.rmSync),
   };
@@ -781,8 +784,10 @@ describe('the warm stamp', () => {
 
   beforeEach(() => {
     worktree = makeTempDir('review-gate-warm-');
+    // An install: a package (a folder of dot entries alone is none) and npm's
+    // lock file, from before anything a test writes.
+    write(worktree, 'node_modules/made-up/package.json', '{}\n');
     write(worktree, 'node_modules/.package-lock.json', '{}\n');
-    // An install from before anything a test writes.
     installedAt(Date.now() - 60_000);
   });
 
@@ -836,6 +841,81 @@ describe('the warm stamp', () => {
     rmSync(lockFile());
 
     expect(isWarm()).toBe(false);
+  });
+
+  it('is cold when no folder at or above it holds an install', () => {
+    stamp();
+    vi.mocked(readdirSync).mockImplementation(() => {
+      throw Object.assign(new Error('ENOENT: no such file or directory'), {
+        code: 'ENOENT',
+      });
+    });
+    try {
+      expect(isWarm()).toBe(false);
+    } finally {
+      vi.mocked(readdirSync).mockReset();
+    }
+  });
+
+  // A worktree with no install of its own uses the one above it, as Node does.
+  // Both folders are inside the temp folder, since the walk up does not stop
+  // there.
+  describe('in a worktree that uses the install above it', () => {
+    let main = '';
+
+    /** Set when the main checkout's lock file was last written. */
+    const mainInstalledAt = (ms) =>
+      utimesSync(
+        path.join(main, 'node_modules', '.package-lock.json'),
+        ms / 1000,
+        ms / 1000,
+      );
+
+    /** What a worktree with no install of its own may hold. */
+    const OWN_FOLDERS = [
+      ['no node_modules', () => {}],
+      [
+        'only a .vite folder in its node_modules',
+        () => write(worktree, 'node_modules/.vite/made-up.json', '{}\n'),
+      ],
+    ];
+
+    beforeEach(() => {
+      main = makeTempDir('review-gate-warm-main-');
+      write(main, 'node_modules/made-up/package.json', '{}\n');
+      write(main, 'node_modules/.package-lock.json', '{}\n');
+      mainInstalledAt(Date.now() - 60_000);
+      worktree = path.join(main, '.worktrees', 'wt');
+      mkdirSync(worktree, { recursive: true });
+    });
+
+    it.each(OWN_FOLDERS)(
+      'is warm with %s, for an install above older than the stamp',
+      (_what, own) => {
+        own();
+        stamp();
+
+        expect(isWarm()).toBe(true);
+      },
+    );
+
+    it.each(OWN_FOLDERS)(
+      'is cold with %s, for an install above newer than the stamp',
+      (_what, own) => {
+        own();
+        stamp();
+        mainInstalledAt(Date.now() + 60_000);
+
+        expect(isWarm()).toBe(false);
+      },
+    );
+
+    it('is cold when its own node_modules holds a package and no .package-lock.json', () => {
+      write(worktree, 'node_modules/made-up/package.json', '{}\n');
+      stamp();
+
+      expect(isWarm()).toBe(false);
+    });
   });
 
   it.each([
