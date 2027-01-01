@@ -1935,7 +1935,13 @@ class Run:
             pending = fills.pending_sessions(plan.fill_check, started.eligible)
         except BaseException as failure:
             fill_error = type(failure).__name__
-            if not isinstance(failure, fills.FillsUnavailable):
+            if isinstance(failure, fills.FillsUnavailable):
+                # The record keeps the type alone, so the reason goes to stderr, as
+                # `_code_check`'s does.
+                with suppress(Exception):  # the line must not cost the finish
+                    why = _quoted(str(failure), _MESSAGE_LIMIT, self._secrets)
+                    _say(f"the fill check is unavailable: {why}")
+            else:
                 # The type only: a driver's own text can hold the database URL.
                 why = f"the fill check could not run: {fill_error}"
                 self._mark_late(error, fill_error, why)
@@ -1949,7 +1955,7 @@ class Run:
         )
         stuck = forward.stuck(pending, started.eligible)
         for session in stuck:
-            after = sum(later > session for later in started.eligible)
+            after = forward.sessions_after(session, started.eligible)
             with suppress(Exception):  # the line must not cost the finish
                 _say(
                     f"{session.isoformat()} has fires not settled {after} sessions "

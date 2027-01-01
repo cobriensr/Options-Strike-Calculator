@@ -178,6 +178,18 @@ def test_notice_is_due_once_then_overdue_then_none() -> None:
     assert {count: forward.notice_for(count, 40) for count in expected} == expected
 
 
+def test_sessions_after_counts_the_eligible_sessions_that_follow() -> None:
+    eligible = some_days(12)
+    before_all = eligible[0] - timedelta(days=1)
+
+    counted = [
+        forward.sessions_after(day, eligible)
+        for day in (before_all, eligible[0], eligible[2], eligible[-1])
+    ]
+
+    assert counted == [12, 11, 9, 0]
+
+
 def test_stuck_counts_sessions_closed_after() -> None:
     eligible = some_days(12)
     first, second, third = eligible[:3]

@@ -835,8 +835,8 @@ def test_a_set_is_read_by_date_whatever_order_the_rows_came_in(short):
 # ── the finish: the fill check ──────────────────────────────────────────────
 
 
-def test_a_fill_check_outage_ends_incomplete_with_its_type(short, fill_stub):
-    fill_stub.error = fills.FillsUnavailable("the fill check could not run: made up")
+def test_a_fill_check_outage_ends_incomplete_with_its_type(short, fill_stub, capsys):
+    fill_stub.error = fills.FillsUnavailable("DATABASE_URL is not set")
 
     with forward_run() as run:
         record_both(run)
@@ -846,6 +846,28 @@ def test_a_fill_check_outage_ends_incomplete_with_its_type(short, fill_stub):
     assert finish["forward"]["fill_error"] == "FillsUnavailable"
     assert (finish["forward"]["pending"], finish["forward"]["stuck"]) == ([], [])
     assert daily_key(run) in short.fake.objects
+    # The record holds the type alone, so the reason is printed.
+    err = capsys.readouterr().err
+    assert [line for line in err.splitlines() if "fill check" in line] == [
+        "research-ledger: the fill check is unavailable: 'DATABASE_URL is not set'"
+    ]
+
+
+def test_an_outage_reason_that_holds_a_secret_is_not_printed(
+    short, fill_stub, monkeypatch, capsys
+):
+    fill_stub.error = fills.FillsUnavailable("lost made-up-secret-value")
+
+    with forward_run() as run:
+        record_both(run)
+        monkeypatch.setattr(
+            "research_ledger.redact.secret_values",
+            lambda: {"made-up-secret-value": "MADE_UP_TOKEN"},
+        )
+
+    err = capsys.readouterr().err
+    assert "<text holding the value of MADE_UP_TOKEN>" in err
+    assert "made-up-secret-value" not in err
 
 
 def test_any_other_fill_check_error_ends_error_not_abandoned(short, fill_stub):
@@ -932,14 +954,27 @@ def test_stuck_sessions_are_listed_and_printed(short, fill_stub, capsys):
     ]
 
 
-def test_a_stuck_line_that_cannot_print_does_not_cost_the_record(
-    short, fill_stub, monkeypatch
+@pytest.mark.parametrize(
+    ("marker", "outcome"),
+    [
+        pytest.param("(stuck)", {"pending": (ELIGIBLE[0],)}, id="stuck"),
+        pytest.param(
+            "the fill check is unavailable",
+            {"error": fills.FillsUnavailable("made up")},
+            id="outage",
+        ),
+    ],
+)
+def test_a_line_that_cannot_print_does_not_cost_the_record(
+    short, monkeypatch, marker, outcome
 ):
-    fill_stub.pending = (ELIGIBLE[0],)
+    monkeypatch.setattr(fills, "pending_sessions", FillStub(**outcome))
     say = ledger._say
+    lost: list[str] = []
 
     def broken(text: str) -> None:
-        if "(stuck)" in text:
+        if marker in text:
+            lost.append(text)
             raise OSError("made-up")
         say(text)
 
@@ -949,8 +984,8 @@ def test_a_stuck_line_that_cannot_print_does_not_cost_the_record(
         record_both(run)
 
     finish = finish_of(short)
-    assert finish["status"] == "incomplete"
-    assert finish["forward"]["stuck"] == ["2027-01-12"]
+    assert len(lost) == 1
+    assert (finish["status"], finish["error"]) == ("incomplete", None)
 
 
 # ── the finish: gaps ────────────────────────────────────────────────────────
@@ -1067,6 +1102,19 @@ def test_a_body_error_still_ends_error(counted, planned, raised, status):
     assert finish["status"] == status
     assert finish["error"]["type"] == type(raised).__name__
     assert finish["forward"]["candidates"][0]["state"] == "growing"
+
+
+def test_a_body_error_wins_over_a_failing_fill_check(short, fill_stub):
+    fill_stub.error = RuntimeError("made-up")
+
+    with pytest.raises(ValueError):
+        with forward_run() as run:
+            record_both(run)
+            raise ValueError("made-up")
+
+    finish = finish_of(short)
+    assert (finish["status"], finish["error"]["type"]) == ("error", "ValueError")
+    assert finish["forward"]["fill_error"] == "RuntimeError"
 
 
 def test_a_cause_marked_earlier_still_ends_error(counted, planned, fill_stub):

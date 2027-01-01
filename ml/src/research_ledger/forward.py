@@ -198,11 +198,16 @@ def notice_for(eligible: int, n_sessions: int) -> Notice | None:
     return "due" if eligible == n_sessions else None
 
 
+def sessions_after(day: date, eligible: Sequence[date]) -> int:
+    """How many sessions of `eligible` come after `day`."""
+    return sum(later > day for later in eligible)
+
+
 def stuck(pending: Collection[date], eligible: Sequence[date]) -> tuple[date, ...]:
     """The `pending` sessions that at least `STUCK_AFTER_SESSIONS` sessions of
     `eligible` come after, in order."""
     return tuple(
         day
         for day in sorted(pending)
-        if sum(later > day for later in eligible) >= STUCK_AFTER_SESSIONS
+        if sessions_after(day, eligible) >= STUCK_AFTER_SESSIONS
     )
