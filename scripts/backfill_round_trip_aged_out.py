@@ -138,11 +138,13 @@ JUDGE_MIN = 100  # covered valued fires that judge one hour
 DOCKED_MIN = 50  # docked judged fires that (b) needs
 REF_MIN = 30  # covered valued fires of each reference day in an hour it judges
 SB_JUDGE_MIN = 30  # covered valued Silent Boom alerts for V5
-# A reference day lies in this window, both ends in. 05-18 is the first weekday the
-# round-trip cron ran: scripts/backfill_round_trip_score.py filled the days before
-# it from the same UW tapes, so as references they would check the recompute against
-# itself. uw-stream's handler base changed the night of 10-26, and the target days
-# are older than that.
+# A reference day lies in this window, both ends in. 05-18 is the first weekday after
+# the round-trip cron landed (a4272987f, Sat 05-16), and its 24 h floor means no
+# earlier row holds a cron value. Values before 05-18 come from the one-off
+# scripts/backfill_round_trip_score.py (dte <= 7 rows with post-fire prints, feature
+# file ending 05-15), so as references they would check the recompute against itself.
+# uw-stream's handler base changed the night of 10-26, and the target days are older
+# than that.
 REFERENCE_FIRST = date(2026, 5, 18)
 REFERENCE_LAST = date(2026, 10, 26)
 # The days this repair fills: their own NULL rows rule them out as references.
