@@ -17,6 +17,7 @@ import {
   DEFAULT_SPX_SPY_RATIO,
 } from '../constants';
 import type { StrikeResult } from '../types';
+import { everyRow } from './helpers/delta-rows';
 
 // ── snapToIncrement ────────────────────────────────────────────
 
@@ -308,8 +309,7 @@ describe('calcAllDeltas', () => {
 
   it('valid rows have non-error properties', () => {
     const rows = calcAllDeltas(spot, sigma, T);
-    for (const row of rows) {
-      if ('error' in row) continue;
+    for (const row of everyRow(rows)) {
       expect(row.putStrike).toBeLessThan(spot);
       expect(row.callStrike).toBeGreaterThan(spot);
       expect(row.putPremium).toBeGreaterThanOrEqual(0);
@@ -327,8 +327,7 @@ describe('calcAllDeltas', () => {
 
   it('snapped strikes are multiples of STRIKE_INCREMENT', () => {
     const rows = calcAllDeltas(spot, sigma, T);
-    for (const row of rows) {
-      if ('error' in row) continue;
+    for (const row of everyRow(rows)) {
       expect(row.putSnapped % DEFAULTS.STRIKE_INCREMENT).toBe(0);
       expect(row.callSnapped % DEFAULTS.STRIKE_INCREMENT).toBe(0);
     }
@@ -336,8 +335,7 @@ describe('calcAllDeltas', () => {
 
   it('distances and percentages are consistent', () => {
     const rows = calcAllDeltas(spot, sigma, T);
-    for (const row of rows) {
-      if ('error' in row) continue;
+    for (const row of everyRow(rows)) {
       expect(row.putDistance).toBeCloseTo(spot - row.putStrike, 2);
       expect(row.callDistance).toBeCloseTo(row.callStrike - spot, 2);
       const expectedPutPct = ((spot - row.putStrike) / spot) * 100;
@@ -347,8 +345,7 @@ describe('calcAllDeltas', () => {
 
   it('IV acceleration multiplier is consistent', () => {
     const rows = calcAllDeltas(spot, sigma, T);
-    for (const row of rows) {
-      if ('error' in row) continue;
+    for (const row of everyRow(rows)) {
       expect(row.ivAccelMult).toBeGreaterThanOrEqual(1);
       expect(row.ivAccelMult).toBeLessThanOrEqual(DEFAULTS.IV_ACCEL_MAX);
     }
@@ -388,8 +385,7 @@ describe('calcAllDeltas', () => {
 
   it('never produces NaN strikes for valid inputs (regression)', () => {
     const rows = calcAllDeltas(spot, sigma, T);
-    for (const row of rows) {
-      if ('error' in row) continue;
+    for (const row of everyRow(rows)) {
       expect(Number.isFinite(row.putStrike)).toBe(true);
       expect(Number.isFinite(row.callStrike)).toBe(true);
       expect(Number.isFinite(row.putPremium)).toBe(true);

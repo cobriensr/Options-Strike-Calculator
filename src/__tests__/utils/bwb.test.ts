@@ -22,7 +22,7 @@ import {
 } from '../../utils/bwb';
 import { adjustPoPForKurtosis } from '../../utils/iron-condor';
 import { snapToIncrement } from '../../utils/strikes';
-import { rowAtDelta } from '../helpers/delta-rows';
+import { everyRow, rowAtDelta } from '../helpers/delta-rows';
 
 const spot = 5800;
 const sigma = 0.2;
@@ -123,8 +123,7 @@ describe('buildPutBWB', () => {
   });
 
   it('works across all deltas', () => {
-    for (const row of rows) {
-      if ('error' in row) continue;
+    for (const row of everyRow(rows)) {
       const bwb = buildPutBWB(row, 20, 40, spot, T);
       expect(bwb.longFarStrike).toBeLessThan(bwb.shortStrike);
       expect(bwb.shortStrike).toBeLessThan(bwb.longNearStrike);
@@ -232,8 +231,7 @@ describe('buildCallBWB', () => {
   });
 
   it('works across all deltas', () => {
-    for (const row of rows) {
-      if ('error' in row) continue;
+    for (const row of everyRow(rows)) {
       const bwb = buildCallBWB(row, 20, 40, spot, T);
       expect(bwb.longNearStrike).toBeLessThan(bwb.shortStrike);
       expect(bwb.shortStrike).toBeLessThan(bwb.longFarStrike);
@@ -640,7 +638,7 @@ describe('BWB branch edge cases', () => {
 
   // ── FE-MATH-004: maxLoss clamped to 0 for non-losing structures ────
 
-  it('FE-MATH-004: clamps maxLoss to 0 for symmetric put butterfly with positive credit', () => {
+  it('FE-MATH-004: symmetric put butterfly maxLoss is the debit paid, 0 on a rounding-noise credit', () => {
     const d10 = getD10();
     // Symmetric butterfly (narrowWidth === wideWidth). When netCredit > 0,
     // the deep-wing payoff is `narrow - wide + netCredit = netCredit > 0`,
@@ -648,19 +646,41 @@ describe('BWB branch edge cases', () => {
     // maxLoss (`-netCredit`), which displayed as "-$X" in the red Max Loss
     // column. Post-clamp the field is exactly 0.
     const bwb = buildPutBWB(d10, 25, 25, spot, T);
-    expect(bwb.maxLoss).toBeGreaterThanOrEqual(0);
-    if (bwb.netCredit > 0) {
-      expect(bwb.maxLoss).toBe(0);
-    }
+    expect(bwb.netCredit).toBeLessThan(0);
+    expect(bwb.maxLoss).toBeCloseTo(-bwb.netCredit, 8);
+
+    // The expiry payoff is never negative, so exact pricing never leaves a
+    // credit. Rounding does: with every leg far in the money the three
+    // premiums miss cancelling by about 1e-12, and only the clamp keeps
+    // maxLoss from being that much below 0.
+    const deep = buildPutBWB(
+      { ...d10, putSnapped: 6320, putSigma: 0.25 },
+      25,
+      25,
+      spot,
+      T,
+    );
+    expect(deep.netCredit).toBeGreaterThan(0);
+    expect(deep.netCredit).toBeLessThan(1e-9);
+    expect(deep.maxLoss).toBe(0);
   });
 
-  it('FE-MATH-004: clamps maxLoss to 0 for symmetric call butterfly with positive credit', () => {
+  it('FE-MATH-004: symmetric call butterfly maxLoss is the debit paid, 0 on a rounding-noise credit', () => {
     const d10 = getD10();
     const bwb = buildCallBWB(d10, 25, 25, spot, T);
-    expect(bwb.maxLoss).toBeGreaterThanOrEqual(0);
-    if (bwb.netCredit > 0) {
-      expect(bwb.maxLoss).toBe(0);
-    }
+    expect(bwb.netCredit).toBeLessThan(0);
+    expect(bwb.maxLoss).toBeCloseTo(-bwb.netCredit, 8);
+
+    const deep = buildCallBWB(
+      { ...d10, callSnapped: 5325, callSigma: 0.25 },
+      25,
+      25,
+      spot,
+      T,
+    );
+    expect(deep.netCredit).toBeGreaterThan(0);
+    expect(deep.netCredit).toBeLessThan(1e-9);
+    expect(deep.maxLoss).toBe(0);
   });
 
   it('FE-MATH-004: clamps maxLoss to 0 when wide < narrow (inverted BWB)', () => {

@@ -692,15 +692,10 @@ describe('integration: three-mode divergence', () => {
       result.vol.leaderboard[0]?.strike,
     );
 
-    // If the OI target is picked, it's 6800; if VOL target is picked,
-    // it's 6770. Either may be null if the composite doesn't clear the
-    // LOW threshold, but the leaderboard rank order is the guarantee.
-    if (result.oi.target) {
-      expect(result.oi.target.strike).toBe(6800);
-    }
-    if (result.vol.target) {
-      expect(result.vol.target.strike).toBe(6770);
-    }
+    // Both composites clear the LOW threshold on this fixture, so both
+    // targets are picked: 6800 from OI and 6770 from VOL.
+    expect(result.oi.target?.strike).toBe(6800);
+    expect(result.vol.target?.strike).toBe(6770);
 
     // All three modes return valid TargetScore objects (never throw,
     // never undefined).

@@ -8,10 +8,8 @@ import {
   calcPoP,
   calcSpreadPoP,
   calcScaledSkew,
-  isStrikeError,
 } from '../../utils/calculator';
-import type { DeltaRow } from '../../types';
-import { rowAtDelta } from '../helpers/delta-rows';
+import { everyRow, rowAtDelta, strikesOrThrow } from '../helpers/delta-rows';
 
 describe('Skew: put IV adjustment', () => {
   const spot = 5800;
@@ -19,51 +17,41 @@ describe('Skew: put IV adjustment', () => {
   const T = calcTimeToExpiry(3);
 
   it('skew = 0 gives symmetric strikes', () => {
-    const r = calcStrikes(spot, sigma, T, 10, 0);
-    if (!isStrikeError(r)) {
-      const putDist = spot - r.putStrike;
-      const callDist = r.callStrike - spot;
-      expect(Math.abs(putDist - callDist)).toBeLessThan(spot * 0.005);
-    }
+    const r = strikesOrThrow(calcStrikes(spot, sigma, T, 10, 0));
+    const putDist = spot - r.putStrike;
+    const callDist = r.callStrike - spot;
+    expect(Math.abs(putDist - callDist)).toBeLessThan(spot * 0.005);
   });
 
   it('positive skew pushes put further OTM than call', () => {
-    const r = calcStrikes(spot, sigma, T, 10, 0.05);
-    if (!isStrikeError(r)) {
-      const putDist = spot - r.putStrike;
-      const callDist = r.callStrike - spot;
-      expect(putDist).toBeGreaterThan(callDist);
-    }
+    const r = strikesOrThrow(calcStrikes(spot, sigma, T, 10, 0.05));
+    const putDist = spot - r.putStrike;
+    const callDist = r.callStrike - spot;
+    expect(putDist).toBeGreaterThan(callDist);
   });
 
   it('higher skew = wider put distance', () => {
-    const low = calcStrikes(spot, sigma, T, 10, 0.02);
-    const high = calcStrikes(spot, sigma, T, 10, 0.08);
-    if (!isStrikeError(low) && !isStrikeError(high)) {
-      const lowPutDist = spot - low.putStrike;
-      const highPutDist = spot - high.putStrike;
-      expect(highPutDist).toBeGreaterThan(lowPutDist);
-    }
+    const low = strikesOrThrow(calcStrikes(spot, sigma, T, 10, 0.02));
+    const high = strikesOrThrow(calcStrikes(spot, sigma, T, 10, 0.08));
+    const lowPutDist = spot - low.putStrike;
+    const highPutDist = spot - high.putStrike;
+    expect(highPutDist).toBeGreaterThan(lowPutDist);
   });
 
   it('higher skew = narrower call distance', () => {
-    const low = calcStrikes(spot, sigma, T, 10, 0.02);
-    const high = calcStrikes(spot, sigma, T, 10, 0.08);
-    if (!isStrikeError(low) && !isStrikeError(high)) {
-      const lowCallDist = low.callStrike - spot;
-      const highCallDist = high.callStrike - spot;
-      expect(highCallDist).toBeLessThan(lowCallDist);
-    }
+    const low = strikesOrThrow(calcStrikes(spot, sigma, T, 10, 0.02));
+    const high = strikesOrThrow(calcStrikes(spot, sigma, T, 10, 0.08));
+    const lowCallDist = low.callStrike - spot;
+    const highCallDist = high.callStrike - spot;
+    expect(highCallDist).toBeLessThan(lowCallDist);
   });
 
   it('skew works across all deltas', () => {
     const rows = calcAllDeltas(spot, sigma, T, 0.03);
-    for (const row of rows) {
-      if (!('error' in row)) {
-        const putDist = spot - row.putStrike;
-        const callDist = row.callStrike - spot;
-        expect(putDist).toBeGreaterThan(callDist);
-      }
+    for (const row of everyRow(rows)) {
+      const putDist = spot - row.putStrike;
+      const callDist = row.callStrike - spot;
+      expect(putDist).toBeGreaterThan(callDist);
     }
   });
 });
@@ -75,43 +63,43 @@ describe('Independent put/call skew', () => {
 
   it('callSkewOverride = 0 makes calls symmetric (no call skew)', () => {
     const rows = calcAllDeltas(spot, sigma, T, 0.05, 10, 0);
-    for (const row of rows) {
-      if (!('error' in row)) {
-        // Put side has skew, call side has none
-        // Call sigma should be close to base sigma (no skew reduction)
-        const accelSigma = sigma * row.ivAccelMult;
-        expect(row.callSigma).toBeCloseTo(accelSigma, 4);
-      }
+    for (const row of everyRow(rows)) {
+      // Put side has skew, call side has none
+      // Call sigma should be close to base sigma (no skew reduction)
+      const accelSigma = sigma * row.ivAccelMult;
+      expect(row.callSigma).toBeCloseTo(accelSigma, 4);
     }
   });
 
   it('independent call skew produces different call strikes than shared skew', () => {
-    const shared = calcStrikes(spot, sigma, T, 10, 0.05);
-    const independent = calcStrikes(spot, sigma, T, 10, 0.05, 0.01);
-    if (!isStrikeError(shared) && !isStrikeError(independent)) {
-      // Same put strikes (put skew unchanged)
-      expect(independent.putStrike).toBe(shared.putStrike);
-      // Different call strikes (call skew changed)
-      expect(independent.callStrike).not.toBe(shared.callStrike);
-    }
+    const shared = strikesOrThrow(calcStrikes(spot, sigma, T, 10, 0.05));
+    const independent = strikesOrThrow(
+      calcStrikes(spot, sigma, T, 10, 0.05, 0.01),
+    );
+    // Same put strikes (put skew unchanged)
+    expect(independent.putStrike).toBe(shared.putStrike);
+    // Different call strikes (call skew changed)
+    expect(independent.callStrike).not.toBe(shared.callStrike);
   });
 
   it('higher independent call skew moves call strike closer to spot', () => {
-    const lowCallSkew = calcStrikes(spot, sigma, T, 10, 0.05, 0.01);
-    const highCallSkew = calcStrikes(spot, sigma, T, 10, 0.05, 0.08);
-    if (!isStrikeError(lowCallSkew) && !isStrikeError(highCallSkew)) {
-      // Higher call skew → lower callSigma → call strike closer to spot
-      expect(highCallSkew.callStrike).toBeLessThan(lowCallSkew.callStrike);
-    }
+    const lowCallSkew = strikesOrThrow(
+      calcStrikes(spot, sigma, T, 10, 0.05, 0.01),
+    );
+    const highCallSkew = strikesOrThrow(
+      calcStrikes(spot, sigma, T, 10, 0.05, 0.08),
+    );
+    // Higher call skew → lower callSigma → call strike closer to spot
+    expect(highCallSkew.callStrike).toBeLessThan(lowCallSkew.callStrike);
   });
 
   it('omitting callSkewOverride preserves original behavior', () => {
-    const original = calcStrikes(spot, sigma, T, 10, 0.05);
-    const withUndefined = calcStrikes(spot, sigma, T, 10, 0.05, undefined);
-    if (!isStrikeError(original) && !isStrikeError(withUndefined)) {
-      expect(withUndefined.putStrike).toBe(original.putStrike);
-      expect(withUndefined.callStrike).toBe(original.callStrike);
-    }
+    const original = strikesOrThrow(calcStrikes(spot, sigma, T, 10, 0.05));
+    const withUndefined = strikesOrThrow(
+      calcStrikes(spot, sigma, T, 10, 0.05, undefined),
+    );
+    expect(withUndefined.putStrike).toBe(original.putStrike);
+    expect(withUndefined.callStrike).toBe(original.callStrike);
   });
 });
 
@@ -122,36 +110,28 @@ describe('calcAllDeltas: SPY snapped strikes', () => {
 
   it('includes putSpySnapped and callSpySnapped', () => {
     const rows = calcAllDeltas(spot, sigma, T, 0, 10);
-    for (const row of rows) {
-      if (!('error' in row)) {
-        expect(row.putSpySnapped).toBeDefined();
-        expect(row.callSpySnapped).toBeDefined();
-      }
+    for (const row of everyRow(rows)) {
+      expect(row.putSpySnapped).toBeDefined();
+      expect(row.callSpySnapped).toBeDefined();
     }
   });
 
   it('SPY snapped values are multiples of $0.50', () => {
     const rows = calcAllDeltas(spot, sigma, T, 0, 10);
-    for (const row of rows) {
-      if (!('error' in row)) {
-        // Multiply by 2 and check integer (e.g. 580.0 → 1160, 580.5 → 1161)
-        expect(Number.isInteger(row.putSpySnapped * 2)).toBe(true);
-        expect(Number.isInteger(row.callSpySnapped * 2)).toBe(true);
-      }
+    for (const row of everyRow(rows)) {
+      // Multiply by 2 and check integer (e.g. 580.0 → 1160, 580.5 → 1161)
+      expect(Number.isInteger(row.putSpySnapped * 2)).toBe(true);
+      expect(Number.isInteger(row.callSpySnapped * 2)).toBe(true);
     }
   });
 
   it('SPY snapped values respect the ratio', () => {
     const ratio = 10.02;
     const rows = calcAllDeltas(spot, sigma, T, 0, ratio);
-    for (const row of rows) {
-      if (!('error' in row)) {
-        // SPY snapped should be within $0.25 of raw SPY (half-dollar rounding)
-        const rawPutSpy = row.putStrike / ratio;
-        expect(Math.abs(row.putSpySnapped - rawPutSpy)).toBeLessThanOrEqual(
-          0.25,
-        );
-      }
+    for (const row of everyRow(rows)) {
+      // SPY snapped should be within $0.25 of raw SPY (half-dollar rounding)
+      const rawPutSpy = row.putStrike / ratio;
+      expect(Math.abs(row.putSpySnapped - rawPutSpy)).toBeLessThanOrEqual(0.25);
     }
   });
 });
@@ -249,10 +229,9 @@ describe('calcAllDeltas: Greeks (actual delta & gamma)', () => {
   const sigma = 0.2;
   const T = calcTimeToExpiry(4);
   const rows = calcAllDeltas(spot, sigma, T, 0.03, 10);
-  const validRows = rows.filter((r): r is DeltaRow => !('error' in r));
 
   it('actual delta is close to target delta', () => {
-    for (const r of validRows) {
+    for (const r of everyRow(rows)) {
       // Snapping shifts the strike, so actual delta won't match exactly
       // but should be within a few delta points
       expect(r.putActualDelta * 100).toBeGreaterThan(r.delta * 0.3);
@@ -263,27 +242,27 @@ describe('calcAllDeltas: Greeks (actual delta & gamma)', () => {
   });
 
   it('all gammas are positive', () => {
-    for (const r of validRows) {
+    for (const r of everyRow(rows)) {
       expect(r.putGamma).toBeGreaterThan(0);
       expect(r.callGamma).toBeGreaterThan(0);
     }
   });
 
   it('higher delta (closer to ATM) → higher gamma', () => {
-    const d5 = validRows.find((r) => r.delta === 5)!;
-    const d20 = validRows.find((r) => r.delta === 20)!;
+    const d5 = rowAtDelta(rows, 5);
+    const d20 = rowAtDelta(rows, 20);
     expect(d20.putGamma).toBeGreaterThan(d5.putGamma);
     expect(d20.callGamma).toBeGreaterThan(d5.callGamma);
   });
 
   it('put delta + call delta < 1 (both are OTM)', () => {
-    for (const r of validRows) {
+    for (const r of everyRow(rows)) {
       expect(r.putActualDelta + r.callActualDelta).toBeLessThan(1);
     }
   });
 
   it('with skew, put and call deltas differ for same target delta', () => {
-    for (const r of validRows) {
+    for (const r of everyRow(rows)) {
       // Skew makes put sigma higher and call sigma lower
       // so the actual deltas won't be exactly symmetric
       // Use 4 decimal places — at far OTM the difference is small but nonzero
@@ -292,15 +271,15 @@ describe('calcAllDeltas: Greeks (actual delta & gamma)', () => {
   });
 
   it('all thetas are negative (time decay)', () => {
-    for (const r of validRows) {
+    for (const r of everyRow(rows)) {
       expect(r.putTheta).toBeLessThan(0);
       expect(r.callTheta).toBeLessThan(0);
     }
   });
 
   it('higher delta (closer to ATM) → larger theta magnitude', () => {
-    const d5 = validRows.find((r) => r.delta === 5)!;
-    const d20 = validRows.find((r) => r.delta === 20)!;
+    const d5 = rowAtDelta(rows, 5);
+    const d20 = rowAtDelta(rows, 20);
     expect(Math.abs(d20.putTheta)).toBeGreaterThan(Math.abs(d5.putTheta));
     expect(Math.abs(d20.callTheta)).toBeGreaterThan(Math.abs(d5.callTheta));
   });
@@ -368,8 +347,7 @@ describe('buildIronCondor', () => {
   });
 
   it('works across all deltas', () => {
-    for (const row of rows) {
-      if ('error' in row) continue;
+    for (const row of everyRow(rows)) {
       const ic = buildIronCondor(row, 25, spot, T, 10);
       expect(ic.longPut).toBeLessThan(ic.shortPut);
       expect(ic.shortCall).toBeLessThan(ic.longCall);

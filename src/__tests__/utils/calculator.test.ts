@@ -19,6 +19,7 @@ import {
 } from '../../utils/calculator';
 import { DELTA_OPTIONS, MARKET, getKurtosisFactor } from '../../constants';
 import type { DeltaTarget } from '../../types';
+import { everyRow, strikesOrThrow } from '../helpers/delta-rows';
 
 // ============================================================
 // GOLDEN TEST CASE — March 4th from spec
@@ -47,11 +48,9 @@ describe('Golden test: March 4th 2026 spec example', () => {
   });
 
   it('produces correct 10-delta call strike within ±5 points of spec (6885)', () => {
-    const result = calcStrikes(spot, sigma, T, 10);
-    if (!isStrikeError(result)) {
-      expect(result.callStrike).toBeGreaterThanOrEqual(6880);
-      expect(result.callStrike).toBeLessThanOrEqual(6890);
-    }
+    const result = strikesOrThrow(calcStrikes(spot, sigma, T, 10));
+    expect(result.callStrike).toBeGreaterThanOrEqual(6880);
+    expect(result.callStrike).toBeLessThanOrEqual(6890);
   });
 });
 
@@ -81,19 +80,15 @@ describe('Full test matrix: deltas × times × IV levels', () => {
         const T = calcTimeToExpiry(time.hoursRemaining);
 
         it(`${delta}Δ | ${time.label} | ${iv.label}: put < spot < call`, () => {
-          const result = calcStrikes(spot, iv.sigma, T, delta);
-          if (!isStrikeError(result)) {
-            expect(result.putStrike).toBeLessThan(spot);
-            expect(result.callStrike).toBeGreaterThan(spot);
-          }
+          const result = strikesOrThrow(calcStrikes(spot, iv.sigma, T, delta));
+          expect(result.putStrike).toBeLessThan(spot);
+          expect(result.callStrike).toBeGreaterThan(spot);
         });
 
         it(`${delta}Δ | ${time.label} | ${iv.label}: snapped strikes are multiples of 5`, () => {
-          const result = calcStrikes(spot, iv.sigma, T, delta);
-          if (!isStrikeError(result)) {
-            expect(result.putStrikeSnapped % 5).toBe(0);
-            expect(result.callStrikeSnapped % 5).toBe(0);
-          }
+          const result = strikesOrThrow(calcStrikes(spot, iv.sigma, T, delta));
+          expect(result.putStrikeSnapped % 5).toBe(0);
+          expect(result.callStrikeSnapped % 5).toBe(0);
         });
       }
     }
@@ -110,20 +105,16 @@ describe('Property: structural invariants', () => {
   it('put strike < spot for all deltas', () => {
     const T = calcTimeToExpiry(3);
     for (const d of DELTA_OPTIONS) {
-      const r = calcStrikes(spot, sigma, T, d);
-      if (!isStrikeError(r)) {
-        expect(r.putStrike).toBeLessThan(spot);
-      }
+      const r = strikesOrThrow(calcStrikes(spot, sigma, T, d));
+      expect(r.putStrike).toBeLessThan(spot);
     }
   });
 
   it('call strike > spot for all deltas', () => {
     const T = calcTimeToExpiry(3);
     for (const d of DELTA_OPTIONS) {
-      const r = calcStrikes(spot, sigma, T, d);
-      if (!isStrikeError(r)) {
-        expect(r.callStrike).toBeGreaterThan(spot);
-      }
+      const r = strikesOrThrow(calcStrikes(spot, sigma, T, d));
+      expect(r.callStrike).toBeGreaterThan(spot);
     }
   });
 
@@ -132,50 +123,42 @@ describe('Property: structural invariants', () => {
     let prevWidth = Infinity;
     // Sorted ascending: 5, 8, 10, 12, 15, 20
     for (const d of DELTA_OPTIONS) {
-      const r = calcStrikes(spot, sigma, T, d);
-      if (!isStrikeError(r)) {
-        const width = r.callStrike - r.putStrike;
-        expect(width).toBeLessThan(prevWidth);
-        prevWidth = width;
-      }
+      const r = strikesOrThrow(calcStrikes(spot, sigma, T, d));
+      const width = r.callStrike - r.putStrike;
+      expect(width).toBeLessThan(prevWidth);
+      prevWidth = width;
     }
   });
 
   it('higher sigma = wider strikes', () => {
     const T = calcTimeToExpiry(3);
-    const lowIV = calcStrikes(spot, 0.12, T, 10);
-    const highIV = calcStrikes(spot, 0.35, T, 10);
+    const lowIV = strikesOrThrow(calcStrikes(spot, 0.12, T, 10));
+    const highIV = strikesOrThrow(calcStrikes(spot, 0.35, T, 10));
 
-    if (!isStrikeError(lowIV) && !isStrikeError(highIV)) {
-      const lowWidth = lowIV.callStrike - lowIV.putStrike;
-      const highWidth = highIV.callStrike - highIV.putStrike;
-      expect(highWidth).toBeGreaterThan(lowWidth);
-    }
+    const lowWidth = lowIV.callStrike - lowIV.putStrike;
+    const highWidth = highIV.callStrike - highIV.putStrike;
+    expect(highWidth).toBeGreaterThan(lowWidth);
   });
 
   it('less time remaining = narrower strikes', () => {
     const earlyT = calcTimeToExpiry(6);
     const lateT = calcTimeToExpiry(0.5);
 
-    const early = calcStrikes(spot, sigma, earlyT, 10);
-    const late = calcStrikes(spot, sigma, lateT, 10);
+    const early = strikesOrThrow(calcStrikes(spot, sigma, earlyT, 10));
+    const late = strikesOrThrow(calcStrikes(spot, sigma, lateT, 10));
 
-    if (!isStrikeError(early) && !isStrikeError(late)) {
-      const earlyWidth = early.callStrike - early.putStrike;
-      const lateWidth = late.callStrike - late.putStrike;
-      expect(lateWidth).toBeLessThan(earlyWidth);
-    }
+    const earlyWidth = early.callStrike - early.putStrike;
+    const lateWidth = late.callStrike - late.putStrike;
+    expect(lateWidth).toBeLessThan(earlyWidth);
   });
 
   it('strikes are symmetric around spot (approximately)', () => {
     const T = calcTimeToExpiry(3);
-    const r = calcStrikes(spot, sigma, T, 10);
-    if (!isStrikeError(r)) {
-      const putDist = spot - r.putStrike;
-      const callDist = r.callStrike - spot;
-      // Should be approximately equal (within 1% of spot)
-      expect(Math.abs(putDist - callDist)).toBeLessThan(spot * 0.01);
-    }
+    const r = strikesOrThrow(calcStrikes(spot, sigma, T, 10));
+    const putDist = spot - r.putStrike;
+    const callDist = r.callStrike - spot;
+    // Should be approximately equal (within 1% of spot)
+    expect(Math.abs(putDist - callDist)).toBeLessThan(spot * 0.01);
   });
 });
 
@@ -199,17 +182,12 @@ describe('calcAllDeltas', () => {
   it('SPY values are SPX / 10', () => {
     const T = calcTimeToExpiry(3);
     const rows = calcAllDeltas(5800, 0.2, T);
-    for (const row of rows) {
-      if ('spyPut' in row) {
-        expect(Number.parseFloat(row.spyPut)).toBeCloseTo(
-          row.putStrike / 10,
-          1,
-        );
-        expect(Number.parseFloat(row.spyCall)).toBeCloseTo(
-          row.callStrike / 10,
-          1,
-        );
-      }
+    for (const row of everyRow(rows)) {
+      expect(Number.parseFloat(row.spyPut)).toBeCloseTo(row.putStrike / 10, 1);
+      expect(Number.parseFloat(row.spyCall)).toBeCloseTo(
+        row.callStrike / 10,
+        1,
+      );
     }
   });
 });
@@ -551,20 +529,16 @@ describe('calcAllDeltas: ivAccelMult', () => {
   it('includes ivAccelMult in output rows', () => {
     const T = calcTimeToExpiry(4); // 4 hours remaining
     const rows = calcAllDeltas(5700, 0.2, T, 0.03);
-    for (const row of rows) {
-      if (!('error' in row)) {
-        expect(row.ivAccelMult).toBeGreaterThan(1);
-      }
+    for (const row of everyRow(rows)) {
+      expect(row.ivAccelMult).toBeGreaterThan(1);
     }
   });
 
   it('ivAccelMult is 1.0 at market open', () => {
     const T = calcTimeToExpiry(6.5);
     const rows = calcAllDeltas(5700, 0.2, T, 0.03);
-    for (const row of rows) {
-      if (!('error' in row)) {
-        expect(row.ivAccelMult).toBe(1);
-      }
+    for (const row of everyRow(rows)) {
+      expect(row.ivAccelMult).toBe(1);
     }
   });
 });

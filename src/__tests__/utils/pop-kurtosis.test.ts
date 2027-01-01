@@ -14,7 +14,7 @@ import {
 import { getKurtosisFactor, DEFAULTS } from '../../constants';
 import type { KurtosisPair } from '../../constants';
 import type { DeltaTarget } from '../../types';
-import { rowAtDelta } from '../helpers/delta-rows';
+import { everyRow, rowAtDelta, strikesOrThrow } from '../helpers/delta-rows';
 
 /** Helper: build a symmetric KurtosisPair for tests that don't care about asymmetry */
 const kp = (v: number): KurtosisPair => ({ crash: v, rally: v });
@@ -477,8 +477,7 @@ describe('strike-delta accuracy', () => {
   it('unsnapped strikes produce delta within 15% of target', () => {
     const deltas: DeltaTarget[] = [5, 8, 10, 12, 15, 20];
     for (const d of deltas) {
-      const result = calcStrikes(spot, sigma, T, d, 0);
-      if (isStrikeError(result)) continue;
+      const result = strikesOrThrow(calcStrikes(spot, sigma, T, d, 0));
 
       const putDelta = calcBSDelta(spot, result.putStrike, sigma, T, 'put');
       const callDelta = calcBSDelta(spot, result.callStrike, sigma, T, 'call');
@@ -492,8 +491,7 @@ describe('strike-delta accuracy', () => {
   it('snapped strikes produce delta within 2 delta points of target', () => {
     const deltas: DeltaTarget[] = [5, 10, 15, 20];
     for (const d of deltas) {
-      const result = calcStrikes(spot, sigma, T, d, 0);
-      if (isStrikeError(result)) continue;
+      const result = strikesOrThrow(calcStrikes(spot, sigma, T, d, 0));
 
       const putDelta =
         calcBSDelta(spot, result.putStrikeSnapped, sigma, T, 'put') * 100;
@@ -517,8 +515,7 @@ describe('strike-delta accuracy', () => {
 
   it('strikes at different spot levels maintain delta accuracy', () => {
     for (const s of [4500, 5800, 6500, 7000]) {
-      const result = calcStrikes(s, sigma, T, 10, 0);
-      if (isStrikeError(result)) continue;
+      const result = strikesOrThrow(calcStrikes(s, sigma, T, 10, 0));
 
       const putDelta = calcBSDelta(s, result.putStrike, sigma, T, 'put') * 100;
       const callDelta =
@@ -545,8 +542,7 @@ describe('strike-delta accuracy', () => {
 
   it('calcAllDeltas rows have actual deltas near targets (base sigma)', () => {
     const rows = calcAllDeltas(spot, sigma, T, 0, 10);
-    for (const row of rows) {
-      if ('error' in row) continue;
+    for (const row of everyRow(rows)) {
       const baseSigma = sigma;
       const putDelta =
         calcBSDelta(spot, row.putStrike, baseSigma, T, 'put') * 100;
