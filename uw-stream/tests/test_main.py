@@ -2480,6 +2480,14 @@ def _stub_net_flow_mirror_boot(
     monkeypatch.setattr(main.settings, "ws_channels", channels)
     monkeypatch.setattr(main.settings, "ws_redundant_option_trades", mirrors)
     monkeypatch.setattr(main.settings, "ws_redundant_net_flow", switch)
+    # As ``_build_handlers`` maps them: every net_flow channel shares one handler,
+    # built after the switch it reads is set.
+    net_flow = NetFlowHandler()
+    monkeypatch.setattr(
+        main,
+        "_build_handlers",
+        lambda joined: {ch: net_flow for ch in joined if ch.startswith("net_flow:")},
+    )
     events: list[object] = []
     monkeypatch.setattr(main, "init_sentry", lambda: events.append("init_sentry"))
     monkeypatch.setattr(main, "capture_message", lambda msg, **kw: events.append((msg, kw)))

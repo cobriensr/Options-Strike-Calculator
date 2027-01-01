@@ -193,7 +193,7 @@ def _net_flow_mark(handlers: dict[str, Handler]) -> Callable[[], datetime | None
 def _flow_alerts_mark(handlers: dict[str, Handler]) -> Callable[[], datetime | None] | None:
     """When the flow-alerts handler last wrote a row, as a callable; None if no such channel.
 
-    The handler is found by type, as in ``_net_flow_mark``. The callable reads
+    The handler is found by type, as in ``_net_flow_handler``. The callable reads
     ``last_written_at`` each time it is called: the live value, not one taken at boot.
     """
     flow_alerts = next((h for h in handlers.values() if isinstance(h, FlowAlertsHandler)), None)
@@ -205,7 +205,7 @@ def _flow_alerts_mark(handlers: dict[str, Handler]) -> Callable[[], datetime | N
 def _row_sources(handlers: dict[str, Handler]) -> list[RowsSource]:
     """The tables the rollups rows watches cover: dark pool, then gex, each one if joined.
 
-    The handler is found by type, as in ``_net_flow_mark``, and carries every channel that
+    The handler is found by type, as in ``_net_flow_handler``, and carries every channel that
     maps to it (sorted, whatever the order ``handlers`` was built in): the watch reads the
     newest frame over them. A table whose handler is not joined has no source, and so no
     watch. The watch reads ``last_written_at`` live from the handler, not a value taken at
@@ -514,15 +514,10 @@ async def _run() -> None:
         # In ``shadow`` the mirror shard's copies of the net_flow channels are only
         # compared: its connector hands them to their own queue, which run_shadow
         # reads. Every other connector, and ``live``, feed the router alone.
-        net_flow = _net_flow_handler(handlers)
         mirror_shard = settings.net_flow_mirror_shard
         shadow_queue: asyncio.Queue | None = None
         shadow_channels: frozenset[str] = frozenset()
-        if (
-            net_flow is not None
-            and settings.net_flow_mirror_mode == "shadow"
-            and mirror_shard is not None
-        ):
+        if settings.net_flow_mirror_mode == "shadow" and mirror_shard is not None:
             shadow_queue = asyncio.Queue(maxsize=_NET_FLOW_SHADOW_QUEUE_SIZE)
             shadow_channels = frozenset(f"net_flow:{t}" for t in settings.net_flow_mirror_tickers)
         connectors = [
@@ -566,6 +561,8 @@ async def _run() -> None:
             asyncio.create_task(router.run(receive_queue), name="router"),
         )
         if shadow_queue is not None:
+            # A mirror shard holds net_flow channels, so their handler is in the table.
+            net_flow = _net_flow_handler(handlers)
             producer_tasks.append(
                 asyncio.create_task(net_flow.run_shadow(shadow_queue), name="net_flow_shadow"),
             )
