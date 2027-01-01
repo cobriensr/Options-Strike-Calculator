@@ -449,7 +449,7 @@ def _render_run(
     if facts is not None:  # the listing showed a start, so there are facts
         runs.facts.append(facts)
         if facts.mode == "confirmatory":
-            names = None if found is None else tuple(name for name, _ in found)
+            names = records.variant_names(found)
             digest = records.daily_sha256_of(finish)
             runs.confirmatory.append(_Confirmatory(facts, names, digest))
     return section.lines

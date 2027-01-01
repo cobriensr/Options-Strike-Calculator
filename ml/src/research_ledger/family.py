@@ -344,13 +344,13 @@ def forward_candidates(
     runs: list[RunFacts] = []
     listed: dict[str, tuple[tuple[str, ...] | None, str | None]] = {}
     for keys in records.list_runs(ledger_store, study=plan.study).runs:
+        if keys.started is None:  # a folder with no start is a stray, not a run
+            continue
         view = records.read_run(ledger_store, keys)
         facts = run_facts(view, now=now)
-        if facts is None:
-            continue
+        assert facts is not None  # the listing showed a start
         runs.append(facts)
-        found = records.variants_of(view.finish)
-        names = None if found is None else tuple(name for name, _ in found)
+        names = records.variant_names(records.variants_of(view.finish))
         listed[facts.run_id] = (names, records.daily_sha256_of(view.finish))
     counted = counted_run(runs, plan.study, plan.plan_id, locked, locked_at)
     if counted is None:

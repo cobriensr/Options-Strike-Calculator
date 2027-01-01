@@ -1021,15 +1021,27 @@ def test_forward_candidates_reads_the_counted_runs_daily_file(ledger_store):
         at=STARTED + timedelta(hours=1),
         hits=other,
     )
-    # A folder with no start is no run, whatever its finish says.
-    stray = records.run_key(STUDY, "20260702T120000000Z-0000000d", "finish.json")
-    fake.seed(stray, json.dumps(FINISH).encode("utf-8"))
 
     found = family.forward_candidates(ledger_store, locked(picking_plan()), LOCKED_AT)
 
     assert (found.run.run_id, found.run.mode) == (COUNTED_ID, "confirmatory")
     # By historical p, neither the recorded order nor the names', and no rival.
     assert found.names == ("c-strong", "b-mid")
+
+
+def test_forward_candidates_never_reads_a_folder_with_no_start(ledger_store):
+    fake = ledger_store.client
+    seed_confirmatory(fake)
+    # A finish and no start: a stray object, not a run.
+    stray = records.run_key(STUDY, "20260702T120000000Z-0000000d", "finish.json")
+    fake.seed(stray, json.dumps(FINISH).encode("utf-8"))
+
+    found = family.forward_candidates(ledger_store, locked(picking_plan()), LOCKED_AT)
+
+    assert found.run.run_id == COUNTED_ID
+    read = [key for operation, key, _ in fake.calls if operation == "get_object"]
+    assert records.run_key(STUDY, COUNTED_ID, "finish.json") in read  # reads show
+    assert stray not in read
 
 
 def test_forward_candidates_with_no_holdout_takes_every_recorded_candidate(

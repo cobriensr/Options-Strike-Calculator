@@ -506,6 +506,11 @@ def variants_of(finish: dict[str, Any] | None) -> list[tuple[str, str]] | None:
     return found
 
 
+def variant_names(found: list[tuple[str, str]] | None) -> tuple[str, ...] | None:
+    """The names in what `variants_of` returned; None when it returned None."""
+    return None if found is None else tuple(name for name, _ in found)
+
+
 def daily_sha256_of(finish: dict[str, Any] | None) -> str | None:
     """The sha256 the finish lists for the daily file; None when it lists none."""
     value = field_of(finish, "attachments")
