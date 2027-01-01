@@ -8,10 +8,12 @@ made-up moment. Nothing reaches R2 or runs git.
 
 from __future__ import annotations
 
+import io
 import json
 from datetime import UTC, date, datetime
 from typing import Any
 
+import pyarrow.parquet as pq
 import pytest
 import test_research_ledger_confirmatory as confirmatory
 from ledger_fakes import FakeS3, client_error, runs
@@ -257,16 +259,22 @@ def test_forward_window_must_start_at_the_tune_start(counted, planned, start):
 def test_a_row_before_the_lock_is_recorded_but_is_no_eligible_session(counted, planned):
     # History a study reads for its features: after the tune start, before the lock.
     before_lock = date(2026, 11, 2)
+    one_session = (TUNE[0], ELIGIBLE[0])  # so the rows cover every eligible session
 
-    with forward_run() as run:
+    with forward_run(declared_window=one_session) as run:
         run.observe_dates([before_lock, ELIGIBLE[0]])
+        record_days(run, RIVAL, CANDIDATE, days=[before_lock, ELIGIBLE[0]])
         eligible = eligible_of(run)
 
     finish = the_forward_records(planned.fake)[1]
+    assert finish["status"] != "error"
     assert finish["observed_window"] == {"start": "2026-11-02", "end": "2027-01-12"}
+    key = records.run_key(STUDY, run.run_id, f"files/{constants.DAILY_NAME}")
+    stored = pq.read_table(io.BytesIO(planned.fake.objects[key].body))
+    assert before_lock in stored.column("date").to_pylist()
     assert before_lock not in eligible
     assert HOLDOUT[1] not in eligible and LOCKED_AT.date() not in eligible
-    assert eligible[0] == ELIGIBLE[0]
+    assert eligible == (ELIGIBLE[0],)
 
 
 # 16:00 New York is 21:00 UTC in winter, and 20:00 UTC from 2027-03-14.
@@ -310,6 +318,47 @@ def test_forward_window_takes_an_end_on_a_closed_session(
 
     with forward_run(declared_window=declared) as run:
         assert eligible_of(run)[-1] == date(*end)
+
+
+@pytest.mark.parametrize(
+    "end",
+    [
+        pytest.param(HOLDOUT[1], id="before-the-lock"),
+        pytest.param(LOCKED_AT.date(), id="the-lock-day"),
+    ],
+)
+def test_forward_window_may_end_before_the_first_eligible_session(
+    counted, planned, end
+):
+    with forward_run(declared_window=(TUNE[0], end)) as run:
+        assert eligible_of(run) == ()
+
+
+@pytest.mark.parametrize(
+    ("tune", "end", "now"),
+    [
+        pytest.param(
+            TUNE, END, datetime(2029, 1, 3, 15, 0, tzinfo=UTC), id="clock-past-it"
+        ),
+        pytest.param(
+            (date(2024, 10, 1), date(2024, 12, 31)),
+            date(2024, 12, 31),
+            NOW,
+            id="end-before-it",
+        ),
+    ],
+)
+def test_forward_refuses_a_window_the_calendar_cannot_place(
+    locked, monkeypatch, tune, end, now
+):
+    lock_plan(locked, plan_text(windows=windows(tune)))
+    set_clock(monkeypatch, locked.fake, now)
+
+    refused_forward(
+        locked.fake,
+        "holiday table does not cover",
+        declared_window=(tune[0], end),
+    )
 
 
 def test_forward_window_needs_an_end(counted, planned):

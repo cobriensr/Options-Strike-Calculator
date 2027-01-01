@@ -27,7 +27,7 @@ candidates picked from that run and the plan's rivals.
 Reports and results go in as files under the run's own key prefix. `Run.attach`
 reads a report's bytes at the call and scans a text file's bytes, and every file's
 name, for secrets; `Run.add_daily` collects the per-day results of a variant,
-which finish writes as one `daily.parquet`. A confirmatory run must add them, and
+which finish writes as one `daily.parquet`. A run under a plan must add them, and
 nothing in `add_daily` itself limits it to such a run. Finish scans again against
 every secret known by then, one that entered the environment mid-run included: each
 attachment's name (it becomes part of the R2 key), each text attachment's bytes,
@@ -563,8 +563,8 @@ def _repo_modules() -> dict[str, str]:
 
     The files are `_repo_files`, less the ones that cannot be read. The hash is of
     the bytes on disk, as `git hash-object --no-filters` gives. The finish record
-    keeps it for review, and a confirmatory run's code check compares it with the
-    locked commit's.
+    keeps it for review, and the code check of a run under a plan compares it with
+    the locked commit's.
     """
     found: dict[str, str] = {}
     for relative, path in _repo_files():
@@ -1180,7 +1180,10 @@ def _forward_start(
     now = _now()
     # `end` is on or before the last closed session exactly when a session from
     # `end` on has closed.
-    since = sessions.trading_days(end, now.astimezone(_new_york()).date())
+    try:
+        since = sessions.trading_days(end, now.astimezone(_new_york()).date())
+    except sessions.CalendarOutOfRange as error:
+        raise _refusal("forward", str(error)) from error
     if not any(family._new_york_close(day) < now for day in since):
         why = f"declared_window ends {end}, after the last session that has closed"
         raise _refusal("forward", why)
@@ -1842,9 +1845,9 @@ class Run:
         return constants.DAILY_NAME, body, _BINARY_TYPE
 
     def _daily_gap(self) -> tuple[str, str] | None:
-        """(type, message) for the first thing a verdict would miss in a
-        confirmatory run's daily rows, or None. A run with a gap ends `error`, so
-        it is never the first `ok` run that a verdict reads."""
+        """(type, message) for the first thing a verdict would miss in the daily
+        rows of a run under a plan, or None. A run with a gap ends `error`, so it is
+        never the first `ok` run that a verdict reads."""
         confirmation = self._confirmation
         assert confirmation is not None
         if not self._daily:
@@ -1868,7 +1871,7 @@ class Run:
         return None
 
     def _mark_unconfirmed(self, error: BaseException | None, code_check: str) -> None:
-        """Mark the causes only a confirmatory run has: first the code it loaded,
+        """Mark the causes only a run under a plan has: first the code it loaded,
         then its daily rows. The run's first cause still wins."""
         if code_check != "passed":
             self._mark_late(
@@ -2315,8 +2318,9 @@ def research_run(
 
     With `forward=True` as well it is a forward run, and `plan` is required. It
     passes the same checks, except that its window starts at the plan's tune start
-    and ends on a session that has closed, and the plan needs a counted
-    confirmatory run, from which its candidates are picked (`_forward_start`).
+    and ends on or before the last session that has closed, and the plan needs a
+    counted confirmatory run, from which its candidates are picked
+    (`_forward_start`).
 
     1. Validate the slug and check it is in `registry.STUDIES`, then validate the
        window and the params and read the seed; any failure raises here, before
