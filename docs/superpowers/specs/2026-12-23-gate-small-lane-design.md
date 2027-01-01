@@ -364,6 +364,7 @@ None: no tables, migrations, env vars or services. `VITEST_MAX_WORKERS` is set b
 4. **No tsc, ESLint or Prettier in the lane** until the `app` tier exists. Rejected: allowing them when the caches are warm.
    - **Revisited 2026-12-25 (owner):** the `app` tier shipped on 12-24. Keep them out: `app` plans stay in the main lock, and the question comes back once the lane is live and its real hold times are known. Plan: `docs/superpowers/plans/2026-12-25-gate-small-lane.md`.
    - **Exception 2026-12-28 (owner):** Prettier and the syntax check of the Claude Code tooling may run in the lane, for a `tooling` plan. tsc and ESLint stay out. Spec: `docs/superpowers/specs/2026-12-28-hooks-gate-area-design.md`.
+   - **Lifted for `app` plans 2026-12-28 (owner), live since 2027-01-01 (`239fcacac`):** an eligible `app` gate runs its whole chain, tsc, ESLint and Prettier included, in the lane behind a full or branch gate. The 12-25 condition (the lane's real hold times) was not met, so the first week is the test: owner decision 2 of `docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md`.
 
 **How much it helps.** The lane covers only `guarded` plans. In the 630 logs, that is about 20–25 gates, under 5%. On 12-23 it would have spared 2 gates their 47-minute waits. The rest of that evening's queue was full gates waiting on each other. What shortens those is the `app` tier (gate-tiers Phase 3), not this lane. First-come order (decision 3) cuts only their worst waits, not the average (corrected 12-23; see `2026-12-23-gate-first-come-design.md`).
 

@@ -6,7 +6,8 @@
 - **Origin:** written at the owner's request ("Write the spec", 2026-12-28, about 01:00 CT), after the log estimate below.
 - **Review 1:** verdict revise, 15 findings. Four were the owner's, answered on 2026-12-28 at about 13:20 CT ("Owner decisions" below).
 - **Review 2:** verdict revise, no blockers. One finding was the owner's, answered the same afternoon (owner decision 5); this revision settles the rest. Both allowed reviews are done.
-- **Next:** the build plan, in `docs/superpowers/plans/`.
+- **Built:** 2026-12-29 to 2027-01-01, live since 2027-01-01. See "As built".
+- **Next:** the first week (Phase 8), booked for 2027-01-08.
 - **Amendment (owner, 2026-12-29 ~20:10 CT):** the ledger also records time-limit failures (Design 6), so the Phase 8 revert rule can be checked without saved logs.
 - **Amendment (owner, 2026-12-29 ~21:20 CT, "Record every failure"):** each hold also notes its chain's other failed tests (Design 6), because only some failed gates keep a log to read, and Phase 8 reports every time-limit count as a floor.
 
@@ -31,6 +32,7 @@
    - **The rule:** an app gate that finds a branch gate holding the main lock goes to the lane, as it does behind a full gate. A branch gate's holder line says `full: false` and `branch: true` (gate-reach Part 2, `tryGateLock` in `gate-lock.mjs`).
    - **Why:** decision 5's reason doesn't carry over. A branch gate is aimed at about 10 min (median), so the wait usually costs more than 2–5 min in the lane.
    - **What Phase 8 adds:** it counts branch gates beside app lane gates the same way as full gates, listed apart from them.
+   - **The revert rule (owner, 2026-12-31 ~22:55 CT, "Count it"):** a branch gate's spawn time-limit failure that an app lane hold overlapped counts toward Phase 8's rule (two, revert at once) the same as a full gate's. The report lists which gate type each strike came from.
 
 ## Facts (code read 2026-12-28 at `cba7e39dc`; logs from 12-24 15:41 to 12-28 00:20 CT)
 
@@ -450,3 +452,23 @@ The lane kind travels in the plan record, and the leave request is a file in the
 - Changing gate-select's whole-suite rule.
 - A second lane slot.
 - Lowering the lane's priority (Design 10), unless the first week calls for it.
+
+## As built (2027-01-01)
+
+Built by subagent-driven execution of `docs/superpowers/plans/2026-12-29-app-plans-small-lane.md`. Tasks 1–6 are on `main`, Task 7 is the docs, and Task 8 is the first week.
+
+- **Commits:**
+  - Task 1, the ledger and the warm stamp: `bacaa979e`.
+  - Task 2, `runGate` says whether a capped chain was confirmed dead: `15264b209`, fixed by `c21e21389`.
+  - Task 2b, time-limit failures in the ledger (the first amendment): pushed as `f3ed8a925..d3924391b`.
+  - Task 2c, every other failure (the second amendment): pushed as `c87a10026..02bf9d669`.
+  - Task 3, the lock tries once, says whether the holder is full and keeps an arrival time: pushed as `739de0501..09120fe88`.
+  - Task 4, gate-select asks to leave: pushed as `f52499cfd..f0a5bfce8`.
+  - Task 5, review-summary reads a moved gate: `8fe451d92`.
+  - Task 6, app plans take the lane: `239fcacac`, pushed 2027-01-01 00:58 CT. It is the switch-on commit: revert it to switch the lane off for app gates.
+- **Task 6's picks where the plan was silent:**
+  - two move reasons, `its plan no longer fits the small lane` and `its caches are cold`;
+  - the lane's label, `small lane`, for an app gate too;
+  - a warning line when `tryGateLock` rejects, `<message>; queueing for the gate lock instead`.
+- **Lane priority:** the constants table says normal. Since `70e0ca8f8` (2026-12-31) every gate chain, in either lock, runs at below-normal CPU priority, so the first week measures with it in place.
+- **First-week check:** booked in the follow-up list for 2027-01-08 (`docs/tmp/follow-ups/2027-01-08-app-lane-first-week.md`, main checkout, untracked).
