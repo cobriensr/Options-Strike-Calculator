@@ -14,8 +14,12 @@
  * non-zero oi rows on the fire's ET date, at or before the fire, is at most
  * 300 s old. Bad ladders after it don't matter.
  *
+ * The wiring (all four detectors): a candidate fires only on a current slot and
+ * on a row a good ladder wrote.
+ *
  * pglite is real Postgres in WASM. Only the Neon driver is replaced, with a
- * Neon-shaped tagged template. gex_target_features, periscope_snapshots,
+ * Neon-shaped tagged template, and the logger, which would otherwise print a
+ * line for each refusal. gex_target_features, periscope_snapshots,
  * index_candles_1m and index_price_at come from the real migrations; the other
  * three tables are minimal fixtures.
  */
@@ -35,9 +39,17 @@ const holder = vi.hoisted(() => ({ sql: null as unknown }));
 
 vi.mock('@neondatabase/serverless', () => ({ neon: () => holder.sql }));
 
+vi.mock('../_lib/logger.js', () => ({
+  default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}));
+
 import { _resetDb } from '../_lib/db.js';
 import {
   checkGexReadingCurrent,
+  detectCallLottery,
+  detectCallLotteryAllForDate,
+  detectPutLottery,
+  detectPutLotteryAllForDate,
   fetchGexTarget,
 } from '../_lib/periscope-lottery-finder.js';
 import { seedLadder } from './helpers/gex-ladder-pglite.js';
@@ -402,5 +414,249 @@ describe("checkGexReadingCurrent — the newest good ladder on the fire's ET dat
       ladderTs: new Date('2026-07-23T00:29:00.000Z'),
       ageSec: 60,
     });
+  });
+});
+
+// The wiring: the detectors run the feed check and the strike rule. Each slot
+// that can fire has a closed SPX bar before it, a cheap trade just after it and
+// (the strike row aside) everything the later filters need, so only the GEX
+// rows decide the fire.
+
+const DAY = '2026-07-22'; // FIRE_AT's ET date
+const CALL_STRIKE = 7100;
+
+/** One SPX minute bar five minutes before `slot`, closed by it. */
+async function spotBar(slot: string): Promise<void> {
+  await pg.query(
+    `INSERT INTO index_candles_1m
+       (symbol, date, timestamp, open, high, low, close, volume, market_time)
+     VALUES ('SPX', $1, $2, 7050, 7050, 7050, 7050, 0, 'r')`,
+    [DAY, iso(slot, -5)],
+  );
+}
+
+/** One option trade a minute after `slot`, inside its 5-minute entry window. */
+async function trade(
+  slot: string,
+  strike: number,
+  optionType: 'C' | 'P',
+  price: number,
+): Promise<void> {
+  await pg.query(
+    `INSERT INTO ws_option_trades
+       (ticker, expiry, strike, option_type, executed_at, canceled, price)
+     VALUES ('SPXW', $1, $2, $3, $4, FALSE, $5)`,
+    [DAY, strike, optionType, iso(slot, 1), price],
+  );
+}
+
+/** One Periscope panel's values at `strike`, one row per slot. */
+async function periscope(
+  panel: 'charm' | 'gamma',
+  strike: number,
+  values: [string, number][],
+): Promise<void> {
+  for (const [slot, value] of values) {
+    await pg.query(
+      `INSERT INTO periscope_snapshots (captured_at, expiry, panel, strike, value)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [slot, DAY, panel, strike, value],
+    );
+  }
+}
+
+/** The spot and the cheap 6950 put a put candidate at `slot` needs. */
+async function putInputs(slot: string): Promise<void> {
+  await spotBar(slot);
+  await trade(slot, 6950, 'P', 0.42);
+}
+
+/** One put candidate at `slot`: charm at 7000 moves 1000 -> 3000. */
+async function seedPutEvent(slot = FIRE_AT): Promise<void> {
+  await periscope('charm', STRIKE, [
+    [iso(slot, -10), 1000],
+    [slot, 3000],
+  ]);
+  await putInputs(slot);
+}
+
+/**
+ * One call candidate at `slot`: gamma at 7100 moves -1000 -> -50000. The call
+ * filter ranks candidates, so 201 positive-gamma fillers (refused by the sign
+ * filter) fill the day's delta distribution.
+ */
+async function seedCallEvent(slot = FIRE_AT): Promise<void> {
+  await pg.query(
+    `INSERT INTO periscope_snapshots (captured_at, expiry, panel, strike, value)
+     SELECT s.slot, $1::date, 'gamma', 6000 + i, 100 + i * s.mult
+     FROM generate_series(0, 200) AS i
+     CROSS JOIN (VALUES ($2::timestamptz, 1), ($3::timestamptz, 2)) AS s(slot, mult)`,
+    [DAY, iso(slot, -10), slot],
+  );
+  await periscope('gamma', CALL_STRIKE, [
+    [iso(slot, -10), -1000],
+    [slot, -50000],
+  ]);
+  await spotBar(slot);
+  await trade(slot, 7150, 'C', 0.1);
+}
+
+/** A good oi ladder at `at` holding `rows`. */
+const goodLadder = (
+  at: string,
+  rows: { strike: number; gex: number; callRatio?: number }[] = [],
+) => seedLadder(pg, { at, nonZero: 10, rows });
+
+/** The strike's rows as the put and call gates both pass them. */
+const putRow = { strike: STRIKE, gex: 5e8 };
+const callRow = { strike: CALL_STRIKE, gex: -5e8 };
+
+const PUT_DETECTORS = [
+  ['live detectPutLottery', () => detectPutLottery(DAY)],
+  [
+    'backfill detectPutLotteryAllForDate',
+    () => detectPutLotteryAllForDate(DAY, { includeGexbot: true }),
+  ],
+] as const;
+
+const CALL_DETECTORS = [
+  ['live detectCallLottery', () => detectCallLottery(DAY)],
+  [
+    'backfill detectCallLotteryAllForDate',
+    () => detectCallLotteryAllForDate(DAY, { includeGexbot: true }),
+  ],
+] as const;
+
+describe.each(PUT_DETECTORS)(
+  '%s — the feed check and the strike rule',
+  (_name, detect) => {
+    it('fires as before on a current slot whose strike row is good', async () => {
+      await seedPutEvent();
+      await goodLadder(iso(FIRE_AT, -1), [putRow]);
+
+      const fires = await detect();
+
+      expect(fires).toHaveLength(1);
+      expect(fires[0]!.eventStrike).toBe(STRIKE);
+      expect(fires[0]!.gexDollars).toBe(5e8);
+      expect(fires[0]!.callRatio).toBe(0.8);
+    });
+
+    it("gives no fire when the fire's ET date has no good ladder, though the previous day's row passes both gates", async () => {
+      await seedPutEvent();
+      await goodLadder(iso(FIRE_AT, -24 * 60), [putRow]);
+
+      expect(await detect()).toEqual([]);
+    });
+
+    it.each([
+      ['30 minutes', -30],
+      ['3 days', -3 * 24 * 60],
+    ])(
+      'fires a current slot on a strike row older than G (the any-day lookup kept): %s earlier',
+      async (_label, offsetMin) => {
+        await seedPutEvent();
+        await goodLadder(iso(FIRE_AT, offsetMin), [{ ...putRow, gex: 6e8 }]);
+        await goodLadder(iso(FIRE_AT, -1)); // G, without the strike
+
+        const fires = await detect();
+
+        expect(fires).toHaveLength(1);
+        expect(fires[0]!.gexDollars).toBe(6e8);
+      },
+    );
+  },
+);
+
+describe.each(CALL_DETECTORS)(
+  '%s — the feed check and the strike rule',
+  (_name, detect) => {
+    it('fires as before on a current slot whose strike row is good', async () => {
+      await seedCallEvent();
+      await goodLadder(iso(FIRE_AT, -1), [callRow]);
+
+      const fires = await detect();
+
+      expect(fires).toHaveLength(1);
+      expect(fires[0]!.eventStrike).toBe(CALL_STRIKE);
+      expect(fires[0]!.gexDollars).toBe(-5e8);
+    });
+
+    it("gives no fire when the fire's ET date has no good ladder, though the previous day's row passes both gates", async () => {
+      await seedCallEvent();
+      await goodLadder(iso(FIRE_AT, -24 * 60), [callRow]);
+
+      expect(await detect()).toEqual([]);
+    });
+  },
+);
+
+describe('detectPutLotteryAllForDate — each slot has its own feed check', () => {
+  const backfill = () =>
+    detectPutLotteryAllForDate(DAY, { includeGexbot: true });
+
+  /**
+   * Two candidate slots, FIRE − 10 min and FIRE: charm at 7000 moves 1000 ->
+   * 3000 -> 5000, equal deltas, so both pass the day's top-5% cut. Good ladders
+   * with 7000's row sit 16 minutes and 1 minute before the fire, so the earlier
+   * slot is 360 s past its newest good ladder.
+   */
+  async function seedTwoSlots(): Promise<void> {
+    await periscope('charm', STRIKE, [
+      [iso(FIRE_AT, -20), 1000],
+      [iso(FIRE_AT, -10), 3000],
+      [FIRE_AT, 5000],
+    ]);
+    await putInputs(iso(FIRE_AT, -10));
+    await putInputs(FIRE_AT);
+    await goodLadder(iso(FIRE_AT, -16), [putRow]);
+    await goodLadder(iso(FIRE_AT, -1), [putRow]);
+  }
+
+  it('in one AllForDate call, fires only the current slot of two', async () => {
+    await seedTwoSlots();
+
+    const fires = await backfill();
+
+    expect(fires.map((f) => f.fireTime.toISOString())).toEqual([FIRE_AT]);
+  });
+
+  it('fires both slots when a good ladder sits 60 s before the earlier one (control)', async () => {
+    await seedTwoSlots();
+    await goodLadder(iso(FIRE_AT, -11), [putRow]);
+
+    const fires = await backfill();
+
+    expect(fires.map((f) => f.fireTime.toISOString())).toEqual([
+      iso(FIRE_AT, -10),
+      FIRE_AT,
+    ]);
+  });
+
+  /**
+   * A slot at 10:40 ET whose newest good ladder is the 10:30 one, which holds
+   * 7000's row, and good ladders at 14:59 ET, later that day.
+   */
+  const SLOT_1040 = '2026-07-22T14:40:00.000Z';
+  async function seedEarlierSlot(): Promise<void> {
+    await seedPutEvent(SLOT_1040);
+    await goodLadder('2026-07-22T14:30:00.000Z', [putRow]);
+    await goodLadder('2026-07-22T18:59:00.000Z', [putRow]);
+    await goodLadder('2026-07-22T18:59:30.000Z', [putRow]);
+  }
+
+  it('does not let a good ladder later in the day make an earlier slot current', async () => {
+    await seedEarlierSlot();
+
+    expect(await backfill()).toEqual([]);
+  });
+
+  it('fires that 10:40 slot once a good ladder sits at 10:38 ET (control)', async () => {
+    await seedEarlierSlot();
+    await goodLadder('2026-07-22T14:38:00.000Z');
+
+    const fires = await backfill();
+
+    expect(fires.map((f) => f.fireTime.toISOString())).toEqual([SLOT_1040]);
   });
 });

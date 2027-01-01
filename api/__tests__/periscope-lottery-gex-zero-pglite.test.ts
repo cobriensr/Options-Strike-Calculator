@@ -25,13 +25,15 @@
  * There is no same-session bound: a strike that was not in the day's top 10
  * reads an earlier day's row, as the thresholds were tuned.
  *
- * Known gap, accepted by the owner on 2026-12-30: apart from that tuned case,
- * whenever no feature rows are written, or none for this strike, the older row
- * answers too, and when it is real the gates can fire on it. See fetchGexTarget
- * for the examples, and for what must close it, and when.
+ * The gap the owner accepted on 2026-12-30 (an older row answering when a run
+ * writes no feature rows, or none for this strike) is closed by the detectors'
+ * feed check (checkGexReadingCurrent) and the strike rule, except for the
+ * strikes of the deleted ladders: see case (d) in fetchGexTarget. The detector
+ * cases below keep the feed current, so only the zero row can stop a fire.
  *
  * pglite is real Postgres in WASM. Only the Neon driver is replaced, with a
- * Neon-shaped tagged template. gex_target_features, periscope_snapshots,
+ * Neon-shaped tagged template, and the logger, which would otherwise print a
+ * line for each refusal. gex_target_features, periscope_snapshots,
  * index_candles_1m and index_price_at come from the real migrations; the three
  * tables the other lookups read (ws_option_trades, market_snapshots,
  * net_flow_per_ticker_history) are minimal fixtures, since those lookups are
@@ -52,6 +54,10 @@ import { PGlite } from '@electric-sql/pglite';
 const holder = vi.hoisted(() => ({ sql: null as unknown }));
 
 vi.mock('@neondatabase/serverless', () => ({ neon: () => holder.sql }));
+
+vi.mock('../_lib/logger.js', () => ({
+  default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}));
 
 import { getETDateStr } from '../../src/utils/timezone.js';
 import { _resetDb } from '../_lib/db.js';

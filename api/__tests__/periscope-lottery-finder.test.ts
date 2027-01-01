@@ -12,7 +12,12 @@ vi.mock('../_lib/logger.js', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
+vi.mock('../_lib/sentry.js', () => ({
+  Sentry: { metrics: { count: vi.fn() } },
+}));
+
 import logger from '../_lib/logger.js';
+import { Sentry } from '../_lib/sentry.js';
 import {
   checkGexReadingCurrent,
   detectCallLottery,
@@ -32,6 +37,8 @@ import type { GexStrikeRow } from '../../src/utils/gex-target/index.js';
 beforeEach(() => {
   mockSql.mockReset();
   vi.mocked(logger.warn).mockClear();
+  vi.mocked(logger.info).mockClear();
+  vi.mocked(Sentry.metrics.count).mockClear();
 });
 
 /**
@@ -61,13 +68,22 @@ const gexHit = (gex: string, ratio: string | null, nonZero = 10) => ({
 });
 
 /**
+ * The feed check's answer for a current slot: a good ladder 60 s before the
+ * fire.
+ */
+const currentSlot = (fireTime: string | Date) => [
+  { timestamp: new Date(new Date(fireTime).getTime() - 60_000) },
+];
+
+/**
  * Helper: enqueue mock SQL responses in the order that detectCallLottery /
  * detectPutLottery will call them.
  *
  * Sequence per fire:
  *   1) fetchCandidates() — returns SliceRow[] (called once per detect)
  *   2) For each candidate that passes hard filters:
- *      - fetchGexTarget(): GexTargetRow[]
+ *      - checkGexReadingCurrent(): { timestamp }[], once per slot
+ *      - fetchGexTarget(): GexTargetRow[], only for a current slot
  *      - For CALL only: fetchQqqNetPremBalance30m(): FlowRow[]
  *      - fetchEntryPx(): { price }[]
  *      - fetchLatestVix(): { vix }[]
@@ -378,29 +394,43 @@ describe('fetchLatestVix', () => {
   });
 });
 
-describe('detectCallLottery — v3 strict filter cascade', () => {
-  // The 5/18 7380 Wonce trigger reproduces here
-  const WONCE_CANDIDATE = {
-    captured_at: '2026-05-18T18:43:12Z',
-    strike: 7380,
-    greek_post: -7403.4,
-    greek_prior: -2890.1,
-    greek_delta: -4513.3,
-    spot_at_event: 7362.14,
-    lvl_rank: 0.95,
-    chg_rank: 0.999,
-  };
+// The 5/18 7380 Wonce trigger
+const WONCE_CANDIDATE = {
+  captured_at: '2026-05-18T18:43:12Z',
+  strike: 7380,
+  greek_post: -7403.4,
+  greek_prior: -2890.1,
+  greek_delta: -4513.3,
+  spot_at_event: 7362.14,
+  lvl_rank: 0.95,
+  chg_rank: 0.999,
+};
 
+// The 4/23 7105 charm trigger (57x outcome)
+const APRIL23_CANDIDATE = {
+  captured_at: '2026-04-23T15:00:00Z',
+  strike: 7105,
+  greek_post: -621000000,
+  greek_prior: -623170000,
+  greek_delta: 2170000,
+  spot_at_event: 7142.45,
+  lvl_rank: 0.98,
+  chg_rank: 0.99,
+};
+
+describe('detectCallLottery — v3 strict filter cascade', () => {
   it('fires on 5/18 7380 (Wonce trigger reproduction)', async () => {
     // 1. fetchCandidates returns the Wonce slice
     mockSql.mockResolvedValueOnce([WONCE_CANDIDATE]);
-    // 2. fetchGexTarget — gex_dollars below 1e9 threshold
+    // 2. checkGexReadingCurrent — the slot is current
+    mockSql.mockResolvedValueOnce(currentSlot(WONCE_CANDIDATE.captured_at));
+    // 3. fetchGexTarget — gex_dollars below 1e9 threshold
     mockSql.mockResolvedValueOnce([gexHit('-974008661', '-3.58')]);
-    // 3. fetchQqqNetPremBalance30m
+    // 4. fetchQqqNetPremBalance30m
     mockSql.mockResolvedValueOnce([{ sum_call: '800000', sum_put: '200000' }]);
-    // 4. fetchEntryPx
+    // 5. fetchEntryPx
     mockSql.mockResolvedValueOnce([{ price: '0.10' }]);
-    // 5. fetchLatestVix
+    // 6. fetchLatestVix
     mockSql.mockResolvedValueOnce([vixRow('18.31')]);
 
     const fires = await detectCallLottery('2026-05-18');
@@ -446,6 +476,7 @@ describe('detectCallLottery — v3 strict filter cascade', () => {
 
   it('rejects when gex_dollars >= 1e9 (mature wall)', async () => {
     mockSql.mockResolvedValueOnce([WONCE_CANDIDATE]);
+    mockSql.mockResolvedValueOnce(currentSlot(WONCE_CANDIDATE.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('2500000000', '1.0')]);
     const fires = await detectCallLottery('2026-05-18');
     expect(fires).toHaveLength(0);
@@ -459,23 +490,26 @@ describe('detectCallLottery — v3 strict filter cascade', () => {
 
   it('rejects when the strike has no GEX row, before any later query runs', async () => {
     mockSql.mockResolvedValueOnce([WONCE_CANDIDATE]);
+    mockSql.mockResolvedValueOnce(currentSlot(WONCE_CANDIDATE.captured_at));
     mockSql.mockResolvedValueOnce([]); // fetchGexTarget → no row
 
     const fires = await detectCallLottery('2026-05-18');
 
     expect(fires).toEqual([]);
-    // Candidates and GEX only: the QQQ flow, entry price and VIX never run.
-    expect(mockSql).toHaveBeenCalledTimes(2);
+    // Candidates, feed check and GEX only: the QQQ flow, entry price and VIX
+    // never run.
+    expect(mockSql).toHaveBeenCalledTimes(3);
   });
 
   it('rejects a row a bad ladder wrote, before any later query runs', async () => {
     mockSql.mockResolvedValueOnce([WONCE_CANDIDATE]);
+    mockSql.mockResolvedValueOnce(currentSlot(WONCE_CANDIDATE.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('-974008661', '-3.58', 9)]);
 
     const fires = await detectCallLottery('2026-05-18');
 
     expect(fires).toEqual([]);
-    expect(mockSql).toHaveBeenCalledTimes(2);
+    expect(mockSql).toHaveBeenCalledTimes(3);
   });
 
   it('keeps a Date captured_at as the fire time (Neon returns TIMESTAMPTZ as a Date)', async () => {
@@ -483,6 +517,7 @@ describe('detectCallLottery — v3 strict filter cascade', () => {
     mockSql.mockResolvedValueOnce([
       { ...WONCE_CANDIDATE, captured_at: capturedAt },
     ]);
+    mockSql.mockResolvedValueOnce(currentSlot(capturedAt));
     mockSql.mockResolvedValueOnce([gexHit('-974008661', '-3.58')]);
     mockSql.mockResolvedValueOnce([{ sum_call: '800000', sum_put: '200000' }]);
     mockSql.mockResolvedValueOnce([{ price: '0.10' }]);
@@ -498,20 +533,9 @@ describe('detectCallLottery — v3 strict filter cascade', () => {
 });
 
 describe('detectPutLottery — v3 strict filter cascade', () => {
-  // The 4/23 7105 charm trigger (57x outcome)
-  const APRIL23_CANDIDATE = {
-    captured_at: '2026-04-23T15:00:00Z',
-    strike: 7105,
-    greek_post: -621000000,
-    greek_prior: -623170000,
-    greek_delta: 2170000,
-    spot_at_event: 7142.45,
-    lvl_rank: 0.98,
-    chg_rank: 0.99,
-  };
-
   it('fires on 4/23 7105 charm (57x reproduction)', async () => {
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
+    mockSql.mockResolvedValueOnce(currentSlot(APRIL23_CANDIDATE.captured_at));
     // gex_target for 7105 — the call_ratio must pass the gate: from -1 to 0,
     // or above 1/1.5 and at most 1
     mockSql.mockResolvedValueOnce([gexHit('500000000', '0.8')]);
@@ -538,6 +562,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
     mockSql.mockResolvedValueOnce([
       { ...APRIL23_CANDIDATE, greek_post: 423000 },
     ]);
+    mockSql.mockResolvedValueOnce(currentSlot(APRIL23_CANDIDATE.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('100000000', '-0.5')]);
     mockSql.mockResolvedValueOnce([{ price: '0.50' }]);
     mockSql.mockResolvedValueOnce([vixRow('20.5')]);
@@ -548,6 +573,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
 
   it('rejects when calls outweigh puts by 3 to 1 (call-dominated wing)', async () => {
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
+    mockSql.mockResolvedValueOnce(currentSlot(APRIL23_CANDIDATE.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('500000000', '0.5')]);
     const fires = await detectPutLottery('2026-04-23');
     expect(fires).toHaveLength(0);
@@ -560,6 +586,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
   async function firesWith(callRatio: string | null): Promise<boolean> {
     mockSql.mockReset();
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
+    mockSql.mockResolvedValueOnce(currentSlot(APRIL23_CANDIDATE.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('500000000', callRatio)]);
     mockSql.mockResolvedValueOnce([{ price: '0.42' }]);
     mockSql.mockResolvedValueOnce([vixRow('20.5')]);
@@ -630,23 +657,26 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
 
   it('rejects when the strike has no GEX row, before the entry price is fetched', async () => {
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
+    mockSql.mockResolvedValueOnce(currentSlot(APRIL23_CANDIDATE.captured_at));
     mockSql.mockResolvedValueOnce([]); // fetchGexTarget → no row
 
     const fires = await detectPutLottery('2026-04-23');
 
     expect(fires).toEqual([]);
-    // Candidates and GEX only: fetchEntryPx and fetchLatestVix never run.
-    expect(mockSql).toHaveBeenCalledTimes(2);
+    // Candidates, feed check and GEX only: fetchEntryPx and fetchLatestVix
+    // never run.
+    expect(mockSql).toHaveBeenCalledTimes(3);
   });
 
   it('rejects a row a bad ladder wrote, before the entry price is fetched', async () => {
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
+    mockSql.mockResolvedValueOnce(currentSlot(APRIL23_CANDIDATE.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('500000000', '0.8', 9)]);
 
     const fires = await detectPutLottery('2026-04-23');
 
     expect(fires).toEqual([]);
-    expect(mockSql).toHaveBeenCalledTimes(2);
+    expect(mockSql).toHaveBeenCalledTimes(3);
   });
 
   it('rejects when strike >= spot (above-spot for puts)', async () => {
@@ -667,6 +697,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
 
   it('rejects when entry_px > ENTRY_PX_MAX ($1.00 hard filter)', async () => {
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
+    mockSql.mockResolvedValueOnce(currentSlot(APRIL23_CANDIDATE.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('500000000', '0.8')]);
     mockSql.mockResolvedValueOnce([{ price: '2.50' }]); // > $1 → hard reject
 
@@ -676,6 +707,7 @@ describe('detectPutLottery — v3 strict filter cascade', () => {
 
   it('rejects when entry_px is null (no trade within 5min of fire)', async () => {
     mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
+    mockSql.mockResolvedValueOnce(currentSlot(APRIL23_CANDIDATE.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('500000000', '0.8')]);
     mockSql.mockResolvedValueOnce([]); // fetchEntryPx → no row
 
@@ -711,12 +743,14 @@ describe('detectCallLotteryAllForDate — historical backfill variant', () => {
     };
     // fetchAllCandidatesForExpiry returns both rows
     mockSql.mockResolvedValueOnce([slot1, slot2]);
-    // Per-slot augmentation calls (gex, qqq, entry, vix) — slot1 first
+    // Per-slot calls (feed check, gex, qqq, entry, vix) — slot1 first
+    mockSql.mockResolvedValueOnce(currentSlot(slot1.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('-500000000', '0.5')]);
     mockSql.mockResolvedValueOnce([{ sum_call: '600000', sum_put: '400000' }]);
     mockSql.mockResolvedValueOnce([{ price: '0.15' }]);
     mockSql.mockResolvedValueOnce([vixRow('17.5')]);
     // slot2
+    mockSql.mockResolvedValueOnce(currentSlot(slot2.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('-974008661', '-3.58')]);
     mockSql.mockResolvedValueOnce([{ sum_call: '800000', sum_put: '200000' }]);
     mockSql.mockResolvedValueOnce([{ price: '0.10' }]);
@@ -755,6 +789,7 @@ describe('detectCallLotteryAllForDate — historical backfill variant', () => {
     };
     mockSql.mockResolvedValueOnce([ok, rejected]);
     // Only the ok row should reach augmentation
+    mockSql.mockResolvedValueOnce(currentSlot(ok.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('-500000000', '0.7')]);
     mockSql.mockResolvedValueOnce([{ sum_call: '600000', sum_put: '400000' }]);
     mockSql.mockResolvedValueOnce([{ price: '0.20' }]);
@@ -790,10 +825,12 @@ describe('detectPutLotteryAllForDate — historical backfill variant', () => {
     };
     mockSql.mockResolvedValueOnce([slot1, slot2]);
     // slot1 augmentation
+    mockSql.mockResolvedValueOnce(currentSlot(slot1.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('300000000', '-0.6')]);
     mockSql.mockResolvedValueOnce([{ price: '0.42' }]);
     mockSql.mockResolvedValueOnce([vixRow('20.5')]);
     // slot2 augmentation
+    mockSql.mockResolvedValueOnce(currentSlot(slot2.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('200000000', '0.8')]);
     mockSql.mockResolvedValueOnce([{ price: '0.60' }]);
     mockSql.mockResolvedValueOnce([vixRow('21.0')]);
@@ -828,16 +865,268 @@ describe('detectPutLotteryAllForDate — historical backfill variant', () => {
     };
     mockSql.mockResolvedValueOnce([ok, tooCallHeavy]);
     // ok row passes
+    mockSql.mockResolvedValueOnce(currentSlot(ok.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('300000000', '0.8')]);
     mockSql.mockResolvedValueOnce([{ price: '0.30' }]);
     mockSql.mockResolvedValueOnce([vixRow('20.0')]);
     // tooCallHeavy row's calls outweigh its puts, but not by more than 5 to 1
     // → filtered before entry_px / vix lookups
+    mockSql.mockResolvedValueOnce(currentSlot(tooCallHeavy.captured_at));
     mockSql.mockResolvedValueOnce([gexHit('300000000', String(1 / 1.9))]);
 
     const fires = await detectPutLotteryAllForDate('2026-04-22');
     expect(fires).toHaveLength(1);
     expect(fires[0]!.eventStrike).toBe(7090);
+  });
+});
+
+describe('the GEX step — feed check, then the strike rule', () => {
+  const DETECTORS = {
+    call_lottery: {
+      candidate: WONCE_CANDIDATE,
+      live: detectCallLottery,
+      backfill: detectCallLotteryAllForDate,
+    },
+    put_lottery: {
+      candidate: APRIL23_CANDIDATE,
+      live: detectPutLottery,
+      backfill: detectPutLotteryAllForDate,
+    },
+  };
+  type FireType = keyof typeof DETECTORS;
+  type Reason =
+    'no_good_ladder_today' | 'good_ladder_too_old' | 'strike_row_bad_ladder';
+  const FIRE_TYPES: FireType[] = ['call_lottery', 'put_lottery'];
+  const REFUSALS: [Reason, FireType][] = FIRE_TYPES.flatMap((fireType) =>
+    (
+      [
+        'no_good_ladder_today',
+        'good_ladder_too_old',
+        'strike_row_bad_ladder',
+      ] as const
+    ).map((reason): [Reason, FireType] => [reason, fireType]),
+  );
+
+  /** The mocked queries whose SQL text holds `marker`. */
+  const queriesWith = (marker: string) =>
+    mockSql.mock.calls.filter(([strings]) =>
+      (strings as string[]).join('?').includes(marker),
+    );
+  const feedChecks = () => queriesWith('HAVING');
+  const strikeLookups = () => queriesWith('ladder_nonzero');
+
+  /** A good ladder 301 s before the fire: one second too old. */
+  const staleLadder = (fireTime: string) => [
+    { timestamp: new Date(new Date(fireTime).getTime() - 301_000) },
+  ];
+
+  /** Queues one candidate whose GEX step refuses it for `reason`. */
+  function queueRefusal(fireType: FireType, reason: Reason): void {
+    const { candidate } = DETECTORS[fireType];
+    mockSql.mockResolvedValueOnce([candidate]);
+    if (reason === 'no_good_ladder_today') {
+      mockSql.mockResolvedValueOnce([]);
+    } else if (reason === 'good_ladder_too_old') {
+      mockSql.mockResolvedValueOnce(staleLadder(candidate.captured_at));
+    } else {
+      mockSql.mockResolvedValueOnce(currentSlot(candidate.captured_at));
+      mockSql.mockResolvedValueOnce([gexHit('500000000', '0.8', 9)]);
+    }
+  }
+
+  /** Queues the reads a put candidate makes after its GEX step, to a fire. */
+  function queuePutFire(): void {
+    mockSql.mockResolvedValueOnce([gexHit('500000000', '0.8')]);
+    mockSql.mockResolvedValueOnce([{ price: '0.42' }]);
+    mockSql.mockResolvedValueOnce([vixRow('20.5')]);
+  }
+
+  /** The put candidate at a second strike, in the same slot. */
+  const putAt = (strike: number) => ({
+    ...APRIL23_CANDIDATE,
+    strike,
+    captured_at: new Date(APRIL23_CANDIDATE.captured_at),
+  });
+
+  it('runs the feed check once per slot, not per candidate, with Date captured_at', async () => {
+    // Two Date instances of one instant, as Neon returns them row by row.
+    const first = putAt(7105);
+    const second = putAt(7100);
+    expect(first.captured_at).not.toBe(second.captured_at);
+    mockSql.mockResolvedValueOnce([first, second]);
+    mockSql.mockResolvedValueOnce(currentSlot(first.captured_at));
+    queuePutFire();
+    queuePutFire();
+
+    const fires = await detectPutLotteryAllForDate('2026-04-23');
+
+    expect(feedChecks()).toHaveLength(1);
+    expect(fires.map((f) => f.eventStrike)).toEqual([7105, 7100]);
+  });
+
+  it.each([
+    ['call_lottery', { ...WONCE_CANDIDATE, strike: 7300 }],
+    ['put_lottery', { ...APRIL23_CANDIDATE, strike: 7200 }],
+  ] as const)(
+    'a %s candidate dropped by a cheaper filter costs no feed check',
+    async (fireType, candidate) => {
+      mockSql.mockResolvedValueOnce([candidate]);
+
+      expect(await DETECTORS[fireType].live('2026-05-18')).toEqual([]);
+
+      expect(mockSql).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(FIRE_TYPES)(
+    'a %s slot that is not current drops its candidates before the strike lookup',
+    async (fireType) => {
+      queueRefusal(fireType, 'no_good_ladder_today');
+
+      expect(await DETECTORS[fireType].live('2026-05-18')).toEqual([]);
+
+      expect(strikeLookups()).toHaveLength(0);
+      expect(mockSql).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('a strike refused by the strike rule does not poison its slot', async () => {
+    mockSql.mockResolvedValueOnce([putAt(7105), putAt(7100)]);
+    mockSql.mockResolvedValueOnce(currentSlot(APRIL23_CANDIDATE.captured_at));
+    mockSql.mockResolvedValueOnce([gexHit('500000000', '0.8', 9)]);
+    queuePutFire();
+
+    const fires = await detectPutLottery('2026-04-23');
+
+    expect(fires.map((f) => f.eventStrike)).toEqual([7100]);
+    expect(feedChecks()).toHaveLength(1);
+    expect(strikeLookups()).toHaveLength(2);
+  });
+
+  it('keeps no slot result from one detector call to the next', async () => {
+    queueRefusal('put_lottery', 'no_good_ladder_today');
+    expect(await detectPutLottery('2026-04-23')).toEqual([]);
+
+    mockSql.mockResolvedValueOnce([APRIL23_CANDIDATE]);
+    mockSql.mockResolvedValueOnce(currentSlot(APRIL23_CANDIDATE.captured_at));
+    queuePutFire();
+
+    expect(await detectPutLottery('2026-04-23')).toHaveLength(1);
+    expect(feedChecks()).toHaveLength(2);
+  });
+
+  it.each(FIRE_TYPES)(
+    'a failed feed-check read throws from the %s detector',
+    async (fireType) => {
+      mockSql.mockResolvedValueOnce([DETECTORS[fireType].candidate]);
+      mockSql.mockRejectedValueOnce(new Error('connection lost'));
+
+      await expect(DETECTORS[fireType].live('2026-05-18')).rejects.toThrow(
+        'connection lost',
+      );
+
+      expect(feedChecks()).toHaveLength(1);
+      expect(strikeLookups()).toHaveLength(0);
+    },
+  );
+
+  it.each(FIRE_TYPES)(
+    'a failed strike-rule read throws from the %s detector',
+    async (fireType) => {
+      const { candidate } = DETECTORS[fireType];
+      mockSql.mockResolvedValueOnce([candidate]);
+      mockSql.mockResolvedValueOnce(currentSlot(candidate.captured_at));
+      mockSql.mockRejectedValueOnce(new Error('connection lost'));
+
+      await expect(DETECTORS[fireType].live('2026-05-18')).rejects.toThrow(
+        'connection lost',
+      );
+
+      expect(strikeLookups()).toHaveLength(1);
+    },
+  );
+
+  it.each(REFUSALS)(
+    'a live %s refusal (%s) counts periscope_lottery.gex_not_current',
+    async (reason, fireType) => {
+      queueRefusal(fireType, reason);
+
+      expect(await DETECTORS[fireType].live('2026-05-18')).toEqual([]);
+
+      expect(Sentry.metrics.count).toHaveBeenCalledTimes(1);
+      expect(Sentry.metrics.count).toHaveBeenCalledWith(
+        'periscope_lottery.gex_not_current',
+        1,
+        { attributes: { reason, fire_type: fireType } },
+      );
+    },
+  );
+
+  it.each(REFUSALS)(
+    'an AllForDate refusal logs its reason but counts nothing (%s, %s)',
+    async (reason, fireType) => {
+      queueRefusal(fireType, reason);
+
+      expect(await DETECTORS[fireType].backfill('2026-05-18')).toEqual([]);
+
+      expect(logger.info).toHaveBeenCalledTimes(1);
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.objectContaining({ fireType, reason }),
+        expect.any(String),
+      );
+      expect(Sentry.metrics.count).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['no_good_ladder_today', null, null],
+    ['good_ladder_too_old', '2026-04-23T14:54:59.000Z', 301],
+  ] as const)(
+    'logs a %s slot with the newest good ladder and its age',
+    async (reason, ladderTs, ageSec) => {
+      queueRefusal('put_lottery', reason);
+
+      await detectPutLottery('2026-04-23');
+
+      expect(logger.info).toHaveBeenCalledWith(
+        {
+          fireType: 'put_lottery',
+          fireTime: '2026-04-23T15:00:00.000Z',
+          reason,
+          ladderTs,
+          ageSec,
+        },
+        'periscope lottery slot refused: GEX reading not current',
+      );
+    },
+  );
+
+  it("logs a strike refusal with the strike and the row's timestamp", async () => {
+    queueRefusal('put_lottery', 'strike_row_bad_ladder');
+
+    await detectPutLottery('2026-04-23');
+
+    expect(logger.info).toHaveBeenCalledWith(
+      {
+        fireType: 'put_lottery',
+        fireTime: '2026-04-23T15:00:00.000Z',
+        reason: 'strike_row_bad_ladder',
+        strike: 7105,
+        rowTs: GEX_ROW_TS,
+      },
+      'periscope lottery candidate refused: strike row from a bad ladder',
+    );
+  });
+
+  it('a refused slot with three candidates logs once and counts once in one detector call', async () => {
+    mockSql.mockResolvedValueOnce([putAt(7105), putAt(7100), putAt(7095)]);
+    mockSql.mockResolvedValueOnce([]); // feed check
+
+    expect(await detectPutLottery('2026-04-23')).toEqual([]);
+
+    expect(mockSql).toHaveBeenCalledTimes(2);
+    expect(logger.info).toHaveBeenCalledTimes(1);
+    expect(Sentry.metrics.count).toHaveBeenCalledTimes(1);
   });
 });
 

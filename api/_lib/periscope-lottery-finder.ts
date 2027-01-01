@@ -10,7 +10,10 @@
  *   2. Compute per-strike slice-over-slice deltas.
  *   3. Apply the v3 strict filter (see PERISCOPE_LOTTERY_THRESHOLDS).
  *   4. Augment each candidate with gex_target_features, market_snapshots,
- *      net_flow_per_ticker_history (QQQ for call lottery only) values.
+ *      net_flow_per_ticker_history (QQQ for call lottery only) values. The GEX
+ *      reading comes before the other lookups (readGexForCandidate): only on a
+ *      slot whose GEX feed is current (checkGexReadingCurrent, once per slot),
+ *      and only from a row a good ladder wrote.
  *   5. Return PeriscopeLotteryFire records ready for upsert.
  *
  * The cron handlers (detect-periscope-call-lottery, detect-periscope-put-lottery)
@@ -19,6 +22,8 @@
 
 import { getDb } from './db.js';
 import { warnUnparseableEntryTimes } from './db-snapshots.js';
+import logger from './logger.js';
+import { Sentry } from './sentry.js';
 import { getETDateStr } from '../../src/utils/timezone.js';
 import { slotMsOf } from './quote-freshness.js';
 import { PERISCOPE_GEXBOT_CUTOVER } from '../../src/utils/periscope-source.js';
@@ -27,6 +32,7 @@ import {
   PERISCOPE_LOTTERY_ENTRY_WINDOW_MINUTES,
   PERISCOPE_LOTTERY_THRESHOLDS,
   type PeriscopeLotteryFire,
+  type PeriscopeLotteryFireType,
 } from './periscope-lottery-types.js';
 
 type DbNumeric = string | number;
@@ -209,39 +215,45 @@ async function fetchCandidates(
  * row, on later days too, until a later good ladder ranks that strike in its
  * top 10.
  *
- * Known gap, accepted by the owner on 2026-12-30: the zero test only sees a
- * zero row. Whenever no feature rows are written, or none for this strike, the
- * strike's latest row is an older one, and when that row is real the gates read
- * it and can fire. (A healthy ladder that ranks the strike outside its top 10
- * does the same, but that is the tuned any-day lookup above, not the gap.)
- * Examples (the writer is api/cron/fetch-gex-0dte.ts):
- *   (a) An all-zero ladder: judgeLadder in api/_lib/strike-ladder.ts returns
- *       all_zero, and the cron returns before storing.
+ * Closed by checkGexReadingCurrent and the strike rule: the gap the owner
+ * accepted on 2026-12-30, where a run writes no feature rows, or none for this
+ * strike, and an older real row answers and fires. (A healthy ladder that ranks
+ * the strike outside its top 10 also leaves an older row to answer, but that is
+ * the tuned any-day lookup above.) The detectors run the feed check first, once
+ * per slot (readGexForCandidate). Spec and owner decisions: docs/superpowers/
+ * specs/2026-12-31-lottery-gex-current-check-design.md. What each case of the
+ * gap becomes (the writer is api/cron/fetch-gex-0dte.ts):
+ *   (a) An all-zero ladder (judgeLadder in api/_lib/strike-ladder.ts returns
+ *       all_zero, and nothing is stored): the slot stays current while the last
+ *       good ladder is at most 300 s old; past that, good_ladder_too_old.
  *   (b) The day's first stored ladder writes no feature rows (the
- *       snapshots.length < 2 check).
- *   (c) A mostly-zero ladder (fewer than 10 strikes of non-zero gamma) writes
- *       zero rows only for the zero-gex strikes pickUniverse uses to fill its
- *       top 10, lowest strike first. Its other zero-gex strikes get no row.
- *   (d) The 2026-12-28 cleanup deleted the 1,710 gex_target_features rows built
- *       from the 35 mostly-zero and 23 all-zero ladders, so history has no zero
- *       row for them either, and a re-run of the backfill reads older rows
- *       there. Record: docs/superpowers/specs/
+ *       snapshots.length < 2 check): no_good_ladder_today until the second
+ *       ladder's rows land.
+ *   (c) A mostly-zero ladder (fewer than 10 strikes of non-zero gamma): as the
+ *       newest one it is passed over, as in (a). A row it wrote gives
+ *       bad_ladder for as long as it is its strike's latest row.
+ *   (d) Not closed for the strike's own row: the 2026-12-28 cleanup deleted the
+ *       1,710 rows of the 35 mostly-zero and 23 all-zero ladders, so an older
+ *       real row answers there and both rules pass. Do not re-run the backfill
+ *       (scripts/backfill-periscope-lottery-fires.ts) over 2026-05-01 – 07-17
+ *       (owner decision 3, 2026-12-31), nor over the September days of the
+ *       2026-12-31 cleanup (owner decision 5: 7 of the puts it removes pass
+ *       both rules). Either could re-create deleted fires if those days' option
+ *       trades were restored; today ws_option_trades keeps 2 days, so the put
+ *       filter finds no entry price and writes none of them. No code enforces
+ *       this. Record of the 2026-12-28 cleanup: docs/superpowers/specs/
  *       live-data-integrity-2026-11-06.md, P2.2's status note, "Widened zero
  *       batch".
  *   (e) A run that stores no ladder at all: judgeLadder's empty, stale and
  *       outside_window verdicts, a missing or stale spot (fetchUwSpot returns
  *       null, or the run is stale_spot), a failed request, a malformed payload,
- *       or a failed insert (storeStrikes rethrows).
+ *       or a failed insert (storeStrikes rethrows). As (a).
  *   (f) A run that stores the ladder but no feature rows: loadSnapshotHistory
  *       throws, writeFeatureRows returns failed: true, or the run repeats an
  *       already-stored UW timestamp (result.stored === 0) after the earlier
- *       run's feature write failed.
- * This must be closed before the Periscope lottery detectors are un-paused
- * (isUwTunedRulePausedForDay in src/utils/uw-tuned-pause.ts) or their backfill
- * (scripts/backfill-periscope-lottery-fires.ts) is re-run, with a check that
- * the fire's GEX reading is current: the newest ladder due at or before the
- * fire was stored, had at least 10 strikes of non-zero gamma (see (c)), and had
- * its feature rows written.
+ *       run's feature write failed. As (a).
+ * Un-pausing the detectors (isUwTunedRulePausedForDay in
+ * src/utils/uw-tuned-pause.ts) stays an owner decision.
  *
  * gex_dollars is NUMERIC, which the driver returns as a string, so the zero
  * test is numeric ('0', '0.00' and '-0' are all zero).
@@ -329,6 +341,85 @@ async function checkGexReadingCurrent(
     return { current: true, ladderTs, ageSec };
   }
   return { current: false, reason: 'good_ladder_too_old', ladderTs, ageSec };
+}
+
+/** One detector call's GEX-step state. Never module state (R1). */
+interface GexStep {
+  fireType: PeriscopeLotteryFireType;
+  /** Live detectors count refusals in Sentry; the AllForDate variants only log. */
+  live: boolean;
+  /** Feed-check result per slot, keyed by fireTime.getTime(). */
+  slotChecks: Map<number, GexReadingCheck>;
+}
+
+function newGexStep(
+  fireType: PeriscopeLotteryFireType,
+  live: boolean,
+): GexStep {
+  return { fireType, live, slotChecks: new Map() };
+}
+
+/** A refusal is a correct no-fire, so it is counted and nothing throws. */
+function countGexRefusal(
+  step: GexStep,
+  reason:
+    'no_good_ladder_today' | 'good_ladder_too_old' | 'strike_row_bad_ladder',
+): void {
+  if (!step.live) return;
+  Sentry.metrics.count('periscope_lottery.gex_not_current', 1, {
+    attributes: { reason, fire_type: step.fireType },
+  });
+}
+
+/**
+ * The strike's reading at the slot, or null: slot not current, no row, or a
+ * bad-ladder row. The feed check runs once per slot, and its refusal is logged
+ * and counted then. The strike is read for each candidate.
+ */
+async function readGexForCandidate(
+  step: GexStep,
+  strike: number,
+  fireTime: Date,
+): Promise<{ gexDollars: number; callRatio: number } | null> {
+  const slot = fireTime.getTime();
+  let check = step.slotChecks.get(slot);
+  if (!check) {
+    check = await checkGexReadingCurrent(fireTime);
+    step.slotChecks.set(slot, check);
+    if (!check.current) {
+      const { reason, ladderTs, ageSec } = check;
+      logger.info(
+        {
+          fireType: step.fireType,
+          fireTime: fireTime.toISOString(),
+          reason,
+          ladderTs: ladderTs?.toISOString() ?? null,
+          ageSec,
+        },
+        'periscope lottery slot refused: GEX reading not current',
+      );
+      countGexRefusal(step, reason);
+    }
+  }
+  if (!check.current) return null;
+
+  const reading = await fetchGexTarget(strike, fireTime);
+  if (reading.kind === 'bad_ladder') {
+    logger.info(
+      {
+        fireType: step.fireType,
+        fireTime: fireTime.toISOString(),
+        reason: 'strike_row_bad_ladder',
+        strike,
+        rowTs: reading.rowTs.toISOString(),
+      },
+      'periscope lottery candidate refused: strike row from a bad ladder',
+    );
+    countGexRefusal(step, 'strike_row_bad_ladder');
+  }
+  return reading.kind === 'row'
+    ? { gexDollars: reading.gexDollars, callRatio: reading.callRatio }
+    : null;
 }
 
 /**
@@ -472,6 +563,7 @@ async function fetchLatestVix(ts: Date): Promise<number | null> {
 async function applyCallFilter(
   c: SliceRow,
   expiry: string,
+  step: GexStep,
 ): Promise<PeriscopeLotteryFire | null> {
   const t = PERISCOPE_LOTTERY_THRESHOLDS.CALL;
   const strike = Math.round(toNum(c.strike));
@@ -488,8 +580,8 @@ async function applyCallFilter(
   if (lvlRank < t.RANK_FLOOR || chgRank < t.RANK_FLOOR) return null;
   if (strikeDist < t.STRIKE_DIST_MIN_PTS) return null;
 
-  const gex = await fetchGexTarget(strike, fireTime);
-  if (gex.kind !== 'row') return null;
+  const gex = await readGexForCandidate(step, strike, fireTime);
+  if (!gex) return null;
   const { gexDollars, callRatio } = gex;
   if (Number.isNaN(gexDollars) || gexDollars >= t.GEX_DOLLARS_MAX) return null;
 
@@ -543,9 +635,10 @@ export async function detectCallLottery(
   expiry: string,
 ): Promise<PeriscopeLotteryFire[]> {
   const candidates = await fetchCandidates('gamma', expiry);
+  const step = newGexStep('call_lottery', true);
   const fires: PeriscopeLotteryFire[] = [];
   for (const c of candidates) {
-    const fire = await applyCallFilter(c, expiry);
+    const fire = await applyCallFilter(c, expiry, step);
     if (fire) fires.push(fire);
   }
   return fires;
@@ -558,6 +651,7 @@ export async function detectCallLottery(
 async function applyPutFilter(
   c: SliceRow,
   expiry: string,
+  step: GexStep,
 ): Promise<PeriscopeLotteryFire | null> {
   const t = PERISCOPE_LOTTERY_THRESHOLDS.PUT;
   const strike = Math.round(toNum(c.strike));
@@ -572,8 +666,8 @@ async function applyPutFilter(
   if (strike >= spot) return null;
   if (strikeDist < t.STRIKE_DIST_MIN_PTS) return null;
 
-  const gex = await fetchGexTarget(strike, fireTime);
-  if (gex.kind !== 'row') return null;
+  const gex = await readGexForCandidate(step, strike, fireTime);
+  if (!gex) return null;
   const { gexDollars, callRatio } = gex;
   // No reading: an unreadable value, or one larger than 1 in size, which can
   // only be a row still on the old scale (gross gamma volume over net). The
@@ -644,9 +738,10 @@ export async function detectPutLottery(
   expiry: string,
 ): Promise<PeriscopeLotteryFire[]> {
   const candidates = await fetchCandidates('charm', expiry);
+  const step = newGexStep('put_lottery', true);
   const fires: PeriscopeLotteryFire[] = [];
   for (const c of candidates) {
-    const fire = await applyPutFilter(c, expiry);
+    const fire = await applyPutFilter(c, expiry, step);
     if (fire) fires.push(fire);
   }
   return fires;
@@ -758,9 +853,10 @@ export async function detectCallLotteryAllForDate(
   opts: BackfillOptions = {},
 ): Promise<PeriscopeLotteryFire[]> {
   const candidates = await fetchAllCandidatesForExpiry('gamma', expiry, opts);
+  const step = newGexStep('call_lottery', false);
   const fires: PeriscopeLotteryFire[] = [];
   for (const c of candidates) {
-    const fire = await applyCallFilter(c, expiry);
+    const fire = await applyCallFilter(c, expiry, step);
     if (fire) fires.push(fire);
   }
   return fires;
@@ -771,9 +867,10 @@ export async function detectPutLotteryAllForDate(
   opts: BackfillOptions = {},
 ): Promise<PeriscopeLotteryFire[]> {
   const candidates = await fetchAllCandidatesForExpiry('charm', expiry, opts);
+  const step = newGexStep('put_lottery', false);
   const fires: PeriscopeLotteryFire[] = [];
   for (const c of candidates) {
-    const fire = await applyPutFilter(c, expiry);
+    const fire = await applyPutFilter(c, expiry, step);
     if (fire) fires.push(fire);
   }
   return fires;
