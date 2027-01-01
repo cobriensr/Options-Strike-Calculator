@@ -31,6 +31,7 @@ import {
   SEALED_AREAS,
   SMALL_MAX_TEST_FILES,
   SPAWN_RULE_TESTS,
+  appRoute,
   branchHint,
   branchReminder,
   buildPlan,
@@ -39,7 +40,9 @@ import {
   formatPlanLine,
   isNothingToCheck,
   isSmallPlan,
+  laneKind,
   laneOf,
+  mainHolderOf,
   matchesPath,
   needsFullGate,
   normalizePath,
@@ -1911,6 +1914,147 @@ describe('SPAWN_RULE_TESTS', () => {
   });
 });
 
+// Which gates the small lane takes, and as what. Spec:
+// docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md, Design 1.
+describe('laneKind', () => {
+  const APP_TS = 'src/made-up.ts';
+  const TOOLING_JS = '.claude/hooks/made-up.mjs';
+
+  // Each row first checks the plan's areas and that it names `spawnTest`, so a
+  // later change to RULES or the areas shows there, not as a wrong verdict.
+  it.each([
+    ['a full plan', ['package.json'], {}, ['global'], null, 'main'],
+    [
+      'a global path, off a branch',
+      ['.gitattributes'],
+      {},
+      ['global'],
+      null,
+      'main',
+    ],
+    ['app with no test at all', ['public/icon.png'], {}, ['app'], null, 'app'],
+    [
+      'app with the build-file-set test',
+      [APP_TS],
+      {},
+      ['app'],
+      BUILD_FILE_SET_TEST,
+      'app',
+    ],
+    [
+      'app with another spawn test',
+      ['api/_lib/bulk-upsert.ts'],
+      {},
+      ['app'],
+      GREEK_NOPE_TEST,
+      'main',
+    ],
+    [
+      'app beside scripts, which it stays out of the lane for',
+      [APP_TS, 'scripts/foo.mjs'],
+      {},
+      ['app', 'scripts'],
+      null,
+      'main',
+    ],
+    [
+      'app beside tooling',
+      [APP_TS, TOOLING_JS],
+      {},
+      ['app', 'tooling'],
+      null,
+      'app',
+    ],
+    ['tooling alone', [TOOLING_JS], {}, ['tooling'], null, 'small'],
+    ['a small plan', [PIN_ANALYSIS_PY], {}, ['guarded'], null, 'small'],
+    ['scripts', ['scripts/foo.mjs'], {}, ['scripts'], null, 'main'],
+    [
+      'a branch plan with app files',
+      [APP_TS, '.gitattributes'],
+      { onBranch: true },
+      ['global', 'app'],
+      null,
+      'main',
+    ],
+    [
+      'the same files off a branch, which make a full plan',
+      [APP_TS, '.gitattributes'],
+      { onBranch: false },
+      ['global', 'app'],
+      null,
+      'main',
+    ],
+  ])('gives %s its kind', (_what, paths, options, areas, spawnTest, kind) => {
+    const plan = planFor(paths, options);
+
+    expect(plan.areas).toEqual(areas);
+    if (spawnTest !== null) expect(plan.extraTests).toContain(spawnTest);
+    expect(laneKind(plan)).toBe(kind);
+  });
+
+  // A branch plan is not full, so the areas alone would let a branch plan of
+  // app files into the lane.
+  it('keeps a branch plan out by its own field, not by its areas', () => {
+    const plan = { ...planFor([APP_TS]), branch: true };
+
+    expect(plan.full).toBe(false);
+    expect(laneKind({ ...plan, branch: undefined })).toBe('app');
+    expect(laneKind(plan)).toBe('main');
+  });
+
+  it('keeps a full plan out, whatever its areas', () => {
+    const plan = planFor([APP_TS], { full: true });
+
+    expect(plan.areas).toEqual(['app']);
+    expect(laneKind(plan)).toBe('main');
+  });
+});
+
+// What the lock told an app gate of the main lock, and where it goes then.
+// Spec: the same, Design 2, and owner decisions 5 and 6.
+describe('appRoute and mainHolderOf', () => {
+  const holder = (told = {}) => ({
+    pid: 7,
+    worktree: 'F:/made-up',
+    startedAt: 0,
+    ...told,
+  });
+
+  it.each([
+    ['a free main lock', { lock: {} }, 'free', 'hold'],
+    ['a full gate', { holder: holder({ full: true }) }, 'full', 'lane'],
+    [
+      'a holder whose line says nothing of its plan',
+      { holder: holder() },
+      'no-full-field',
+      'lane',
+    ],
+    [
+      'a holder that does not say what it is',
+      { holder: 'unknown' },
+      'unknown',
+      'lane',
+    ],
+    [
+      'a branch gate, whose line says full: false too',
+      { holder: holder({ full: false, branch: true }) },
+      'branch',
+      'lane',
+    ],
+    [
+      'any other gate',
+      { holder: holder({ full: false }) },
+      'not-full',
+      'queue',
+    ],
+    ['a holder that is leaving', { holder: 'gone' }, 'gone', 'queue'],
+    ['a listen that failed', { error: new Error('made-up') }, 'error', 'queue'],
+  ])('reads %s', (_what, result, told, route) => {
+    expect(mainHolderOf(result)).toBe(told);
+    expect(appRoute(result)).toBe(route);
+  });
+});
+
 describe('laneOf', () => {
   const ID = '0123456789ab';
   const onWindows = (name) => `\\\\.\\pipe\\${name}`;
@@ -1924,6 +2068,15 @@ describe('laneOf', () => {
       'A small-lane gate should take seconds: a test hung, or isSmallPlan let through a plan that is not small. Report to the owner.',
     line: 'review-gate: running in the small lane: Vitest on 1 worker, 5 min hold cap',
   };
+  const APP_LANE = {
+    lane: 'app',
+    label: 'small lane',
+    holdCapMs: 8 * 60_000,
+    env: { VITEST_MAX_WORKERS: '1' },
+    capHint:
+      'An app gate in the small lane moves to the main lock when its kill is confirmed.',
+    line: 'review-gate: running in the small lane: app gate, Vitest on 1 worker, 8 min hold cap',
+  };
   const MAIN_LANE = {
     lane: 'main',
     label: '',
@@ -1935,32 +2088,61 @@ describe('laneOf', () => {
 
   it.each([
     [
-      'the small lane, as Linux names it',
+      'the small lane, as Linux names it, for a small gate',
       onLinux,
       'strike-calc-review-gate-small-',
+      'small',
       SMALL_LANE,
     ],
     [
-      'the small lane, as Windows names it',
+      'the small lane, as Windows names it, for a small gate',
       onWindows,
       'strike-calc-review-gate-small-',
+      'small',
       SMALL_LANE,
+    ],
+    [
+      'the small lane, as Linux names it, for an app gate',
+      onLinux,
+      'strike-calc-review-gate-small-',
+      'app',
+      APP_LANE,
+    ],
+    [
+      'the small lane, as Windows names it, for an app gate',
+      onWindows,
+      'strike-calc-review-gate-small-',
+      'app',
+      APP_LANE,
     ],
     [
       'the gate lock, as Linux names it',
       onLinux,
       'strike-calc-review-gate-',
+      'main',
       MAIN_LANE,
     ],
     [
       'the gate lock, as Windows names it',
       onWindows,
       'strike-calc-review-gate-',
+      'main',
       MAIN_LANE,
     ],
-  ])('gives %s its lane', (_what, form, prefix, lane) => {
-    expect(laneOf(form(`${prefix}${ID}`))).toEqual(lane);
+  ])('gives %s its lane', (_what, form, prefix, kind, lane) => {
+    expect(laneOf(form(`${prefix}${ID}`), kind)).toEqual(lane);
   });
+
+  it.each([['main'], ['queue'], [undefined]])(
+    'throws for the small lane with the kind %s: the lane takes a small or an app gate',
+    (kind) => {
+      expect(() =>
+        laneOf(onWindows(`strike-calc-review-gate-small-${ID}`), kind),
+      ).toThrow(
+        `gate-plan: the small lane takes a 'small' or an 'app' gate, not ${kind}`,
+      );
+    },
+  );
 
   it.each([
     ['the worktree pipe', onWindows(`strike-calc-review-gate-wt-${ID}`)],
@@ -1989,14 +2171,16 @@ describe('laneOf', () => {
   ])(
     'throws for %s, so no chain runs under a lane that was guessed',
     (_what, name) => {
-      expect(() => laneOf(name)).toThrow(
+      expect(() => laneOf(name, 'small')).toThrow(
         /is not the gate lock's pipe or the small lane's/,
       );
     },
   );
 
   it('shows a Linux name in its error without the NUL', () => {
-    expect(() => laneOf(onLinux(`strike-calc-review-gate-wt-${ID}`))).toThrow(
+    expect(() =>
+      laneOf(onLinux(`strike-calc-review-gate-wt-${ID}`), 'small'),
+    ).toThrow(
       `gate-plan: @strike-calc-review-gate-wt-${ID} is not the gate lock's pipe or the small lane's`,
     );
   });
@@ -2006,20 +2190,28 @@ describe('laneOf', () => {
     // under it to find only one guarded test left.
     expect(isSmallPlan(planFor([PIN_ANALYSIS_PY]))).toBe(true);
 
-    // The pipe is its one argument: there is no plan to hand it.
-    expect(laneOf).toHaveLength(1);
-    expect(laneOf(onWindows(`strike-calc-review-gate-${ID}`))).toEqual(
-      MAIN_LANE,
-    );
+    // Nor does the kind it was queued as: the gate lock takes every kind, and
+    // the main one is what its chain runs as.
+    for (const kind of ['main', 'small', 'app']) {
+      expect(laneOf(onWindows(`strike-calc-review-gate-${ID}`), kind)).toEqual(
+        MAIN_LANE,
+      );
+    }
   });
 
-  it('gives a lane of its own on every call, so a caller that changes one changes no other', () => {
-    const name = onWindows(`strike-calc-review-gate-small-${ID}`);
-    const first = laneOf(name);
-    first.env.EXTRA = 'x';
+  it.each([
+    ['small', SMALL_LANE],
+    ['app', APP_LANE],
+  ])(
+    'gives a lane of its own on every call for a %s gate, so a caller that changes one changes no other',
+    (kind, lane) => {
+      const name = onWindows(`strike-calc-review-gate-small-${ID}`);
+      const first = laneOf(name, kind);
+      first.env.EXTRA = 'x';
 
-    expect(laneOf(name)).toEqual(SMALL_LANE);
-  });
+      expect(laneOf(name, kind)).toEqual(lane);
+    },
+  );
 });
 
 describe('shouldClearCaches', () => {

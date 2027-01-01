@@ -139,7 +139,8 @@ export function clearCaches(worktreeRoot) {
 /**
  * @typedef {object} Hold One lock a gate held.
  * @property {'main' | 'lane'} pipe Which pipe.
- * @property {'main' | 'small'} kind What the gate ran as while it held it.
+ * @property {'main' | 'small' | 'app'} kind What the gate ran as while it held
+ *   it; for a lane hold that ran no chain, what it queued as.
  * @property {string} lockedAt When the lock became the gate's (ISO).
  * @property {string} [releasedAt] When its release resolved (ISO); absent
  *   only when the release failed, which the gate reports.
@@ -174,6 +175,13 @@ export function clearCaches(worktreeRoot) {
  * @property {string | null} head The commit checked out when the line was made;
  *   null when git could not say. Lines written before this have no such key.
  * @property {number} code The gate's exit code.
+ * @property {{ reason: string, at: string } | null} moved Why and when (ISO)
+ *   the gate gave up the small lane for the gate lock; null when it did not.
+ * @property {'free' | 'full' | 'branch' | 'not-full' | 'no-full-field'
+ *   | 'unknown' | 'gone' | 'error' | null} mainHolder What an `app` gate with
+ *   warm caches was told of the gate lock before it queued (mainHolderOf in
+ *   gate-plan.mjs); null for any other gate. Lines written before these two
+ *   have neither key.
  */
 
 /** The gate-runs ledger's name in the git common dir: one JSON line a gate. */

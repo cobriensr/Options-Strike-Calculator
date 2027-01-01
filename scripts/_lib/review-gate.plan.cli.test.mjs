@@ -19,17 +19,23 @@
 
 import { spawnSync } from 'node:child_process';
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
   rmSync,
+  statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { main as fullGatePush } from './full-gate-push.mjs';
 import {
+  APP_LANE_HOLD_CAP_MS,
+  HOLD_CAP_MS,
   QUEUE_VERSION,
   SMALL_HOLD_CAP_MS,
   WAIT_CAP_MS,
@@ -75,11 +81,14 @@ import {
   CACHE_DIR,
   FAILURES_FILE,
   GATE_RUNS_FILE,
+  LEAVE_LANE_FILE,
   PLAN_FILE,
   TIME_LIMITS_FILE,
   WARM_STAMP,
+  writeWarmStamp,
 } from './review-gate.mjs';
 import {
+  adminDir,
   cleanEnv,
   makeTempDir,
   setupScratchGit,
@@ -190,6 +199,11 @@ const noteEntry = (n, extra = {}) => ({
   ...extra,
 });
 
+// The two files a stand-in shares with the gate, each as a string literal to
+// put in its source.
+const LEAVE_LANE_LITERAL = JSON.stringify(`.git/${LEAVE_LANE_FILE}`);
+const PLAN_LITERAL = JSON.stringify(`.git/${PLAN_FILE}`);
+
 /**
  * A chain script that does what the reporter does: append `$LIMITS` made-up
  * entries (one, by default) to the file the gate's reporter list names, and
@@ -210,6 +224,94 @@ const APPEND_LIMITS = [
   "for (const note of JSON.parse(process.env.NOTES ?? '[]')) {",
   "  fs.appendFileSync(failuresFile, JSON.stringify(note) + '\\n');",
   '}',
+  // A request to leave the small lane, as gate-select writes one.
+  'if (process.env.LEAVE !== undefined) {',
+  `  fs.writeFileSync(${LEAVE_LANE_LITERAL}, process.env.LEAVE);`,
+  '}',
+].join('\n');
+
+/**
+ * What the gate-select stand-in does on its `vitest` run in a test of an app
+ * gate (toolChain's stub imports it when STUB_ACT names it). It first notes in
+ * ACT_TRACE where it runs, which the lane's one worker tells, the `lane` of
+ * the plan record, and whether a `coverage/` folder is there; then it makes
+ * one, as a run would. Then each, only when its variable is set:
+ *
+ * - ACT_HOLD (a path): prints `stand-in gate-select is holding` and waits
+ *   until that file exists (60 s at most);
+ * - ACT_LANE_REQUEST (text): in the lane, writes it as the request to leave
+ *   and exits 1, as gate-select does;
+ * - ACT_MAIN_REQUEST (text): under the gate lock, writes it and carries on;
+ * - ACT_LANE_HANG: in the lane, stays up 19 s, past the cap a test sets;
+ * - ACT_LANE_SPAWN (a folder): in the lane, writes a request to leave, then
+ *   starts processes that a kill worked from the first process listing does
+ *   not reach, and stays up 19 s: one `detached` at once, which a Linux
+ *   process-group kill misses, and, from ACT_SPAWN_AFTER ms after the plan
+ *   record was written, a new one every 100 ms, which a Windows tree kill
+ *   working from that listing misses. Each exits by itself within 20 s, or
+ *   sooner once the folder holds a `stop` file; their pids go in `pids`, and
+ *   while it runs each one writes to `beats` every 200 ms.
+ */
+const ACT_SCRIPT = [
+  "import { spawn } from 'node:child_process';",
+  "import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';",
+  "import path from 'node:path';",
+  'const env = process.env;',
+  "const inLane = env.VITEST_MAX_WORKERS === '1';",
+  `const request = ${LEAVE_LANE_LITERAL};`,
+  `const planRecord = ${PLAN_LITERAL};`,
+  'const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));',
+  'const child = [',
+  '  "const [stop, beats, life] = process.argv.slice(1);",',
+  `  "const fs = require('node:fs');",`,
+  '  "setTimeout(() => process.exit(), Number(life));",',
+  `  "setInterval(() => { if (fs.existsSync(stop)) process.exit(); fs.appendFileSync(beats, '.'); }, 200);",`,
+  "].join('');",
+  'function spawnAway(dir) {',
+  "  const stop = path.join(dir, 'stop');",
+  "  const beats = path.join(dir, 'beats');",
+  '  const start = (life) => {',
+  "    const one = spawn(process.execPath, ['-e', child, stop, beats, String(life)], {",
+  "      detached: true, stdio: 'ignore', windowsHide: true,",
+  '    });',
+  "    appendFileSync(path.join(dir, 'pids'), one.pid + '\\n');",
+  '    one.unref();',
+  '  };',
+  '  start(15_000);',
+  // Timed from the plan record, which the gate writes just before the cap's
+  // timer starts, so a slow start of the chain does not push it past the cap.
+  '  const wait = statSync(planRecord).mtimeMs + Number(env.ACT_SPAWN_AFTER) - Date.now();',
+  '  setTimeout(() => setInterval(() => {',
+  '    if (existsSync(stop)) process.exit(1);',
+  '    start(8_000);',
+  '  }, 100), Math.max(0, wait));',
+  '}',
+  'async function act() {',
+  "  const { lane } = JSON.parse(readFileSync(planRecord, 'utf8'));",
+  "  appendFileSync(env.ACT_TRACE, `${inLane ? 'lane' : 'main'} record=${lane ?? 'none'} coverage=${existsSync('coverage')}\\n`);",
+  "  mkdirSync('coverage', { recursive: true });",
+  '  if (env.ACT_HOLD) {',
+  "    console.log('stand-in gate-select is holding');",
+  '    const end = Date.now() + 60_000;',
+  '    while (!existsSync(env.ACT_HOLD) && Date.now() < end) await sleep(50);',
+  '  }',
+  '  if (inLane && env.ACT_LANE_REQUEST !== undefined) {',
+  '    writeFileSync(request, env.ACT_LANE_REQUEST);',
+  '    process.exit(1);',
+  '  }',
+  '  if (!inLane && env.ACT_MAIN_REQUEST !== undefined) {',
+  '    writeFileSync(request, env.ACT_MAIN_REQUEST);',
+  '  }',
+  '  if (inLane && env.ACT_LANE_SPAWN) {',
+  "    writeFileSync(request, JSON.stringify({ stage: 'vitest', reason: 'made up' }));",
+  '    spawnAway(env.ACT_LANE_SPAWN);',
+  '  }',
+  '  if (inLane && (env.ACT_LANE_HANG || env.ACT_LANE_SPAWN)) {',
+  '    await sleep(19_000);',
+  '    process.exit(1);',
+  '  }',
+  '}',
+  "if (process.argv[2] === 'vitest') await act();",
 ].join('\n');
 
 /** The gate-runs ledger of `repo`, one run a line; none before the first. */
@@ -343,7 +445,11 @@ function toolChain(repo, steps = TOOL_STEPS) {
       `scripts/${name}.mjs`,
       "import { appendFileSync } from 'node:fs';\n" +
         'const trace = process.env.STUB_TRACE;\n' +
-        `if (trace) appendFileSync(trace, ['${name}', ...process.argv.slice(2)].join(' ') + '\\n');\n`,
+        `if (trace) appendFileSync(trace, ['${name}', ...process.argv.slice(2)].join(' ') + '\\n');\n` +
+        // What a test of an app gate has gate-select do (ACT_SCRIPT).
+        (name === 'gate-select'
+          ? 'if (process.env.STUB_ACT) await import(process.env.STUB_ACT);\n'
+          : ''),
     );
   }
   const chain = partialChain(repo, steps);
@@ -450,6 +556,65 @@ function gitPreload() {
   );
   return path.join(dir, 'preload.cjs');
 }
+
+/**
+ * Resolve once `beats` has not grown for 2 s. Each process the stand-in
+ * started writes to it every 200 ms while it runs, so by then they have all
+ * ended, those the kill ended included: a killed process runs no exit handler
+ * to say so. It asks nothing of their pids, which Windows hands to new
+ * processes.
+ */
+async function allQuiet(beats) {
+  const size = () => (existsSync(beats) ? statSync(beats).size : 0);
+  let seen = -1;
+  while (size() !== seen) {
+    seen = size();
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+  }
+}
+
+/**
+ * toolChain for an app gate: what gate-select does in it is ACT_SCRIPT's, and
+ * `ran()` is its note of each chain's run, `lane record=app coverage=false`
+ * say.
+ */
+function appChain(repo) {
+  const chain = toolChain(repo);
+  write(chain.bin, 'act.mjs', ACT_SCRIPT);
+  const trace = path.join(chain.bin, 'act.txt');
+  return {
+    ...chain,
+    env: {
+      ...chain.env,
+      STUB_ACT: pathToFileURL(path.join(chain.bin, 'act.mjs')).href,
+      ACT_TRACE: trace,
+    },
+    ran: () =>
+      existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n') : [],
+  };
+}
+
+/**
+ * Leave `repo`'s caches as a passing app chain leaves them: an install's lock
+ * file, older than the stamp of a chain that ran in `repo`.
+ */
+function warmCaches(repo) {
+  appendFileSync(
+    path.join(adminDir(repo), 'info', 'exclude'),
+    'node_modules/\n',
+  );
+  write(repo, 'node_modules/.package-lock.json', '{}\n');
+  const anHourAgo = new Date(Date.now() - 3_600_000);
+  utimesSync(
+    path.join(repo, 'node_modules', '.package-lock.json'),
+    anHourAgo,
+    anHourAgo,
+  );
+  writeWarmStamp({ worktree: repo, cwd: repo });
+}
+
+/** A change whose plan is `app`, with the one spawn test the lane takes. */
+const APP_CHANGE = ['src/made-up.ts', 'export const made = 1;\n'];
 
 /** A change whose plan is small: `guarded [vitest]`, one app test. */
 const SMALL_CHANGE = ['ml/src/pin_analysis.py', 'CHECKPOINTS = ()\n'];
@@ -981,6 +1146,9 @@ describe('review-gate run', () => {
           // branch gate has no `branch` key.
           head: git(repo, 'rev-parse', 'HEAD'),
           code: 0,
+          // A full gate takes the gate lock and never moves.
+          moved: null,
+          mainHolder: null,
         },
       ]);
       const [{ queuedAt, holds, end }] = ledger(repo);
@@ -1381,7 +1549,7 @@ describe('review-gate run', () => {
       // It never waited.
       expect(gateRun.out.stderr).toBe('');
       expect(gateRun.out.stdout).toContain(
-        `${planLine('guarded', 1, mergeBase, ['vitest'])}\n${laneOf(lanePipe()).line}\n`,
+        `${planLine('guarded', 1, mergeBase, ['vitest'])}\n${laneOf(lanePipe(), 'small').line}\n`,
       );
       expect(calls()).toEqual([`1|${SMALL_RUN}`]);
       expect(holder.child.exitCode).toBeNull();
@@ -1411,7 +1579,11 @@ describe('review-gate run', () => {
       expect(capLine).toMatch(
         /^review-gate: the chain hit the 5 min hold cap and is being killed\. /,
       );
-      expect(capLine?.endsWith(` ${laneOf(lanePipe()).capHint}`)).toBe(true);
+      expect(capLine?.endsWith(` ${laneOf(lanePipe(), 'small').capHint}`)).toBe(
+        true,
+      );
+      // A small gate does not move, whatever the kill left.
+      expect(gateRun.out.stdout).not.toContain('moving to the main lock');
       // The ledger says the cap was hit. Whether the kill was confirmed
       // depends on where the cap caught the chain (gate-runner.test.mjs holds
       // that still); either way it is not 'none'. What the chain had written
@@ -1551,6 +1723,12 @@ describe('review-gate run', () => {
           full: false,
           areas: ['guarded'],
           code: 0,
+          moved: {
+            reason: 'its plan no longer fits the small lane',
+            at: ISO,
+          },
+          // A gate that queued as small never tried the gate lock.
+          mainHolder: null,
         }),
       ]);
       const [{ queuedAt, holds, end }] = ledger(repo);
@@ -1631,8 +1809,26 @@ describe('review-gate run', () => {
         `${planLine('guarded', 2, mergeBase, ['vitest', 'scripts-vitest'])}\n`,
       );
       expect(gateRun.out.stdout).not.toContain('running in the small lane');
+      expect(gateRun.out.stdout).toContain(
+        'review-gate: moving to the main lock: its plan no longer fits the small lane\n',
+      );
       expect(calls()).toEqual([`|${SMALL_RUN}`, `|${SPAWN_RUN}`]);
       expect(nextLane.child.exitCode).toBeNull();
+    });
+
+    it('deletes and ignores a request to leave that a small chain wrote', () => {
+      const { env } = partialChain(repo);
+      write(repo, ...SMALL_CHANGE);
+
+      const result = runCli(repo, {
+        ...env,
+        STANDIN_APPEND: '1',
+        LEAVE: JSON.stringify({ stage: 'vitest', reason: 'made up' }),
+      });
+
+      expect(result.status).toBe(0);
+      expect(result.stdout).not.toContain('moving to the main lock');
+      expect(existsSync(path.join(repo, '.git', LEAVE_LANE_FILE))).toBe(false);
     });
 
     it('plans again once it holds the gate lock after the move: a file created while it waits there is in the count', async () => {
@@ -1648,6 +1844,31 @@ describe('review-gate run', () => {
         `${planLine('guarded', 3, mergeBase, ['vitest', 'scripts-vitest'])}\n`,
       );
       expect(calls()).toEqual([`|${SMALL_RUN}`, `|${SPAWN_RUN}`]);
+    });
+
+    it('seals without a chain when nothing is left to check once it has moved', async () => {
+      const { calls, gateRun, mainHolder } = await startMove();
+      rmSync(path.join(repo, SMALL_CHANGE[0]));
+      rmSync(path.join(repo, SPAWN_CHANGE[0]));
+      mainHolder.child.kill();
+      const { code } = await soon(gateRun.exited, 'the run to end');
+
+      expect(code).toBe(0);
+      expect(gateRun.out.stdout).toContain(NOTHING_TO_CHECK);
+      expect(calls()).toEqual([]);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [
+            held('lane', 'small', NO_CHAIN),
+            held('main', 'main', NO_CHAIN),
+          ],
+          moved: {
+            reason: 'its plan no longer fits the small lane',
+            at: ISO,
+          },
+          code: 0,
+        }),
+      ]);
     });
 
     it('gives up on the gate lock after the move at the wait cap, exits 1, and has no lock left to release', async () => {
@@ -1740,6 +1961,533 @@ describe('review-gate run', () => {
       const gaveUp = await soon(waiter.exited, 'the first gate to exit');
       expect(gaveUp.code).toBe(1);
     });
+  });
+
+  // An app gate takes the gate lock when it is free, and the small lane when a
+  // full or branch gate holds it (spec, Designs 1 to 3, 7 and 8).
+  describe('an app gate', () => {
+    const lanePipe = () => lanePipeName('.git', repo);
+    const mainPipe = () => gatePipeName('.git', repo);
+    const requestFile = () => path.join(repo, '.git', LEAVE_LANE_FILE);
+    /** A request to leave, as gate-select writes one. */
+    const REQUEST = {
+      stage: 'vitest',
+      reason:
+        'the selection holds the spawn test scripts/_lib/made-up.test.mjs',
+    };
+    /** What an app chain's gate-select notes, `record` being the plan record's lane. */
+    const LANE_RUN = 'lane record=app coverage=false';
+    const MAIN_RUN = 'main record=none coverage=false';
+    const APP_LANE_LINE = () => laneOf(lanePipe(), 'app').line;
+    const APP_LANE_HINT = () => laneOf(lanePipe(), 'app').capHint;
+    const MOVE = 'review-gate: moving to the main lock: ';
+
+    /** An app change in a warm repo, and what appChain gave. */
+    function warmApp() {
+      const chain = appChain(repo);
+      write(repo, ...APP_CHANGE);
+      warmCaches(repo);
+      return chain;
+    }
+
+    /** A gate lock holder that says it is `told`. */
+    const holdMain = (told) =>
+      startHolder(repo, 'holder-main', undefined, told);
+
+    const start = (env, extra = {}, nodeArgs = []) =>
+      spawnCollected([...nodeArgs, CLI, 'run'], repo, { ...env, ...extra });
+
+    /** The waiting line `gateRun` prints for the gate lock. */
+    const waitsForMain = (gateRun) =>
+      soon(
+        gateRun.reaches(
+          'stderr',
+          /review-gate: waiting for the gate in holder-main/,
+        ),
+        'the gate lock waiting line',
+      );
+
+    /** The waiting line `gateRun` prints for the small lane. */
+    const waitsForLane = (gateRun) =>
+      soon(
+        gateRun.reaches(
+          'stderr',
+          /review-gate: waiting for the gate \(small lane\) in holder-lane/,
+        ),
+        'the lane waiting line',
+      );
+
+    const holding = (gateRun) =>
+      soon(
+        gateRun.reaches('stdout', /stand-in gate-select is holding/),
+        'the chain to reach gate-select',
+      );
+
+    const ends = (gateRun) => soon(gateRun.exited, 'the run to end');
+
+    it('takes the gate lock when it is free, and runs there as a gate always has', async () => {
+      const { env, hold, letGo, ran } = warmApp();
+
+      const gateRun = start(env, { ACT_HOLD: hold });
+      await holding(gateRun);
+      const told = await soon(
+        readHolderLine(mainPipe()),
+        "the gate lock's line",
+      );
+      letGo();
+      const { code } = await ends(gateRun);
+
+      expect(code).toBe(0);
+      expect(told).toMatchObject({
+        pid: gateRun.child.pid,
+        holdCapMin: HOLD_CAP_MS / 60_000,
+        full: false,
+      });
+      expect(told).not.toHaveProperty('branch');
+      expect(gateRun.out.stderr).toBe('');
+      expect(gateRun.out.stdout).not.toContain('small lane');
+      expect(ran()).toEqual([MAIN_RUN]);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [held('main', 'main')],
+          mainHolder: 'free',
+          moved: null,
+          code: 0,
+        }),
+      ]);
+    });
+
+    it.each([
+      ['a full gate', { full: true }, 'full'],
+      ['a gate whose line does not say what its plan is', {}, 'no-full-field'],
+      ['a branch gate', { full: false, branch: true }, 'branch'],
+    ])(
+      'runs in the small lane beside %s that holds the gate lock, on one worker',
+      async (_what, told, mainHolder) => {
+        const { env, hold, letGo, ran } = warmApp();
+        const holder = await holdMain(told);
+
+        const gateRun = start(env, { ACT_HOLD: hold });
+        await holding(gateRun);
+        const lane = await soon(readHolderLine(lanePipe()), "the lane's line");
+        letGo();
+        const { code } = await ends(gateRun);
+
+        expect(code).toBe(0);
+        // The lane tells its waiters the app gate's cap.
+        expect(lane).toMatchObject({
+          pid: gateRun.child.pid,
+          holdCapMin: APP_LANE_HOLD_CAP_MS / 60_000,
+          full: false,
+        });
+        expect(gateRun.out.stderr).toBe('');
+        expect(gateRun.out.stdout).toContain(`${APP_LANE_LINE()}\n`);
+        expect(ran()).toEqual([LANE_RUN]);
+        expect(holder.child.exitCode).toBeNull();
+        expect(ledger(repo)).toEqual([
+          expect.objectContaining({
+            holds: [held('lane', 'app')],
+            mainHolder,
+            moved: null,
+            code: 0,
+          }),
+        ]);
+      },
+    );
+
+    it('runs in the small lane beside a holder that says nothing at all', async () => {
+      const { env, ran } = warmApp();
+      // A name that is held, by a server that takes connections and is silent.
+      const sockets = new Set();
+      const server = net.createServer((socket) => {
+        sockets.add(socket);
+        socket.on('error', () => {});
+      });
+      await new Promise((resolve) => server.listen(mainPipe(), resolve));
+      cleanups.push(() => {
+        for (const socket of sockets) socket.destroy();
+        server.close();
+      });
+
+      const gateRun = start(env);
+      const { code } = await ends(gateRun);
+
+      expect(code).toBe(0);
+      expect(gateRun.out.stdout).toContain(`${APP_LANE_LINE()}\n`);
+      expect(ran()).toEqual([LANE_RUN]);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [held('lane', 'app')],
+          mainHolder: 'unknown',
+        }),
+      ]);
+    });
+
+    it("waits in the gate lock's line behind a gate that is not full, and never takes the lane", async () => {
+      const { env, ran } = warmApp();
+      const holder = await holdMain({ full: false });
+
+      const gateRun = start(env);
+      await waitsForMain(gateRun);
+      expect(ran()).toEqual([]);
+      holder.child.kill();
+      const { code } = await ends(gateRun);
+
+      expect(code).toBe(0);
+      expect(gateRun.out.stderr).not.toContain('(small lane)');
+      expect(gateRun.out.stdout).not.toContain('small lane');
+      expect(ran()).toEqual([MAIN_RUN]);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [held('main', 'main')],
+          mainHolder: 'not-full',
+        }),
+      ]);
+    });
+
+    it('waits for the gate lock, not the lane, when its caches are cold', async () => {
+      const { env, ran } = appChain(repo);
+      write(repo, ...APP_CHANGE);
+      const holder = await holdMain({ full: true });
+
+      const gateRun = start(env);
+      await waitsForMain(gateRun);
+      holder.child.kill();
+      const { code } = await ends(gateRun);
+
+      expect(code).toBe(0);
+      expect(gateRun.out.stderr).not.toContain('(small lane)');
+      expect(ran()).toEqual([MAIN_RUN]);
+      // A gate that could not use the lane never tried the gate lock.
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [held('main', 'main')],
+          mainHolder: null,
+        }),
+      ]);
+    });
+
+    it('moves to the gate lock once when gate-select asks, keeping its arrival time: it is ahead of a gate that queued there later', async () => {
+      const { env, hold, letGo, ran } = warmApp();
+      const holder = await holdMain({ full: true });
+
+      const gateRun = start(env, {
+        ACT_HOLD: hold,
+        ACT_LANE_REQUEST: JSON.stringify(REQUEST),
+      });
+      await holding(gateRun);
+      const later = spawnLockChild(repo, 'waiter-later');
+      await soon(
+        later.reaches('stderr', /in holder-main .*; place 1 of 1 in line/),
+        'the later gate to be in line',
+      );
+      letGo();
+      const told = await soon(
+        gateRun.reaches(
+          'stderr',
+          /waiting for the gate in holder-main [^\n]*; (place \d+ of \d+) in line/,
+        ),
+        'the moved gate to be told its place',
+      );
+      // Printed before it queued: it is here while the gate still waits.
+      await soon(
+        gateRun.reaches(
+          'stdout',
+          /^review-gate: moving to the main lock: .*\n/m,
+        ),
+        'the move line',
+      );
+      expect(told[1]).toBe('place 1 of 2');
+      holder.child.kill();
+      const { code } = await ends(gateRun);
+
+      expect(code).toBe(0);
+      expect(gateRun.out.stdout).toContain(`\n${MOVE}${REQUEST.reason}\n`);
+      expect(gateRun.out.stdout.split(MOVE)).toHaveLength(2);
+      // The plan line again under the gate lock, with no lane line.
+      expect(gateRun.out.stdout.split('review-gate: plan ')).toHaveLength(3);
+      expect(gateRun.out.stdout.split(APP_LANE_LINE())).toHaveLength(2);
+      expect(ran()).toEqual([LANE_RUN, MAIN_RUN]);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [held('lane', 'app'), held('main', 'main')],
+          moved: { reason: REQUEST.reason, at: ISO },
+          mainHolder: 'full',
+          code: 0,
+        }),
+      ]);
+      // A request the gate has read is not left for the next gate.
+      expect(existsSync(requestFile())).toBe(false);
+    });
+
+    it.each([
+      ['is not JSON', 'not json'],
+      ['is a torn write', '{"stage":"vitest"'],
+      ['lacks a reason', '{"stage":"vitest"}'],
+    ])(
+      'moves to the gate lock for a request to leave that %s',
+      async (_what, request) => {
+        const { env, ran } = warmApp();
+        const holder = await holdMain({ full: true });
+
+        const gateRun = start(env, { ACT_LANE_REQUEST: request });
+        await waitsForMain(gateRun);
+        holder.child.kill();
+        const { code } = await ends(gateRun);
+
+        expect(code).toBe(0);
+        const reason =
+          'gate-select asked to leave (its request was unreadable)';
+        expect(gateRun.out.stdout).toContain(`${MOVE}${reason}\n`);
+        expect(ran()).toEqual([LANE_RUN, MAIN_RUN]);
+        expect(ledger(repo)).toEqual([
+          expect.objectContaining({ moved: { reason, at: ISO }, code: 0 }),
+        ]);
+      },
+    );
+
+    it('moves to the gate lock when its hold cap stops it and the kill is confirmed', async () => {
+      const { env, ran } = warmApp();
+      const holder = await holdMain({ full: true });
+
+      // The app gate's cap is 12 s here, and the stand-in holds the lane
+      // chain past it. The run under the gate lock is not held.
+      const gateRun = start(env, { ACT_LANE_HANG: '1' }, [
+        '--require',
+        fastCapPreload(APP_LANE_HOLD_CAP_MS, 0, 12_000),
+      ]);
+      await waitsForMain(gateRun);
+      holder.child.kill();
+      const { code } = await ends(gateRun);
+
+      expect(code).toBe(0);
+      const capLine = gateRun.out.stderr
+        .split('\n')
+        .find((line) => line.startsWith('review-gate: the chain hit the'));
+      expect(capLine).toMatch(
+        /^review-gate: the chain hit the 8 min hold cap and is being killed\. /,
+      );
+      expect(capLine?.endsWith(` ${APP_LANE_HINT()}`)).toBe(true);
+      const reason = 'the app gate hit the 8 min hold cap in the small lane';
+      expect(gateRun.out.stdout).toContain(`${MOVE}${reason}\n`);
+      expect(gateRun.out.stderr).not.toContain('the old chain may still be');
+      expect(ran()).toEqual([LANE_RUN, MAIN_RUN]);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [
+            held('lane', 'app', { cap: 'confirmed' }),
+            held('main', 'main'),
+          ],
+          full: false,
+          areas: ['app'],
+          moved: { reason, at: ISO },
+          mainHolder: 'full',
+          code: 0,
+        }),
+      ]);
+      // The record the run under the gate lock was made from names no lane.
+      expect(
+        JSON.parse(readFileSync(planFile(repo), 'utf8')),
+      ).not.toHaveProperty('lane');
+    });
+
+    it('exits 1 without moving when the kill cannot be confirmed, even with a request to leave', async () => {
+      const { env, ran } = warmApp();
+      const holder = await holdMain({ full: true });
+      const spawned = makeTempDir('review-gate-spawned-');
+      const stop = () => writeFileSync(path.join(spawned, 'stop'), 'stop');
+      cleanups.push(stop);
+      // The stand-in starts its many processes 2 s before the cap is due.
+      const capMs = 12_000;
+
+      const gateRun = start(
+        env,
+        { ACT_LANE_SPAWN: spawned, ACT_SPAWN_AFTER: String(capMs - 2_000) },
+        ['--require', fastCapPreload(APP_LANE_HOLD_CAP_MS, 0, capMs)],
+      );
+      const { code } = await ends(gateRun);
+      stop();
+      const beats = path.join(spawned, 'beats');
+      await soon(allQuiet(beats), 'every process the chain started to stop');
+      const pids = readFileSync(path.join(spawned, 'pids'), 'utf8')
+        .trim()
+        .split('\n');
+
+      expect(code).toBe(1);
+      // One at once, and then the ones it was starting as the cap fired.
+      expect(pids.length).toBeGreaterThan(1);
+      // They did run: the quiet above is theirs.
+      expect(statSync(beats).size).toBeGreaterThan(0);
+      const lines = gateRun.out.stderr.split('\n');
+      const capAt = lines.findIndex((line) =>
+        line.startsWith('review-gate: the chain hit the 8 min hold cap'),
+      );
+      const oldChainAt = lines.indexOf(
+        'review-gate: the old chain may still be running, so this gate will not start another in this worktree.',
+      );
+      expect(capAt).toBeGreaterThanOrEqual(0);
+      expect(oldChainAt).toBeGreaterThan(capAt);
+      expect(gateRun.out.stdout).not.toContain('moving to the main lock');
+      expect(gateRun.out.stderr).not.toContain('waiting for the gate');
+      expect(ran()).toEqual([LANE_RUN]);
+      expect(holder.child.exitCode).toBeNull();
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [held('lane', 'app', { cap: 'unconfirmed' })],
+          moved: null,
+          mainHolder: 'full',
+          code: 1,
+        }),
+      ]);
+    });
+
+    it('deletes a stale request before the lane chain, so it does not move the gate', async () => {
+      const { env, ran } = warmApp();
+      await holdMain({ full: true });
+      writeFileSync(requestFile(), JSON.stringify(REQUEST));
+
+      const gateRun = start(env);
+      const { code } = await ends(gateRun);
+
+      expect(code).toBe(0);
+      expect(gateRun.out.stdout).not.toContain('moving to the main lock');
+      expect(existsSync(requestFile())).toBe(false);
+      expect(ran()).toEqual([LANE_RUN]);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({ moved: null, code: 0 }),
+      ]);
+    });
+
+    it('deletes and ignores a request to leave that a chain under the gate lock wrote', () => {
+      const { env, ran } = warmApp();
+
+      const result = runCli(repo, {
+        ...env,
+        ACT_MAIN_REQUEST: JSON.stringify(REQUEST),
+      });
+
+      expect(result.status).toBe(0);
+      expect(result.stdout).not.toContain('moving to the main lock');
+      expect(ran()).toEqual([MAIN_RUN]);
+      expect(existsSync(requestFile())).toBe(false);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({ moved: null, code: 0 }),
+      ]);
+    });
+
+    it('says so, and keeps the exit code, when the request to leave cannot be cleared', async () => {
+      const { env, ran } = warmApp();
+      await holdMain({ full: true });
+
+      const gateRun = start(env, { PRELOAD_FAIL_RM: LEAVE_LANE_FILE }, [
+        '--require',
+        gatePreload(),
+      ]);
+      const { code } = await ends(gateRun);
+
+      expect(code).toBe(0);
+      expect(gateRun.out.stderr).toMatch(
+        /^review-gate: could not clear the leave request: EBUSY/m,
+      );
+      expect(ran()).toEqual([LANE_RUN]);
+    });
+
+    it('runs as app in the lane when its plan grew from small to app while it waited there', async () => {
+      const { env, ran } = appChain(repo);
+      write(repo, ...SMALL_CHANGE);
+      warmCaches(repo);
+      const laneHolder = await startHolder(repo, 'holder-lane', lanePipe());
+
+      const gateRun = start(env);
+      await waitsForLane(gateRun);
+      write(repo, ...APP_CHANGE);
+      laneHolder.child.kill();
+      const { code } = await ends(gateRun);
+
+      expect(code).toBe(0);
+      expect(gateRun.out.stdout).toContain(`${APP_LANE_LINE()}\n`);
+      expect(gateRun.out.stderr).not.toContain('waiting for the gate in');
+      expect(ran()).toEqual([LANE_RUN]);
+      // It never tried the gate lock, and is not one that could have moved.
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [held('lane', 'app')],
+          mainHolder: null,
+          moved: null,
+        }),
+      ]);
+    });
+
+    it('runs as small in the lane when its plan shrank from app to small while it waited there', async () => {
+      const { env, calls } = warmApp();
+      await holdMain({ full: true });
+      const laneHolder = await startHolder(repo, 'holder-lane', lanePipe());
+
+      const gateRun = start(env);
+      await waitsForLane(gateRun);
+      rmSync(path.join(repo, APP_CHANGE[0]));
+      write(repo, ...SMALL_CHANGE);
+      laneHolder.child.kill();
+      const { code } = await ends(gateRun);
+
+      expect(code).toBe(0);
+      expect(gateRun.out.stdout).toContain(
+        `${laneOf(lanePipe(), 'small').line}\n`,
+      );
+      expect(gateRun.out.stderr).not.toContain('waiting for the gate in');
+      expect(calls()).toEqual([`1|${SMALL_RUN}`]);
+      expect(ledger(repo)).toEqual([
+        expect.objectContaining({
+          holds: [held('lane', 'small')],
+          mainHolder: 'full',
+          moved: null,
+          code: 0,
+        }),
+      ]);
+    });
+
+    it.each([
+      [
+        'its caches went cold while it waited',
+        () => rmSync(path.join(repo, CACHE_DIR, WARM_STAMP)),
+        'its caches are cold',
+      ],
+      [
+        'its plan grew past what the lane takes',
+        () => write(repo, 'scripts/made-up.mjs', 'export {};\n'),
+        'its plan no longer fits the small lane',
+      ],
+    ])(
+      'moves to the gate lock, running no lane chain, when %s',
+      async (_what, change, reason) => {
+        const { env, ran } = warmApp();
+        const holder = await holdMain({ full: true });
+        const laneHolder = await startHolder(repo, 'holder-lane', lanePipe());
+
+        const gateRun = start(env);
+        await waitsForLane(gateRun);
+        change();
+        laneHolder.child.kill();
+        await waitsForMain(gateRun);
+        // The lane went back before the gate queued for the gate lock.
+        const next = await startHolder(repo, 'holder-next', lanePipe());
+        holder.child.kill();
+        const { code } = await ends(gateRun);
+
+        expect(code).toBe(0);
+        expect(next.child.exitCode).toBeNull();
+        expect(gateRun.out.stdout).toContain(`${MOVE}${reason}\n`);
+        expect(ran()).toEqual([MAIN_RUN]);
+        expect(ledger(repo)).toEqual([
+          expect.objectContaining({
+            holds: [held('lane', 'app', NO_CHAIN), held('main', 'main')],
+            moved: { reason, at: ISO },
+            mainHolder: 'full',
+            code: 0,
+          }),
+        ]);
+      },
+    );
   });
 
   describe('a branch gate', () => {

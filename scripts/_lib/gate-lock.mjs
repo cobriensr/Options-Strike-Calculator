@@ -335,11 +335,11 @@ function describeHolder(holder) {
  * The hold cap a give-up message quotes for `holder`: the one its line named
  * (`holdCapMin`), or the main lock's when it named none, since only the main
  * lock ever had such a holder (code from before the small lane). For an
- * unknown holder both caps are named, `75 min, or 5 min in the small lane`,
- * because acquireGateLock does not know which lane its pipe serves: it serves
- * the main lock and the lane alike, by name. (A pipe's holder is always a gate
- * of that pipe's own lane, or sync-deps, which holds both pipes at 75 min, so
- * on the main pipe the cap is always 75 min.)
+ * unknown holder every cap is named, `75 min, or 5 min in the small lane (8
+ * for an app gate)`, because acquireGateLock does not know which lane its pipe
+ * serves: it serves the main lock and the lane alike, by name. (A pipe's holder
+ * is always a gate of that pipe's own lane, or sync-deps, which holds both
+ * pipes at 75 min, so on the main pipe the cap is always 75 min.)
  *
  * @param {GateHolder | null} holder
  * @param {number | null} holdCapMin
@@ -348,7 +348,9 @@ function describeHolder(holder) {
 function describeHoldCap(holder, holdCapMin) {
   const main = HOLD_CAP_MS / MINUTE_MS;
   if (holder === null) {
-    return `${main} min, or ${SMALL_HOLD_CAP_MS / MINUTE_MS} min in the small lane`;
+    const small = SMALL_HOLD_CAP_MS / MINUTE_MS;
+    const app = APP_LANE_HOLD_CAP_MS / MINUTE_MS;
+    return `${main} min, or ${small} min in the small lane (${app} for an app gate)`;
   }
   return `${holdCapMin ?? main} min`;
 }
@@ -511,8 +513,8 @@ function readFirstLine(pipeName, done) {
  * (`holdCapMin`), or the main lock's for a line that gave none. Between a
  * close and the next line shown, the holder last shown has gone, so the
  * message names an unknown holder, as it does a holder that never said who it
- * was, and gives both caps, since this function does not know which lane its
- * pipe serves.
+ * was, and gives every cap (describeHoldCap), since this function does not
+ * know which lane its pipe serves.
  *
  * The lock rules (R6):
  *
@@ -710,7 +712,7 @@ export function acquireGateLock({
       const waited = WAIT_CAP_MS / MINUTE_MS;
       // Progress lines held: the holder last shown has gone, and nobody has
       // been shown since. Whoever takes the name next is unknown, and the
-      // message gives both caps, since this function does not know which
+      // message gives every cap, since this function does not know which
       // lane its pipe serves.
       const holderNow = progressHeld ? null : known;
       const where = place === null ? '' : ` (${describePlace(place)})`;

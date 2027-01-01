@@ -40,12 +40,17 @@
  *
  * A plan of a few test files, with at most Prettier and the tooling syntax
  * check beside them (isSmallPlan), can run in the small lane, a one-slot lock
- * beside the main one, and laneOf says which of the two a held pipe is, with
- * the hold cap and environment its chain runs under. Spec:
- * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 1 and 7.
+ * beside the main one, and so can some `app` plans, under a longer hold cap,
+ * when a full or branch gate holds the main lock (laneKind, appRoute). laneOf
+ * says which of the two locks a held pipe is, with the hold cap and
+ * environment the chain of such a gate runs under there. Specs:
+ * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 1 and 7,
+ * and docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md,
+ * Design 1, 2 and 8.
  */
 import path from 'node:path';
 import {
+  APP_LANE_HOLD_CAP_MS,
   HOLD_CAP_MS,
   LANE_PIPE_PREFIX,
   MAIN_PIPE_PREFIX,
@@ -79,9 +84,14 @@ import { STAGES, VITEST_STAGES } from './gate-stages.mjs';
  *   Empty otherwise.
  */
 /**
+ * @typedef {'main' | 'small' | 'app'} LaneKind What a gate is to the small
+ *   lane (laneKind): `small` and `app` can run there, `main` never does.
+ */
+/**
  * @typedef {object} Lane Which lock a gate holds, and what its chain runs
  *   under there (laneOf).
- * @property {'main' | 'small'} lane The main lock, or the small lane.
+ * @property {LaneKind} lane The main lock (`main`), or the small lane with the
+ *   kind of gate in it (`small` or `app`).
  * @property {string} label The lock's name in a waiting line and a give-up
  *   message (acquireGateLock's `label`): '' for the main lock.
  * @property {number} holdCapMs The hold cap its chain runs under.
@@ -1349,6 +1359,86 @@ export function isSmallPlan(plan) {
 }
 
 /**
+ * What the plan's gate is to the small lane (spec:
+ * docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md, Design 1),
+ * in this order:
+ *
+ * - a branch plan is `main`;
+ * - a small plan (isSmallPlan) is `small`;
+ * - a plan with `app` among its areas is `app` when it is not full, names no
+ *   `scripts` path (those tests start processes), and names no spawn test
+ *   (SPAWN_RULE_TESTS) but BUILD_FILE_SET_TEST, which most `app` plans name.
+ *   How many tests it selects is not known here: gate-select.mjs counts them
+ *   when the chain runs, and asks to leave past APP_LANE_MAX_FILES;
+ * - any other is `main`.
+ *
+ * @param {Plan} plan
+ * @returns {LaneKind}
+ */
+export function laneKind(plan) {
+  if (plan.branch === true) return 'main';
+  if (isSmallPlan(plan)) return 'small';
+  const laneTakesApp =
+    plan.areas.includes('app') &&
+    !plan.full &&
+    !plan.areas.includes('scripts') &&
+    plan.extraTests.every(
+      (test) =>
+        test === BUILD_FILE_SET_TEST || !SPAWN_RULE_TESTS.includes(test),
+    );
+  return laneTakesApp ? 'app' : 'main';
+}
+
+/**
+ * What an `app` gate does with each thing tryGateLock can tell it of the main
+ * lock (mainHolderOf). The lane is for waiting out a long gate: a full or a
+ * branch one, and one that does not say, which is treated as one.
+ */
+const APP_ROUTES = Object.freeze({
+  free: 'hold',
+  full: 'lane',
+  branch: 'lane',
+  'no-full-field': 'lane',
+  unknown: 'lane',
+  'not-full': 'queue',
+  gone: 'queue',
+  error: 'queue',
+});
+
+/**
+ * What tryGateLock told of the main lock, in one word, for appRoute and the
+ * gate-runs ledger: `free` (it is now the caller's), the holder's kind
+ * (`full`, `branch`, `not-full`, `no-full-field` for a line that says neither,
+ * `unknown` or `gone`), or `error` for a call that failed. A branch gate's line
+ * says `full: false` too, so `branch` is read first.
+ *
+ * @param {Awaited<ReturnType<typeof import('./gate-lock.mjs').tryGateLock>>
+ *   | { error: unknown }} result
+ * @returns {keyof typeof APP_ROUTES}
+ */
+export function mainHolderOf(result) {
+  if ('lock' in result) return 'free';
+  if ('error' in result) return 'error';
+  const { holder } = result;
+  if (typeof holder === 'string') return holder;
+  if (holder.branch === true) return 'branch';
+  if (holder.full === undefined) return 'no-full-field';
+  return holder.full ? 'full' : 'not-full';
+}
+
+/**
+ * Where an `app` gate goes on what the main lock told it: `hold` it (the call
+ * took it), run in the small `lane`, or `queue` in the main lock's line (spec:
+ * the same, Design 2, and owner decisions 5 and 6).
+ *
+ * @param {Parameters<typeof mainHolderOf>[0]} result
+ * @returns {'hold' | 'lane' | 'queue'}
+ */
+export function appRoute(result) {
+  return APP_ROUTES[mainHolderOf(result)];
+}
+
+/**
  * The forms a pipe name takes (gate-lock.mjs, pipeNameFor): a Windows pipe
  * path, or a Linux abstract socket, which starts with NUL.
  */
@@ -1372,39 +1462,70 @@ function isPipeOf(name, prefix) {
 }
 
 /**
+ * What sets a small-lane gate of each kind apart: the hold cap its chain runs
+ * under, what its lane line names it, and what a hold-cap line adds.
+ */
+const LANE_GATES = Object.freeze({
+  small: Object.freeze({
+    holdCapMs: SMALL_HOLD_CAP_MS,
+    named: '',
+    capHint:
+      'A small-lane gate should take seconds: a test hung, or isSmallPlan ' +
+      'let through a plan that is not small. Report to the owner.',
+  }),
+  app: Object.freeze({
+    holdCapMs: APP_LANE_HOLD_CAP_MS,
+    named: 'app gate, ',
+    capHint:
+      'An app gate in the small lane moves to the main lock when its kill ' +
+      'is confirmed.',
+  }),
+});
+
+/**
  * The lane of the pipe a gate holds, and what its chain runs under there:
  *
  * - the small lane (gate-lock.mjs lanePipeName): Vitest on one worker, through
  *   `VITEST_MAX_WORKERS` in the chain's environment (it reaches every Vitest
- *   project, `spawn` included), and SMALL_HOLD_CAP_MS;
- * - the main lock (gatePipeName): no worker cap and HOLD_CAP_MS.
+ *   project, `spawn` included), and the hold cap of `kind`, SMALL_HOLD_CAP_MS
+ *   for `small` and APP_LANE_HOLD_CAP_MS for `app`;
+ * - the main lock (gatePipeName): no worker cap and HOLD_CAP_MS, for any
+ *   `kind`.
  *
- * It reads the lock held, never the plan. A gate that holds the main lock
- * runs as main whatever its plan is now, a plan that shrank to small while it
+ * It reads the lock held and the `kind` the caller passes, never a plan, and
+ * on the main lock it ignores `kind`. So a gate that holds the main lock runs
+ * as main whatever its plan is now, a plan that shrank to small while it
  * waited included: holding the main lock is always safe (spec,
  * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 7). Any
- * other name throws, the worktree pipe's included, so a chain never runs under
- * a lane that was guessed. Each call gives a new Lane.
+ * other name throws, the worktree pipe's included, and so does a lane pipe
+ * with a kind the lane does not take, so a chain never runs under a lane that
+ * was guessed. Each call gives a new Lane.
  *
  * @param {string} pipeName A name gatePipeName or lanePipeName made, in
  *   either platform's form.
+ * @param {LaneKind} kind What the gate is (laneKind). Only the small lane
+ *   reads it.
  * @returns {Lane}
  */
-export function laneOf(pipeName) {
+export function laneOf(pipeName, kind) {
   const form = PIPE_FORMS.find((prefix) => pipeName.startsWith(prefix));
   const name = form === undefined ? '' : pipeName.slice(form.length);
   if (isPipeOf(name, LANE_PIPE_PREFIX)) {
+    if (kind !== 'small' && kind !== 'app') {
+      throw new Error(
+        `gate-plan: the small lane takes a 'small' or an 'app' gate, not ${kind}`,
+      );
+    }
+    const { holdCapMs, named, capHint } = LANE_GATES[kind];
     return {
-      lane: 'small',
+      lane: kind,
       label: 'small lane',
-      holdCapMs: SMALL_HOLD_CAP_MS,
+      holdCapMs,
       env: { VITEST_MAX_WORKERS: String(LANE_VITEST_WORKERS) },
-      capHint:
-        'A small-lane gate should take seconds: a test hung, or isSmallPlan ' +
-        'let through a plan that is not small. Report to the owner.',
+      capHint,
       line:
-        `review-gate: running in the small lane: Vitest on ` +
-        `${LANE_VITEST_WORKERS} worker, ${SMALL_HOLD_CAP_MS / 60_000} min hold cap`,
+        `review-gate: running in the small lane: ${named}Vitest on ` +
+        `${LANE_VITEST_WORKERS} worker, ${holdCapMs / 60_000} min hold cap`,
     };
   }
   if (isPipeOf(name, MAIN_PIPE_PREFIX)) {

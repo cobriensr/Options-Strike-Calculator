@@ -14,12 +14,12 @@
  * apart from those lines, which can read "held by an unknown holder".
  */
 export const HOLDER_SCRIPT = `
-const [, encodedPipe, worktree, moduleUrl] = process.argv;
+const [, encodedPipe, worktree, moduleUrl, told = '{}'] = process.argv;
 const pipeName = decodeURIComponent(encodedPipe);
 const { acquireGateLock } = await import(moduleUrl);
 await acquireGateLock({
   pipeName,
-  holder: { worktree },
+  holder: { worktree, ...JSON.parse(told) },
   onWait: ({ line }) => console.error(line),
 });
 console.log('held');
@@ -35,12 +35,16 @@ console.log('held');
  * variable cannot carry one either. The lock name is the fourth element of
  * the array returned.
  *
+ * `told`, when given, is what the holder's line says of its gate on top of the
+ * worktree: `full` and `branch`, as a gate passes them.
+ *
  * @param {string} pipeName
  * @param {string} worktree
  * @param {string} moduleUrl
+ * @param {{ full?: boolean, branch?: true }} [told]
  * @returns {string[]}
  */
-export function holderArgv(pipeName, worktree, moduleUrl) {
+export function holderArgv(pipeName, worktree, moduleUrl, told) {
   return [
     '--input-type=module',
     '-e',
@@ -48,5 +52,6 @@ export function holderArgv(pipeName, worktree, moduleUrl) {
     encodeURIComponent(pipeName),
     worktree,
     moduleUrl,
+    ...(told === undefined ? [] : [JSON.stringify(told)]),
   ];
 }

@@ -344,24 +344,30 @@ export function spawnCollected(args, cwd, extraEnv = {}) {
  * A child that asks for this repository's gate lock, as a gate in another
  * session would, or, given `pipeName`, for that pipe instead: it holds a free
  * one, and waits in the holder's line for a held one, printing its waiting
- * lines to stderr (HOLDER_SCRIPT).
+ * lines to stderr (HOLDER_SCRIPT). `told` is what its holder line says of its
+ * gate (holderArgv); with none, the line says nothing of it.
  */
 export function spawnLockChild(
   repo,
   worktree,
   pipeName = gatePipeName('.git', repo),
+  told = undefined,
 ) {
   // The lock name goes to the child URI-encoded: on Linux it starts with NUL,
   // which an argument cannot carry (holderArgv).
-  return spawnCollected(holderArgv(pipeName, worktree, LOCK_MODULE_URL), repo);
+  return spawnCollected(
+    holderArgv(pipeName, worktree, LOCK_MODULE_URL, told),
+    repo,
+  );
 }
 
 /**
  * A spawnLockChild that holds its lock: this repository's gate lock, or, given
  * `pipeName`, that pipe (a worktree pipe, say), with the same holder line.
+ * `told` is what that line says of its gate, `{ full: true }` say.
  */
-export async function startHolder(repo, worktree, pipeName) {
-  const holder = spawnLockChild(repo, worktree, pipeName);
+export async function startHolder(repo, worktree, pipeName, told) {
+  const holder = spawnLockChild(repo, worktree, pipeName, told);
   await soon(holder.reaches('stdout', /held/), 'the holder to take the lock');
   return holder;
 }

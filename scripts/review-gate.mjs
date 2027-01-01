@@ -7,15 +7,20 @@
  *          waits; plan the checks from the files that changed (gate-plan.mjs);
  *          take a lock, waiting its turn behind any other gate on it; plan
  *          again now that the lock is held; run the plan's chain; and give
- *          both back. Exits with the chain's code. The lock is the small lane
- *          for a small plan (isSmallPlan: a few non-spawn test files, or a
- *          tooling plan's Prettier and syntax check), so it runs beside a gate
- *          that holds the machine-wide gate lock, the lock every other plan
- *          takes. A lane chain runs Vitest on one worker under a 5 min hold
- *          cap. A lane gate whose plan is no longer small once it holds the
- *          lane gives the lane back, and only then queues for the gate lock
- *          (spec: 2026-12-23-gate-small-lane-design.md, Design 3 and 7). The
- *          plan line prints once, under the lock the chain runs under.
+ *          both back. Exits with the chain's code. The lock is the machine-wide
+ *          gate lock for most plans. It is the small lane, which runs beside a
+ *          gate that holds that lock, for a small plan (isSmallPlan: a few
+ *          non-spawn test files, or a tooling plan's Prettier and syntax
+ *          check), and for an `app` plan with warm caches when a full or branch
+ *          gate holds the gate lock (laneKind, appRoute). A lane chain runs
+ *          Vitest on one worker under a 5 min hold cap, 8 min for an `app`
+ *          gate. A lane gate whose plan no longer takes the lane, or whose
+ *          `app` chain asks to leave or hits its cap, gives the lane back, and
+ *          only then queues for the gate lock, after printing
+ *          `review-gate: moving to the main lock: <reason>` (specs:
+ *          2026-12-23-gate-small-lane-design.md, Design 3 and 7, and
+ *          2026-12-28-app-plans-small-lane-design.md). The plan line prints
+ *          once for each chain, under the lock it runs under.
  *          A full plan's chain is the `review:steps` script, which is the
  *          chain below. A plan with nothing to check needs no lock: it seals
  *          at once, under the worktree pipe. A gate that queued adds a line to
@@ -66,9 +71,9 @@
  * never runs the chain without a lock), 2 usage or a missing `review:steps`.
  * Specs: docs/superpowers/specs/commit-gate-2026-10-28.md,
  * docs/superpowers/specs/gate-lock-2026-11-21.md,
- * docs/superpowers/specs/2026-12-04-gate-tiers-design.md and
+ * docs/superpowers/specs/2026-12-04-gate-tiers-design.md,
  * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md (Design 3, 6
- * and 7).
+ * and 7) and docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md.
  *
  * Node builtins and this repo's own scripts/_lib modules only: the hook runs
  * this file in worktrees that have no node_modules.
@@ -83,18 +88,21 @@ import {
   gatePipeName,
   lanePipeName,
   takeWorktreeLock,
+  tryGateLock,
   worktreePipeName,
 } from './_lib/gate-lock.mjs';
 import {
   NOTHING_TO_CHECK,
+  appRoute,
   branchHint,
   branchReminder,
   buildPlan,
   chainFor,
   formatPlanLine,
   isNothingToCheck,
-  isSmallPlan,
+  laneKind,
   laneOf,
+  mainHolderOf,
   needsFullGate,
   shouldClearCaches,
 } from './_lib/gate-plan.mjs';
@@ -103,10 +111,12 @@ import { STAGES } from './_lib/gate-stages.mjs';
 import { GitError, git } from './_lib/git-run.mjs';
 import {
   appendGateRun,
+  cachesWarm,
   chainReporters,
   clear,
   clearCaches,
   clearFailures,
+  clearLeaveRequest,
   clearTimeLimits,
   decideCommit,
   decidePlanCoverage,
@@ -116,6 +126,7 @@ import {
   needsMarker,
   planFlags,
   readFailures,
+  readLeaveRequest,
   readMarker,
   readPlanRecord,
   readTimeLimits,
@@ -129,6 +140,7 @@ import {
 
 /** @typedef {import('./_lib/review-gate.mjs').GateRun} GateRun */
 /** @typedef {import('./_lib/review-gate.mjs').Hold} Hold */
+/** @typedef {import('./_lib/gate-plan.mjs').LaneKind} LaneKind */
 /** @typedef {import('./_lib/gate-plan.mjs').Plan} Plan */
 /** @typedef {import('./_lib/gate-time-limits-reporter.mjs').FailureNote} FailureNote */
 
@@ -301,47 +313,57 @@ function sealWithoutChain({ plan, line }) {
 }
 
 /**
- * Queue for the lock named `pipeName`, the small lane or the gate lock, as
- * that lock's lane says (laneOf): its name in the waiting lines and the
- * give-up message, and the hold cap this gate tells its own waiters once it
- * holds the lock. It tells them too whether its plan is `full`, and `branch`
- * for a branch gate, and takes its place in the line by `queuedAt`.
+ * What a gate tells the waiters of a lock it takes: its worktree, the hold cap
+ * it runs under there (laneOf), and what its plan is.
  *
  * @param {string} pipeName
  * @param {string} worktree
- * @param {{ full: boolean, branch?: true, queuedAt: number }} ticket
- *   `queuedAt` is when the gate first queued, in epoch ms.
+ * @param {{ full: boolean, branch?: true, kind: LaneKind }} ticket
+ */
+function holderOf(pipeName, worktree, { full, branch, kind }) {
+  const { holdCapMs } = laneOf(pipeName, kind);
+  return { worktree, holdCapMin: holdCapMs / 60_000, full, branch };
+}
+
+/**
+ * Queue for the lock named `pipeName`, the small lane or the gate lock, as
+ * that lock's lane says (laneOf): its name in the waiting lines and the
+ * give-up message, and what this gate tells its own waiters once it holds the
+ * lock (holderOf). It takes its place in the line by `queuedAt`.
+ *
+ * @param {string} pipeName
+ * @param {string} worktree
+ * @param {{ full: boolean, branch?: true, queuedAt: number, kind: LaneKind }}
+ *   ticket `queuedAt` is when the gate first queued, in epoch ms; `kind` what
+ *   the gate is to the small lane.
  * @returns {Promise<{ release: () => Promise<void> }>}
  */
-function queueFor(pipeName, worktree, { full, branch, queuedAt }) {
-  const { label, holdCapMs } = laneOf(pipeName);
+function queueFor(pipeName, worktree, ticket) {
   return acquireGateLock({
     pipeName,
-    holder: { worktree, holdCapMin: holdCapMs / 60_000, full, branch },
+    holder: holderOf(pipeName, worktree, ticket),
     onWait: ({ line }) => console.error(line),
-    label,
-    queuedAt,
+    label: laneOf(pipeName, ticket.kind).label,
+    queuedAt: ticket.queuedAt,
   });
 }
 
 /**
- * Queue for the lock named `pipeName` and add the hold to `holds`: when the
- * lock became this gate's, and, once its release resolves, when it went back.
- * The hold starts with no chain on it (`recordChain` adds that).
+ * Add to `holds` the lock `lock`, which has just become this gate's: which pipe,
+ * what the gate is there, when it got it and, once its release resolves, when it
+ * went back. The hold starts with no chain on it (`recordChain` adds that).
  *
+ * @param {{ release: () => Promise<void> }} lock
  * @param {string} pipeName
- * @param {string} worktree
+ * @param {LaneKind} kind
  * @param {Hold[]} holds
- * @param {{ full: boolean, branch?: true, queuedAt: number }} ticket As
- *   `queueFor` takes it.
- * @returns {Promise<{ hold: Hold, release: () => Promise<void> }>}
+ * @returns {{ hold: Hold, release: () => Promise<void> }}
  */
-async function queueAndRecordHold(pipeName, worktree, holds, ticket) {
-  const lock = await queueFor(pipeName, worktree, ticket);
-  const kind = laneOf(pipeName).lane;
+function recordHold(lock, pipeName, kind, holds) {
+  const { lane } = laneOf(pipeName, kind);
   const hold = {
-    pipe: kind === 'small' ? 'lane' : 'main',
-    kind,
+    pipe: lane === 'main' ? 'main' : 'lane',
+    kind: lane,
     lockedAt: new Date().toISOString(),
     cap: null,
     timeLimits: null,
@@ -360,10 +382,30 @@ async function queueAndRecordHold(pipeName, worktree, holds, ticket) {
 }
 
 /**
- * Empty a file the chain's reporter appends to, before the chain, so what it
- * holds afterwards is that chain's. False when it could not be emptied: then
- * nothing in it can be trusted. A ledger detail, so it is a warning line and no
- * more.
+ * Queue for the lock named `pipeName` (queueFor) and add the hold to `holds`
+ * (recordHold).
+ *
+ * @param {string} pipeName
+ * @param {string} worktree
+ * @param {Hold[]} holds
+ * @param {{ full: boolean, branch?: true, queuedAt: number, kind: LaneKind }}
+ *   ticket As `queueFor` takes it.
+ * @returns {Promise<{ hold: Hold, release: () => Promise<void> }>}
+ */
+async function queueAndRecordHold(pipeName, worktree, holds, ticket) {
+  const lock = await queueFor(pipeName, worktree, ticket);
+  return recordHold(lock, pipeName, ticket.kind, holds);
+}
+
+/**
+ * Delete a file a chain writes: before the chain, so what the file holds
+ * afterwards is that chain's, and for a request to leave that no one will read,
+ * after it too. False when it could not be deleted, which is a warning line and
+ * no more, since the gate goes on either way. What a failure costs depends on
+ * the file. Nothing in a reporter's file is then trusted, so the ledger goes
+ * without it. A request to leave cannot be told from an old one, so when the
+ * clear before an `app` chain in the small lane fails, a stale request can make
+ * the gate move to the gate lock once for nothing.
  *
  * @param {() => void} clearFile
  * @param {string} what What the file records, for the warning.
@@ -484,120 +526,305 @@ function recordGateRun(commonDir, run) {
 }
 
 /**
- * Steps 2 to 4 of `runPlan`, from the first queue on: take the lock, plan
- * again, move when the plan grew, and run the chain. Adds to `record` each
- * lock held, with what the chain under it did, and the plan of the chain it
- * ran.
+ * A queued gate: what `runPlan` knows of it before the first lock.
  *
- * @param {{
- *   flags: string[],
- *   scripts: Record<string, string>,
- *   worktree: string,
- *   mainPipe: string,
- *   lanePipe: string,
- *   record: { holds: Hold[], plan: Plan },
- *   queuedAt: number,
- * }} run `record.plan` comes in as the early plan. `queuedAt` is when this gate
- *   first queued, in epoch ms: both queues take their place by it.
- * @returns {Promise<number>}
+ * @typedef {object} QueuedRun
+ * @property {string[]} flags The arguments after `run`.
+ * @property {Record<string, string>} scripts The package.json scripts.
+ * @property {string} worktree
+ * @property {string} mainPipe The gate lock's pipe.
+ * @property {string} lanePipe The small lane's pipe.
+ * @property {number} queuedAt When this gate first queued, in epoch ms: every
+ *   queue it joins takes its place by it.
+ * @property {{ holds: Hold[], plan: Plan, moved: GateRun['moved'],
+ *   mainHolder: GateRun['mainHolder'] }} record What the gate-runs line says:
+ *   each lock held, the plan of the last chain run (the early plan until then),
+ *   why it moved, and what an `app` gate was told of the gate lock.
  */
-async function runQueued({
-  flags,
-  scripts,
+
+/**
+ * The lock a queued gate holds, or null: before its first one, between the
+ * lane and the gate lock on a move, and once the lock is handed to runGate.
+ *
+ * @typedef {{ lock: { hold: Hold, release: () => Promise<void> } | null }} Held
+ */
+
+/**
+ * tryGateLock for the gate lock, with a failure of it given as `{ error }`: the
+ * gate then queues for the lock, as for any holder the lane is not for.
+ *
+ * @param {string} pipeName
+ * @param {Parameters<typeof tryGateLock>[0]['holder']} holder
+ */
+async function tryMainLock(pipeName, holder) {
+  try {
+    return await tryGateLock({ pipeName, holder });
+  } catch (error) {
+    console.error(`${error.message}; queueing for the gate lock instead`);
+    return { error };
+  }
+}
+
+/**
+ * The first lock of the run (step 2 of runPlan): the small lane for a small
+ * plan, the gate lock for most others, and for an `app` plan whose caches are
+ * warm, the one the gate lock's holder calls for (appRoute).
+ *
+ * @param {QueuedRun} run
+ * @returns {Promise<{ pipe: string,
+ *   lock: { hold: Hold, release: () => Promise<void> } }>}
+ */
+async function takeFirstLock({
   worktree,
   mainPipe,
   lanePipe,
   record,
   queuedAt,
 }) {
-  let pipe = isSmallPlan(record.plan) ? lanePipe : mainPipe;
-  /** The lock held; null between the lane's release and the gate lock. */
-  let lock = await queueAndRecordHold(pipe, worktree, record.holds, {
-    full: record.plan.full,
-    branch: record.plan.branch,
-    queuedAt,
+  const { full, branch } = record.plan;
+  const ticket = (kind) => ({ full, branch, queuedAt, kind });
+  const queueOn = async (pipe, kind) => ({
+    pipe,
+    lock: await queueAndRecordHold(pipe, worktree, record.holds, ticket(kind)),
   });
-  let handedOver = false;
-  try {
-    let planned = currentPlan(flags);
-    if (isNothingToCheck(planned.plan)) return sealWithoutChain(planned);
-    if (laneOf(pipe).lane === 'small' && !isSmallPlan(planned.plan)) {
-      // The lane goes back before the gate queues for the gate lock.
-      await releaseLock(lock);
-      lock = null;
-      pipe = mainPipe;
-      lock = await queueAndRecordHold(pipe, worktree, record.holds, {
-        full: planned.plan.full,
-        branch: planned.plan.branch,
-        queuedAt,
-      });
-      planned = currentPlan(flags);
-      if (isNothingToCheck(planned.plan)) return sealWithoutChain(planned);
+  const kind = laneKind(record.plan);
+  if (kind === 'small') return queueOn(lanePipe, kind);
+  // The lane's cap for an app gate allows for warm caches only.
+  if (kind === 'app' && cachesWarm({ worktree, cwd: process.cwd() })) {
+    const holder = holderOf(mainPipe, worktree, ticket('main'));
+    const tried = await tryMainLock(mainPipe, holder);
+    record.mainHolder = mainHolderOf(tried);
+    const route = appRoute(tried);
+    if (route === 'hold') {
+      const lock = recordHold(tried.lock, mainPipe, 'main', record.holds);
+      return { pipe: mainPipe, lock };
     }
-    const lane = laneOf(pipe);
-    const { plan, line } = planned;
-    console.log(line);
-    if (lane.line !== '') console.log(lane.line);
-    const stepsCmd = chainFor(plan, scripts);
-    if (shouldClearCaches(plan)) clearCaches(worktree);
-    rmSync(path.join(worktree, 'coverage'), { recursive: true, force: true });
-    // What a full gate starts from, for the record of full gates. A failure
-    // here stops the gate now: `seal` would fail on the same call, after the
-    // whole chain.
-    const startTree = plan.full ? workingTree() : undefined;
-    writePlanRecord({ plan, startTree });
-    // Before the lock is handed over: from then on only runGate gives it back.
-    const env = {
-      ...lane.env,
-      REVIEW_GATE_VITEST_REPORTERS: JSON.stringify(
-        chainReporters({
-          agent: Boolean(process.env.CLAUDECODE),
-          githubActions: process.env.GITHUB_ACTIONS === 'true',
-          file: timeLimitsPath(),
-          failuresFile: failuresPath(),
-        }),
-      ),
-    };
-    const trusted = {
-      timeLimits: emptied(clearTimeLimits, 'time limits'),
-      failures: emptied(clearFailures, 'failures'),
-    };
-    handedOver = true;
-    const { code, cap } = await runGate({
-      stepsCmd,
-      shell: process.env.npm_config_script_shell || true,
-      lock,
-      holdCapMs: lane.holdCapMs,
-      env,
-      capHint: lane.capHint,
+    if (route === 'lane') return queueOn(lanePipe, kind);
+  }
+  return queueOn(mainPipe, 'main');
+}
+
+/**
+ * Run `planned`'s chain under the lock in `held` (step 4 of runPlan), and note
+ * on its hold what the chain did. From the handover on, only runGate gives the
+ * lock back.
+ *
+ * @param {QueuedRun} run
+ * @param {Held} held Holds a lock.
+ * @param {{ pipe: string, kind: LaneKind,
+ *   planned: { plan: Plan, line: string } }} chain `pipe` is the held lock's,
+ *   and `kind` what the gate runs as there.
+ * @returns {Promise<{ code: number,
+ *   cap: 'none' | 'confirmed' | 'unconfirmed' }>}
+ */
+async function runUnder(
+  { scripts, worktree, record },
+  held,
+  { pipe, kind, planned },
+) {
+  const lane = laneOf(pipe, kind);
+  const { plan, line } = planned;
+  console.log(line);
+  if (lane.line !== '') console.log(lane.line);
+  const stepsCmd = chainFor(plan, scripts);
+  if (shouldClearCaches(plan)) clearCaches(worktree);
+  rmSync(path.join(worktree, 'coverage'), { recursive: true, force: true });
+  // What a full gate starts from, for the record of full gates. A failure
+  // here stops the gate now: `seal` would fail on the same call, after the
+  // whole chain.
+  const startTree = plan.full ? workingTree() : undefined;
+  writePlanRecord({ plan, lane: lane.lane, startTree });
+  // Before the lock is handed over: from then on only runGate gives it back.
+  const env = {
+    ...lane.env,
+    REVIEW_GATE_VITEST_REPORTERS: JSON.stringify(
+      chainReporters({
+        agent: Boolean(process.env.CLAUDECODE),
+        githubActions: process.env.GITHUB_ACTIONS === 'true',
+        file: timeLimitsPath(),
+        failuresFile: failuresPath(),
+      }),
+    ),
+  };
+  const trusted = {
+    timeLimits: emptied(clearTimeLimits, 'time limits'),
+    failures: emptied(clearFailures, 'failures'),
+  };
+  // So that one found after the chain is this chain's.
+  emptied(clearLeaveRequest, 'leave request');
+  const { lock } = held;
+  held.lock = null;
+  const { code, cap } = await runGate({
+    stepsCmd,
+    shell: process.env.npm_config_script_shell || true,
+    lock,
+    holdCapMs: lane.holdCapMs,
+    env,
+    capHint: lane.capHint,
+  });
+  record.plan = plan;
+  recordChain(lock.hold, cap, trusted);
+  if (code === 0) {
+    // Only a full, a branch or an `app` chain type-checks src and api.
+    if (plan.full || plan.branch === true || plan.areas.includes('app')) {
+      stampWarm(worktree);
+    }
+    // Last, so it is the line a person reads once the gate has passed.
+    const reminder = branchReminder(plan, {
+      covered: coveredByRecord(plan, () => readMarker().tree),
     });
-    record.plan = plan;
-    recordChain(lock.hold, cap, trusted);
-    if (code === 0) {
-      // Only a full, a branch or an `app` chain type-checks src and api.
-      if (plan.full || plan.branch === true || plan.areas.includes('app')) {
-        stampWarm(worktree);
-      }
-      // Last, so it is the line a person reads once the gate has passed.
-      const reminder = branchReminder(plan, {
-        covered: coveredByRecord(plan, () => readMarker().tree),
-      });
-      if (reminder !== '') console.log(reminder);
+    if (reminder !== '') console.log(reminder);
+  }
+  return { code, cap };
+}
+
+/**
+ * Run the chain under the gate lock. A request to leave that it wrote means
+ * nothing there, and is deleted.
+ *
+ * @param {QueuedRun} run
+ * @param {Held} held Holds the gate lock.
+ * @param {{ plan: Plan, line: string }} planned
+ * @returns {Promise<number>}
+ */
+async function runOnMain(run, held, planned) {
+  const { code } = await runUnder(run, held, {
+    pipe: run.mainPipe,
+    kind: 'main',
+    planned,
+  });
+  emptied(clearLeaveRequest, 'leave request');
+  return code;
+}
+
+/**
+ * Steps 3 and 4 of runPlan for a gate that holds the small lane: run the chain
+ * there when the plan still takes the lane, as the kind the plan is now. Gives
+ * the chain's exit code, or why the gate has to move to the gate lock: before
+ * any chain (the plan no longer fits, or its caches are cold), or after an
+ * `app` chain that asked to leave or that its cap stopped.
+ *
+ * @param {QueuedRun} run
+ * @param {Held} held Holds the lane.
+ * @param {{ plan: Plan, line: string }} planned
+ * @returns {Promise<{ code: number, move?: undefined } | { move: string }>}
+ */
+async function runInLane(run, held, planned) {
+  const { worktree, lanePipe } = run;
+  const kind = laneKind(planned.plan);
+  if (kind === 'main') {
+    return { move: 'its plan no longer fits the small lane' };
+  }
+  if (kind === 'app' && !cachesWarm({ worktree, cwd: process.cwd() })) {
+    return { move: 'its caches are cold' };
+  }
+  // Queued as one kind, it runs as the kind its plan is now.
+  held.lock.hold.kind = kind;
+  const { code, cap } = await runUnder(run, held, {
+    pipe: lanePipe,
+    kind,
+    planned,
+  });
+  if (kind === 'small') {
+    emptied(clearLeaveRequest, 'leave request');
+    return { code };
+  }
+  // Something of the chain may still run, in this worktree: no second one.
+  if (cap === 'unconfirmed') {
+    console.error(
+      'review-gate: the old chain may still be running, so this gate will ' +
+        'not start another in this worktree.',
+    );
+    return { code };
+  }
+  if (cap === 'confirmed') {
+    const minutes = laneOf(lanePipe, kind).holdCapMs / 60_000;
+    return {
+      move: `the app gate hit the ${minutes} min hold cap in the small lane`,
+    };
+  }
+  const request = readLeaveRequest();
+  if (request === null) return { code };
+  return {
+    move:
+      request === 'unreadable'
+        ? 'gate-select asked to leave (its request was unreadable)'
+        : request.reason,
+  };
+}
+
+/**
+ * The move (step 3 of runPlan): give the lane back if the gate still has it,
+ * say why, queue for the gate lock with the gate's arrival time, plan again and
+ * run the chain from the start. The lane is never held while the gate waits for
+ * the gate lock.
+ *
+ * @param {QueuedRun} run
+ * @param {Held} held
+ * @param {Plan} plan The last plan made, which the gate tells its waiters of.
+ * @param {string} reason
+ * @returns {Promise<number>}
+ */
+async function moveToMain(run, held, plan, reason) {
+  const { flags, worktree, mainPipe, record, queuedAt } = run;
+  if (held.lock !== null) {
+    await releaseLock(held.lock);
+    held.lock = null;
+  }
+  record.moved = { reason, at: new Date().toISOString() };
+  // Before the queue: review-summary starts its reading at this line.
+  console.log(`review-gate: moving to the main lock: ${reason}`);
+  const { full, branch } = plan;
+  held.lock = await queueAndRecordHold(mainPipe, worktree, record.holds, {
+    full,
+    branch,
+    queuedAt,
+    kind: 'main',
+  });
+  const planned = currentPlan(flags);
+  if (isNothingToCheck(planned.plan)) return sealWithoutChain(planned);
+  return runOnMain(run, held, planned);
+}
+
+/**
+ * Steps 2 to 4 of `runPlan`, from the first queue on: take the lock, plan
+ * again, run the chain, and move to the gate lock when the lane turns out not
+ * to be for it. Adds to `run.record` each lock held, with what the chain under
+ * it did, and the plan of the chain it ran.
+ *
+ * @param {QueuedRun} run `record.plan` comes in as the early plan.
+ * @returns {Promise<number>}
+ */
+async function runQueued(run) {
+  /** @type {Held} */
+  const held = { lock: null };
+  try {
+    const first = await takeFirstLock(run);
+    held.lock = first.lock;
+    const planned = currentPlan(run.flags);
+    if (isNothingToCheck(planned.plan)) return sealWithoutChain(planned);
+    if (first.pipe === run.mainPipe) {
+      return await runOnMain(run, held, planned);
     }
-    return code;
+    const inLane = await runInLane(run, held, planned);
+    if (inLane.move === undefined) return inLane.code;
+    return await moveToMain(run, held, planned.plan, inLane.move);
   } finally {
-    if (!handedOver && lock !== null) await releaseLock(lock);
+    // From the handover to runGate on, only it gives a lock back.
+    if (held.lock !== null) await releaseLock(held.lock);
   }
 }
 
 /**
  * Take the worktree pipe, plan the checks, take a lock for the ones that need
- * a chain (the small lane for a small plan, the gate lock for any other), run
- * the chain under it, and return its exit code. Any failure before the chain
- * starts, the locks' own (a refused worktree and the 120 min wait cap among
- * them) included, throws, so the chain never runs without the worktree pipe
- * and a lock. Spec for the lane:
- * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 3 and 7.
+ * a chain (the small lane for a small plan and, beside a full or branch gate,
+ * for some `app` plans; the gate lock for any other), run the chain under it,
+ * and return its exit code. Any failure before the chain starts, the locks' own
+ * (a refused worktree and the 120 min wait cap among them) included, throws,
+ * so the chain never runs without the worktree pipe and a lock. Specs for the
+ * lane: docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 3
+ * and 7, and docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md,
+ * Design 2, 3, 7 and 8.
  *
  * 0. The worktree pipe is taken first, before anything is planned or
  *    written; only the `review:steps` read and the three `git rev-parse`
@@ -610,36 +837,48 @@ async function runQueued({
  *    at once and never waits behind another gate. A branch gate prints here
  *    that it is one and not the full gate (branchHint), unless a recorded full
  *    gate covers its paths as the working tree holds them (coveredByRecord).
- * 2. Otherwise the gate queues: for the small lane when the plan is small
- *    (isSmallPlan), for the gate lock when it is not. Once it holds the lock
- *    the plan is made again, since a wait of up to 120 min can leave the
- *    first one stale. If the changes now leave nothing to check, the run
- *    seals and gives the lock back.
- * 3. The move. A gate in the lane whose new plan is no longer small gives the
- *    lane back first, and only then queues for the gate lock, where it plans
- *    a third time (and seals there, should nothing be left to check). The
+ * 2. Otherwise the gate takes a first lock (takeFirstLock), by what laneKind
+ *    says it is. A `small` one queues for the small lane and a `main` one for
+ *    the gate lock. An `app` one whose caches are cold queues for the gate
+ *    lock too. A warm one tries that lock once (tryGateLock, which never
+ *    waits) and holds it when it is free. Held by a full gate, a branch gate,
+ *    or one that does not say what it is, it queues for the lane, and stays in
+ *    that line even if the gate lock frees; held by any other, it queues for
+ *    the gate lock. Once it holds a lock the plan is made again, since a wait
+ *    of up to 120 min can leave the first one stale. If the changes now leave
+ *    nothing to check, the run seals and gives the lock back.
+ * 3. The move. A gate in the lane moves to the gate lock when its new plan no
+ *    longer takes the lane (or is `app` and the caches are cold), and, for an
+ *    `app` chain, when the chain asked to leave (gate-select's request, one it
+ *    cannot read included) or was killed at the hold cap with the kill
+ *    confirmed. An unconfirmed kill ends the run with exit 1: the old chain may
+ *    still run in this worktree. A move gives the lane back first, and only
+ *    then queues for the gate lock, where it plans again (and seals there,
+ *    should nothing be left to check) and runs the chain from the start. The
  *    lane is never held while the gate waits for the gate lock: sync-deps
  *    holds the gate lock while it waits for the lane, so the other order
  *    could leave each waiting for the other. A gate that holds the gate lock
- *    stays there, whatever its plan becomes. The second wait has its own
- *    120 min cap. Before it, the lane wait is usually seconds; at worst one
- *    `npm ci` (up to its 75 min hold cap) plus up to 5 min for each small
- *    gate queued ahead. The gate keeps its arrival time: it joins the gate
- *    lock's line by when it first queued (spec:
- *    2026-12-28-app-plans-small-lane-design.md, owner decision 4). The `full`
- *    and `branch` it tells its own waiters are those of the last plan made
- *    before each queue, so a gate whose plan becomes full while it waits for
- *    the gate lock runs its chain announcing `full: false`. That costs an
- *    overlap, never safety.
- * 4. Under the lock, the plan line prints, once a run, and for the lane the
- *    lane's line after it: the lane is the lock held (laneOf), never the plan.
- *    Then the chain is built (a bad `review:steps` fails before anything is
- *    deleted), the caches go when the plan says so (a gate ahead may have
- *    been using them until now), `coverage/` goes (every chain starts without
- *    the last run's), and the plan is recorded for `seal`. The time-limit and
- *    failures files are emptied, and the chain runs under that lane's hold cap,
- *    environment (the lane's one Vitest worker, and for every lock the reporter
- *    list that records its failures in those files) and cap-line hint.
+ *    stays there, whatever its plan becomes, and ignores a request to leave.
+ *    The second wait has its own 120 min cap. Before it, the lane wait is
+ *    usually seconds; at worst one `npm ci` (up to its 75 min hold cap) plus
+ *    up to 5 min for each small gate queued ahead, or 8 for each `app` one.
+ *    The gate keeps its arrival time: it joins the gate lock's line by when it
+ *    first queued (spec: 2026-12-28-app-plans-small-lane-design.md, owner
+ *    decision 4). The `full` and `branch` it tells its own waiters are those
+ *    of the last plan made before each queue, so a gate whose plan becomes
+ *    full while it waits for the gate lock runs its chain announcing
+ *    `full: false`. That costs an overlap, never safety.
+ * 4. Under the lock, the plan line prints, once for each chain, and for the
+ *    lane the lane's line after it: the lane is the lock held (laneOf), never
+ *    the plan alone. Then the chain is built (a bad `review:steps` fails before
+ *    anything is deleted), the caches go when the plan says so (a gate ahead
+ *    may have been using them until now), `coverage/` goes (every chain starts
+ *    without the last run's), and the plan is recorded for `seal`, marked for
+ *    an `app` chain in the lane, where gate-select checks its selections. The
+ *    time-limit, failures and leave-request files are emptied, and the chain
+ *    runs under that lane's hold cap, environment (the lane's one Vitest
+ *    worker, and for every lock the reporter list that records its failures in
+ *    those files) and cap-line hint.
  * 5. Two records (spec: 2026-12-28-app-plans-small-lane-design.md, Design 2
  *    and 6). A chain that passes under a full, a branch or an `app` plan
  *    leaves the warm stamp, and a branch gate then says, last, to run the full
@@ -647,8 +886,10 @@ async function runQueued({
  *    (branchReminder). A gate that queued for a lock adds
  *    one line to the gate-runs ledger as its run returns or throws, with the
  *    commit checked out then, each lock it held and, under the ones a chain
- *    ran, its cap, its time-limit failures and its other failures. A gate
- *    killed first (Ctrl+C while queued, or a closed terminal) adds none, nor
+ *    ran, its cap, its time-limit failures and its other failures, and why it
+ *    moved (`moved`) and what an `app` gate was told of the gate lock
+ *    (`mainHolder`). A gate killed first (Ctrl+C while queued, or a closed
+ *    terminal) adds none, nor
  *    does one refused its worktree, or sealed with nothing to check before it
  *    queued. Neither record can change the exit code.
  *
@@ -692,7 +933,12 @@ async function runPlan(flags) {
     const lanePipe = lanePipeName(commonDir, process.cwd());
     // Epoch ms, the form a waiting gate's ticket takes.
     const queuedAt = Date.now();
-    const record = { holds: [], plan: early.plan };
+    const record = {
+      holds: [],
+      plan: early.plan,
+      moved: null,
+      mainHolder: null,
+    };
     // What the ledger says of a run that throws: the CLI exits 1.
     let code = 1;
     try {
@@ -718,6 +964,8 @@ async function runPlan(flags) {
         areas: record.plan.areas,
         head: checkedOutCommit(),
         code,
+        moved: record.moved,
+        mainHolder: record.mainHolder,
       });
     }
   } finally {

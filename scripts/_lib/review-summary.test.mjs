@@ -3061,7 +3061,7 @@ describe('the machine-wide gate lock (the `run` header, waiting, and the two cap
     // lane: its waiting line, the plan line and the lane's own line (as the
     // gate prints it, for a lane pipe of any id), then the plan's one Vitest
     // run and the seal.
-    const laneLine = laneOf(`\0${LANE_PIPE_PREFIX}0123456789ab`).line;
+    const laneLine = laneOf(`\0${LANE_PIPE_PREFIX}0123456789ab`, 'small').line;
     const log = [
       '',
       '> 0dte-strike-calculator@1.0.0 review',

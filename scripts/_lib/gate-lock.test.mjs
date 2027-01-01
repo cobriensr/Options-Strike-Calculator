@@ -933,15 +933,15 @@ describe('lanePipeName', { timeout: TEST_TIMEOUT }, () => {
   it('reads back through laneOf: the gate lock is main, the lane small, and the worktree pipe neither', () => {
     const { main, lane, worktree } = uniqueNames();
 
-    expect(laneOf(main)).toMatchObject({
+    expect(laneOf(main, 'main')).toMatchObject({
       lane: 'main',
       holdCapMs: HOLD_CAP_MS,
     });
-    expect(laneOf(lane)).toMatchObject({
+    expect(laneOf(lane, 'small')).toMatchObject({
       lane: 'small',
       holdCapMs: SMALL_HOLD_CAP_MS,
     });
-    expect(() => laneOf(worktree)).toThrow(
+    expect(() => laneOf(worktree, 'small')).toThrow(
       /is not the gate lock's pipe or the small lane's/,
     );
   });
@@ -1202,11 +1202,11 @@ describe('the small lane', { timeout: TEST_TIMEOUT }, () => {
       },
     );
 
-    it('names both caps for an unknown holder', async () => {
+    it('names every cap for an unknown holder', async () => {
       const { message } = await giveUpOn('hello\n');
 
       expect(message).toContain(
-        'for the gate held by an unknown holder. The hold cap ends a hung holder at 75 min, or 5 min in the small lane, so a long wait is queue, not a hang. ',
+        'for the gate held by an unknown holder. The hold cap ends a hung holder at 75 min, or 5 min in the small lane (8 for an app gate), so a long wait is queue, not a hang. ',
       );
     });
   });
@@ -2290,9 +2290,9 @@ describe('the lock', { timeout: TEST_TIMEOUT }, () => {
 
       // Between holders it has no place, so the message gives none. And wt-A
       // has gone: whoever takes the name is not known yet, so neither is its
-      // cap, and both caps are named.
+      // cap, and every cap is named.
       expect(error.message).toContain(
-        'for the gate held by an unknown holder. The hold cap ends a hung holder at 75 min, or 5 min in the small lane, so a long wait is queue, not a hang. ',
+        'for the gate held by an unknown holder. The hold cap ends a hung holder at 75 min, or 5 min in the small lane (8 for an app gate), so a long wait is queue, not a hang. ',
       );
       expect(error.message).not.toContain('wt-A');
       expect(vi.getTimerCount()).toBe(0);
