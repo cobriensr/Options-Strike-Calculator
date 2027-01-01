@@ -502,10 +502,8 @@ in the commit that adds the routing):
       both `primary_only_interval` and `mirror_only_interval` are above 0 may hold copies whose
       amounts differ, and `live` would store each as a second tick (spec, "Equal amounts before
       `live`").
-    - In live there is no split. First look for a `socket silent` event or a reconnect of `conn5`
-      or `conn8` within 6 minutes; a quiet stretch on one socket trips the alarm while the mirror
-      is doing its job. A repeat with neither means the copies differ: set `off` in a uw-stream
-      window.
+    - In live there is no split. As built, follow the README's triage under the copy-mismatch
+      alarm, which steps down to `shadow`, not `off`.
   - **Known limits:** the `subscribed` flag is per channel name. In `live`, `conn8`'s ack hides a
     lost join of one of the four on `conn5`, as for the trade mirror, where the mirror's copies are
     written. In `shadow` the mirror leaves the four's flags alone, so that can't happen; but a join
