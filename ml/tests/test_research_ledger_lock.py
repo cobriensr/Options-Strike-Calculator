@@ -4,7 +4,7 @@ plan, and check out a locked plan's commit.
 Every test runs the real CLI and the real `LedgerStore` against the in-memory
 `FakeS3` of the conftest's autouse `ledger_store` fixture, so nothing reaches R2.
 
-Git is real in three tests only, over a throwaway repository with a bare `origin`
+Git is real in four tests only, over a throwaway repository with a bare `origin`
 built once for the module; the other tests answer `cli._git_run` themselves.
 `constants.REPO_ROOT` always points into pytest's temp folder and no `GIT_*`
 variable of the caller survives, so no git command of this file can reach the real
@@ -13,7 +13,7 @@ owner's. Signing is real where the key matters; elsewhere `signing.sign` and
 `signing.verify` are fakes. Everything here is made up.
 
 Each real `git` or `ssh-keygen` call is a process, so the module shares one
-repository and one key. The file makes at most 40 such calls; keep it at that.
+repository and one key. The file makes at most 50 such calls; keep it at that.
 """
 
 from __future__ import annotations

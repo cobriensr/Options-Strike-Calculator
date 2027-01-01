@@ -915,7 +915,7 @@ def test_a_session_pending_at_the_start_stays_pending_though_settled_later(
     short, fill_stub, capsys
 ):
     # Its fires are provisional when the study reads them, and a tape pass settles
-    # them before the run ends. 17 sessions closed after it, yet it is not stuck:
+    # them before the run ends. 18 sessions closed after it, yet it is not stuck:
     # the next run will use it.
     fill_stub.at_start = (ELIGIBLE[2],)
 
