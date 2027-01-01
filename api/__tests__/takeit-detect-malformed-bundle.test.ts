@@ -6,7 +6,8 @@
  * Unlike takeit-detect.test.ts, which mocks the scorer, this file runs the
  * real loader, schema and scorer. Only the boundaries are mocked: Vercel
  * Blob's list() and a spy on the global fetch (together, the bundle source),
- * Sentry, and the feature builders (so a row needs no real alert fields).
+ * the last-good record in Upstash (empty here), Sentry, and the feature
+ * builders (so a row needs no real alert fields).
  *
  * The malformed bundle is one whose tree has `split_conditions: []`, so its
  * leaf has no value. Before the per-node array-length check it passed
@@ -16,6 +17,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@vercel/blob', () => ({
   list: vi.fn(),
+}));
+vi.mock('../_lib/last-good-cache.js', () => ({
+  readLastGood: vi.fn(),
+  writeLastGood: vi.fn(),
 }));
 vi.mock('../_lib/sentry.js', () => ({
   Sentry: {
@@ -35,6 +40,7 @@ vi.mock('../_lib/takeit-features.js', async (importOriginal) => {
 
 import { list } from '@vercel/blob';
 
+import { readLastGood } from '../_lib/last-good-cache.js';
 import { Sentry } from '../_lib/sentry.js';
 import { _resetBundleCacheForTests } from '../_lib/takeit-bundle-loader.js';
 import {
@@ -179,6 +185,7 @@ beforeEach(() => {
   _resetBundleCacheForTests();
   vi.resetAllMocks();
   process.env.BLOB_READ_WRITE_TOKEN = 'test-token';
+  vi.mocked(readLastGood).mockResolvedValue(null);
   noPriorFires.fetchRecentSameType.mockResolvedValue([]);
   noPriorFires.fetchRecentOtherTypeByChain.mockResolvedValue([]);
   noPriorFires.fetchPriorSessionWinRateByTicker.mockResolvedValue([]);

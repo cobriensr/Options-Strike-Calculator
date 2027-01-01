@@ -20,6 +20,14 @@ vi.mock('../_lib/sentry.js', () => ({
   },
 }));
 
+// The last-good record (Upstash), at its module boundary. Each suite's
+// beforeEach answers it as the real helpers do: a read with nothing
+// recorded, and a write that resolves.
+vi.mock('../_lib/last-good-cache.js', () => ({
+  readLastGood: vi.fn(),
+  writeLastGood: vi.fn(),
+}));
+
 import {
   BlobAccessError,
   BlobRequestAbortedError,
@@ -35,6 +43,7 @@ import {
   STORE_BLOCK_MESSAGE,
   trackDbAttempts,
 } from '../../src/__tests__/db-guard.js';
+import { readLastGood, writeLastGood } from '../_lib/last-good-cache.js';
 import { Sentry } from '../_lib/sentry.js';
 import {
   _resetBundleCacheForTests,
@@ -95,12 +104,29 @@ function mockListResponse(blobs: { pathname: string; url: string }[]) {
 const MANIFEST_URL = 'https://blob.example/latest.json';
 const BUNDLE_URL = 'https://blob.example/bundle.json';
 
+/** An empty last-good record that takes writes. */
+function emptyLastGoodRecord() {
+  vi.mocked(readLastGood).mockResolvedValue(null);
+  vi.mocked(writeLastGood).mockResolvedValue(undefined);
+}
+
+/** Whether `pending` has settled, readable at any point. */
+function settledFlag(pending: Promise<unknown>): () => boolean {
+  let done = false;
+  const markDone = () => {
+    done = true;
+  };
+  pending.then(markDone, markDone);
+  return () => done;
+}
+
 describe('getBundle', () => {
   beforeEach(() => {
     _resetBundleCacheForTests();
     // resetAllMocks drains queued mockResolvedValueOnce values that would
     // otherwise leak between tests.
     vi.resetAllMocks();
+    emptyLastGoodRecord();
     // Required by blobAuthHeaders() in takeit-bundle-loader; private store
     // fetches need an Authorization: Bearer header.
     process.env.BLOB_READ_WRITE_TOKEN = 'test-token';
@@ -679,6 +705,7 @@ describe('getBundle: why it has no bundle', () => {
   beforeEach(() => {
     _resetBundleCacheForTests();
     vi.resetAllMocks();
+    emptyLastGoodRecord();
     process.env.BLOB_READ_WRITE_TOKEN = 'test-token';
     vi.useFakeTimers();
   });
@@ -1077,19 +1104,10 @@ describe('getBundle: the load deadline', () => {
   const fetchSignals = (fetchSpy: ReturnType<typeof serve>) =>
     fetchSpy.mock.calls.map(([, init]) => init?.signal);
 
-  /** Whether `pending` has settled, readable at any point. */
-  function settledFlag(pending: Promise<unknown>): () => boolean {
-    let done = false;
-    const markDone = () => {
-      done = true;
-    };
-    pending.then(markDone, markDone);
-    return () => done;
-  }
-
   beforeEach(() => {
     _resetBundleCacheForTests();
     vi.resetAllMocks();
+    emptyLastGoodRecord();
     process.env.BLOB_READ_WRITE_TOKEN = 'test-token';
     vi.useFakeTimers();
   });
@@ -1444,6 +1462,573 @@ describe('getBundle: the load deadline', () => {
     expect(onUnavailable).not.toHaveBeenCalled();
     expect(Sentry.captureException).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('still ends at its deadline when the read of the last good record never answers', async () => {
+    // The lottery entry names a silentboom model: refused at once, so only
+    // the record read is left to wait on.
+    serve({
+      [MANIFEST_PATH]: json({ lottery: MANIFEST.silentboom }),
+      [MANIFEST.silentboom]: json({
+        ...mockBundle('v2026-05-16'),
+        alert_type: 'silentboom',
+      }),
+    });
+    vi.mocked(readLastGood).mockReturnValue(new Promise(() => {}));
+    const onUnavailable = vi.fn();
+
+    const pending = getBundle('lottery', onUnavailable);
+    const settled = settledFlag(pending);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(settled()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(settled()).toBe(true);
+    expect(await pending).toBeNull();
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith({
+      reason: expect.stringContaining('is not the model asked for'),
+      kind: 'error',
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('still ends at its deadline when the download of the recorded model hangs', async () => {
+    // The lottery entry names a silentboom model, and the recorded model's
+    // body never arrives.
+    const recordedPath = 'takeit/lottery_classifier_v2026-05-09.json';
+    const fetchSpy = serve({
+      [MANIFEST_PATH]: json({ lottery: MANIFEST.silentboom }),
+      [MANIFEST.silentboom]: json({
+        ...mockBundle('v2026-05-16'),
+        alert_type: 'silentboom',
+      }),
+      [recordedPath]: hungBody,
+    });
+    vi.mocked(readLastGood).mockResolvedValue(recordedPath);
+    const onUnavailable = vi.fn();
+
+    const pending = getBundle('lottery', onUnavailable);
+    const settled = settledFlag(pending);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(settled()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(settled()).toBe(true);
+    expect(await pending).toBeNull();
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith({
+      reason: expect.stringContaining('is not the model asked for'),
+      kind: 'error',
+    });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'takeit.bundle.last_good_load_failed',
+      expect.objectContaining({ level: 'warning' }),
+    );
+    // The hung download is cancelled, not left running.
+    expect(fetchSignals(fetchSpy).at(-1)?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not wait on the record once the deadline has passed', async () => {
+    // Attempt 1 finds no file and attempt 2 hangs into the deadline. The
+    // missing file stays the load's failure, a bad entry, so the record is
+    // asked, with no time left to wait for it.
+    const answers: Record<string, Answer> = {
+      [MANIFEST_PATH]: json(MANIFEST),
+    };
+    serve(answers);
+    let bundleLists = 0;
+    vi.mocked(list).mockImplementation(async (opts) => {
+      if (opts?.prefix === BUNDLE_PATH && ++bundleLists === 2) {
+        return new Promise<never>(() => {});
+      }
+      return listing(answers)(opts);
+    });
+    vi.mocked(readLastGood).mockReturnValue(new Promise(() => {}));
+    const onUnavailable = vi.fn();
+
+    const pending = getBundle('lottery', onUnavailable);
+    const settled = settledFlag(pending);
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(settled()).toBe(true);
+    expect(await pending).toBeNull();
+    expect(bundleLists).toBe(2);
+    expect(readLastGood).toHaveBeenCalledOnce();
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith({
+      reason: `Take-It bundle ${BUNDLE_PATH} unavailable: take-it bundle missing at ${BUNDLE_PATH}`,
+      kind: 'error',
+    });
+  });
+});
+
+// A manifest entry the next run would hit too: the wrong or a damaged file, a
+// path with no file, no entry, a manifest that can't be read. It is refused,
+// the last good model scores instead (cached here, or at the path recorded in
+// Upstash), and the caller hears which version that was.
+describe('getBundle: a bad manifest entry', () => {
+  const MANIFEST_PATH = 'takeit/latest.json';
+  const LOTTERY_PATH = 'takeit/lottery_classifier_v2026-05-16.json';
+  const SILENTBOOM_PATH = 'takeit/silentboom_classifier_v2026-05-16.json';
+  const RECORDED_PATH = 'takeit/lottery_classifier_v2026-05-09.json';
+  const V2_PATH = 'takeit/lottery_classifier_v2.json';
+  const KEY = 'takeit:last-good:v1:lottery';
+  const TTL_SEC = 30 * 24 * 60 * 60;
+  const LOAD_WARNING = 'takeit.bundle.last_good_load_failed';
+  const blobUrl = (pathname: string) => `https://blob.example/${pathname}`;
+
+  type Answer = () => Response;
+  const json =
+    (body: unknown): Answer =>
+    () =>
+      new Response(JSON.stringify(body));
+  const model = (alertType: string, version: string, patch = {}): Answer =>
+    json({ ...mockBundle(version), alert_type: alertType, ...patch });
+  const damaged = (alertType: string, version: string): Answer =>
+    model(alertType, version, { xgb_json_schema: '9.99' });
+  const manifest = (lottery: unknown): Answer =>
+    json({ lottery, silentboom: SILENTBOOM_PATH });
+
+  /** What Blob holds, by pathname. A test edits it between two loads. */
+  let store: Record<string, Answer>;
+
+  beforeEach(() => {
+    _resetBundleCacheForTests();
+    vi.resetAllMocks();
+    emptyLastGoodRecord();
+    process.env.BLOB_READ_WRITE_TOKEN = 'test-token';
+    vi.useFakeTimers();
+    store = {
+      [MANIFEST_PATH]: manifest(LOTTERY_PATH),
+      [LOTTERY_PATH]: model('lottery', 'v2026-05-16'),
+      [SILENTBOOM_PATH]: model('silentboom', 'v2026-05-16'),
+    };
+    vi.mocked(list).mockImplementation(async (opts) => {
+      const pathname = opts?.prefix ?? '';
+      const url = blobUrl(pathname);
+      return {
+        blobs:
+          store[pathname] == null ? [] : [{ pathname, url, downloadUrl: url }],
+        cursor: undefined,
+        hasMore: false,
+      } as unknown as Awaited<ReturnType<typeof list>>;
+    });
+    vi.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      const answer = store[String(url).replace(blobUrl(''), '')];
+      if (answer == null)
+        throw new Error(`unexpected fetch url ${String(url)}`);
+      return answer();
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  /** How many times the file at `path` was downloaded. */
+  const downloads = (path: string) =>
+    vi.mocked(global.fetch).mock.calls.filter(([url]) => url === blobUrl(path))
+      .length;
+
+  /** Make whatever is cached old enough that the manifest is asked again. */
+  const expire = () => vi.setSystemTime(Date.now() + 16 * 60 * 1000);
+
+  /** Run getBundle through its backoffs, well inside its deadline. */
+  async function load(alertType: 'lottery' | 'silentboom' = 'lottery') {
+    const onUnavailable = vi.fn();
+    const pending = getBundle(alertType, onUnavailable);
+    await vi.advanceTimersByTimeAsync(5_000);
+    return { bundle: await pending, onUnavailable };
+  }
+
+  const refusal = (path: string, found: string) =>
+    `take-it bundle at ${path} is not the model asked for: asked for lottery, found ${found}`;
+  const refusedReport = (path: string, found: string) => ({
+    reason: `Take-It bundle ${path} unavailable: ${refusal(path, found)}`,
+    kind: 'error',
+  });
+  const SWAPPED = refusedReport(
+    SILENTBOOM_PATH,
+    'alert_type silentboom, version v2026-05-16',
+  );
+
+  it.each([
+    {
+      label: 'the lottery entry names the silentboom path',
+      arrange: () => {
+        store[MANIFEST_PATH] = manifest(SILENTBOOM_PATH);
+      },
+      path: SILENTBOOM_PATH,
+      found: 'alert_type silentboom, version v2026-05-16',
+    },
+    {
+      label: 'the file at the lottery path is a silentboom model',
+      arrange: () => {
+        store[LOTTERY_PATH] = model('silentboom', 'v2026-05-16');
+      },
+      path: LOTTERY_PATH,
+      found: 'alert_type silentboom, version v2026-05-16',
+    },
+    {
+      label: 'the file at …_v2.json says version v1',
+      arrange: () => {
+        store[MANIFEST_PATH] = manifest(V2_PATH);
+        store[V2_PATH] = model('lottery', 'v1');
+      },
+      path: V2_PATH,
+      found: 'alert_type lottery, version v1',
+    },
+    {
+      // The identity check comes first, so this is reported as the wrong
+      // model, not thrown as a damaged one.
+      label: 'the wrong model is damaged too',
+      arrange: () => {
+        store[MANIFEST_PATH] = manifest(SILENTBOOM_PATH);
+        store[SILENTBOOM_PATH] = damaged('silentboom', 'v2026-05-16');
+      },
+      path: SILENTBOOM_PATH,
+      found: 'alert_type silentboom, version v2026-05-16',
+    },
+  ])(
+    'refuses it when $label: no model, one error report, one Sentry event, one download',
+    async ({ arrange, path, found }) => {
+      arrange();
+
+      const { bundle, onUnavailable } = await load();
+
+      expect(bundle).toBeNull();
+      expect(onUnavailable).toHaveBeenCalledExactlyOnceWith(
+        refusedReport(path, found),
+      );
+      expect(Sentry.captureException).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          name: 'BundleIdentityError',
+          message: refusal(path, found),
+        }),
+        { extra: { alertType: 'lottery', targetPath: path } },
+      );
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      expect(downloads(path)).toBe(1);
+      expect(writeLastGood).not.toHaveBeenCalled();
+    },
+  );
+
+  it('serves the cached model in place of a refused one, says so on every try, and recovers', async () => {
+    const first = await load();
+    expect(first.bundle?.alert_type).toBe('lottery');
+    expire();
+    // Both files carry one version, as the live ones do.
+    store[MANIFEST_PATH] = manifest(SILENTBOOM_PATH);
+
+    for (const attempt of [1, 2]) {
+      const { bundle, onUnavailable } = await load();
+      expect(bundle).toBe(first.bundle);
+      expect(onUnavailable).toHaveBeenCalledExactlyOnceWith({
+        ...SWAPPED,
+        servedVersion: 'v2026-05-16',
+      });
+      expect(downloads(SILENTBOOM_PATH)).toBe(attempt);
+    }
+    expect(readLastGood).not.toHaveBeenCalled();
+
+    store[MANIFEST_PATH] = manifest(LOTTERY_PATH);
+    const fixed = await load();
+    expect(fixed.bundle?.alert_type).toBe('lottery');
+    expect(fixed.onUnavailable).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: 'null', answer: json(null) },
+    { label: 'not JSON', answer: () => new Response('<html>') },
+    {
+      label: 'without an entry for the alert type',
+      answer: json({ silentboom: SILENTBOOM_PATH }),
+    },
+    {
+      label: 'refused by Blob',
+      answer: () =>
+        new Response('nope', { status: 403, statusText: 'Forbidden' }),
+    },
+  ])(
+    'serves the cached model, and says so, when the manifest turns out $label',
+    async ({ answer }) => {
+      const first = await load();
+      expect(first.bundle?.version).toBe('v2026-05-16');
+      expire();
+      store[MANIFEST_PATH] = answer;
+
+      const { bundle, onUnavailable } = await load();
+
+      expect(bundle).toBe(first.bundle);
+      expect(onUnavailable).toHaveBeenCalledExactlyOnceWith({
+        reason: expect.any(String),
+        kind: 'error',
+        servedVersion: 'v2026-05-16',
+      });
+      expect(readLastGood).not.toHaveBeenCalled();
+    },
+  );
+
+  it('serves the recorded model when nothing is cached, downloads it once, and records nothing', async () => {
+    store[MANIFEST_PATH] = manifest(SILENTBOOM_PATH);
+    store[RECORDED_PATH] = model('lottery', 'v2026-05-09');
+    vi.mocked(readLastGood).mockResolvedValue(RECORDED_PATH);
+
+    for (let run = 0; run < 2; run++) {
+      const { bundle, onUnavailable } = await load();
+      expect(bundle?.version).toBe('v2026-05-09');
+      expect(onUnavailable).toHaveBeenCalledExactlyOnceWith({
+        ...SWAPPED,
+        servedVersion: 'v2026-05-09',
+      });
+    }
+    expect(readLastGood).toHaveBeenCalledExactlyOnceWith(KEY);
+    expect(downloads(RECORDED_PATH)).toBe(1);
+    expect(writeLastGood).not.toHaveBeenCalled();
+
+    // The first run after the correction loads the entry's model.
+    store[MANIFEST_PATH] = manifest(LOTTERY_PATH);
+    const fixed = await load();
+    expect(fixed.bundle?.version).toBe('v2026-05-16');
+    expect(fixed.onUnavailable).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: 'a damaged file',
+      arrange: () => {
+        store[LOTTERY_PATH] = damaged('lottery', 'v2026-05-16');
+      },
+      reason: /^Take-It bundle .* unavailable: unsupported xgb_json_schema/,
+    },
+    {
+      label: 'a path with no file',
+      arrange: () => {
+        delete store[LOTTERY_PATH];
+      },
+      reason: /^Take-It bundle .* unavailable: take-it bundle missing at/,
+    },
+    {
+      label: 'no entry for the alert type',
+      arrange: () => {
+        store[MANIFEST_PATH] = json({ silentboom: SILENTBOOM_PATH });
+      },
+      reason: /^Take-It manifest names no lottery bundle$/,
+    },
+    {
+      label: 'an entry that is not a path',
+      arrange: () => {
+        store[MANIFEST_PATH] = manifest(7);
+      },
+      reason: /^Take-It manifest names no lottery bundle$/,
+    },
+    {
+      label: 'a manifest that is null',
+      arrange: () => {
+        store[MANIFEST_PATH] = json(null);
+      },
+      reason: /^Take-It manifest names no lottery bundle$/,
+    },
+    {
+      label: 'a manifest that is not JSON',
+      arrange: () => {
+        store[MANIFEST_PATH] = () => new Response('<html>');
+      },
+      reason: /^Take-It manifest unavailable: .*JSON/,
+    },
+    {
+      label: 'a manifest Blob refuses to serve',
+      arrange: () => {
+        store[MANIFEST_PATH] = () =>
+          new Response('nope', { status: 403, statusText: 'Forbidden' });
+      },
+      reason: /^Take-It manifest unavailable: .*403 Forbidden$/,
+    },
+  ])(
+    'serves the recorded model for $label, with one Sentry event',
+    async ({ arrange, reason }) => {
+      store[RECORDED_PATH] = model('lottery', 'v2026-05-09');
+      vi.mocked(readLastGood).mockResolvedValue(RECORDED_PATH);
+      arrange();
+
+      const { bundle, onUnavailable } = await load();
+
+      expect(bundle?.version).toBe('v2026-05-09');
+      expect(onUnavailable).toHaveBeenCalledExactlyOnceWith({
+        reason: expect.stringMatching(reason),
+        kind: 'error',
+        servedVersion: 'v2026-05-09',
+      });
+      // The retry's info messages aside, one event for the bad entry.
+      const warnings = vi
+        .mocked(Sentry.captureMessage)
+        .mock.calls.filter(
+          (call) => (call[1] as { level: string }).level !== 'info',
+        );
+      expect(
+        warnings.length + vi.mocked(Sentry.captureException).mock.calls.length,
+      ).toBe(1);
+    },
+  );
+
+  it('does not download the recorded path when it is the one that just failed', async () => {
+    store[MANIFEST_PATH] = manifest(SILENTBOOM_PATH);
+    vi.mocked(readLastGood).mockResolvedValue(SILENTBOOM_PATH);
+
+    const { bundle, onUnavailable } = await load();
+
+    expect(bundle).toBeNull();
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith(SWAPPED);
+    expect(downloads(SILENTBOOM_PATH)).toBe(1);
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: 'is the wrong model',
+      recorded: model('silentboom', 'v2026-05-09'),
+    },
+    { label: 'is damaged', recorded: damaged('lottery', 'v2026-05-09') },
+    { label: 'is missing', recorded: undefined },
+  ])(
+    'gives no model, and warns, when the recorded file $label',
+    async ({ recorded }) => {
+      store[MANIFEST_PATH] = manifest(SILENTBOOM_PATH);
+      if (recorded) store[RECORDED_PATH] = recorded;
+      vi.mocked(readLastGood).mockResolvedValue(RECORDED_PATH);
+
+      const { bundle, onUnavailable } = await load();
+
+      expect(bundle).toBeNull();
+      expect(onUnavailable).toHaveBeenCalledExactlyOnceWith(SWAPPED);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(LOAD_WARNING, {
+        level: 'warning',
+        extra: {
+          alertType: 'lottery',
+          recordedPath: RECORDED_PATH,
+          error: expect.any(String),
+        },
+      });
+    },
+  );
+
+  it.each([
+    { label: 'a number', value: 42 },
+    { label: 'an object', value: { path: RECORDED_PATH } },
+  ])('ignores a recorded value that is $label', async ({ value }) => {
+    store[MANIFEST_PATH] = manifest(SILENTBOOM_PATH);
+    vi.mocked(readLastGood).mockResolvedValue(value);
+
+    const { bundle, onUnavailable } = await load();
+
+    expect(bundle).toBeNull();
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith(SWAPPED);
+    expect(list).toHaveBeenCalledTimes(2); // the manifest and its entry
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+  });
+
+  it('still throws a damaged file when the recorded one cannot serve either', async () => {
+    store[LOTTERY_PATH] = damaged('lottery', 'v2026-05-16');
+    vi.mocked(readLastGood).mockResolvedValue(RECORDED_PATH);
+    const onUnavailable = vi.fn();
+
+    const rejected = expect(
+      getBundle('lottery', onUnavailable),
+    ).rejects.toMatchObject({ name: 'BundleSchemaError' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await rejected;
+
+    expect(onUnavailable).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      LOAD_WARNING,
+      expect.objectContaining({ level: 'warning' }),
+    );
+  });
+
+  it('still throws a damaged file when there is no last good model', async () => {
+    store[LOTTERY_PATH] = damaged('lottery', 'v2026-05-16');
+
+    await expect(getBundle('lottery', vi.fn())).rejects.toMatchObject({
+      name: 'BundleSchemaError',
+    });
+  });
+
+  it.each([
+    {
+      label: 'a version that is not a string',
+      file: json({ ...mockBundle('v2026-05-16'), version: 5 }),
+    },
+    {
+      label: 'no alert_type',
+      file: json({ ...mockBundle('v2026-05-16'), alert_type: undefined }),
+    },
+    { label: 'null for a body', file: json(null) },
+  ])('leaves a file with $label to the structure check', async ({ file }) => {
+    store[LOTTERY_PATH] = file;
+
+    await expect(getBundle('lottery', vi.fn())).rejects.toMatchObject({
+      name: 'BundleSchemaError',
+    });
+  });
+
+  it('records the path of a model the manifest names, on a download and on a same-path refresh only', async () => {
+    await load();
+    expect(writeLastGood).toHaveBeenCalledExactlyOnceWith(
+      KEY,
+      LOTTERY_PATH,
+      TTL_SEC,
+    );
+
+    await load(); // a fresh cache hit
+    expect(writeLastGood).toHaveBeenCalledOnce();
+
+    expire();
+    await load(); // the same path: no download
+    expect(downloads(LOTTERY_PATH)).toBe(1);
+    expect(writeLastGood).toHaveBeenCalledTimes(2);
+    expect(writeLastGood).toHaveBeenLastCalledWith(KEY, LOTTERY_PATH, TTL_SEC);
+
+    await load('silentboom');
+    expect(writeLastGood).toHaveBeenLastCalledWith(
+      'takeit:last-good:v1:silentboom',
+      SILENTBOOM_PATH,
+      TTL_SEC,
+    );
+  });
+
+  it('does not wait for the record write', async () => {
+    vi.mocked(writeLastGood).mockReturnValue(new Promise(() => {}));
+
+    // A download, then a same-path refresh: neither waits.
+    for (let run = 0; run < 2; run++) {
+      const pending = getBundle('lottery');
+      const settled = settledFlag(pending);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled()).toBe(true);
+      expire();
+    }
+    expect(writeLastGood).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not read the record when Blob gives no answer and nothing is cached', async () => {
+    vi.mocked(list).mockRejectedValue(new BlobServiceNotAvailable());
+    vi.mocked(readLastGood).mockResolvedValue(RECORDED_PATH);
+
+    const { bundle, onUnavailable } = await load();
+
+    expect(bundle).toBeNull();
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith({
+      reason: expect.stringContaining('Take-It manifest unavailable'),
+      kind: 'transient',
+    });
+    expect(readLastGood).not.toHaveBeenCalled();
+  });
+
+  it('loads the silentboom model from the silentboom entry', async () => {
+    const { bundle, onUnavailable } = await load('silentboom');
+
+    expect(bundle?.alert_type).toBe('silentboom');
+    expect(onUnavailable).not.toHaveBeenCalled();
   });
 });
 

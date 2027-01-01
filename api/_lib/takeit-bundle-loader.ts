@@ -2,7 +2,8 @@
  * Take-It bundle loader — fetches and caches the trained model JSON from
  * Vercel Blob with version-aware refresh + fail-open stale-cache semantics.
  *
- * Spec: docs/superpowers/specs/takeit-phase3-production-scoring-2026-05-16.md
+ * Specs: docs/superpowers/specs/takeit-phase3-production-scoring-2026-05-16.md
+ * and docs/superpowers/specs/2026-12-31-takeit-model-identity-design.md (D1)
  *
  * Layout in Blob (private store):
  *   takeit/latest.json          — manifest: {"lottery": "...v2026-05-23.json", "silentboom": "..."}
@@ -13,21 +14,30 @@
  *   2. Else read the manifest to discover the current version's URL.
  *   3. If the URL matches the cached bundle's `version`, refresh the TTL and
  *      return the cached bundle (Blob fetch avoided).
- *   4. Else fetch the new bundle, schema-check, replace the cache.
+ *   4. Else fetch the new bundle, check that it is the model asked for and
+ *      that it is sound, replace the cache.
+ * After 3 or 4 the path is recorded in Upstash as the last good one.
  *
- * Failure modes (spec resolved decision #3):
- *   - Manifest fetch fails → keep the stale cached bundle, capture Sentry warn.
- *     If no cached bundle exists, return null → caller writes
- *     `takeit_prob = NULL`; the heuristic score still lands. The caller's
- *     `onUnavailable` hears why (BundleUnavailable), so a detect cron can
- *     report its run 'partial' or 'error' instead of 'success'.
- *   - Bundle fetch fails → same as above.
- *   - The refresh passes BUNDLE_LOAD_DEADLINE_MS (a hung Blob request) →
- *     same as above, reported 'transient' (see getBundle).
- *   - assertBundleCompat rejects the bundle → THROW. It checks the Zod
- *     structure (including equal per-node tree array lengths), that
- *     `xgb_json_schema` is in the supported set, and that
- *     `isotonic.out_of_bounds` is 'clip'. Silent miscompute is worse than
+ * Failure modes (each sends one Sentry event):
+ *   - Blob gives no answer (a network error, a 5xx or 429, or
+ *     BUNDLE_LOAD_DEADLINE_MS passing while the entry's model is still being
+ *     asked for; see getBundle) → keep the stale cached bundle. With
+ *     none cached, return null → caller writes `takeit_prob = NULL`; the
+ *     heuristic score still lands. The caller's `onUnavailable` hears why
+ *     (BundleUnavailable), so a detect cron can report its run 'partial'
+ *     instead of 'success'.
+ *   - A bad entry, one the next run would hit too (the file is the wrong
+ *     model or damaged, the path names no file, the manifest is missing, not
+ *     JSON or not an object, it has no entry for the alert type, or Blob
+ *     refuses the read) → the last good model: the cached bundle, whatever
+ *     its age, else the one at the recorded path. `onUnavailable` hears why,
+ *     with `servedVersion`, so the run reports 'error'. A recorded path that
+ *     can't be loaded sends a second Sentry event.
+ *   - A bad entry with no last good model → null, reported 'error', except a
+ *     damaged file, which is THROWN. A damaged file is never scored with:
+ *     assertBundleCompat checks the Zod structure (including equal per-node
+ *     tree array lengths), that `xgb_json_schema` is in the supported set, and
+ *     that `isotonic.out_of_bounds` is 'clip'. Silent miscompute is worse than
  *     visibly stuck. Separately, the scorer throws per row on a non-finite
  *     logit; the detect crons catch that and write a NULL probability.
  */
@@ -41,6 +51,7 @@ import {
 } from '@vercel/blob';
 
 import { DeadlineError } from './deadline.js';
+import { readLastGood, writeLastGood } from './last-good-cache.js';
 import { Sentry } from './sentry.js';
 import {
   assertBundleCompat,
@@ -51,13 +62,20 @@ import {
 const BUNDLE_REFRESH_TTL_MS = 15 * 60 * 1000;
 const MANIFEST_PATH = 'takeit/latest.json';
 
+/**
+ * How long Upstash keeps the last good model's path. Every cold start and
+ * every 15-minute refresh writes it again, so a long weekend is well inside.
+ */
+const LAST_GOOD_TTL_SEC = 30 * 24 * 60 * 60;
+
 /** One backoff per retry: the schedule's length is the retry count. */
 const BUNDLE_FETCH_BACKOFFS_MS = [200, 800];
 
 /**
  * One deadline for a whole getBundle() refresh: the manifest read, the
- * bundle download (~3.5 MB) and every retry between them. A healthy read
- * takes well under 1 s. Nothing below it had a bound: the SDK's list()
+ * bundle download (~3.5 MB) and every retry between them, and for a bad
+ * entry the read of the last-good record and that model's download. A healthy
+ * read takes well under 1 s. Nothing below it had a bound: the SDK's list()
  * retries a failing Blob up to 10 times with growing sleeps, at least 17
  * minutes in all (@vercel/blob 3.0.1, `retry` in dist/chunk-LNAVPVPL.js),
  * and a fetch() to a stalled Blob waits out Node's built-in undici 5-minute
@@ -79,20 +97,23 @@ const deadlineError = (): DeadlineError =>
   new DeadlineError('bundle load', BUNDLE_LOAD_DEADLINE_MS);
 
 /**
- * `work`, or a DeadlineError the moment `signal` aborts. The signal cancels
- * the requests and, in @vercel/blob 3.0.1, the SDK's retries too: its backoff
- * sleep watches the signal and clears its timer (`sleep` and `retry` in
- * dist/chunk-LNAVPVPL.js), so against a 503 answer list() rejects within
- * 10 ms of an abort, mid-backoff included (probed 2026-12-27). 2.x slept
- * through the signal: list() took 1.5 s to reject an abort sent at 0.3 s
- * (probed 2026-11-06), and the sleeps grew with every retry. The race stays
- * as belt and braces. It makes the deadline a wall-clock bound whatever the
- * SDK is doing, the credentials step before its retry loop included (it is
- * passed no signal); the signal stops the requests behind it.
+ * `work`, or a DeadlineError the moment `signal` aborts, at once if it already
+ * has (the last-good record is read after the deadline can have passed). The
+ * signal cancels the requests and, in @vercel/blob 3.0.1, the SDK's retries
+ * too: its backoff sleep watches the signal and clears its timer (`sleep` and
+ * `retry` in dist/chunk-LNAVPVPL.js), so against a 503 answer list() rejects
+ * within 10 ms of an abort, mid-backoff included (probed 2026-12-27). 2.x
+ * slept through the signal: list() took 1.5 s to reject an abort sent at
+ * 0.3 s (probed 2026-11-06), and the sleeps grew with every retry. The race
+ * stays as belt and braces. It makes the deadline a wall-clock bound whatever
+ * the SDK is doing, the credentials step before its retry loop included (it
+ * is passed no signal); the signal stops the requests behind it.
  */
 function untilDeadline<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const expire = () => reject(deadlineError());
+    // An aborted signal never fires the event again.
+    if (signal.aborted) expire();
     signal.addEventListener('abort', expire, { once: true });
     work
       .then(resolve, reject)
@@ -141,15 +162,9 @@ async function withRetry<T>(
     try {
       return await untilDeadline(signal, fn());
     } catch (err) {
-      // Schema errors are deterministic — retrying won't fix them.
-      // Re-throw immediately so the caller's fail-closed path runs.
-      // Match on `.name` so the check survives any module-level
-      // class-identity surprises that `instanceof` is sensitive to
-      // (same defensive pattern as the catch block in getBundle).
-      const isSchemaErr =
-        err instanceof BundleSchemaError ||
-        (err instanceof Error && err.name === 'BundleSchemaError');
-      if (isSchemaErr) throw err;
+      // A refused file is deterministic: another download brings the same
+      // bytes. Re-throw at once.
+      if (isRefusedFile(err)) throw err;
 
       if (!(err instanceof DeadlineError)) lastErr = err;
       // No backoff left means that attempt was the last one.
@@ -198,27 +213,57 @@ class BlobDownloadError extends Error {
   }
 }
 
+/** A file that is not the model its path and alert type asked for. */
+class BundleIdentityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BundleIdentityError';
+  }
+}
+
 /**
- * Why getBundle has no bundle to give (none cached and the load failed),
- * for a detect cron's run status:
+ * Match on `.name` too, so the check survives any module-level class-identity
+ * surprises that `instanceof` is sensitive to.
+ */
+function isSchemaError(err: unknown): boolean {
+  return (
+    err instanceof BundleSchemaError ||
+    (err instanceof Error && err.name === 'BundleSchemaError')
+  );
+}
+
+/** A file no second download would change: the wrong model, or a damaged one. */
+function isRefusedFile(err: unknown): boolean {
+  return err instanceof BundleIdentityError || isSchemaError(err);
+}
+
+/**
+ * Why getBundle couldn't give the model the manifest entry asks for, for a
+ * detect cron's run status. It then resolves null, or the last good model
+ * (`servedVersion`).
  *   - 'transient': Blob didn't answer through every retry, or within
  *     BUNDLE_LOAD_DEADLINE_MS (a network error, a 5xx or 429, an aborted
  *     request, the deadline); the next run may load it;
- *   - 'error': a config problem every later run hits too: the manifest
- *     names no bundle for this alert type, or Blob refused the read (a 403
- *     or 404, a missing token or blob, a manifest that isn't JSON).
+ *   - 'error': a bad entry, which every later run hits too: the file is the
+ *     wrong model or damaged, the manifest names no bundle for this alert
+ *     type, or Blob refused the read (a 403 or 404, a missing token or blob,
+ *     a manifest that isn't JSON).
  */
 export interface BundleUnavailable {
   reason: string;
   kind: 'transient' | 'error';
+  /** Set when getBundle resolves the last good model, of this version. */
+  servedVersion?: string;
 }
 
 /**
  * Whether a manifest or bundle read that failed through every retry is
- * worth waiting out. Unrecognized failures count as config problems
- * ('error'), so a new failure mode goes red rather than quiet.
+ * worth waiting out. A refused file isn't, and unrecognized failures count
+ * as config problems ('error'), so a new failure mode goes red rather than
+ * quiet. 'error' is what makes an entry bad (refreshBundle).
  */
 function fetchFailureKind(err: unknown): BundleUnavailable['kind'] {
+  if (isRefusedFile(err)) return 'error';
   if (err instanceof BlobDownloadError) {
     return err.status >= 500 || err.status === 429 ? 'transient' : 'error';
   }
@@ -289,9 +334,12 @@ function isFresh(entry: CacheEntry | undefined): boolean {
  * Fetch the manifest JSON from Vercel Blob.
  *
  * The manifest is the single editable pointer to whichever versions are
- * currently in production; rolling back is one Blob upload.
+ * currently in production; rolling back is one Blob upload. It can be edited
+ * by hand, so nothing about its shape is taken for granted.
  */
-async function fetchManifest(signal: AbortSignal): Promise<ManifestPayload> {
+async function fetchManifest(
+  signal: AbortSignal,
+): Promise<Partial<ManifestPayload> | null> {
   const { blobs } = await list({ prefix: MANIFEST_PATH, abortSignal: signal });
   const entry = blobs.find((b) => b.pathname === MANIFEST_PATH);
   if (!entry) {
@@ -303,10 +351,35 @@ async function fetchManifest(signal: AbortSignal): Promise<ManifestPayload> {
     signal,
   });
   if (!res.ok) throw new BlobDownloadError('manifest', res);
-  return (await res.json()) as ManifestPayload;
+  return (await res.json()) as Partial<ManifestPayload> | null;
+}
+
+/**
+ * Throws BundleIdentityError when the file says it is another model than
+ * `alertType` and `blobPath` asked for. A file whose `alert_type` or
+ * `version` isn't a string is left to assertBundleCompat, which refuses it.
+ */
+function assertBundleIdentity(
+  parsed: unknown,
+  alertType: AlertType,
+  blobPath: string,
+): void {
+  const { alert_type: found, version } = (parsed ??
+    {}) as Partial<TakeitBundle>;
+  if (typeof found !== 'string' || typeof version !== 'string') return;
+  if (
+    found === alertType &&
+    pathnameForVersion(alertType, version) === blobPath
+  ) {
+    return;
+  }
+  throw new BundleIdentityError(
+    `take-it bundle at ${blobPath} is not the model asked for: asked for ${alertType}, found alert_type ${found}, version ${version}`,
+  );
 }
 
 async function fetchBundleByPath(
+  alertType: AlertType,
   blobPath: string,
   signal: AbortSignal,
 ): Promise<TakeitBundle> {
@@ -321,28 +394,85 @@ async function fetchBundleByPath(
   });
   if (!res.ok) throw new BlobDownloadError('bundle', res);
   const bundle = (await res.json()) as TakeitBundle;
+  // Identity first: a wrong model is reported as the wrong one, damaged or not.
+  assertBundleIdentity(bundle, alertType, blobPath);
   assertBundleCompat(bundle); // throws BundleSchemaError on any failed check
   return bundle;
 }
 
+const lastGoodKey = (alertType: AlertType): string =>
+  `takeit:last-good:v1:${alertType}`;
+
+/**
+ * Records `blobPath` as the last model that passed both checks. Not awaited,
+ * so it adds no time to a run, and it never throws. The last write wins and
+ * it is one path, so a repeat changes nothing. Around a rollback a slow write
+ * from an instance that still held the withdrawn model can land last; the
+ * next refresh of an instance on the current model corrects it.
+ */
+function recordLastGood(alertType: AlertType, blobPath: string): void {
+  void writeLastGood(lastGoodKey(alertType), blobPath, LAST_GOOD_TTL_SEC);
+}
+
+/**
+ * The model at the path recorded as last good, through the same two checks,
+ * or null: nothing recorded, the record names `failedPath` (the entry's,
+ * which just failed), or its file can't be loaded (a Sentry warning). Cached
+ * as already expired, so every later call asks the manifest again and the
+ * corrected entry takes over at once. It isn't recorded again.
+ */
+async function loadRecordedBundle(
+  alertType: AlertType,
+  failedPath: string | undefined,
+  signal: AbortSignal,
+): Promise<TakeitBundle | null> {
+  // The default Redis client can take about a minute to give up, so the read
+  // is under the deadline too; a read that misses it is nothing recorded.
+  const recorded = await untilDeadline(
+    signal,
+    readLastGood<unknown>(lastGoodKey(alertType)),
+  ).catch(() => null);
+  if (typeof recorded !== 'string' || recorded === failedPath) return null;
+  try {
+    const bundle = await withRetry(`fetchLastGood:${alertType}`, signal, () =>
+      fetchBundleByPath(alertType, recorded, signal),
+    );
+    CACHE[alertType] = { bundle, fetchedAt: 0 };
+    return bundle;
+  } catch (err) {
+    Sentry.captureMessage('takeit.bundle.last_good_load_failed', {
+      level: 'warning',
+      extra: { alertType, recordedPath: recorded, error: errorMessage(err) },
+    });
+    return null;
+  }
+}
+
 /**
  * Return the current bundle for `alertType`, or `null` if no bundle is
- * available and none is cached (fail-open path).
+ * available and none is cached (fail-open path). In place of a bad manifest
+ * entry's model it returns the last good one (see the header).
  *
- * Throws BundleSchemaError when a freshly fetched bundle fails
- * assertBundleCompat: bad Zod structure (including unequal per-node tree
- * array lengths), an unsupported xgb_json_schema, or an
+ * Throws BundleSchemaError when the entry's file fails assertBundleCompat and
+ * there is no last good model: bad Zod structure (including unequal per-node
+ * tree array lengths), an unsupported xgb_json_schema, or an
  * isotonic.out_of_bounds other than 'clip'. Those are the only fail-closed
  * conditions here; the scorer's non-finite-logit guard fails per row, not
  * per bundle.
  *
  * A refresh that has not finished BUNDLE_LOAD_DEADLINE_MS after it started
- * is cut off, whichever request is stuck, and fails like any other: the
- * stale bundle if there is one, else null reported as 'transient'.
+ * is cut off, whichever request is stuck, and fails like any other. Cut while
+ * it is still asking for the entry's model, that is no answer (the stale
+ * bundle if there is one, else null reported as 'transient'), unless the
+ * last attempt of that request to fail before the cut failed with 'error',
+ * which keeps it a bad entry. Cut while it is reading the record or the
+ * recorded model for a bad entry, it ends with no last good model: null
+ * reported as 'error', or a throw for a damaged file.
  *
- * `onUnavailable` is called once, just before getBundle resolves null,
- * with why. Not when it serves a stale bundle in place of a failed refresh
- * (scoring still works), and not for a BundleSchemaError (thrown instead).
+ * `onUnavailable` is called at most once, just before getBundle resolves:
+ * with why it resolves null, or, with `servedVersion`, why it resolves the
+ * last good model in place of the entry's. Not when it serves a stale bundle
+ * because Blob didn't answer (scoring still works), and not when it throws.
  */
 export async function getBundle(
   alertType: AlertType,
@@ -351,7 +481,8 @@ export async function getBundle(
   const cached: CacheEntry | undefined = CACHE[alertType];
   if (cached !== undefined && isFresh(cached)) return cached.bundle;
 
-  // One signal for every request of the refresh. abort() takes no reason.
+  // One signal for every Blob request of the refresh. The Upstash read takes
+  // none, so untilDeadline's race alone bounds it. abort() takes no reason.
   // That was on purpose for the 2.x SDK: its list() stopped on an AbortError
   // only, and retried any other reason (AbortSignal.timeout() included) with
   // its own backoff. @vercel/blob 3.0.1 stops on every reason (a TimeoutError
@@ -377,15 +508,30 @@ async function refreshBundle(
   signal: AbortSignal,
   onUnavailable?: (unavailable: BundleUnavailable) => void,
 ): Promise<TakeitBundle | null> {
-  const fallback: TakeitBundle | null = cached ? cached.bundle : null;
-  // Every failed load returns through here: the stale bundle if there is
-  // one, else null with the reason passed on.
-  const giveUp = (unavailable: BundleUnavailable): TakeitBundle | null => {
-    if (fallback == null) onUnavailable?.(unavailable);
-    return fallback;
+  // Every refresh that didn't end with the entry's model returns through
+  // here, the one place that tells a bad entry ('error') from no answer.
+  const giveUp = async (
+    err: unknown,
+    reason: string,
+    entryPath?: string,
+  ): Promise<TakeitBundle | null> => {
+    const kind = fetchFailureKind(err);
+    // No answer: a cached bundle serves, without a word to the caller.
+    if (kind === 'transient' && cached) return cached.bundle;
+    // A bad entry: the last good model serves, the cached one (whatever its
+    // age, and left as it is) before the recorded one.
+    const lastGood =
+      kind === 'transient'
+        ? null
+        : (cached?.bundle ??
+          (await loadRecordedBundle(alertType, entryPath, signal)));
+    // A damaged file with nothing to take its place: fail closed.
+    if (!lastGood && isSchemaError(err)) throw err;
+    onUnavailable?.({ reason, kind, servedVersion: lastGood?.version });
+    return lastGood;
   };
 
-  let manifest: ManifestPayload;
+  let manifest: Partial<ManifestPayload> | null;
   try {
     manifest = await withRetry('fetchManifest', signal, () =>
       fetchManifest(signal),
@@ -395,56 +541,48 @@ async function refreshBundle(
       level: 'warning',
       extra: { error: errorMessage(err), alertType },
     });
-    return giveUp({
-      reason: `Take-It manifest unavailable: ${errorMessage(err)}`,
-      kind: fetchFailureKind(err),
-    });
+    return giveUp(err, `Take-It manifest unavailable: ${errorMessage(err)}`);
   }
 
-  const targetPath = manifest[alertType];
-  if (!targetPath) {
+  // `null` and other non-objects have no entry either.
+  const targetPath: unknown = manifest?.[alertType];
+  if (typeof targetPath !== 'string' || !targetPath) {
     Sentry.captureMessage('takeit.bundle.manifest_missing_alert_type', {
       level: 'warning',
-      extra: { alertType, manifestKeys: Object.keys(manifest) },
+      extra: { alertType, manifestKeys: Object.keys(manifest ?? {}) },
     });
-    return giveUp({
-      reason: `Take-It manifest names no ${alertType} bundle`,
-      kind: 'error',
-    });
+    const missing = new Error(`Take-It manifest names no ${alertType} bundle`);
+    return giveUp(missing, missing.message);
   }
 
   // Skip the heavy bundle fetch if the manifest still points to the cached
   // version — only the manifest fetch (~hundreds of bytes) cost was paid.
+  // Recorded here too: after a rollback an instance that holds the old model
+  // never downloads it again, and the record must not go on naming the
+  // withdrawn one.
   if (
     cached &&
     pathnameForVersion(alertType, cached.bundle.version) === targetPath
   ) {
     CACHE[alertType] = { bundle: cached.bundle, fetchedAt: Date.now() };
+    recordLastGood(alertType, targetPath);
     return cached.bundle;
   }
 
   try {
     const bundle = await withRetry(`fetchBundle:${alertType}`, signal, () =>
-      fetchBundleByPath(targetPath, signal),
+      fetchBundleByPath(alertType, targetPath, signal),
     );
     CACHE[alertType] = { bundle, fetchedAt: Date.now() };
+    recordLastGood(alertType, targetPath);
     return bundle;
   } catch (err) {
-    // Fail-closed for schema mismatch — silent miscompute is worse than
-    // visibly stuck. Match on `.name` so the check survives any module-level
-    // class-identity surprises that `instanceof` is sensitive to.
-    const isSchemaErr =
-      err instanceof BundleSchemaError ||
-      (err instanceof Error && err.name === 'BundleSchemaError');
-    if (isSchemaErr) {
-      Sentry.captureException(err, { extra: { alertType, targetPath } });
-      throw err;
-    }
     Sentry.captureException(err as Error, { extra: { alertType, targetPath } });
-    return giveUp({
-      reason: `Take-It bundle ${targetPath} unavailable: ${errorMessage(err)}`,
-      kind: fetchFailureKind(err),
-    });
+    return giveUp(
+      err,
+      `Take-It bundle ${targetPath} unavailable: ${errorMessage(err)}`,
+      targetPath,
+    );
   }
 }
 

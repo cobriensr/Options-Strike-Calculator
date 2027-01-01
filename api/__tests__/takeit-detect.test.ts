@@ -372,6 +372,94 @@ describe('loadTakeitDetectContext prefetch deadline', () => {
   );
 });
 
+// A bad manifest entry that the loader scored around: getBundle gives its last
+// good model and reports why, with that model's version.
+describe('loadTakeitDetectContext on a last good model', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const REPORT = {
+    reason:
+      'Take-It bundle takeit/lottery_classifier_v0.json unavailable: not the model asked for',
+    kind: 'error',
+    servedVersion: 'test-v1',
+  } as const;
+
+  const serveLastGood = () =>
+    vi
+      .mocked(getBundle)
+      .mockImplementationOnce(async (_alertType, onUnavailable) => {
+        onUnavailable?.(REPORT);
+        return FAKE_BUNDLE;
+      });
+
+  it('returns the context, and passes the report on once the prefetch has worked', async () => {
+    serveLastGood();
+    const onPrefetchFailure = vi.fn();
+    let reportsDuringPrefetch: number | undefined;
+    baseDeps.fetchRecentSameType.mockImplementationOnce(async () => {
+      reportsDuringPrefetch = onPrefetchFailure.mock.calls.length;
+      return [];
+    });
+
+    const ctx = await loadTakeitDetectContext(
+      'lottery',
+      baseDeps,
+      onPrefetchFailure,
+    );
+
+    expect(ctx?.bundle).toBe(FAKE_BUNDLE);
+    // Held back: a failed prefetch must be able to take its place.
+    expect(reportsDuringPrefetch).toBe(0);
+    expect(onPrefetchFailure).toHaveBeenCalledExactlyOnceWith(REPORT);
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
+
+  it('reports one error with both reasons, and no servedVersion, when the prefetch then fails', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    serveLastGood();
+    baseDeps.fetchRecentSameType.mockReturnValueOnce(new Promise(() => {}));
+    const onPrefetchFailure = vi.fn();
+
+    const pending = loadTakeitDetectContext(
+      'lottery',
+      baseDeps,
+      onPrefetchFailure,
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    await expect(pending).resolves.toBeNull();
+    // Still 'error', not the prefetch's 'timeout': the entry is still bad.
+    expect(onPrefetchFailure).toHaveBeenCalledExactlyOnceWith({
+      reason: `${REPORT.reason}; Take-It prefetch passed its 5000 ms deadline`,
+      kind: 'error',
+    });
+    expect(onPrefetchFailure.mock.calls[0]![0]).not.toHaveProperty(
+      'servedVersion',
+    );
+    // The prefetch's own Sentry event, as for any timeout.
+    expect(Sentry.captureException).toHaveBeenCalledOnce();
+    expect(vi.mocked(Sentry.captureException).mock.calls[0]?.[1]).toMatchObject(
+      {
+        level: 'warning',
+        fingerprint: ['takeit-detect', 'lottery', 'prefetch-timeout'],
+      },
+    );
+  });
+
+  it('gives a caller with no callback nothing: it could not hear that the model is not the entry’s', async () => {
+    serveLastGood();
+
+    await expect(
+      loadTakeitDetectContext('lottery', baseDeps),
+    ).resolves.toBeNull();
+
+    expect(baseDeps.fetchRecentSameType).not.toHaveBeenCalled();
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
+});
+
 // The win-rate cache is module state that outlives a test, as it outlives
 // a request in production. Every test below uses ET dates no other test
 // uses, so no test can see another's entry.

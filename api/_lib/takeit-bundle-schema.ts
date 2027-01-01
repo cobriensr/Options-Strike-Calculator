@@ -99,9 +99,10 @@ export type TakeitBundleValidated = z.infer<typeof TakeitBundleSchema>;
 
 /**
  * Validate a parsed JSON object against the TakeitBundle schema. Throws
- * BundleSchemaError with a useful message on any deviation. getBundle
- * captures it to Sentry and rethrows (fail closed, no cached fallback);
- * loadTakeitDetectContext captures it again and returns null, so the cron
+ * BundleSchemaError with a useful message on any deviation. A file that
+ * throws is never scored with: getBundle captures the error to Sentry and
+ * gives its last good model instead. With none, it rethrows (fail closed),
+ * loadTakeitDetectContext captures it again and returns null, and the cron
  * writes takeit_prob = NULL.
  */
 export function validateBundle(raw: unknown): TakeitBundleValidated {

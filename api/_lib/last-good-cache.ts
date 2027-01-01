@@ -9,8 +9,8 @@
  * Last-good must be READ only when a query TIMED OUT / errored — NEVER when
  * a query legitimately returns `[]` (rows genuinely left the result set).
  *
- * This is guaranteed by construction at the call site (see
- * `degradeOnTimeout` in api/lottery-finder.ts):
+ * This is guaranteed by construction at the call sites. The first is
+ * `degradeOnTimeout` in api/lottery-finder.ts:
  *   - On SUCCESS  → always OVERWRITE the cache with the fresh result, even
  *                   when that result is `[]`. A legit-empty result resolves
  *                   successfully, so it overwrites last-good and is returned
@@ -21,8 +21,10 @@
  * Because a genuinely-empty result RESOLVES (it does not reject), the read
  * path is unreachable for it. This prevents resurrecting a row that was
  * legitimately removed. The cache helper itself is intentionally dumb: it
- * never decides WHEN to read — only the error branch of `degradeOnTimeout`
- * calls `readLastGood`.
+ * never decides WHEN to read. Two callers call `readLastGood`, each only
+ * after a failure: the error branch of `degradeOnTimeout`, and the Take-It
+ * loader's fallback for a bad manifest entry (`loadRecordedBundle` in
+ * api/_lib/takeit-bundle-loader.ts), which reads back a model's path.
  *
  * Both helpers swallow ALL errors (KV-unavailable / quota / parse): a cache
  * miss or a dead KV must degrade silently to the existing behavior, never

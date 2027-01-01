@@ -3,8 +3,10 @@
  *
  * Phase 3c: at detect-cron startup, pre-fetch the bundle + the sequential
  * context needed by takeit-features.ts. Per fire, build the feature record
- * and run the scorer. All paths fail-open: any error path returns a null
- * score, the heuristic INSERT still proceeds.
+ * and run the scorer. All paths fail-open: the heuristic INSERT still
+ * proceeds, with a null score on every error path but one: a bad manifest
+ * entry is scored with the last good model, when there is one
+ * (takeit-bundle-loader.ts).
  *
  * Spec: docs/superpowers/specs/takeit-phase3-production-scoring-2026-05-16.md
  */
@@ -21,7 +23,7 @@ import {
   featuresForSilentBoom,
   tickerDirKey,
 } from './takeit-features.js';
-import { getBundle } from './takeit-bundle-loader.js';
+import { type BundleUnavailable, getBundle } from './takeit-bundle-loader.js';
 import { readWinRateCache, writeWinRateCache } from './takeit-winrate-cache.js';
 import {
   type TakeitBundle,
@@ -263,22 +265,27 @@ export async function awaitWinRateWarmup(
 }
 
 /**
- * Why loadTakeitDetectContext has no context for the run (so every row it
- * writes has takeit_prob NULL), for the cron's run status. "Prefetch"
- * covers everything loaded before scoring: the bundle and the sequential
- * context.
+ * What went wrong before scoring, for the cron's run status. "Prefetch"
+ * covers everything loaded then: the bundle and the sequential context.
+ * Without `servedVersion`, loadTakeitDetectContext has no context for the
+ * run (so every row it writes has takeit_prob NULL):
  *   - 'timeout': the prefetch passed PREFETCH_DEADLINE_MS (Neon slow);
  *   - 'transient': a retryable Neon error (a blip), or Blob unreachable
- *     (or past the bundle load's own deadline) with no bundle cached
- *     (getBundle's BundleUnavailable);
- *   - 'error': anything else: a broken query, a bundle that fails
- *     validation, or a Blob config problem such as a manifest with no
- *     bundle for this alert type. A bug or bad config: the run reports
- *     'error'.
+ *     (or past the bundle load's own deadline while asked for the entry's
+ *     model) with no bundle cached (getBundle's BundleUnavailable);
+ *   - 'error': anything else: a broken query, or, with no last good model, a
+ *     bundle that fails validation or a bad manifest entry such as one with
+ *     no bundle for this alert type. A bad entry that does have a last good
+ *     model is 'error' too when the prefetch then fails, even on a timeout or
+ *     a Neon blip. A bug or bad config: the run reports 'error'.
+ * With `servedVersion`, the run has a context and scores: the manifest entry
+ * is bad (`reason`, kind 'error') and the last good model, of that version,
+ * stands in for it.
  */
 export interface TakeitPrefetchFailure {
   reason: string;
   kind: 'timeout' | 'transient' | 'error';
+  servedVersion?: string;
 }
 
 export interface TakeitDetectContext {
@@ -295,16 +302,22 @@ export interface TakeitDetectContext {
  * Every null return is passed to `onPrefetchFailure`, so the run can count
  * it and report its status:
  *   - no bundle: getBundle's own report (BundleUnavailable). The loader
- *     already sent the Sentry event. A hung Blob request ends here too,
- *     after the loader's own 10 s deadline (BUNDLE_LOAD_DEADLINE_MS), as
- *     kind 'transient': that deadline is not the prefetch's below, which
- *     starts only once a bundle is in hand;
- *   - an invalid bundle (getBundle throws): kind 'error', after one
- *     Sentry capture here;
+ *     already sent the Sentry event. A hung Blob request for the entry's
+ *     model ends here too, after the loader's own 10 s deadline
+ *     (BUNDLE_LOAD_DEADLINE_MS), as kind 'transient': that deadline is not
+ *     the prefetch's below, which starts only once a bundle is in hand;
+ *   - an invalid bundle with no last good model (getBundle throws): kind
+ *     'error', after one Sentry capture here;
  *   - the prefetch, which runs under PREFETCH_DEADLINE_MS: a failure
  *     (deadline or rejection) sends one Sentry event per call, that is one
  *     per cron run (a warning for a timeout or a Neon blip, an error for a
  *     broken query).
+ *
+ * A last good model in place of a bad manifest entry's is reported with the
+ * context it returns (`servedVersion`). If the prefetch then fails, one
+ * report of kind 'error' carries both reasons and no version. A caller that
+ * passes no callback gets null instead of that model: it couldn't hear that
+ * the model isn't the manifest's. The callback is called at most once.
  */
 export async function loadTakeitDetectContext(
   alertType: AlertType,
@@ -312,13 +325,20 @@ export async function loadTakeitDetectContext(
   onPrefetchFailure?: (failure: TakeitPrefetchFailure) => void,
 ): Promise<TakeitDetectContext | null> {
   let bundle: TakeitBundle | null;
+  // The loader's report is held, not passed straight through: the crons keep
+  // only the last one they get, and a prefetch failure reported after a bad
+  // entry would turn the run's 'error' into 'partial'.
+  let unavailable = null as BundleUnavailable | null;
   try {
-    bundle = await getBundle(alertType, onPrefetchFailure);
+    bundle = await getBundle(alertType, (report) => {
+      unavailable = report;
+    });
   } catch (err) {
-    // BundleSchemaError is the only thrown case (fail-closed). For detect we
-    // log + skip — silent miscompute is worse, but a broken alert flow is
-    // also bad. Log loud + skip the score, heuristic still lands. It is a
-    // bad upload or a bug, so the run reports 'error'.
+    // BundleSchemaError with no last good model is the only thrown case
+    // (fail-closed). For detect we log + skip — silent miscompute is worse,
+    // but a broken alert flow is also bad. Log loud + skip the score,
+    // heuristic still lands. It is a bad upload or a bug, so the run reports
+    // 'error'.
     Sentry.captureException(err as Error, {
       extra: { alertType, where: 'loadTakeitDetectContext' },
     });
@@ -328,7 +348,13 @@ export async function loadTakeitDetectContext(
     });
     return null;
   }
-  if (!bundle) return null;
+  if (!bundle) {
+    if (unavailable) onPrefetchFailure?.(unavailable);
+    return null;
+  }
+  // A bundle with a report is a last good model. Score with it only for a
+  // caller that can hear so.
+  if (unavailable && !onPrefetchFailure) return null;
 
   try {
     const [same, other, winRates] = await withDeadline(
@@ -366,6 +392,7 @@ export async function loadTakeitDetectContext(
       priorSessionWinRateByTicker.set(w.underlying_symbol, w.win_rate);
     }
 
+    if (unavailable) onPrefetchFailure?.(unavailable);
     return {
       bundle,
       ctx: {
@@ -393,10 +420,13 @@ export async function loadTakeitDetectContext(
       tags: { 'takeit.alert_type': alertType },
       extra: { alertType, where: 'loadTakeitDetectContext.prefetch' },
     });
-    onPrefetchFailure?.({
-      reason: err instanceof Error ? err.message : String(err),
-      kind,
-    });
+    const reason = err instanceof Error ? err.message : String(err);
+    // A bad entry stays 'error', with both reasons.
+    onPrefetchFailure?.(
+      unavailable
+        ? { reason: `${unavailable.reason}; ${reason}`, kind: 'error' }
+        : { reason, kind },
+    );
     return null;
   }
 }
