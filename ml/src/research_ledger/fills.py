@@ -11,7 +11,8 @@ Full Tape cannot price keeps NULL for good, and a value written the same evening
 is provisional.
 
 The nightly image does not carry this module. Importing it reads no file, and
-psycopg2 is imported inside `_connect`. No error here holds the database URL.
+psycopg2 is imported only inside the functions that use it. `_connect`, the one
+step that sees the database URL, lets no error's text out.
 """
 
 from __future__ import annotations
@@ -74,10 +75,15 @@ _CHECKS: Mapping[str, tuple[str, str, int] | None] = MappingProxyType(
 def pending_sessions(fill_check: str, sessions: Sequence[date]) -> frozenset[date]:
     """The `sessions` with at least one fire that is not settled for `fill_check`.
 
-    A session with no fire is never pending. Raises `LedgerError` for a name that
-    is not a check, and `FillsUnavailable` when the check cannot run. It runs at
-    any hour, so it wakes a sleeping database, and it closes the connection before
-    it returns so that the database can sleep again.
+    A session with no fire is never pending. It runs at any hour, so it wakes a
+    sleeping database, and it closes the connection before it returns so that the
+    database can sleep again.
+
+    Raises `LedgerError` for a name that is not a check, and `FillsUnavailable`
+    when no connection can be made or the query meets a connection or timeout
+    error (psycopg2's `OperationalError` or `InterfaceError`). Any other error of
+    the query, such as a renamed column or a revoked grant, propagates unchanged:
+    a rerun would not mend it.
     """
     if fill_check not in _CHECKS:
         raise LedgerError(f"unknown fill check: {fill_check!r:.80}")
@@ -91,18 +97,17 @@ def pending_sessions(fill_check: str, sessions: Sequence[date]) -> frozenset[dat
         "SELECT date, count(*) FROM lottery_finder_fires WHERE date = ANY(%s) "
         f"AND NOT ({marker} IS NOT NULL AND {marker} >= %s) GROUP BY date"
     )
+    connection = _connect()  # every failure here is already FillsUnavailable
+    import psycopg2  # `_connect` has loaded it
+
     try:
-        connection = _connect()
-        try:
-            with connection.cursor() as cursor:
-                cursor.execute(query, (days, version))
-                rows = cursor.fetchall()
-        finally:
-            connection.close()
-    except FillsUnavailable:
-        raise  # `_connect` has named its cause
-    except Exception as error:
+        with connection.cursor() as cursor:
+            cursor.execute(query, (days, version))
+            rows = cursor.fetchall()
+    except (psycopg2.OperationalError, psycopg2.InterfaceError) as error:
         raise _unavailable(error) from None
+    finally:
+        connection.close()
     return frozenset(day for day, _ in rows)
 
 

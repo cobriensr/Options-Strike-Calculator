@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import psycopg2
+import psycopg2.errors
 import pytest
 
 from research_ledger import envfiles, fills, plan
@@ -258,16 +259,48 @@ def assert_holds_no_secret(error: BaseException) -> None:
     assert PASSWORD not in printed
 
 
-def test_a_connection_failure_raises_fills_unavailable_without_the_url(monkeypatch):
-    def connect() -> None:
-        raise psycopg2.OperationalError(f"could not connect to {URL}")
+@pytest.mark.parametrize(
+    "outage",
+    [
+        psycopg2.OperationalError,
+        psycopg2.InterfaceError,
+        psycopg2.errors.AdminShutdown,  # an OperationalError, as a timeout is
+    ],
+)
+def test_a_connection_failure_raises_fills_unavailable_without_the_url(
+    monkeypatch, outage
+):
+    connection = FakeConnection(fails_with=outage(f"lost the connection to {URL}"))
+    replace_connect(monkeypatch, connection)
 
-    monkeypatch.setattr(fills, "_connect", connect)
-
-    with pytest.raises(fills.FillsUnavailable, match="OperationalError") as caught:
+    with pytest.raises(fills.FillsUnavailable, match=outage.__name__) as caught:
         fills.pending_sessions("lottery-eod-settled", [D1])
 
     assert_holds_no_secret(caught.value)
+    assert connection.closes == 1
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        psycopg2.errors.UndefinedColumn,  # a renamed marker column
+        psycopg2.errors.InsufficientPrivilege,  # a revoked grant
+        psycopg2.DatabaseError,
+        psycopg2.InternalError,
+        psycopg2.DataError,
+        TypeError,
+    ],
+)
+def test_a_fault_that_waiting_cannot_mend_propagates_unchanged(monkeypatch, fault):
+    raised = fault("made up")
+    connection = FakeConnection(fails_with=raised)
+    replace_connect(monkeypatch, connection)
+
+    with pytest.raises(fault) as caught:
+        fills.pending_sessions("lottery-eod-settled", [D1])
+
+    assert caught.value is raised  # not turned into an outage that a rerun settles
+    assert connection.closes == 1
 
 
 def test_a_cause_connect_has_named_is_passed_on(monkeypatch):
