@@ -283,15 +283,19 @@ Single asyncio process:
    - A short quiet stretch on one socket clears by itself: the `judged` lines
      that follow have `single_copy_interval` back under 1% of
      `retired_interval`.
-   - A long one also shows, in the minutes after, as a
-     `uw-stream socket silent` warning that names `conn5` (360 s without
-     data), or as a `uw-stream trade socket stuck` warning whose `shard` is
-     `conn8` (60 s without a trade).
+   - A long one also shows as a warning in the minutes around the alarm:
+     `uw-stream socket silent`, naming `conn5` (360 s without data), or
+     `uw-stream trade socket stuck` with `shard` `conn8` (60 s without a
+     trade). `conn8`'s comes before the alarm, not after: the same check
+     force-reconnects `conn8`, so the interval that holds those first 60 s
+     is not judged.
    - If `judged` lines stay at 1% or more with neither, set
      `WS_REDUNDANT_NET_FLOW=shadow` in a uw-stream window. `conn8`'s copies of
      the four are then not written (as before `live`), the restart re-joins
      every channel, and the split on the `shadow` lines tells differing copies
-     (both sides) from a delivery gap such as a lost join (one side).
+     (both sides) from a delivery gap such as a lost join (one side). Neither
+     side rising means the restart's re-join cleared it: a lost join or a
+     quiet socket.
 3. **Router** (`src/router.py`): parses `[channel, payload]` frames from
    the shared receive queue, drops join acks, and dispatches to handler
    queues.
@@ -3090,6 +3094,16 @@ alone (`err` is `null`).
   fraction of it. At the open, `receive_queue_depth`, each handler's
   `queue_depth` and `drop_count`, and `receive_queue_drops` should look like
   the day before; if they climb, set `WS_REDUNDANT_OPTION_TRADES=false`.
+  For the `net_flow` mirror in `shadow`, read the `net_flow mirror shadow`
+  lines. The first after a deploy should show `mirror_acks_interval` above 0
+  (the acks of `conn8`'s four joins; a later line shows 0 unless `conn8`
+  reconnected), and a line logged in the session with `retired_interval`
+  above 0 should show `matched_interval` above 0. If `conn8`'s `net_flow`
+  frames did not start with the shadow prefix, its copies would reach the
+  writer instead: 0 mirror acks, `matched_interval` 0, every key in
+  `primary_only_interval`, and `net_flow`'s `same_ms_repeats` in `/metrics`
+  climbing as the writer drops the second copies. Then set
+  `WS_REDUNDANT_NET_FLOW=off` in a uw-stream window.
   Like any push to `uw-stream/`, a deploy drops every socket for a few
   seconds, so push only early in the futures break: 16:00–16:45 CT on a weekday,
   or from Friday 16:00 to Sunday 16:45 CT.
