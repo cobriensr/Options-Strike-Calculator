@@ -586,6 +586,8 @@ Two tasks, in this order, each with its tests in the same commit, pushed togethe
 
 **After the review:** the shipped functions over the 88 saved sessions, as saved and with random outages, give the results under "Evidence" (read-only, local files).
 
+Run 2027-01-01 with the branch's own functions (`shipped-as-saved.ts`, `shipped-sweep.ts`): 88 of 88 short-minute lists as before, no unanswered minute, check 5 never; over 1,232 made-up outages the second answer made the day worse 570 times with the old code and 11 with the new, no repaired day changed on an answer with a hole, and a complete answer always finished the repair. After two answers with holes the new code was closer to the truth in 536 runs, the old in 312, equal in 384.
+
 **A separate commit:** the uw-stream README's sentence "REST incomplete: a short minute REST has no flow for…". It is pushed in the uw-stream window, because a README edit redeploys uw-stream.
 
 ### Phase 4: first live week with writes (read-only)

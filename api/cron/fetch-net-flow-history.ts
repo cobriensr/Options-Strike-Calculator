@@ -48,8 +48,8 @@
  * that is at or after today's close cutoff plus `REPAIR_START_DELAY_MS` on a
  * trading day (`lastLook` in the report).
  *
- * A later look with a hole in its answer never rewrites a corrected day. When
- * the websocket was silent in a trading minute and REST has no flow for it
+ * A later look with a hole in a trading minute never rewrites a corrected day.
+ * When the websocket was silent in a trading minute and REST has no flow for it
  * either, neither feed has an answer for that minute (check 6,
  * `unansweredMinutes`). Labels that already hold a correction are then left
  * alone. Labels that hold none still get what REST covers when the day trips,
@@ -469,16 +469,15 @@ type RepairOutcome =
  * `netFlowRepair[source].previous` (look 1 first, only the looks checked).
  * Every outcome records the REST counts (zeros and nulls when the fetch
  * failed, or when reading the answer threw). `restOtherDay` is the first tick
- * `date` that is not the requested day, or null. The fields from
- * `shortMinutes` through `changedWithoutShort` (`shortMinutesWithoutRest`
- * among them) are present only on `evaluated` and `write_uncertain`, except
- * that `shortMinutes` is also set on `rest_incomplete` and wherever check 6
- * listed a minute. Check 5's `rest_incomplete` adds `restMissingMinutes` and
- * `restFirstMissing` and no other. Check 6, once it lists a minute, adds
- * `unansweredMinutes`, `firstUnanswered` and, when the labels held one,
- * `heldCorrection`, whatever the outcome (the stored read or the write can
- * still fail);
- * `inserted` and `updated` only on an `evaluated` check that is not a shadow
+ * `date` that is not the requested day, or null. `shortMinutesWithoutRest` and
+ * the fields from `preOpenShortMinutes` through `changedWithoutShort` are
+ * present only on `evaluated` and `write_uncertain`. `shortMinutes` is present
+ * on those two, on `rest_incomplete`, and wherever check 6 listed a minute.
+ * Check 5's `rest_incomplete` adds `restMissingMinutes` and `restFirstMissing`
+ * and no other. Check 6, once it lists a minute, adds `unansweredMinutes`,
+ * `firstUnanswered` and, when the labels held one, `heldCorrection`, whatever
+ * the outcome (the stored read or the write can still fail). `inserted` and
+ * `updated` are present only on an `evaluated` check that is not a shadow
  * check; `error` only on `failed` and `write_uncertain`; `shadow` only on a
  * shadow check, whatever its outcome; `look` only on an earlier day;
  * `lastLook` only on a last look (see `planChecks`).
@@ -512,9 +511,9 @@ interface RepairReport {
   shortMinutes?: number;
   /** Always 0 on `evaluated`: check 5 ends the check first (`rest_incomplete`) when a short minute has no REST flow. */
   shortMinutesWithoutRest?: number;
-  /** On `rest_incomplete` only: how many short minutes REST has no flow for. */
+  /** On check 5's `rest_incomplete` only: how many short minutes REST has no flow for. */
   restMissingMinutes?: number;
-  /** On `rest_incomplete` only: the first of them, as an ISO instant. */
+  /** On check 5's `rest_incomplete` only: the first of them, as an ISO instant. */
   restFirstMissing?: string;
   /** Check 6: how many trading minutes neither feed has an answer for. */
   unansweredMinutes?: number;
@@ -727,9 +726,10 @@ function writeUncertainAlert(a: Check, message: string): RepairAlert {
  * day. On a last look (`a.lastLook`) they are a problem and the run names them
  * in its one `net_flow_repair_unchecked` message (`lost`). `rest_incomplete`
  * never sets `stop`, so the run's later checks go on, and it applies to a
- * shadow check as to a real one (whose stored side is the recompute, so it
- * never holds a correction). Today is never a last look, so today's is silent:
- * the next run re-checks the day as look 1, on a fresh REST answer.
+ * shadow check as to a real one. A shadow check's stored side is the
+ * recompute, so it never holds a correction. Today is never a last look, so
+ * today's is silent: the next run re-checks the day as look 1, on a fresh REST
+ * answer.
  *
  * Reading the REST answer is one of those throws, but it is caught early and
  * held: the silent checks (out of time, Neon down, holiday, too early) come
@@ -1186,7 +1186,8 @@ function lostCauseText(cause: LostCause): string {
  * short minutes than minutes without REST flow is a real outage, not only an
  * edge of one). Check 6's: how many trading minutes neither feed has an answer
  * for and the first of them, then either that the labels already hold a
- * correction, or how many other short minutes there were, all under the floor.
+ * correction, or how many other short minutes there were, if any, all under
+ * the floor.
  *
  * A lost shadow check is marked `(shadow)` in the text. "Stay as their last
  * check left them" is true of a real check's `flow_data` rows only: a shadow

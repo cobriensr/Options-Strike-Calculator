@@ -369,9 +369,9 @@ function isHole(
  * minutes from `startMs` up to (not including) `closeCutoffMs` are looked at.
  * A minute REST has no flow for counts as all zeros. It can never start a
  * short run, because REST has nothing to put in its place, but it can join one
- * through the neighbors rule below unless it is a hole. The cron's check 5 then
- * skips the check (`zeroFilledMinutes`), so the repair never fills such a
- * minute with zeros.
+ * through the neighbors rule below unless it is a hole (the close minute can
+ * even then). The cron's check 5 then skips the check (`zeroFilledMinutes`), so
+ * the repair never fills such a minute with zeros.
  *
  * Short means all three: REST has flow in it, the websocket's total differs
  * from REST's in any of the four fields, and a silent stretch of
@@ -389,7 +389,7 @@ function isHole(
  * feeds stamped on opposite sides of that edge counts twice or not at all. The
  * minute holding the close cutoff is the exception: it can still be taken in,
  * hole or not, when the minute before it is short, and check 5 then fires on
- * it (see `zeroFilledMinutes`).
+ * it when REST has no flow there (see `zeroFilledMinutes`).
  */
 export function classifyShortMinutes(a: {
   rest: ReadonlyMap<number, MinuteSums>;
