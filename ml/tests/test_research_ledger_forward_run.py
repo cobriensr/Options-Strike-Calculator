@@ -967,14 +967,31 @@ def test_a_session_pending_at_the_start_is_listed_when_the_finish_check_fails(
 # ── the start: the fill check ───────────────────────────────────────────────
 
 
-def test_a_fill_check_outage_at_the_start_refuses_the_run(counted, planned, fill_stub):
-    fill_stub.start_error = fills.FillsUnavailable("DATABASE_URL is not set")
+# The two shapes of a `FillsUnavailable` text, and how a message quotes each: one
+# in the check's own words, one that already opens with what the message says.
+OUTAGES = [
+    pytest.param(
+        fills.FillsUnavailable("DATABASE_URL is not set"),
+        "'DATABASE_URL is not set'",
+        id="own-words",
+    ),
+    pytest.param(
+        fills._unavailable(psycopg2.OperationalError("made-up")),
+        "'OperationalError'",
+        id="already-says-it",
+    ),
+]
+
+
+@pytest.mark.parametrize(("outage", "quoted"), OUTAGES)
+def test_a_fill_check_outage_at_the_start_refuses_the_run(
+    counted, planned, fill_stub, outage, quoted
+):
+    fill_stub.start_error = outage
 
     message = refused_forward(planned.fake, "the fill check could not run")
 
-    assert message == (
-        "forward run refused: the fill check could not run: 'DATABASE_URL is not set'"
-    )
+    assert message == f"forward run refused: the fill check could not run: {quoted}"
     assert len(fill_stub.calls) == 1
 
 
@@ -1135,8 +1152,11 @@ def test_a_set_is_read_by_date_whatever_order_the_rows_came_in(short):
 # ── the finish: the fill check ──────────────────────────────────────────────
 
 
-def test_a_fill_check_outage_ends_incomplete_with_its_type(short, fill_stub, capsys):
-    fill_stub.error = fills.FillsUnavailable("DATABASE_URL is not set")
+@pytest.mark.parametrize(("outage", "quoted"), OUTAGES)
+def test_a_fill_check_outage_ends_incomplete_with_its_type(
+    short, fill_stub, capsys, outage, quoted
+):
+    fill_stub.error = outage
 
     with forward_run() as run:
         record_both(run)
@@ -1149,7 +1169,7 @@ def test_a_fill_check_outage_ends_incomplete_with_its_type(short, fill_stub, cap
     # The record holds the type alone, so the reason is printed.
     err = capsys.readouterr().err
     assert [line for line in err.splitlines() if "fill check" in line] == [
-        "research-ledger: the fill check is unavailable: 'DATABASE_URL is not set'"
+        f"research-ledger: the fill check is unavailable: {quoted}"
     ]
 
 

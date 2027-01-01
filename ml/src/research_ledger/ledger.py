@@ -240,6 +240,13 @@ def _quoted(text: str, limit: int, known: Mapping[str, str]) -> str:
     return repr(text[:limit])
 
 
+def _fill_reason(text: str, known: Mapping[str, str]) -> str:
+    """The text of a `FillsUnavailable` as a message quotes it (`_quoted`), without
+    the opening `fills` gives some of them: the message around it has said that."""
+    reason = text.removeprefix("the fill check could not run: ")
+    return _quoted(reason, _MESSAGE_LIMIT, known)
+
+
 def _session_date(value: Any, known: Mapping[str, str] | None = None) -> date | None:
     """The session date of one value: its America/New_York date when it carries a
     time zone, its own date when it does not, and None for a null.
@@ -1217,7 +1224,7 @@ def _forward_start(
     try:
         pending = fills.pending_sessions(plan.fill_check, eligible)
     except fills.FillsUnavailable as error:
-        why = _quoted(str(error), _MESSAGE_LIMIT, known)
+        why = _fill_reason(str(error), known)
         raise _refusal("forward", f"the fill check could not run: {why}") from None
     except Exception as error:  # the type only, as at the finish
         why = f"the fill check could not run: {type(error).__name__}"
@@ -1982,7 +1989,7 @@ class Run:
                 # The record keeps the type alone, so the reason goes to stderr, as
                 # `_code_check`'s does.
                 with suppress(Exception):  # the line must not cost the finish
-                    why = _quoted(str(failure), _MESSAGE_LIMIT, self._secrets)
+                    why = _fill_reason(str(failure), self._secrets)
                     _say(f"the fill check is unavailable: {why}")
             else:
                 # The type only: a driver's own text can hold the database URL.
