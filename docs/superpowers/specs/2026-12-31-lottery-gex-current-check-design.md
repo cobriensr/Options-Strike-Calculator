@@ -20,9 +20,16 @@ After the first review (about 15:50 CT):
 
 After the second review (about 16:55 CT):
 
-3. **No backfill re-run over the 2026-12-28 delete span** ("Warn, don't re-run"). Both GEX rules pass on those days, so a re-run over 2026-05-01 – 07-17 could re-create fires the owner deleted. `fetchGexTarget`'s docblock and this spec say so; no code enforces it.
+3. **No backfill re-run over the 2026-12-28 delete span** ("Warn, don't re-run"). 337 of the 341 deleted fires pass both GEX rules (the Phase 2 report, 2026-12-31; the other 4 are `good_ladder_too_old`), so a re-run over 2026-05-01 – 07-17 could re-create fires the owner deleted. `fetchGexTarget`'s docblock and this spec say so; no code enforces it.
    - The risk is smaller than first stated (plan review, 2026-12-31). All 341 deleted fires are put fires, and the put filter refuses a fire with no entry price. `ws_option_trades` keeps 2 days (`WS_OPTION_TRADES_RETENTION_DAYS`); its oldest row was 2026-12-29 when read at 17:20 CT. So a re-run re-creates none today. It could only if those days' trades were ever restored.
 4. **A strike row the bad newest ladder wrote gives no fire** ("No fire"), even when G, the last good ladder, has a row for the strike. Decision 1 applies as written.
+
+After the Phase 2 report (about 22:20 and 22:38 CT):
+
+5. **Remove the 194 stored fires the rules refuse** ("Remove all 194"), **after this code ships** ("Yes, after the code ships").
+   - They are the 171 the feed check refuses (96 call, 75 put), plus 23 puts that read a row of a mostly-zero ladder. The 2026-12-28 cleanup deleted those ladders' rows but kept these fires, because it removed only fires whose stored `gex_dollars` and `call_ratio` were 0. The 23 pass both rules on today's tables; the strike rule would have refused them when they fired. A verifier checked all 102 fires that read such rows (79 of them are calls among the 96).
+   - The owner approved the exact predicate: one transaction, `DELETE FROM periscope_lottery_fires WHERE id = ANY(<the 194 ids>) RETURNING id`, committed only if exactly those 194 rows go. The dry run, the id list, the parquet backup and `apply.py` are local and untracked, in `docs/tmp/lottery-gex-current-2026-12-31/cleanup/`. `--apply` first copies the backup to R2 under `backups/periscope_lottery_fires_removed/`, as on 2026-12-28.
+   - Decision 3's warning doesn't cover 7 of the 23, which are September fires. With the feed check wired in, a backfill re-run could re-create them only if those days' SPXW trades were restored.
 
 ## Why
 
@@ -266,7 +273,7 @@ What happens to the refused fires is open question 2.
 ## Open questions (default picks)
 
 1. **`MAX_LADDER_AGE_SEC`.** Default **300 s**. 210 s refuses 39 more put fires and leaves no live-race room; 600 s lets a reading 10 min old through.
-2. **Stored fires the rules refuse** (96 call, 75 put). Default: **leave them** until the Phase 2 report is read, then decide.
+2. **Stored fires the rules refuse** (96 call, 75 put). Default: **leave them** until the Phase 2 report is read, then decide. **Settled by owner decision 5:** remove them, plus 23 puts, after the code ships.
    - A delete needs the owner's approval of exact predicates, as on 2026-12-28.
    - The 92 call fires have no outcome yet, so outcome jobs would price them first.
 3. **Record which ladder a fire used** (`gex_ladder_ts` on `periscope_lottery_fires`). Default: **no**. It needs a migration, which is an owner read; the Phase 2 report recomputes it from history.
