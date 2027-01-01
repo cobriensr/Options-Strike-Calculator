@@ -248,8 +248,19 @@ describe("checkGexReadingCurrent — the newest good ladder on the fire's ET dat
   /** The time `sec` seconds before the fire (negative: after it). */
   const secBefore = (sec: number): string =>
     new Date(fire.getTime() - sec * 1000).toISOString();
-  /** One oi ladder at `at` with `nonZero` non-zero rows: 10 makes it good. */
-  const ladder = (at: string, nonZero = 10) => seedLadder(pg, { at, nonZero });
+  /**
+   * One oi ladder at `at` with `nonZero` non-zero rows: 10 makes it good. A
+   * mostly-zero one is padded to ten rows with zeros, as pickUniverse pads it.
+   */
+  const ladder = (at: string, nonZero = 10) =>
+    seedLadder(pg, {
+      at,
+      nonZero,
+      rows: Array.from({ length: Math.max(0, 10 - nonZero) }, (_, i) => ({
+        strike: 6000 + 5 * i,
+        gex: 0,
+      })),
+    });
   const noGoodLadderToday = {
     current: false,
     reason: 'no_good_ladder_today',
@@ -276,6 +287,17 @@ describe("checkGexReadingCurrent — the newest good ladder on the fire's ET dat
         ? { current: true, ...reading }
         : { current: false, reason: 'good_ladder_too_old', ...reading },
     );
+  });
+
+  it('takes the newest of two good ladders', async () => {
+    await ladder(secBefore(600));
+    await ladder(secBefore(60));
+
+    expect(await check()).toEqual({
+      current: true,
+      ladderTs: new Date(secBefore(60)),
+      ageSec: 60,
+    });
   });
 
   it('passes over a 9-row ladder 30 s before the fire for a good one 120 s before', async () => {
@@ -363,5 +385,22 @@ describe("checkGexReadingCurrent — the newest good ladder on the fire's ET dat
     expect(
       await checkGexReadingCurrent(new Date('2026-07-22T04:02:00.000Z')),
     ).toEqual(noGoodLadderToday);
+  });
+
+  it("matches the fire's ET date, not its UTC date", async () => {
+    // 20:30 EDT on 07-22, already 07-23 in UTC.
+    await seedLadder(pg, {
+      at: '2026-07-23T00:29:00.000Z',
+      date: '2026-07-22',
+      nonZero: 10,
+    });
+
+    expect(
+      await checkGexReadingCurrent(new Date('2026-07-23T00:30:00.000Z')),
+    ).toEqual({
+      current: true,
+      ladderTs: new Date('2026-07-23T00:29:00.000Z'),
+      ageSec: 60,
+    });
   });
 });
