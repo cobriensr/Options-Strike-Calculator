@@ -2,8 +2,8 @@
 
 **Status:** draft, 2026-12-31 ~21:10 CT. The owner asked for it at ~20:30 CT (AskUserQuestion
 "Build it": a short spec first, then code, tests and review, shipped in a futures break).
-Review 1 (spec-reviewer, 21:09 CT): revise, 12 findings, all settled by the author (changes
-listed under "Review log").
+Review 1 (spec-reviewer, 21:09 CT) and review 2 (21:29 CT): both revise; every finding was
+settled by the author. The changes are listed under "Review log".
 
 **Goal:** email the owner when uw-stream stops getting futures trades for one of the six roots
 (ES, NQ, RTY, ZN, CL, GC) for longer than that root's normal quiet, while the CME session is
@@ -35,10 +35,10 @@ that stays connected but stops carrying futures trades is caught late or never:
 1. **A new watcher module over per-root frame stamps (picked).** The futures handler records
    the monotonic time of the last frame per root as frames arrive. A small loop compares
    each root's silence to its limit while `feed_window_start` says a session is on. It needs
-   no database, so Neon stays asleep overnight. It stays out of the way of the unpushed
-   `feat/net-flow-mirror` branch, which rewrites the silence clock in `stuck_sockets.py`.
+   no database, so Neon stays asleep overnight. It leaves `stuck_sockets.py` alone; the net_flow
+   mirror (pushed 12-31, `554461723`) has just rewritten its silence clock.
 2. **Bring `conn1` into the silent-shard rule.** Rejected. That rule judges a whole socket, not
-   a root. It runs only in cash hours. It is the code the net_flow mirror branch is changing.
+   a root. It runs only in cash hours. The net_flow mirror has just changed that code.
 3. **A Vercel cron over `futures_bars`.** Rejected. It wakes Neon all night, it reads hourly
    night writes, and it adds a cron the websocket-over-REST rule argues against.
 
@@ -78,7 +78,8 @@ that stays connected but stops carrying futures trades is caught late or never:
   (`api/_lib/futures-contracts.ts`) is a subset of `MARKET_CLOSED_DATES` by construction, so
   no CME-only closure falls inside a window.
 - **Half days.** The window ends at 12:15 CT, and the watcher stops earlier, at 12:00 CT, on a
-  trade date in `EARLY_CLOSE_DATES`. The trade date is the open's CT date plus one day.
+  trade date in `EARLY_CLOSE_DATES`. The trade date is the open's CT date plus one day. The
+  watch ends at 12:00 CT (see "When the watch ends").
   - ES's last bar was at 12:14 CT on 2025-11-28 and 2025-12-24 (Databento).
   - ZN may halt at 12:00 CT (unverified). Stopping at 12:00 means a ZN halt can't add to its
     silence.
@@ -88,7 +89,8 @@ that stays connected but stops carrying futures trades is caught late or never:
 ### Limits
 
 **Rule:** limit ≥ 1.5 × (longest empty run + 2 minutes), rounded up to 5 minutes. An empty
-run of N minutes means the real gap between prints was under N + 2 minutes.
+run of N minutes means the real gap between prints was under N + 2 minutes. A run that starts
+at the 17:00 CT open uses N + 1, because the window-open floor starts the clock.
 
 **Evidence:** front-month 1-minute bars for all six roots, 07-29 to 11-11-2026, 75 normal
 sessions with Labor Day left out. They were measured locally on 12-31 from the front-month
@@ -107,8 +109,8 @@ Those are REST-repaired bars, so they show market quiet, not our own outages.
 - **Databento, ES and NQ.** Over 263 sessions (2025-04-01 to 2026-04-17,
   `ml/data/archive/ohlcv_1m/`), the longest empty run was 1 minute for ES and 2 minutes for
   NQ. A fully dead feed is therefore caught in 5 minutes.
-  - NQ's 2-minute run starts at the 17:00 CT open on 2025-04-02. The window-open floor counts
-    it as 2 minutes of silence, not 4, so it doesn't raise NQ's limit.
+  - NQ's 2-minute run starts at the 17:00 CT open on 2025-04-02. As an open run it counts as
+    2 + 1 = 3, and 1.5 × 3 = 4.5 rounds to NQ's 5 minutes.
   - The sample also holds a 645-minute run from 2025-11-27 20:45 CT: the CME outage of that
     night. The figures above leave it out.
 - **Exchange halts fire this alert.** A CME outage or a circuit-breaker halt is real silence,
@@ -129,30 +131,42 @@ Those are REST-repaired bars, so they show market quiet, not our own outages.
   - It doesn't skip passes after loop lag, unlike `run_stuck_socket_watchdog`. The limits are
     minutes, so a few seconds of lag can't cause a false alarm. A skip would blind the watcher
     while lag lasts.
-- **One email per outage.** Each email is an alert, open until every root it named has had a
-  frame since it was sent. A root's silence begins at the `max(...)` above. A root that passes
-  its limit is in one of two cases:
-  - **Its silence began before an open alert was sent:** it belongs to that alert's outage.
-    It is held in that alert and logged once at warning, with no email. If two open alerts
-    qualify, it is held in the earlier one.
-  - **Otherwise:** it is a new outage. The roots in this case at one pass go out in one
-    email, which becomes a new open alert.
-- **When an alert closes:**
-  - A held root that traded meanwhile needs nothing.
-  - A held root still quiet gets its floor set to the close. It is watched afresh for a full
-    limit, and emailed only if it stays quiet that long.
-  - A root named in the email is armed again by its first frame after the send. If it goes
-    quiet again, that is a new outage.
+A root is **silent** at a pass when its silence (the `max(...)` above) is at least its limit
+(≥, as in `stuck_sockets`). Two rules use that, in this order at each pass.
+
+- **Rule 1: the whole feed.** ES and NQ print every minute, so both silent at once means the
+  whole feed is down, or CME is halted.
+  - **Starts** at the first pass where ES and NQ are both silent. One email goes out:
+    "uw-stream futures feed silent: every root".
+  - **While it lasts,** rule 2 is off, so the thin roots send no email.
+  - **Ends** at the first pass where ES or NQ has had a frame since that email, with an info
+    log. At the end, every root's floor is set to that pass. Each root, the thin ones
+    included, gets a fresh full limit from the moment the feed came back, whether or not it
+    had passed its limit yet.
+- **Rule 2: one root.** Each root has its own alarm, armed or fired.
+  - An armed root that is silent fires.
+  - Roots that fire at the same pass share one email: "uw-stream futures feed silent: CL, GC".
+  - A fired root is armed again by its first frame after it fired. It doesn't email again
+    while it stays quiet.
+  - Because rule 1 runs first, ES and NQ dying together never reach rule 2.
 - **Examples:**
-  1. The whole feed dies at 02:00 CT. ES and NQ email at 02:05 ("ES, NQ"). GC, CL, RTY and ZN
-     went quiet before 02:05, so they are held and logged. The feed returns at 02:40 and the
-     alert closes. ZN hasn't printed by 02:40, an ordinary ZN quiet: its floor becomes 02:40,
-     and it emails only if it's still quiet at 03:10.
-  2. UW stops sending ZN at 01:00: email "ZN" at 01:30. The socket then goes silent at 03:00.
-     ES and NQ went quiet after the 01:30 email, so they are a new outage: email "ES, NQ" at
-     03:05.
-- **When the window closes** with alerts open, it logs at info and resets every alert and
-  floor. Each session starts clean.
+  1. The whole feed dies at 02:00 CT. At 02:05, ES and NQ are both silent: one email, "every
+     root". The feed returns at 02:40 and rule 1 ends. Every floor becomes 02:40. ZN, quiet
+     since 01:58, emails only if it stays quiet to 03:10.
+  2. A short outage: the feed dies at 02:00 and returns at 02:20, and ZN's last frame was at
+     01:58. ZN's floor becomes 02:20, so an ordinary 8 minutes of ZN quiet afterwards sends
+     nothing.
+  3. UW stops sending ZN at 01:00: email "ZN" at 01:30. GC stops at 01:26: email "GC" at
+     01:36. The socket goes silent at 03:00: email "every root" at 03:05.
+  4. A thin root already near its limit when the whole feed dies can fire under rule 2 before
+     ES and NQ reach theirs: two emails for one outage. That needs more than 5 minutes of GC
+     quiet, 10 of CL, 15 of RTY or 25 of ZN at that moment, beyond anything in the evidence.
+- **When the watch ends,** the window closes or the half-day stop comes:
+  - It writes one info line, `futures silence watch: session summary`, with each root's
+    longest silence in the session, its number of fires, and whether rule 1 started. These
+    lines let later sessions check the limits against live frame arrival, which the bar
+    evidence can't show.
+  - Then it resets every alarm and floor. Each session starts clean.
 - **At shutdown:** the task sits in `background_tasks`, so `_shutdown` cancels it with the
   other background tasks. It needs no early stop like `stuck_watchdog`'s and no change to
   `_shutdown`'s signature. The drain takes about 35 s, under every limit, so frozen stamps
@@ -162,11 +176,12 @@ Those are REST-repaired bars, so they show market quiet, not our own outages.
 
 ```python
 capture_message(
-    "uw-stream futures feed silent: CL, GC",   # the roots, sorted
+    "uw-stream futures feed silent: CL, GC",   # rule 2: the roots, sorted; rule 1: "every root"
     level="error",
     tags={"component": "stuck_sockets", "alert": "futures_silent"},
     context={
-        "silent_s": {"CL": 912.4, "GC": 655.0},   # per root named
+        "rule": "root",                           # or "feed" for rule 1
+        "silent_s": {"CL": 912.4, "GC": 655.0},   # rule 2: the roots named; rule 1: all six
         "limits_s": {"CL": 900, "GC": 600},
         "socket": "conn1",
         "connected": True,               # state.connections[socket]
@@ -183,7 +198,8 @@ capture_message(
   (`lastTriggered: null`), so the email path is unproven (Open question 2).
 - Rule 3176627 (new or escalating high-priority issues) may send a second email for a new
   root set. Every `stuck_sockets` alert works that way today.
-- Each root set is its own Sentry issue, because the message differs.
+- Each root set is its own Sentry issue, because the message differs; "every root" is one
+  issue.
 
 ### Socket-level overlap
 
@@ -191,7 +207,8 @@ capture_message(
   per shard in the hour, and one down shard backs off to 60 s, so it can take tens of minutes
   or never fire.
 - The email carries `connected`, so a down socket reads plainly. A hard outage can send both
-  this alert and the storm alert: two emails from two rules, at most.
+  this alert and the storm alert. Each new Sentry issue may also email once through rule
+  3176627.
 - In cash hours a stalled `conn1` can also trip the stuck-shard or group rules. Those are
   about the option channels; this one is about futures.
 
@@ -217,19 +234,27 @@ on 01-01; the blocker until then is no Neon SQL from 18:00 to 05:00 CT.
 
 - Run the SQL in the appendix against Neon. It reads the last 30 normal sessions, trade dates
   about 11-18 to 12-31, with both 2026 half days. It lists each root's five longest empty
-  runs of 3 minutes or more, in two groups by `outage`.
-- **Outages.** `outage` is true when neither ES nor NQ has a bar anywhere in the run. For an
-  ES run that means NQ was empty too, and the other way round. Those runs are our feed, not
-  the market, and don't count.
-- **Runs that do count, though they may not be market quiet:**
-  - A root-specific gap, such as a roll session where the stored contract lags, or a missing
-    front month. These can only push limits up, the safe way.
-  - ZN on 11-27 or 12-24 with a run at 12:00 CT. That is a ZN halt, and the watcher stops at
-    12:00 on half days, so leave it out. Record whether it happened: it settles the
-    "ZN halts at 12:00" claim.
-- Raise any root whose longest counted run breaks the rule. Record the numbers here.
-- A run starting at the 17:00 CT open counts as its length, not length + 2, because the
-  window-open floor starts the clock there.
+  runs of 2 minutes or more. Two is the shortest run that can break ES's or NQ's 5 minutes:
+  1.5 × (2 + 2) = 6.
+- **Outage minutes.** `outage_minutes` counts the minutes of a run with neither an ES nor an
+  NQ bar. For an ES run that means NQ was empty too, and the other way round. Those minutes
+  are our feed or the exchange, not market quiet.
+  - A run made only of them (`outage` true) doesn't count.
+  - A partial one counts as `counted_len`, its length less those minutes. Say so when it's
+    used.
+- **Runs that do count, though they may not be market quiet:** a root-specific gap, such as a
+  roll session where the stored contract lags, or a missing front month. These can only push
+  limits up, the safe way.
+- **Halts to leave out, and record:**
+  - ZN on 11-27 or 12-24 with a run at 12:00 CT. The watcher stops at 12:00 on half days.
+    Record whether it happened: it settles the "ZN halts at 12:00" claim.
+  - ZN on the afternoon of 12-31. 12-31 is a bond-market early close (SIFMA) but not in
+    `EARLY_CLOSE_DATES`. If ZN stopped early that day, the watcher would send a false "ZN"
+    email on such days, about four a year. Don't raise ZN's limit for it. Record it, and
+    bring it to the owner as Open question 3.
+- **A run starting at the 17:00 CT open** counts as length + 1, not + 2. Its last empty minute
+  ends the silence, and the window-open floor starts the clock.
+- Raise any root whose longest counted run breaks the rule, and record the numbers here.
 - The push waits for this phase. The code does not.
 
 **Phase 1: the alert.** Branch `feat/futures-silence-alert`, worktree
@@ -237,8 +262,12 @@ on 01-01; the blocker until then is no Neon SQL from 18:00 to 05:00 CT.
 
 - Create:
   - `uw-stream/src/futures_silence.py`, holding:
-    - a pure `silent_roots(...)`, with now, stamps, window open and watcher start passed in;
-    - the alert state;
+    - `watch_open(now_wall) -> datetime | None`: the window open from `feed_window_start`,
+      or None outside the window or after the half-day stop;
+    - a pure
+      `silent_roots(now_mono, now_wall, window_open, stamps, floors, watcher_start) -> dict[str, float]`,
+      giving each root's silence in seconds;
+    - the alarm state, with both rules;
     - `run_futures_silence_watch(handler, socket_name)`.
   - `uw-stream/tests/test_futures_silence.py`.
 - Modify:
@@ -261,35 +290,42 @@ on 01-01; the blocker until then is no Neon SQL from 18:00 to 05:00 CT.
 
 **Data dependencies:** none. No table, migration, env var or API.
 
-**Merge order:** `feat/net-flow-mirror` (unpushed) changes `main.py`, `state.py`,
-`connector.py`, `stuck_sockets.py`, `uw-stream/README.md` and `tests/test_main.py`.
-- Its session expects to push no earlier than Mon 01-04 16:00 CT, and will rebase onto this
-  branch if this one lands first.
-- This branch shares three of those files:
-  - `main.py`: one task start in `background_tasks`, below that branch's new producer block;
-  - `README.md`: a new section;
-  - `test_main.py`: new tests.
+**The net_flow mirror landed first.** It was pushed on 12-31, live as Railway 5b0a7a76 at
+21:25 CT, commits `f10a6c91f..554461723`. This branch rebases onto `554461723` before Phase 1.
+The mirror changed `main.py`, `state.py`, `connector.py`, `stuck_sockets.py`,
+`uw-stream/README.md` and `tests/test_main.py`. Of those, this branch touches `main.py` (one
+task start in `background_tasks`, below the mirror's producer block), `README.md` and
+`test_main.py`.
 
-  Expect small, textual conflicts.
+**Revert order:** the mirror's session holds a revert plan for uw-stream for Mon 01-04. Its
+follow-up file, `docs/tmp/follow-ups/2027-01-04-uw-stream-first-flush-and-mirror.md`, stops
+and asks the owner if any uw-stream commit lands after `554461723`, and this branch's does.
+If that revert is needed after this branch ships, revert this branch's commits first, then
+the mirror's. The owner is told that when the push goes out.
 
 **Phase size:** Phase 1 touches 7 files, over CLAUDE.md's 5 a phase, which memory treats as
 soft. Three of the seven are tests, and the change is one feature, reviewed once.
 
 ## Tests
 
+- **`watch_open`:**
+  - None in the break, on a weekend and on a closed date;
+  - on a half day, 11:59:30 CT watched and 12:00 CT not.
 - **`silent_roots`:**
-  - each root at, just under and just over its limit;
-  - the floors: window open, and watcher start after a redeploy;
-  - no check outside the window: break, weekend, closed date.
+  - each root just under, at (silent, ≥) and over its limit;
+  - the floors: window open, watcher start after a redeploy, and a root's floor.
 - **`silent_roots`, the clocks:** the wall clock and the monotonic clock far apart, as in
   production (epoch against uptime), with the open converted correctly.
-- **`silent_roots`, the half-day stop:** 11:59:30 CT watched, 12:00 CT not.
-- **The alert state, one test for each:**
-  - Example 1: one email for a dead feed; the thin roots held; ES and NQ resume, but ZN
-    doesn't print in that pass; no second email; ZN emails only after a further 30 minutes.
-  - Example 2: ZN first, then ES and NQ die; two emails.
-  - A named root resumes and goes quiet again while its alert is still open: a new email.
-  - Every alert and floor resets when the window closes.
+- **The alarm state, one test for each example in "The check":**
+  1. A dead feed: one "every root" email; the thin roots send none; floors at the end.
+  2. A short outage: ZN gets no email after the feed returns.
+  3. ZN, then GC, then the whole feed: three emails.
+  4. A thin root fires before ES and NQ: two emails.
+- **More alarm-state tests:**
+  - NQ resumes and ES doesn't: rule 1 ends, and ES emails under rule 2 after a fresh 5
+    minutes.
+  - A fired root is armed again by a frame, and emails again on a later silence.
+  - Every alarm and floor resets when the watch ends, after the summary line.
 - **A raising pass:** logged with `scope="futures_silence"`; the loop goes on.
 - **The capture, asserted by name:** message, level, both tags, the context keys, and
   `connected` false when the socket is down.
@@ -298,7 +334,9 @@ soft. Three of the seven are tests, and the change is one feature, reviewed once
   - not set for `MES` or a non-string product;
   - set before the queue, even when the queue is full.
 - **`main.py`:** the task starts when `futures_trades` is configured and not otherwise.
-- **The info line:** logged once per session, when the sixth root arrives.
+- **The info lines:**
+  - "every root seen": once per session, when the sixth root arrives;
+  - "session summary": once, when the watch ends.
 
 ## Open questions (with default picks)
 
@@ -310,6 +348,10 @@ soft. Three of the seven are tests, and the change is one feature, reviewed once
 2. **Prove the email path?** Rule 6345235 has never fired. Default: **the owner presses "Send
    Test Notification" on rule 6345235 once**, about 30 seconds. We can't trigger a real event
    from here without a prod `railway run`, which needs the owner's go.
+3. **Only if Phase 0 shows ZN halting early on 12-31:** keep a bond early-close list for ZN
+   in uw-stream, or accept a false "ZN" email on about four days a year? Default: **accept
+   it, and say so in the README.** The list would be a second calendar to keep up by hand.
+   The false email comes at a known time, about 30 minutes after the halt.
 
 ## Non-goals
 
@@ -357,6 +399,30 @@ soft. Three of the seven are tests, and the change is one feature, reviewed once
 12. **Corrected: the Why bullet** on which hours the trade rules cover `conn1`.
 
 Also decided: no loop-lag skip, because a skip would blind the watcher while lag lasts.
+
+**Review 2** (spec-reviewer, opus, 21:29 CT): revise, 8 findings, all `author`, with an
+owner part in finding 2 that depends on Phase 0. Changes:
+
+1. **Replaced: the held-root state machine.** It still sent a second email after a short
+   outage, and it could hide a second single-root outage. Rule 1 now treats ES and NQ both
+   silent as the whole feed: one email, and at its end every root, held or not, gets a fresh
+   floor. Rule 2 gives each root its own alarm. One whole-feed outage sends one email; two
+   single-root outages send two.
+2. **Added: ZN on bond early-close days.** Phase 0 reads 12-31's afternoon and Open
+   question 3 holds the choice if it shows a halt.
+3. **Fixed: runs of 2 minutes.** The Phase 0 SQL keeps them, because a 2-minute run breaks
+   ES's and NQ's 5 minutes under the rule.
+4. **Fixed by the replacement:** a dead root kept out of every email.
+5. **Fixed: partial overlaps with an outage.** Phase 0 counts `counted_len`, a run's length
+   less its outage minutes.
+6. **Fixed: a run at the open** counts as length + 1.
+7. **Settled: the builder's guesses.**
+   - `watch_open` is split out of `silent_roots`, and the floors are passed in.
+   - "Silent" means ≥ the limit.
+   - On a half day the watch ends at 12:00.
+   - The email-count line for rule 3176627 is corrected.
+8. **Added: a session summary line** with each root's longest silence, so the limits can be
+   checked on live frame arrival.
 
 ## Appendix: Phase 0 SQL
 
@@ -408,27 +474,34 @@ runs AS (
   SELECT symbol, trade_date, MIN(ts) AS run_start, MAX(ts) AS run_end, COUNT(*)::int AS len
   FROM missing
   GROUP BY symbol, trade_date, grp
-  HAVING COUNT(*) >= 3
+  HAVING COUNT(*) >= 2
 ),
 flagged AS (
-  -- An outage: neither ES nor NQ has a bar anywhere in the run. For an ES run the ES bars
-  -- are missing by definition, so this asks whether NQ was empty too, and the other way round.
+  -- Outage minutes: minutes of the run with neither an ES nor an NQ bar. For an ES run the
+  -- ES bars are missing by definition, so this counts the minutes NQ was empty too, and
+  -- the other way round.
   SELECT r.*,
-         NOT EXISTS (
-           SELECT 1 FROM futures_bars b
-           WHERE b.symbol IN ('ES', 'NQ')
-             AND b.ts BETWEEN r.run_start AND r.run_end
-         ) AS outage
+         (SELECT COUNT(*)::int
+            FROM generate_series(r.run_start, r.run_end, INTERVAL '1 minute') AS m(ts)
+           WHERE NOT EXISTS (
+             SELECT 1 FROM futures_bars b
+             WHERE b.symbol IN ('ES', 'NQ') AND b.ts = m.ts
+           )) AS outage_minutes
   FROM runs r
 ),
 ranked AS (
   SELECT f.*,
-         ROW_NUMBER() OVER (PARTITION BY symbol, outage ORDER BY len DESC, run_start) AS rank
+         (f.outage_minutes = f.len)   AS outage,
+         f.len - f.outage_minutes     AS counted_len,
+         ROW_NUMBER() OVER (
+           PARTITION BY f.symbol, (f.outage_minutes = f.len)
+           ORDER BY f.len - f.outage_minutes DESC, f.len DESC, f.run_start
+         ) AS rank
   FROM flagged f
 )
 SELECT symbol, outage, rank, trade_date,
        run_start AT TIME ZONE 'America/Chicago' AS start_ct,
-       len,
+       len, outage_minutes, counted_len,
        (SELECT COUNT(*) FROM sessions)        AS sessions,
        (SELECT MIN(trade_date) FROM sessions) AS first_date,
        (SELECT MAX(trade_date) FROM sessions) AS last_date
@@ -437,8 +510,10 @@ WHERE rank <= 5
 ORDER BY symbol, outage, rank;
 ```
 
-- **Reading it:** up to five rows per root and `outage` value. A root missing from the output
-  had no empty run of 3 minutes or more.
-- **Changed after review 1:** this version was rewritten to list runs with the outage flag.
-  The earlier version grouped by session hour. The `sessions`, `minutes` and `missing` parts
-  are unchanged from the one checked on PGlite; the new parts haven't run yet.
+- **Reading it:** up to five rows per root and `outage` value, ranked by `counted_len`. A
+  root missing from the output had no empty run of 2 minutes or more.
+- **History:** review 1 replaced the grouping by session hour with a list of runs. Review 2
+  added `outage_minutes` and `counted_len` and lowered the floor from 3 minutes to 2. The
+  `sessions`, `minutes` and `missing` parts are unchanged from the version checked on PGlite.
+  The list-of-runs version with an `outage` flag ran on PGlite in review 2; this version
+  hasn't run yet.
