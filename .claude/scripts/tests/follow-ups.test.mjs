@@ -127,7 +127,7 @@ function refused(r, reason) {
 
 const setAge = (path, ms) => utimesSync(path, new Date(ms), new Date(ms));
 
-/** The refusal for a taken name, not Node's own EEXIST text, which says "already exists, link". */
+/** The refusal for a taken name, anchored on ".md" so Node's own "file already exists" text can't pass. */
 const TAKEN = /\.md already exists\n$/;
 
 /** The lines that name a check, under any heading. */
