@@ -584,8 +584,8 @@ _ENTRIES: tuple[Table, ...] = (
             "match_confidence": "retired classifier, no live writer",
             # Streaming detector columns (migration 220).
             "trigger_vol_to_oi_day": "no writer until Plan B's cutover; remove then",
-            "entry_provisional": "no writer until Plan B's cutover; remove then",
-            "fills_pending": "no writer until Plan B's cutover; remove then",
+            "entry_provisional": "no writer until cutover; re-check then (all false stays ignored)",
+            "fills_pending": "to-do list of deferred fills, empty once they finish",
         },
     ),
     Table(
