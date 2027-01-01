@@ -2,7 +2,7 @@
 
 **Goal:** `npm run review -- --github` runs a branch's full gate on GitHub's Windows machines instead of the owner's PC, and a pass counts like a local one.
 
-**Status:** DRAFT. Nothing is built.
+**Status:** DRAFT. The trial (Phase 1) is done: the full gate passes on GitHub's Windows machines in about 9 minutes. Nothing else is built, and nothing is on `main`.
 
 ## Why
 
@@ -59,7 +59,7 @@ Source for the numbers: `gate-runs.jsonl` and `gate-full-seals.jsonl` in the git
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | `checks`    | type-check, ESLint, Prettier (`--check`), tooling syntax (Python 3.14), build, build output                                         |
 | `app-tests` | the app's Vitest run, 4 shards                                                                                                      |
-| `scripts`   | the scripts tests                                                                                                                   |
+| `scripts`   | the scripts tests, 3 shards, with `TEMP` and `TMP` set to `${{ runner.temp }}`                                                      |
 | `verdict`   | checks that all 4 shards' results arrived, as CI does, merges them, then checks the coverage limits and floor. Needs the other jobs |
 
 A new block in `ci-split.test.mjs` holds these jobs to `review:steps`, as it does for CI, so neither can lose a step unnoticed.
@@ -68,7 +68,7 @@ A new block in `ci-split.test.mjs` holds these jobs to `review:steps`, as it doe
 
 `npm run review -- --github`, in a worktree, in place of `npm run review -- --full`. The flag means a full plan. `planFlags` also reads `npm_config_github`, because `npm run review --github`, without the `--`, arrives that way, as `--full` does.
 
-It takes the worktree pipe, so no second gate starts in that worktree, and then a lock of its own: **one GitHub gate at a time.** One gate (7 jobs) beside a push to `main` (12 or more) is already about 20 jobs, and a deploy shouldn't wait for a gate. It never takes the gate lock, so local gates run beside it, and it holds the small lane only while it formats.
+It takes the worktree pipe, so no second gate starts in that worktree, and then a lock of its own: **one GitHub gate at a time.** One gate (9 jobs, 8 of them at once) beside a push to `main` (12 or more) is already about 20 jobs, and a deploy shouldn't wait for a gate. It never takes the gate lock, so local gates run beside it, and it holds the small lane only while it formats.
 
 1. **Format** with the chain's own `prettier --write` step, because the workflow only checks. It holds the small lane meanwhile, which `sync-deps.mjs` needs before it replaces `node_modules`. It clears `.cache/` first when a full plan would (`shouldClearCaches`).
 2. **Make the snapshot:** the tree from `workingTree`, in one new commit whose parent is the merge-base with `origin/main` and whose message is always `Gate snapshot`. So only the end state goes out, not the branch's commits or their messages. The commit never lands on a branch.
@@ -109,7 +109,7 @@ It adds its line to `gate-runs.jsonl` with a `github` field (run id, start, end)
 
 | Change                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Why                                                                   | Enforced by             |
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ----------------------- |
-| The gate's own machinery: the `scripts/` files and `.githooks/pre-commit` in `AREA_PATTERNS.global`, except `gate-plan*`; the `scripts` block of `package.json`; and everything in `.github/workflows/`, because a pushed tag runs the workflows it carries                                                                                                                                                                                                                                                       | A local full gate is also the live test of that code and of the chain | The command refuses     |
+| The gate's own machinery: the `scripts/` files and `.githooks/pre-commit` in `AREA_PATTERNS.global`, except `gate-plan*`; the `scripts` block of `package.json`; and, in `.github/workflows/`, every file but `ci.yml`, plus that one's `on:` block, because a pushed tag runs the workflows it carries                                                                                                                                                                                                           | A local full gate is also the live test of that code and of the chain | The command refuses     |
 | Files that check a login, token or secret, or keep one out of the logs: `api/auth/`; `schwab.ts`, `auth-*.ts`, `guest-auth.ts`, `secret-*.ts`, `request-scope.ts`, `cron-helpers.ts`, `cron-instrumentation.ts`, `redact-*.ts`, `logger.ts` and `sentry.ts` in `api/_lib/`; `api/ml/analyze-plots.ts`; `api/push/notify.ts`; `src/utils/auth.ts`; `scripts/_lib/schwab-local.mjs`; `sidecar/src/auth.py`; `uw-stream/src/health.py` and `logger_setup.py`; `sentry_setup.py` in both; `nightly/src/monitoring.py` | The snapshot is public before the owner has read the change           | The command refuses     |
 | Any other change that fixes a security hole                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | The same                                                              | A rule in `CLAUDE.md`   |
 | Ordinary, branch and small-lane gates                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Most take 3 min or less here                                          | They don't use the flag |
@@ -139,6 +139,19 @@ The repo is public. A snapshot can be read by anyone who finds its tag or its co
    - Vercel builds the tag: stop, and go back to the owner. CodeQL scans it: count its jobs with the gate's.
    - A push's jobs wait more than 2 min because of a gate: use fewer, longer jobs. If that isn't enough, stop, and go back to the owner.
 
+   **The answers (2026-12-31, two runs):**
+
+   | Run                               | Result                        | Push to verdict | Slowest job              |
+   | --------------------------------- | ----------------------------- | --------------- | ------------------------ |
+   | `trial-1`, scripts tests in 1 job | 1 test of 11,936 failed       | 18.4 min        | scripts tests, 16.2 min  |
+   | `trial-2`, scripts tests in 3     | everything passed, all 9 jobs | 9.1 min         | scripts shard 2, 7.5 min |
+   - **Every step passes.** The one failure was about the runner, not the code. Its `TEMP` is a short 8.3 path (`RUNNER~1`), TypeScript resolves `typeRoots` files to the long one, and a test in `vercel-build-file-set.test.mjs` compares the two. A short `TEMP` breaks the same test on the PC. `${{ runner.temp }}` is a long path.
+   - **The same setting came with a speedup:** `private-content.hook.test.mjs` went from 540 to 276 s and `review-gate.plan.cli.test.mjs` from 331 to 178 s. The sharding changed in the same run, so how much each did is unknown.
+   - **`npm ci` takes 58 to 107 s** in every job, with no cache.
+   - **Vercel and CodeQL started nothing** for either tag.
+   - **Pushes to `main` overlapped both runs.** Their jobs waited at most 40 s, usually a few seconds.
+   - The trial's file runs each check step after an earlier one failed, and `verdict` after another job failed. Phase 2 keeps the first and drops the second.
+
 2. **The workflow lands on `main`,** with its block in `scripts/_lib/ci-split.test.mjs`, and as a `guarded` file in `gate-plan.mjs` whose rule runs that test. Until Phase 4 nothing uses it.
 3. **Two writers and a given tree:** `scripts/_lib/full-gate-record.mjs` (append, and the run id) and `scripts/_lib/review-gate.mjs` (seal a given tree, and the new flag in `planFlags`), with their tests.
 4. **The command:** the new `full-gate-github.mjs` and `full-gate-paths.mjs`, and `scripts/review-gate.mjs`, with their tests.
@@ -154,6 +167,12 @@ The repo is public. A snapshot can be read by anyone who finds its tag or its co
 
 ## Questions for the owner
 
-1. **May unfinished work be public a little earlier?** That includes trade math, database migrations and the research ledger's code that you haven't said yes to yet. Default: yes, except the files and the security fixes in the table. Any of those three can go on the list instead, and then its full gates stay on the PC. For security fixes outside the listed files this is a rule that sessions follow, not a check. If no, this design doesn't work, because GitHub can only test what it can read. The ways around that are a private copy of the repo with paid runners at about half the size (a rough guess is $0.50 a gate), or staying on the PC.
-2. **Use GitHub for every full gate that may move, or only when the PC's queue is busy?** Default: every one. The CPU is the point, and one rule is easier to follow.
-3. **Start now, or first see what the lower CPU priority and the app lane change?** Default: do the trial now, because it touches nothing on `main`, and decide about the rest with its answers. Phases 2 to 5 wait for the app lane anyway.
+**Answered 2026-12-31:**
+
+1. **May unfinished work be public a little earlier?** Yes, all of it, with trade math, database migrations and the research ledger's code included. The files in the table stay on the PC.
+2. **Start now?** Yes: the trial first, and its answers to the owner before anything else is built.
+
+**Open:**
+
+3. **Should every change to server code stay on the PC?** That is `api/`, `sidecar/`, `uw-stream/` and `nightly/`, apart from tests. For a security fix outside the listed files, the spec has only a rule that sessions follow, and no check can recognise one. Default: yes. Of the last 9 full gates the table lets move, 7 still could.
+4. **Build Phases 2 to 6 once the app lane is on `main`?** Default: yes, and use GitHub for every full gate that may move, not only when the PC's queue is busy. The CPU is the point, and one rule is easier to follow.
