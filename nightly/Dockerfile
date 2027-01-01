@@ -1,8 +1,8 @@
 # Build context: the REPO ROOT, not nightly/ (`docker build -f nightly/Dockerfile .`).
 # The nightly pass runs the owner's enrich scripts, the refit modules and the research
-# reports in place, and carries the research ledger helper (seven files of the
+# reports in place, and carries the research ledger helper (eight files of the
 # ml/src/research_ledger package, not its cli.py, __main__.py or README.md), so the image
-# carries twenty-eight files from outside nightly/. A file added to or removed from that
+# carries twenty-nine files from outside nightly/. A file added to or removed from that
 # set changes six places together (plan D1,
 # docs/superpowers/plans/2026-10-29-nightly-pipeline-phase2.md):
 #   1. a COPY line below
@@ -72,6 +72,7 @@ COPY --chown=nightly:nightly \
     ml/src/research_ledger/redact.py \
     ml/src/research_ledger/ledger.py \
     ml/src/research_ledger/registry.py \
+    ml/src/research_ledger/forward.py \
     ./ml/src/research_ledger/
 
 # MPLBACKEND=Agg: the plots go to files and the image has no display. MPLCONFIGDIR is a

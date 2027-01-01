@@ -227,7 +227,7 @@ jobs:
               # from this file, so an edit to it must run this job.
               - 'api/_lib/futures-night.ts'
               - '.github/workflows/ci.yml'
-            # The nightly image builds from the repo root and runs twenty-eight shared
+            # The nightly image builds from the repo root and runs twenty-nine shared
             # files (IMAGE_FILES in nightly/tests/test_image_layout.py). The tests
             # that pin them and .dockerignore, which decides what the build sees,
             # count too. Two scripts that are not image files are loaded by those
@@ -271,6 +271,7 @@ jobs:
               - 'ml/src/research_ledger/redact.py'
               - 'ml/src/research_ledger/ledger.py'
               - 'ml/src/research_ledger/registry.py'
+              - 'ml/src/research_ledger/forward.py'
               - 'scripts/test_tape_reader.py'
               - 'scripts/test_cli_paths.py'
               - 'scripts/test_pipeline_retry.py'
@@ -293,7 +294,7 @@ jobs:
               - 'ml/tests/test_takeit_drift_monitor.py'
               - 'ml/tests/test_score_components.py'
               - 'ml/tests/test_lottery_ticker_quality.py'
-              # The six research ledger test files that the "ml module tests" step
+              # The seven research ledger test files that the "ml module tests" step
               # runs (the report tests run in the ml job only, because their
               # historical verdicts need scipy), and every other repo file that run
               # imports or starts under the job's Python 3.12: the in-memory fake, the
@@ -309,6 +310,7 @@ jobs:
               - 'ml/tests/study_paths.py'
               - 'ml/tests/test_research_ledger_cli.py'
               - 'ml/tests/test_research_ledger_fixture.py'
+              - 'ml/tests/test_research_ledger_forward.py'
               - 'ml/tests/test_research_ledger_redact.py'
               - 'ml/tests/test_research_ledger_registry.py'
               - 'ml/tests/test_research_ledger_run.py'
@@ -1002,6 +1004,7 @@ jobs:
           ml/src/research_ledger/redact.py
           ml/src/research_ledger/ledger.py
           ml/src/research_ledger/registry.py
+          ml/src/research_ledger/forward.py
           scripts/test_eod_flow.py
           scripts/test_policy_timing_derive.py
           scripts/test_report_cli.py
@@ -1035,7 +1038,7 @@ jobs:
       # ml/tests/test_lottery_refit_gates_scipy.py and
       # ml/tests/test_takeit_drift_auc_sklearn.py. The research ledger's report tests,
       # ml/tests/test_research_ledger_report.py, run there only too: their historical
-      # verdicts need scipy. Six other research ledger test files run here, on Python
+      # verdicts need scipy. Seven other research ledger test files run here, on Python
       # 3.12 and nightly's pins like the image: they import the whole package, cli.py
       # and the other modules the image leaves out included.
       - name: ml module tests
@@ -1052,6 +1055,7 @@ jobs:
           ml/tests/test_lottery_ticker_quality.py
           ml/tests/test_research_ledger_cli.py
           ml/tests/test_research_ledger_fixture.py
+          ml/tests/test_research_ledger_forward.py
           ml/tests/test_research_ledger_redact.py
           ml/tests/test_research_ledger_registry.py
           ml/tests/test_research_ledger_run.py
@@ -1071,7 +1075,7 @@ jobs:
       # shared script that gains an import the image lacks still passes them. This
       # imports the steps, including the refit step, the Interval B/A step and its
       # replay module, the research store, the research files and the research ledger
-      # package (the seven files the image copies, without its cli.py), inside the
+      # package (the eight files the image copies, without its cli.py), inside the
       # built image, which has only requirements.txt.
       # weights_store and lottery_scoring come first: the enrich and report scripts
       # put ml/src on sys.path when they load, so after them a PYTHONPATH without

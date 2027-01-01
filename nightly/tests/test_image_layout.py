@@ -1,6 +1,6 @@
 """The nightly image is built from the repo root and carries shared scripts and ml modules.
 
-Six places name the same twenty-eight files and must change together (plan D1): the Dockerfile
+Six places name the same twenty-nine files and must change together (plan D1): the Dockerfile
 COPY lines, the Railway watch paths of the `nightly` service, the .dockerignore
 re-admits, IMAGE_FILES below, the `nightly` paths filter in .github/workflows/ci.yml
 and the watch-path list in nightly/README.md. A file missing from one builds an image
@@ -69,6 +69,8 @@ IMAGE_FILES: tuple[str, ...] = (
     "ml/src/research_ledger/redact.py",
     "ml/src/research_ledger/ledger.py",
     "ml/src/research_ledger/registry.py",
+    # The forward test's session rule, which the research-forward-check step imports.
+    "ml/src/research_ledger/forward.py",
 )
 # What the report scripts need beyond the phase 1 and 2 requirements, capped as
 # nightly/requirements.in has them (the ml pins; that file says why). requirements.txt pins
@@ -266,8 +268,8 @@ def _image_pythonpath(root: Path) -> str:
 # research step modules close the list: pipeline registers them lazily (lazy_step and
 # lazy_group_step import nothing at load), so a missing file or dependency would go unseen
 # until a run here too. The research ledger package is imported last, as `research_ledger` and
-# each of its seven files as `research_ledger.<stem>`: its __init__ refuses any other name, and
-# the image leaves out the package's cli.py, __main__.py and README.md, so this proves the seven
+# each of its eight files as `research_ledger.<stem>`: its __init__ refuses any other name, and
+# the image leaves out the package's cli.py, __main__.py and README.md, so this proves the eight
 # files need none of them. The venv has no scipy, scikit-learn or SQLAlchemy, so the closing loop
 # holds where they are installed too: the reports import lottery_weights and lottery_scoring,
 # and a module-level import of one of the three would make the image need a package it does
@@ -286,7 +288,7 @@ IMAGE_IMPORT_CHECK = "\n".join(
         "import research_derive, research_reports, research_db_steps",
         "import research_ledger, research_ledger.constants, research_ledger.envfiles",
         "import research_ledger.store, research_ledger.redact, research_ledger.ledger",
-        "import research_ledger.registry",
+        "import research_ledger.registry, research_ledger.forward",
         "for heavy in ('sklearn', 'scipy', 'sqlalchemy'):",
         "    assert heavy not in sys.modules, f'importing the image modules loaded {heavy}'",
     ]
@@ -414,7 +416,7 @@ def test_no_nightly_module_is_shadowed_in_the_test_layout():
     # nightly/conftest.py puts the whole of scripts/ and ml/src on sys.path, not only the
     # files the image copies, and backfill_lottery_scores then moves ml/src to the front. A
     # new ml/src/steps.py would make the tests import it in place of nightly/src/steps.py
-    # while the image, which copies twenty-eight files, stays fine.
+    # while the image, which copies twenty-nine files, stays fine.
     nightly = _top_level_names(NIGHTLY_SRC)
     shadowed = {
         f"{folder}/{name}"
