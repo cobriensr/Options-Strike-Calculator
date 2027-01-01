@@ -648,11 +648,15 @@ def test_forward_variants_gives_each_candidate_and_rival_its_counted_params(
         assert given is not None
         assert list(given.items()) == wanted
         # A study that edits what it was given changes nothing the run holds.
-        given["a"]["grid"].append(3)
+        grid = given["a"]["grid"]
+        assert isinstance(grid, list)
+        grid.append(3)
         given["a"]["k"] = 99
         del given[RIVAL]
-        assert list(run.forward_variants.items()) == wanted
-        for name, params in run.forward_variants.items():
+        again = run.forward_variants
+        assert again is not None
+        assert list(again.items()) == wanted
+        for name, params in again.items():
             record(run, name, params=params)
 
     finish = finish_of(with_params)
