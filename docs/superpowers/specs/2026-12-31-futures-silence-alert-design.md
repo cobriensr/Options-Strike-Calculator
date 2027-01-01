@@ -2,8 +2,9 @@
 
 **Status:** draft, 2026-12-31 ~21:10 CT. The owner asked for it at ~20:30 CT (AskUserQuestion
 "Build it": a short spec first, then code, tests and review, shipped in a futures break).
-Review 1 (spec-reviewer, 21:09 CT) and review 2 (21:29 CT): both revise; every finding was
-settled by the author. The changes are listed under "Review log".
+Reviews 1 (21:09 CT), 2 (21:29 CT) and 3 (21:47 CT), all by spec-reviewer, all revise.
+Every `author` finding is settled; the changes are listed under "Review log". Open
+question 1 waits on the owner.
 
 **Goal:** email the owner when uw-stream stops getting futures trades for one of the six roots
 (ES, NQ, RTY, ZN, CL, GC) for longer than that root's normal quiet, while the CME session is
@@ -77,9 +78,11 @@ that stays connected but stops carrying futures trades is caught late or never:
   The December cleanup spec accepted the same gap. `CME_FULL_CLOSURE_DATES`
   (`api/_lib/futures-contracts.ts`) is a subset of `MARKET_CLOSED_DATES` by construction, so
   no CME-only closure falls inside a window.
-- **Half days.** The window ends at 12:15 CT, and the watcher stops earlier, at 12:00 CT, on a
-  trade date in `EARLY_CLOSE_DATES`. The trade date is the open's CT date plus one day. The
-  watch ends at 12:00 CT (see "When the watch ends").
+- **Half days.** The window ends at 12:15 CT, and the watcher stops earlier on a trade date D
+  in `EARLY_CLOSE_DATES`: at 12:00 CT on D itself,
+  `datetime.combine(D, FUTURES_SILENCE_HALF_DAY_STOP_CT, tzinfo=CT)`. D is the open's CT date
+  plus one day. The evening of D - 1, from the 17:00 open, is watched as on any day. The
+  watch ends at the stop (see "When the watch ends").
   - ES's last bar was at 12:14 CT on 2025-11-28 and 2025-12-24 (Databento).
   - ZN may halt at 12:00 CT (unverified). Stopping at 12:00 means a ZN halt can't add to its
     silence.
@@ -131,13 +134,18 @@ Those are REST-repaired bars, so they show market quiet, not our own outages.
   - It doesn't skip passes after loop lag, unlike `run_stuck_socket_watchdog`. The limits are
     minutes, so a few seconds of lag can't cause a false alarm. A skip would blind the watcher
     while lag lasts.
+
 A root is **silent** at a pass when its silence (the `max(...)` above) is at least its limit
 (≥, as in `stuck_sockets`). Two rules use that, in this order at each pass.
 
-- **Rule 1: the whole feed.** ES and NQ print every minute, so both silent at once means the
-  whole feed is down, or CME is halted.
-  - **Starts** at the first pass where ES and NQ are both silent. One email goes out:
-    "uw-stream futures feed silent: every root".
+- **Rule 1: the whole feed.** ES and NQ print every minute, so both going quiet together means
+  the whole feed is down, or CME halted equities.
+  - **Starts** at the first pass where one of ES and NQ is silent and the other is within
+    one check (`FUTURES_SILENCE_CHECK_S`) of its limit. Without that margin, a pass landing
+    between their two crossings would send a lone "ES" email first. One email goes out:
+    "uw-stream futures feed silent: ES and NQ (whole feed or exchange halt)". Its context
+    gives all six roots' silence, so a root still trading shows, as CL, GC and ZN do in an
+    equity-only halt.
   - **While it lasts,** rule 2 is off, so the thin roots send no email.
   - **Ends** at the first pass where ES or NQ has had a frame since that email, with an info
     log. At the end, every root's floor is set to that pass. Each root, the thin ones
@@ -148,19 +156,32 @@ A root is **silent** at a pass when its silence (the `max(...)` above) is at lea
   - Roots that fire at the same pass share one email: "uw-stream futures feed silent: CL, GC".
   - A fired root is armed again by its first frame after it fired. It doesn't email again
     while it stays quiet.
-  - Because rule 1 runs first, ES and NQ dying together never reach rule 2.
+  - Because rule 1 runs first, with its one-check margin, ES and NQ dying within 30 s of each
+    other never reach rule 2.
+- **Email cooldown.** Each key, rule 1 or one root under rule 2, emails at most once per
+  `FUTURES_SILENCE_EMAIL_COOLDOWN_S` (30 minutes). A fire inside the cooldown is logged at
+  warning, and the rule's state moves on as usual.
+  - Under rule 2, roots in their cooldown are left out of the pass's email, and no email
+    goes if none are left.
+  - Without a cooldown, a feed that trickles a burst every few minutes would email each
+    time, and NQ trickling while ES stays dead would alternate rules 1 and 2 all night.
+    `stuck_sockets` has a floor for the same reason.
 - **Examples:**
-  1. The whole feed dies at 02:00 CT. At 02:05, ES and NQ are both silent: one email, "every
-     root". The feed returns at 02:40 and rule 1 ends. Every floor becomes 02:40. ZN, quiet
-     since 01:58, emails only if it stays quiet to 03:10.
+  1. The whole feed dies at 02:00 CT, with ES's last frame at 02:00:00 and NQ's at 02:00:04.
+     At the 02:05:02 pass, ES is at 302 s and NQ at 298 s, within one check of its limit:
+     rule 1, one email. The feed returns at 02:40 and rule 1 ends. Every floor becomes
+     02:40. ZN, quiet since 01:58, emails only if it stays quiet to 03:10.
   2. A short outage: the feed dies at 02:00 and returns at 02:20, and ZN's last frame was at
      01:58. ZN's floor becomes 02:20, so an ordinary 8 minutes of ZN quiet afterwards sends
      nothing.
   3. UW stops sending ZN at 01:00: email "ZN" at 01:30. GC stops at 01:26: email "GC" at
-     01:36. The socket goes silent at 03:00: email "every root" at 03:05.
+     01:36. The socket goes silent at 03:00: the rule 1 email at 03:05.
   4. A thin root already near its limit when the whole feed dies can fire under rule 2 before
-     ES and NQ reach theirs: two emails for one outage. That needs more than 5 minutes of GC
-     quiet, 10 of CL, 15 of RTY or 25 of ZN at that moment, beyond anything in the evidence.
+     rule 1 starts: two emails for one outage.
+     - It needs more than 5 minutes of GC quiet at that moment, 10 of CL, 15 of RTY or 25 of
+       ZN.
+     - The evidence's longest real gaps were up to about 6, 7, 11 and 19 minutes. So GC can,
+       rarely; the others can't.
 - **When the watch ends,** the window closes or the half-day stop comes:
   - It writes one info line, `futures silence watch: session summary`, with each root's
     longest silence in the session, its number of fires, and whether rule 1 started. These
@@ -176,7 +197,7 @@ A root is **silent** at a pass when its silence (the `max(...)` above) is at lea
 
 ```python
 capture_message(
-    "uw-stream futures feed silent: CL, GC",   # rule 2: the roots, sorted; rule 1: "every root"
+    "uw-stream futures feed silent: CL, GC",   # rule 2: the roots, sorted; rule 1: see above
     level="error",
     tags={"component": "stuck_sockets", "alert": "futures_silent"},
     context={
@@ -198,7 +219,7 @@ capture_message(
   (`lastTriggered: null`), so the email path is unproven (Open question 2).
 - Rule 3176627 (new or escalating high-priority issues) may send a second email for a new
   root set. Every `stuck_sockets` alert works that way today.
-- Each root set is its own Sentry issue, because the message differs; "every root" is one
+- Each root set is its own Sentry issue, because the message differs; rule 1's message is one
   issue.
 
 ### Socket-level overlap
@@ -223,6 +244,7 @@ verify-after reads this line.
 - `FUTURES_SILENCE_LIMIT_S = {"ES": 300, "NQ": 300, "GC": 600, "CL": 900, "RTY": 1200, "ZN": 1800}`
 - `FUTURES_SILENCE_CHECK_S = 30.0`
 - `FUTURES_SILENCE_HALF_DAY_STOP_CT = time(12, 0)`
+- `FUTURES_SILENCE_EMAIL_COOLDOWN_S = 1800.0`
 
 All are code constants, not env vars (R7). A test holds the limit keys equal to
 `_TARGET_PRODUCTS`.
@@ -237,11 +259,15 @@ on 01-01; the blocker until then is no Neon SQL from 18:00 to 05:00 CT.
   runs of 2 minutes or more. Two is the shortest run that can break ES's or NQ's 5 minutes:
   1.5 × (2 + 2) = 6.
 - **Outage minutes.** `outage_minutes` counts the minutes of a run with neither an ES nor an
-  NQ bar. For an ES run that means NQ was empty too, and the other way round. Those minutes
-  are our feed or the exchange, not market quiet.
-  - A run made only of them (`outage` true) doesn't count.
-  - A partial one counts as `counted_len`, its length less those minutes. Say so when it's
-    used.
+  NQ bar. For an ES run that means NQ was empty too, and the other way round. Four or more
+  of them are our feed or the exchange, not market quiet.
+  - A run made only of them, 4 minutes or longer (`outage` true), doesn't count.
+  - Any other run counts as `counted_len`:
+    - its full length when it has fewer than 4 outage minutes;
+    - otherwise its length less those minutes, plus the up to 5 minutes the watcher sees
+      before rule 1 starts.
+
+    Say so when a partial one is used.
 - **Runs that do count, though they may not be market quiet:** a root-specific gap, such as a
   roll session where the stored contract lags, or a missing front month. These can only push
   limits up, the safe way.
@@ -310,21 +336,26 @@ soft. Three of the seven are tests, and the change is one feature, reviewed once
 
 - **`watch_open`:**
   - None in the break, on a weekend and on a closed date;
-  - on a half day, 11:59:30 CT watched and 12:00 CT not.
+  - on a half day, 11:59:30 CT watched and 12:00 CT not;
+  - the evening before a half day (20:00 CT on 2026-11-26 and on 2026-12-23) watched.
 - **`silent_roots`:**
   - each root just under, at (silent, ≥) and over its limit;
   - the floors: window open, watcher start after a redeploy, and a root's floor.
 - **`silent_roots`, the clocks:** the wall clock and the monotonic clock far apart, as in
   production (epoch against uptime), with the open converted correctly.
 - **The alarm state, one test for each example in "The check":**
-  1. A dead feed: one "every root" email; the thin roots send none; floors at the end.
+  1. A dead feed with ES and NQ dying 4 s apart, and again 25 s apart: one rule 1 email
+     each time; the thin roots send none; floors at the end.
   2. A short outage: ZN gets no email after the feed returns.
   3. ZN, then GC, then the whole feed: three emails.
   4. A thin root fires before ES and NQ: two emails.
 - **More alarm-state tests:**
   - NQ resumes and ES doesn't: rule 1 ends, and ES emails under rule 2 after a fresh 5
     minutes.
-  - A fired root is armed again by a frame, and emails again on a later silence.
+  - A fired root is armed again by a frame, and emails again on a later silence after its
+    cooldown.
+  - A trickling feed: NQ prints one frame every 6 minutes while ES stays dead. It sends at
+    most one email per key per 30 minutes.
   - Every alarm and floor resets when the watch ends, after the summary line.
 - **A raising pass:** logged with `scope="futures_silence"`; the loop goes on.
 - **The capture, asserted by name:** message, level, both tags, the context keys, and
@@ -340,11 +371,32 @@ soft. Three of the seven are tests, and the change is one feature, reviewed once
 
 ## Open questions (with default picks)
 
-1. **Should silence on every root, with the socket connected, force one reconnect of the
-   futures socket?** Default: **no**, alert only. A reconnect also drops `flow-alerts`,
-   `off_lit_trades` and `futures_blocks` for about 2 s. We have no record of this failure
-   happening, and the first real event's `connected` value will show whether a reconnect
-   would have helped.
+1. **When rule 1 starts and the futures socket is still connected, should it force one
+   reconnect?** Owner's call.
+   - **What heals a futures-only stall today:** nothing does, at any hour.
+     - The stuck rule compares option-trade frames with `conn8` (`socket_stats.find_stuck`).
+     - The group rule needs option trades silent on both copies.
+     - The shard rule leaves `conn1` out (`_in_scope`).
+
+     Without a reconnect, the email's only remedy is a manual restart, and overnight nobody
+     is awake to do it.
+   - **Precedent:** for the same kind of fault on the trade sockets, the owner chose "alert
+     and reconnect" (2026-11-14, the `stuck_sockets.py` module docstring).
+   - **Cost:**
+     - The reconnect drops `conn1`'s other unmirrored channels (`flow-alerts`,
+       `off_lit_trades`, `futures_blocks`) for about 2 s. They carry little or nothing
+       overnight.
+     - Its 41 `option_trades` channels are mirrored on `conn8`.
+     - The reconnect would call `Connector.force_reconnect` with its own 30-minute cooldown.
+       `stuck_sockets`' per-shard cooldown (`_Watch.last_forced_at`) lives inside that
+       module's loop and can't be shared without changing it. So in cash hours both
+       watchers could each reconnect `conn1` once within a few minutes.
+   - **What the alert can't tell you:** `connected` doesn't show whether a reconnect would
+     have helped. It is true exactly when a reconnect is the fix, and false when the
+     connector is already reconnecting.
+   - **Recommendation:** reconnect. The email would then say that it forced one.
+   - **Scope:** rule 2, a single root, never reconnects. A per-root stall is most likely on
+     UW's side.
 2. **Prove the email path?** Rule 6345235 has never fired. Default: **the owner presses "Send
    Test Notification" on rule 6345235 once**, about 30 seconds. We can't trigger a real event
    from here without a prod `railway run`, which needs the owner's go.
@@ -424,6 +476,26 @@ owner part in finding 2 that depends on Phase 0. Changes:
 8. **Added: a session summary line** with each root's longest silence, so the limits can be
    checked on live frame arrival.
 
+**Review 3** (spec-reviewer, opus, 21:47 CT, the last review the rule allows): revise,
+nothing blocking. Findings 1, 2 and 4–7 were `author`; finding 3 went to the owner. Changes:
+
+1. **Fixed: a lone "ES" email before the rule 1 email.** Rule 1 starts when one of ES and
+   NQ is silent and the other is within one check of its limit. The tests kill them 4 s and
+   25 s apart.
+2. **Pinned: the half-day stop** to 12:00 CT on D itself. A test checks that the evening
+   before is watched.
+3. **Rewritten for the owner: Open question 1 (reconnect).** The old default rested on a
+   wrong premise, since `connected` can't show whether a reconnect helps. The doc now
+   recommends a reconnect.
+4. **Added: a 30-minute email cooldown per key,** so a trickling feed can't email all night.
+5. **Corrected: example 4.** GC can, rarely, fire before rule 1.
+6. **Renamed: the rule 1 email** to "ES and NQ (whole feed or exchange halt)". Its context
+   lists all six roots.
+7. **Fixed in the Phase 0 SQL:**
+   - `start_ct` is now text, so no client can relabel it as UTC.
+   - An ES/NQ gap under 4 minutes no longer counts as an outage.
+   - `counted_len` adds back the 5 minutes the watcher sees before rule 1.
+
 ## Appendix: Phase 0 SQL
 
 Read-only. Written by the 12-31 investigation; the sessions, minutes and missing parts were
@@ -489,18 +561,27 @@ flagged AS (
            )) AS outage_minutes
   FROM runs r
 ),
-ranked AS (
+judged AS (
+  -- outage: a run that is all ES+NQ-empty minutes and long enough (4+) that rule 1 could
+  -- have started. counted_len: what the watcher's rule 2 could have seen. An ES+NQ gap under
+  -- 4 minutes can't start rule 1, so it counts in full. Otherwise the outage minutes come off,
+  -- less the up-to-5 minutes of outage the watcher sees before rule 1 starts.
   SELECT f.*,
-         (f.outage_minutes = f.len)   AS outage,
-         f.len - f.outage_minutes     AS counted_len,
-         ROW_NUMBER() OVER (
-           PARTITION BY f.symbol, (f.outage_minutes = f.len)
-           ORDER BY f.len - f.outage_minutes DESC, f.len DESC, f.run_start
-         ) AS rank
+         (f.outage_minutes = f.len AND f.len >= 4) AS outage,
+         CASE WHEN f.outage_minutes < 4 THEN f.len
+              ELSE LEAST(f.len, f.len - f.outage_minutes + 5) END AS counted_len
   FROM flagged f
+),
+ranked AS (
+  SELECT j.*,
+         ROW_NUMBER() OVER (
+           PARTITION BY j.symbol, j.outage
+           ORDER BY j.counted_len DESC, j.len DESC, j.run_start
+         ) AS rank
+  FROM judged j
 )
 SELECT symbol, outage, rank, trade_date,
-       run_start AT TIME ZONE 'America/Chicago' AS start_ct,
+       to_char(run_start AT TIME ZONE 'America/Chicago', 'YYYY-MM-DD HH24:MI') AS start_ct,
        len, outage_minutes, counted_len,
        (SELECT COUNT(*) FROM sessions)        AS sessions,
        (SELECT MIN(trade_date) FROM sessions) AS first_date,
@@ -512,8 +593,13 @@ ORDER BY symbol, outage, rank;
 
 - **Reading it:** up to five rows per root and `outage` value, ranked by `counted_len`. A
   root missing from the output had no empty run of 2 minutes or more.
-- **History:** review 1 replaced the grouping by session hour with a list of runs. Review 2
-  added `outage_minutes` and `counted_len` and lowered the floor from 3 minutes to 2. The
-  `sessions`, `minutes` and `missing` parts are unchanged from the version checked on PGlite.
-  The list-of-runs version with an `outage` flag ran on PGlite in review 2; this version
-  hasn't run yet.
+- `start_ct` is text in CT wall-clock time, so no client can relabel it as UTC.
+- **History:**
+  - Review 1 replaced the grouping by session hour with a list of runs.
+  - Review 2 added `outage_minutes` and `counted_len`, and lowered the floor from 3 minutes
+    to 2.
+  - Review 3 ran that version on PGlite with synthetic rows. It flagged a full ES/NQ
+    outage, a partial overlap, a run at the open, ZN at 12:00 on 12-24 and ZN on 12-31's
+    afternoon correctly.
+  - The `judged` step (the 4-minute outage floor and the +5 in `counted_len`) and `to_char`
+    came after that run and haven't run yet.
