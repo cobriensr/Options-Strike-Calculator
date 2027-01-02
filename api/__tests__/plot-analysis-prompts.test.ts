@@ -1472,9 +1472,22 @@ describe('plot-analysis-prompts.ts', () => {
       );
 
       const iv = columnLine('IV_PCR_FEATURES', 'iv_spike_count');
-      expect(iv).toContain(`(${ALERT_THRESHOLDS.IV_JUMP_MIN}) above`);
+      expect(iv).toContain(
+        `at least ${ALERT_THRESHOLDS.IV_JUMP_MIN * 100} vol point (${ALERT_THRESHOLDS.IV_JUMP_MIN}) above`,
+      );
       expect(iv).toContain(
         `unless SPX was ${ALERT_THRESHOLDS.IV_PRICE_MAX_MOVE} points or more`,
+      );
+    });
+
+    // Missing readings take comparisons away, so the put/call counts of a day
+    // with long gaps are mostly too low.
+    it.each([
+      ['PCR_10CT_FEATURES', 'pcr_spike_count_10ct'],
+      ['IV_PCR_FEATURES', 'pcr_spike_count'],
+    ])('%s: %s warns that long gaps count low', (group, column) => {
+      expect(columnLine(group, column), column).toMatch(
+        /with long gaps in its readings (?:tends to count|usually counts) low/,
       );
     });
 

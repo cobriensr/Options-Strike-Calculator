@@ -3,7 +3,7 @@
  * iv_monitor and flow_ratio_monitor tables.
  *
  * These capture intraday dynamics that checkpoint snapshots miss:
- * IV stability vs chaos, put/call ratio momentum, and spike frequency.
+ * IV stability vs chaos, put/call ratio momentum, and fast-movement counts.
  */
 
 import type { NeonQueryFunction } from '@neondatabase/serverless';
@@ -110,10 +110,10 @@ export function coversSession(
 }
 
 /**
- * Count "spikes" — readings where a value jumped by at least `threshold`
- * compared to the reading ~5 minutes prior in the sorted array.
- * For IV spikes, also checks that SPX price moved less than
- * ALERT_THRESHOLDS.IV_PRICE_MAX_MOVE.
+ * Count the readings whose IV rose by ALERT_THRESHOLDS.IV_JUMP_MIN or more
+ * from the reading five rows before (about five minutes when none is missing),
+ * unless SPX moved IV_PRICE_MAX_MOVE points or more. One jump that holds counts
+ * about five times.
  *
  * Comparing by rows, not by the clock, is deliberate, not a bug (owner,
  * 2027-01-01). By the clock no stored IV day changes, and the put/call count

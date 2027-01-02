@@ -1,6 +1,6 @@
-# Spike counts compare by the clock, not by rows
+# Spike counts compare by the clock, not by rows (withdrawn)
 
-> **Status: withdrawn, 2027-01-01 17:32 CT. Don't build the rule below.** Owner: "Leave the count alone". `countRatioSpikes` and `countIvSpikes` keep comparing by rows, no stored number changes, and only the descriptions are corrected: the three columns count readings that moved against the reading five before, about five minutes earlier, so one jump that holds counts about five times. The rest of this doc is kept as the record of what was tried.
+> **Status: withdrawn, 2027-01-01 17:32 CT. Don't build the rule below.** Owner: "Leave the count alone". `countRatioSpikes` and `countIvSpikes` keep comparing by rows, no stored number changes, and only the descriptions are corrected: the three columns count readings that differ from the reading five before by the threshold or more (IV: rises only), about five minutes earlier, so one jump that holds counts about five times. The rest of this doc is kept as the record of what was tried.
 
 ## Why it was withdrawn
 
@@ -37,7 +37,7 @@ Three columns of `training_features` come from these functions:
 
 **Who reads the columns.** `pcr_spike_count_10ct` is an input of `ml/src/clustering.py` and `ml/src/phase2_early.py` (`PCR_10CT_FEATURES`). `pcr_spike_count` and `iv_spike_count` are in `IV_PCR_FEATURES`, which only `ml/src/eda.py` reads. `git grep` for the three names over `api`, `src`, `ml/src`, `scripts` and `nightly` found no alert, score or panel that reads them. The nightly stored-values check reads every column of `training_features` but five (`nightly/src/stored_values_tables.py`), these three included.
 
-## Owner decision (2027-01-01, 02:30 CT)
+## Owner decision (2027-01-01, 02:30 CT) (superseded at 17:32 CT)
 
 "Keep it, fix gaps only": one jump that holds still adds about five, once for each minute it stays five minutes new. The number means "minutes the ratio was moving fast", about 54 a day (the 184 days outside the outage). The descriptions that call it a number of spikes are corrected. Only the roughly 50 of 217 stored days with missing or doubled readings change.
 
@@ -155,5 +155,5 @@ The repair runs after the deploy. Before it, the daily build, or the rebuild of 
 ## Open questions
 
 1. **Outage days keep a low count until the refill.** Settled by the withdrawal: the stored counts stay until then. An earlier version said 9 for 08-25 is nearer the truth than 36. That is wrong: cut with that day's holes, complete days end 54 off by this rule and 42 off by rows.
-2. **The two research models.** Their input moves by at most 2, on 15 of 185 days. Default: no special rerun. Their next ordinary run reads the repaired values.
-3. **The live IV feed.** Withdrawn with the rule: Task 11 keeps the text it had. Task 11 of `2026-12-28-uw-iv-capture.md` will give the builder one row per minute, where a minute with no new value carries the last one, at most 5 minutes old. So an IV comparison there can span up to 10 minutes. Whether carried rows belong in the count depends on how often the feed sends a value, which is not known before its first session (Monday 01-04). Default: Task 11 decides it from the first five live sessions. If each has a fresh value in at least 90% of its minutes, carried rows are left out, which loses at most about a fifth of the comparisons. If not, they stay in.
+2. **The two research models.** Their input moves by at most 2, on 15 of 185 days. Moot: withdrawn.
+3. **The live IV feed.** Withdrawn with the rule: Task 11 keeps the text it had.
