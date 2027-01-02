@@ -180,7 +180,9 @@ function describeDriver(nppChange: number, ncpChange: number): string {
  * says "in ~1min" or "in 5min". Why 90 s: runs are a minute apart with a few
  * seconds of jitter, so 90 s holds the previous reading of an on-time run, and
  * a tighter surge bound would drop normal comparisons. A run more than about
- * 30 s late finds none and writes no ratio_roc.
+ * 30 s late finds none and writes no ratio_roc, and the run after it can find
+ * none either. One missing reading can leave ratio_surge's range empty for one
+ * run, about six minutes later.
  */
 const READING_TOLERANCE_SECONDS = 90;
 
