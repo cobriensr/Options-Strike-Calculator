@@ -2,11 +2,11 @@
 
 **Date:** 2026-12-31.
 
-**Status:** P1 and P2 approved by the owner on 2027-01-01, with the defaults on Open 3, 4, 5 and 11. P3 is approved to run and is not built; P4 depends on its verdict.
+**Status:** P1 and P2 approved by the owner on 2027-01-01, with the defaults on Open 3, 4, 5 and 11. P3 is approved to run and is not built; P4 depends on its verdict. One question has come up since, Open 17. P1a waits on its answer, and so does the P1 push.
 
-- **Where it was written.** In a claude.ai chat, from a shallow clone of `main` at `8ceffbbe6`. It was re-checked against `03ecfb4` on 2027-01-01 at 18:40 CT: of the files cited here, `analyze-context.ts`, `db-analyses.ts`, three test files and two docs had changed since the last check, no statement here changed, and one build-order note was added (P2). `db7008c`, twenty minutes later, changed only `futures-context.ts` and its test.
+- **Where it was written.** In a claude.ai chat, from a shallow clone of `main` at `8ceffbbe6`. It was re-checked against `03ecfb4` on 2027-01-01 at 18:40 CT: of the files cited here, `analyze-context.ts`, `db-analyses.ts`, three test files and two docs had changed since the last check, no statement here changed, and one build-order note was added (P2). `db7008c`, twenty minutes later, changed only `futures-context.ts` and its test. At 20:05 CT `main` was at `9a2ebf2bf`: of the files cited here only `api/cron/build-features.ts` had changed, in its comments.
 - **Production.** P0 ran that afternoon, read-only. "P0 results" has its numbers, and they replace what earlier drafts quoted from other specs. A statement still marked `unverified` was not measured.
-- **Reviews.** Four adversarial reviews, done outside the repo, are settled below. The fourth found no blocker and called P1 and P2 sound once four small fixes were in, and they are. Its larger changes are to P3, and no review has read those: P3 is not built until a `spec-reviewer` run in the repo has read them, or the owner waives it.
+- **Reviews.** Five adversarial reviews are settled below: four done outside the repo, and a fifth by the repo's own `spec-reviewer`. The fifth read the P3 changes that settled the fourth, which is what P3's build was waiting for. It found one blocker, in P3, and that is fixed. The fixes change how the study keeps its files, not what it compares or how it decides.
 
 ## Goal
 
@@ -23,7 +23,7 @@ Read in the code on 2026-12-31, and measured in production on 2027-01-01 (a quer
   - `SYSTEM_PROMPT_PART1`, `<max_pain>`: "the cone-lower settlement pattern (Lesson 2)".
   - `SYSTEM_PROMPT_PART1`, the VIX 25+ REGIME OVERRIDE line: "confirmed across five sessions (Lessons 3, 33, 37, 53, and March 24 2026)".
   - `api/_lib/analyze-calibration.ts`: about 30 matches for "Lesson N" across the three worked examples, from "Lesson 1" to "Lesson 125". Each call carries its mode's example inside the cached block (`getCalibrationExample`, `stableSystemText` in `api/analyze.ts`).
-  - Positions 1–20 exist on every call, so "Lesson 2", "Lesson 3" and the examples' "Lesson 1", "Lesson 4", "Lesson 11", "Lesson 17" and "Lesson 20" each point at whichever lesson sits there today. Which lessons those numbers first meant is `unverified`.
+  - Positions 1–20 exist on every call, so "Lesson 2", "Lesson 3" and the examples' "Lesson 1", "Lesson 4", "Lesson 11", "Lesson 17" and "Lesson 20" each point at whichever lesson sits there today. Which lessons those numbers first meant is `unverified`. Git shows how they could pass 20: until `a440dcfa5` (2026-05-17) the query had no `LIMIT`, so a label was a position among all the active lessons.
   - Lesson text cites numbers too. 18 active lessons name lesson numbers in their own text (24 numbers, from 1 to 144), and eight of the 18 are in today's block. Two of the numbers those eight cite, 6 and 11, are positions that exist today. What these numbers first meant is also `unverified`.
 - **Nothing records which lessons a call saw.** `saveAnalysis` (`api/_lib/db-analyses.ts`) stores `prompt_hash` and no lesson ids. A stored citation can't be traced, and no later grader can tie a call to its lessons.
 - **Two stored condition names are wrong, and they reach models.**
@@ -153,6 +153,7 @@ P1a, P1b and P1d go out in the same push. The win-rate label and the rule that d
     - `n` is a constant, `LAST_POSITION_NUMBERED_LESSON_ID`: the highest lesson id on the day P1a ships, from `SELECT MAX(id) FROM lessons` (249 on 2027-01-01).
     - Why a bound: after P1a, reviews see `[L245]` labels and are told to cite them, so a number in a later lesson's text is an id, and an unbounded sentence would call it wrong.
     - If reviews have resumed by then, ship after the Saturday curator run and read the id after it, so no lesson written under position numbers is filed later.
+    - Review 5 found lessons this bound misses. Open 17 lists them, with a simpler wording that has no bound. The choice is the owner's, because this item was approved as written.
   - `buildContextString` prints `VIX zone:` in place of `GEX:`, and so does `formatWinRateForClaude`. The comment on `getHistoricalWinRate` says "GEX regime" and is corrected with them. The stored key `gexRegime` and the `MarketConditions` type stay: renaming them means rewriting stored rows.
 - **P1b (4 files).** In `api/_lib/analyze-precheck.ts`, `runAnalysisPreCheck` sends "VIX zone" in place of "GEX Regime". In `api/_lib/analyze-prompts.ts`, all three change the cached block, so `prompt_hash` changes once:
   - delete the parenthetical "(Lesson 2)" from `<max_pain>`;
@@ -175,7 +176,7 @@ The order matters. Nothing applies migrations on deploy (`docs/DEPLOYMENT.md`), 
 
 P1a ships before P2c. P2c stores the name `recency-v1`, and that name is true only once P1a's `id DESC` tie-break decides the cut.
 
-**Build order against other work on `main` (read 2027-01-01, `03ecfb4`).** `docs/superpowers/plans/2027-01-01-analyze-response-repair.md` also changes `saveAnalysis`, `api/analyze.ts`, `db-analyses.test.ts` and `analyze.test.ts`, and has not been built. Whichever of the two lands second rebases on the first.
+**Build order against other work (read 2027-01-01, 20:10 CT).** `docs/superpowers/plans/2027-01-01-analyze-response-repair.md` also changes `saveAnalysis`, `api/analyze.ts`, `db-analyses.test.ts` and `analyze.test.ts`. It is being built on the branch `fix/analyze-response-repair` (`3f1f393a2`) and is not on `main`. Whichever of the two lands second rebases on the first.
 
 - That plan reads `saveAnalysis`'s bound values by position (`suggested_delta` is the 7th). P2b therefore adds its two columns after `prompt_hash`, at the end of the list, so those positions don't move.
 - The previous-recommendation change is already on `main`: `saveAnalysis`'s `context` now carries `mode`, and `getPreviousRecommendation` takes a time bound. Neither touches the lessons call, which is still `getActiveLessons()` with no argument.
@@ -184,29 +185,32 @@ P1a ships before P2c. P2c stores the name `recency-v1`, and that name is true on
 
 P3 needs nothing from P1 or P2. P0 found 35 replay days, and the owner said to run it on 2027-01-01, with the bar as written. Each step that still waits, and on what:
 
-- **P3a and P3b are not built.** They wait on this file landing in the repo, where the build and its gates run, and on a `spec-reviewer` run there over the P3 changes made after review 4 (CLAUDE.md, "At the limit, ask"), or the owner's waiver.
-- **`label` reads production,** so it runs between 05:00 and 18:00 CT, with the repo's `.env.local`.
+- **P3a and P3b are not built.** They wait on this file landing in the repo, where the build and its gates run. The other thing they waited on, a `spec-reviewer` run over the P3 changes made after review 4, is done (review 5).
+- **`label` reads production,** so it runs between 05:00 and 18:00 CT, from the main checkout, which has the `.env.local` it needs.
 - **`verdict` waits on the owner marking the 40 pairs.**
 - **Nothing in P3 waits on the rulings in Open 6.** They change which lessons are active, and a later change costs one more `label` run that labels only the new pairs (113 of them if all thirteen were archived; see "Data rules"). The rulings are due before P4b.
 
 It is two phases. The study script imports code from `api/`, so the repo wants it type-checked: `scripts/_lib/unchecked-writers.test.mjs` fails the gate for such a script unless `tsconfig.scripts.json` lists it (`scripts/README.md`, "Adding a new script", item 7). That is a sixth file.
 
 - **P3a (2 files). A pure module, `api/_lib/lesson-selection.ts`:** `scoreLesson(today, lesson, rule)` and `rankLessons(today, lessons, rule)` for the three rules above, using `vixBucketOf`; `toVix(raw)`, the parse in "Definitions"; and `eventClassOf(eventNames)` for the descriptive arm E. No I/O. The study and, later, the endpoint run this same code.
-- **P3b (4 files). A script, `scripts/study-lesson-selection.ts`** (rules in `scripts/_lib/lesson-selection-study.ts`), listed in `tsconfig.scripts.json` and run by hand with `npx tsx --env-file=.env.local`. It reads production with `SELECT` only and writes only under `docs/tmp/lesson-selection-2026-12-31/`. It has three commands:
+- **P3b (4 files). A script, `scripts/study-lesson-selection.ts`** (rules in `scripts/_lib/lesson-selection-study.ts`), listed in `tsconfig.scripts.json` and run by hand with `npx tsx --env-file=.env.local`, from the main checkout. A worktree has no `.env.local`, and removing one deletes its ignored files, which would take the labels and the owner's marks with it. The script reads production with `SELECT` only and writes only under `docs/tmp/lesson-selection-2026-12-31/`. It has three commands, and they share one list of days:
+  - **The study days are fixed by the first `label` run.** It writes `days.json` once: each day's date, VIX, VIX1D and event names, and the vector arm C needs. Every later `label` run, and `check`, read that file and never rebuild it.
+    - Why: a replay day is any date with enough fresh lessons, so once reviews resume there are new ones. A list rebuilt on every run would change the sample under a verdict ("Data rules" has the run).
+    - `generateEmbedding` returns null on any error. If a day's vector is null, the first run stops before any judge call and writes nothing, and is run again.
   - **`label`** can run more than once. Each run:
-    - reads the active lessons and the days, builds every arm's picks, and writes `days.json` and `picks.json` afresh, each under a temporary name that is renamed at the end;
+    - reads the active lessons, builds every arm's picks on the saved days, and writes `picks.json` afresh, under a temporary name that is renamed at the end (`days.json` is written the same way, once);
     - finds each day-and-lesson pair in the picks that has no line in `labels.jsonl` and sends the judge only those, one call per day;
     - appends a day's labels in one write, after the whole reply has passed its checks;
     - never changes or removes a saved label, so a second run can't replace what the owner is checking;
     - writes `owner-check.csv` only when none exists.
     - It calls OpenAI and Anthropic. A run that dies partway loses nothing, and the next run carries on from the saved labels.
   - **`verdict`** reads those files and the filled-in CSV, calls no model, prints the verdict and writes `report.md`. It refuses to run while any CSV row is unmarked, or when a pick in `picks.json` has no label and its day no dropped mark.
-  - **`check`** reads the active lessons again, calls no model, rebuilds every arm's picks and compares them with `picks.json`. It fails when any differ, and lists the days and ids. The fix is to run `label` again, which labels only the pairs that are new, and then `verdict`.
+  - **`check`** reads the active lessons again, calls no model, rebuilds every arm's picks on the saved days (arm C from its saved vectors) and compares them with `picks.json`. It fails when any differ, and lists the days and ids. The fix is to run `label` again, which labels only the pairs that are new, and then `verdict`.
 
 The procedure, fixed before any label exists:
 
 1. **Lessons.** Every active lesson: id, text, embedding, and its conditions as defined above (`lessons LEFT JOIN training_features` on `source_date`, `LEFT JOIN analyses` on `source_analysis_id`). The owner's rulings on the flagged lessons are already applied.
-2. **Days.** Every replay day: 35 at P0, in 11 weeks, so nothing is drawn. `training_features` supplies each day's `vix` and `vix1d`. The rule for a later rerun: with more than 40 days, take 40 by a seeded random draw (seed 20261231); with fewer than 20, stop and report. This is the count Q8 returns.
+2. **Days.** Every replay day: 35 at P0, in 11 weeks, so nothing is drawn. `training_features` supplies each day's `vix` and `vix1d`. The first `label` run fixes the list (P3b). If the count has changed by then: with more than 40 days, take 40 by a seeded random draw (seed 20261231); with fewer than 20, stop and report. This is the count Q8 returns.
    - Why these days: reviews will resume, so the baseline that matters is a block of fresh lessons. Today's block is 20 lessons from April, and beating it would say nothing about that.
    - A date more than 14 days after the newest lesson is not used: its block is stale. Ten of the 35 days (2026-04-21 to 05-04) fall in the two weeks after the last review, while the 14-day rule still counts the block as fresh.
 3. **Arms.** For each day, 20 lessons from those available on that day, by each of:
@@ -221,6 +225,7 @@ The procedure, fixed before any label exists:
 4. **Labels.** One judge call per day (35 calls on the first run), on the model the pre-check uses: the string in `PRECHECK_MODEL` (`api/_lib/analyze-precheck.ts`), copied into the study's rules file and printed in the report.
    - It sees the day's morning state (weekday, VIX, VIX1D, bucket, event names) and the union of that day's picks as `id: text` (six arms, so at most 120 texts; between 36 and 81 on P0's days for the five arms that can be built without embeddings), in a seeded shuffle. Each text is cut at `MAX_LESSON_CHARS_EACH`, as the prompt shows it.
    - It does not see arm names, `source_date`, `market_conditions` or tags. Otherwise it could label by the day a lesson was learned on, which is the rule under test.
+   - It is told that a figure a lesson quotes from its own session is not a stated situation. Nine active lessons quote that session's VIX (L65, L78, L175, L187, L194, L215, L220, L225, L247). Taken for a situation, the figure would make the lesson `not_today` on any day with another VIX, which favours B and V, since they sort by the same number.
    - It returns one label per id:
      - `fits`: the lesson states a situation, and this morning state is consistent with it.
      - `general`: the lesson is guidance tied to no situation a morning state could contradict.
@@ -228,7 +233,9 @@ The procedure, fixed before any label exists:
      - `not_shown`: whether it applies depends on a state that is known that morning but is not in the state shown here, such as the gamma or charm profile, the overnight gap or pre-market flow.
      - `intraday`: whether it applies depends on something seen only later in the session.
    - `not_shown` was added after review 4. A lesson about the gamma profile at the open had no label that fitted: nothing shown contradicts it, so it would have counted as `fits`. It counts toward neither waste nor fit nor the intraday stop, and is reported (Open 16).
-   - A reply missing an id or holding another label is retried once. If it fails again, the day is dropped and counted.
+   - A reply missing an id or holding another label is retried once. If it fails again:
+     - on a day with no saved label, the day is dropped for good. A line in `labels.jsonl` says so, later runs skip the day, and `verdict` counts it;
+     - on a day that already has labels (a later run that sends only new pairs), nothing is dropped. The new pairs stay unlabelled, the run lists them, and the next run sends them again. `verdict` refuses to run until they have labels.
 5. **Metric.** An arm's waste on a day is the share of its 20 labelled `not_today`, and its fit is the share labelled `fits`. Each score is the plain mean over the study's days. Also reported, per arm: both means inside each VIX bucket (a bucket with fewer than 5 study days is marked untested), both on the days whose VIX bucket differs from the previous replay day's (4 of the 35), the `general`, `not_shown` and `intraday` shares, how many distinct blocks it produced, the mean number of source dates in a block, and its overlap with A.
    - Why fit sits beside waste: a rule can lower its waste by showing more `general` lessons and fewer that state any situation. That does less harm, but it is not the Goal.
 6. **Owner check.** `owner-check.csv` holds 40 day-and-lesson pairs, without the judge's label and in a seeded shuffle, so the order says nothing about it: 20 the judge labelled `not_today` and 20 it labelled otherwise, by seeded draw. With fewer than 20 `not_today` pairs it takes them all and fills to 40 from the rest; with fewer than 40 pairs in all it takes every pair. The owner marks each "wrong for this day: yes / no". Agreement is the share of pairs where that mark matches the judge's `not_today` or not. `verdict` reports it overall and for each half.
@@ -244,7 +251,7 @@ The procedure, fixed before any label exists:
    - **The interval** is a paired bootstrap that resamples weeks and keeps each week's days together: 10,000 resamples, seed 20261231, 97.5%. The statistic is the mean over the days of the resampled weeks.
      - Weeks, because the days of one week share arm A: the 35 days hold only 10 distinct A blocks.
      - 97.5%, because two rules are tested and either one passing would ship.
-   - **Decision.** One rule passes: build it. Both pass: build the one with the lower waste, and V on an exact tie, since it has fewer parts. Neither passes: stop, no P4.
+   - **Decision.** One rule passes: build it. Both pass: build the one with the lower waste, and V on an exact tie, since it has fewer parts. Neither passes: stop, no P4. `api/_lib/lesson-selection.ts` then stays as the study's code, which the script still imports, with no production caller.
    - **Where the rule may run.** Only in a VIX bucket with at least 5 study days where the passing rule's waste is below A's. The verdict is a mean over all days, so without this a strong result in one bucket could carry the rule into another where it lost.
 8. **Report.** A "P3 results" section here, added with Edit, gives every arm's numbers and the verdict line, whatever it says.
 
@@ -271,7 +278,7 @@ The procedure, fixed before any label exists:
 - **Eighteen of the 35 days predate the curator's first run (2026-03-22).** No block existed on them. Their arm A is the block a weekly curator would have produced. Many of the lessons behind it come from replayed reviews: 95 active lessons are dated in January or February, where every review row is a replay. On the other 17 days the "available" rule gives exactly the set the curator had filed by then.
 - The replay picks from today's active lessons. The 13 superseded and 10 archived since are left out, so each day's pool is smaller than the real one was.
 - **A fresh block is often in the right bucket already.** Of A's 20 lessons, 13.7 on average are in the day's bucket, against about 18 for B and for V. On 2026-03-05, the first elevated day, no available lesson was in the bucket, so no rule could match it. A fail then means recency is good enough while reviews run. That is a result.
-- A lesson that leaves the active set after `label` ran, or an older one that joins it, changes what the arms pick. `check` catches that by comparing picks, and the cost is one more `label` run for the new pairs, with no new marks from the owner. Lessons the curator files with a later date change no pick on these days.
+- A lesson that leaves the active set after `label` ran, or an older one that joins it, changes what the arms pick. `check` catches that by comparing picks, and the cost is one more `label` run for the new pairs, with no new marks from the owner. Lessons the curator files with a later date change no pick, because the days are the ones the first run saved.
 
 ### P4: choose by conditions (only if B or V passed)
 
@@ -280,7 +287,7 @@ The procedure, fixed before any label exists:
 1. P3's verdict is a pass.
 2. A second full read of the active lessons against the prompt, by a reader who has not seen the list in Open 6. Three readers have each found lessons the others missed.
 3. The owner has ruled on every flagged lesson (Open 6) and archived the ones ruled out.
-4. `label` has run again for the pairs those rulings changed, and `verdict` still says pass.
+4. `label` has run again, on the saved days, for the pairs those rulings changed, and `verdict` still says pass.
 5. `check` passes on the day of the push, and P1d is on `main`.
 
 - **P4a (2 files).** In `api/_lib/lessons.ts`, `selectLessonsForPrompt(analysisDate, context)`:
@@ -476,6 +483,13 @@ Three rules added after review 3 ran on the extracts (`checks_check_rule.py`, be
 - **The buckets a rule may run in, and the fit guard.** No judge labels exist, so these ran only on the third reviewer's proxy labels. Both buckets qualify for B and for V, and both rules clear the fit guard (A 0.11, B 0.09, V 0.07 against a floor of 0.06). This shows that the rules compute, not what the judge will say.
 - **`toVix`.** The run of the three selection rules reads the extracts' string values through the same parse.
 
+One rule added after review 5 ran on the extracts the same evening (`checks_frozen_days.py`, beside `p0.md`): **the study days are the ones the first `label` run saved.** The run adds one made-up week of reviews in January 2027, which makes 9 new replay days.
+
+- **Days read from the saved list:** all 35 days keep their picks in arms A, R, B, V and E, and `check` passes.
+- **Days rebuilt on every run, as the doc had it before:** there are 44, so the draw of 40 applies. It drops 3 of the saved days, and `check` fails.
+- **The saved list doesn't hide a real change.** A review of 2026-04-09 filed late changes the picks on 14 days, and archiving L134 changes them on 5. `check` fails on both.
+- **Not run:** arm C, which needs embeddings.
+
 One check on the "available" rule: on each of the 17 replay days after the curator's first run, it gives exactly the lessons whose `created_at` is on or before that day.
 
 A change to any of these means it runs again, right before the next review.
@@ -535,7 +549,8 @@ A change to any of these means it runs again, right before the next review.
   - The bootstrap resamples weeks: the days of one week enter or leave a resample together.
   - The owner-check draw with fewer than 20 `not_today` pairs, and with fewer than 40 pairs in all.
   - The seeded draws and the bootstrap are reproducible.
-  - A judge reply with a missing id, and one with an unknown label, is retried and then drops the day.
+  - A judge reply with a missing id, and one with an unknown label, is retried. A second failure drops a day that has no label, and a later run skips that day. On a day that has labels it drops nothing, leaves the new pairs unlabelled and lists them.
+  - The study days: after a new review week makes more replay days, a second `label` run and `check` still use the saved `days.json`, and `check` passes. A null vector on the first run stops it before any judge call, with no file written.
   - The judge's text is cut at `MAX_LESSON_CHARS_EACH`; arm C's sentence prints `n/a` for a missing VIX1D.
   - `label`: a second run sends the judge only the pairs with no saved label and leaves every saved label as it was. When a judge call throws on a later day, the earlier days' labels are saved and the next run carries on. `owner-check.csv` is written once and is in shuffled order.
   - `verdict` refuses an unmarked CSV, refuses a pick with no label on a day that isn't dropped, and calls no model. It reports agreement overall and per half, and is VOID when either half is under 80%.
@@ -555,7 +570,7 @@ A change to any of these means it runs again, right before the next review.
 | Per-lesson cap | 500 chars | `MAX_LESSON_CHARS_EACH`, unchanged |
 | Score weights | `conditions-v1`: bucket 2 / adjacent 1 / weekday 1. `vix-v1`: bucket 2 / adjacent 1. Arm E only: event class 2 | this spec; not tuned on the study days |
 | Replay day | at least 40 available lessons, one dated in the 14 days before | this spec |
-| Study days | every replay day (35 at P0); a seeded draw of 40 when there are more; at least 20 | this spec; the 20 needs the owner's agreement (Open 9) |
+| Study days | every replay day when `label` first runs (35 at P0), then fixed; a seeded draw of 40 when there are more; at least 20 | this spec; the 20 needs the owner's agreement (Open 9) |
 | A bucket the rule may run in | at least 5 study days, and the rule's waste below A's there | this spec (P3, step 7) |
 | Owner check | 40 pairs; 80% must agree overall and on each half | this spec. The per-half floor was added after review 4 and stands unless the owner strikes it (Open 14) |
 | STOP-INTRADAY | `intraday` > 60% of labels | this spec |
@@ -567,7 +582,7 @@ A change to any of these means it runs again, right before the next review.
 
 ## Open
 
-**For the owner. Each open item has a default except 6, and nothing waits on 6 until P4.** The defaults on 3, 4, 5 and 11 were accepted with P1 and P2 on 2027-01-01.
+**For the owner. Each open item has a default except 6, and nothing waits on 6 until P4. P1a waits on 17.** The defaults on 3, 4, 5 and 11 were accepted with P1 and P2 on 2027-01-01.
 
 1. **Answered 2027-01-01:** reviews will resume (see "Owner decisions").
 2. **P3 costs you about 15 minutes** to mark the 40 pairs. Without it the labels rest on a model's reading alone. *Default: do it.*
@@ -595,15 +610,22 @@ A change to any of these means it runs again, right before the next review.
      - L63 and L116 size a big day as 100+ points. The prompt now sizes it in multiples of the VIX-implied move. Neither teaches the old previous-day flag.
 7. **Register P3 in the research ledger?** It measures retrieval fit, not a market edge, and it is a Node script, not a wired Python study. It does keep the ledger's discipline: the rule is fixed here first, code prints the verdict, and every arm is reported. *Default: not registered.*
 8. **Keep a few slots for the newest lessons** whatever the conditions? P3 tests a block chosen wholly by the rule, so reserved slots would ship something untested. *Default: none.*
-9. **Twenty replay days as the least P3 will run on.** A sample size is the owner's to agree (owner rule, 2026-12-31). P0 found 35, so the floor doesn't bind now; it governs a rerun. Twenty is a pick, not a calculation: `label` prints the day count before it calls a model, and `verdict` prints the interval's width, so a smaller number can be judged from those. *Default: 20.*
+9. **Twenty replay days as the least P3 will run on.** A sample size is the owner's to agree (owner rule, 2026-12-31). P0 found 35, so the floor doesn't bind now; it would only if the count fell before `label` first runs. Twenty is a pick, not a calculation: `label` prints the day count before it calls a model, and `verdict` prints the interval's width, so a smaller number can be judged from those. *Default: 20.*
 10. **Answered 2027-01-01:** a third review, yes. It ran after P0 (see "Review history").
-11. **Lesson numbers inside lesson text.** 18 active lessons cite lesson numbers in their own text. Of the 24 numbers, 19 are also the id of an active lesson, so under id labels a lesson's "Lesson 30" reads as L30, which may not be the lesson it meant. *Default: P1a's header says that in lessons up to the last one filed before P1a, such a number comes from an older numbering and is not an id; the texts stay as written. The other choice is to edit the 18 texts.* **Default accepted 2027-01-01.**
+11. **Lesson numbers inside lesson text.** 18 active lessons cite lesson numbers in their own text. Of the 24 numbers, 19 are also the id of an active lesson, so under id labels a lesson's "Lesson 30" reads as L30, which may not be the lesson it meant. *Default: P1a's header says that in lessons up to the last one filed before P1a, such a number comes from an older numbering and is not an id; the texts stay as written. The other choice is to edit the 18 texts.* **Default accepted 2027-01-01.** Review 5 then found lessons its bound misses: see 17.
 12. **Two rules that can pass, B and V.** With two tested, each is held to a 97.5% interval instead of 95%, so B is slightly harder to pass than it was. The other choice is to test B alone at 95% and report V as a descriptive arm, which then cannot ship from this study. *Default: both.*
 13. **Where a passing rule runs.** No replay day falls in the low or the crisis bucket, so P3 cannot test a rule there, and a rule can pass overall while losing to A in one of the two buckets it did see. *Default: P4 uses the rule only in a bucket with at least 5 study days where it beat A, and shows the `recency-v1` block elsewhere. The other choice is to apply the rule on every day.*
 14. **Answered 2027-01-01, 18:35 CT:** run P3, with the bar as written (see "Owner decisions"). The question was whether P3 is worth running at all: a rough proxy from the third review (P3, "What a rough proxy already suggests") puts a fresh block's waste near 0.12 and the better rule's near 0.05, a real cut of about 1.5 lessons in 20 that still misses the 0.10 margin.
     - Two guards were added after that bar was accepted, and both make a usable pass harder, not easier: the fit guard (0.05, after review 3) and the 80% floor on each half of your 40 marks (after review 4). *Default: both stand. Strike either before `label` runs if you don't want it.*
 15. **Answered 2027-01-01, 18:35 CT:** a fourth review, yes, before P1 and P2 are accepted (see "Review history").
 16. **Should `not_shown` count toward the intraday stop?** The new label covers lessons that turn on a morning state the judge isn't shown, such as gamma. As written, the stop counts only what is seen later in the session, and a rough screen puts that near a third of a block. Counting both would put it near 70%, over the 60% line, and P3 would stop there. *Default: as written, `intraday` alone. The share of `not_shown` is reported either way.*
+17. **How the block header tells an old lesson number from an id (P1a). To answer before P1a is built.** As approved, the header goes by id: in lessons up to the last one filed before P1a, a "Lesson N" in the text is an older number and not an id. Review 5 found that this misses some lessons, because a lesson gets its id when the curator files it, not when the review writes it. Each of these would carry old numbers and still get an id above the bound:
+    - a lesson from a review run on the Monday before P1a ships on a Wednesday: the curator files it that Saturday;
+    - a lesson from a Friday review saved after that night's curator run (03:00 UTC, which is 21:00 CT in winter);
+    - a lesson from any old review that has none yet, when the curator is called with `?backfill=true`;
+    - a lesson from a replayed review, which is shown that day's stored entry or midday reasoning in full, old numbers included (`getPreviousRecommendation`).
+    - Old numbers can also reach an entry call outside the lessons block: the similar-analyses block prints the first 200 characters of stored reasoning (`formatSimilarAnalysesBlock`). Whether any of that text cites a lesson number is `unverified`.
+    - *Default: go by form instead. The header says to cite a lesson as `L245`, always with the L, and that a bare "Lesson N" anywhere in the prompt comes from an older numbering and is never an id. It stays true after ship day, and `LAST_POSITION_NUMBERED_LESSON_ID`, the production read and the ship-day timing all go. P1d still goes out with it. The other choice is P1a as approved, which is wrong about the lessons above.*
 
 **For the builder:** the block header's wording (P1a) and the judge prompt's wording (P3), inside the facts fixed above.
 
@@ -622,13 +644,13 @@ A change to any of these means it runs again, right before the next review.
 
 - Everything here is under `api/`, `scripts/` and `docs/`. It deploys to Vercel only: the Railway `nightly` service watches a fixed list of named files (`nightly/README.md`), and none of the new files is on it.
 - Push the `api/` commits after the close or overnight before the open: an analyze call can run at any point in the session.
-- P1a and P1b go together.
+- P1a, P1b and P1d go in the same push (see P1).
 - P2a is an owner read and waits on a worktree branch for a yes. P2b is not pushed until P2a's migration is applied and confirmed in production.
 
 ## Review history
 
-- **Written 2026-12-31, outside the repo.** The spec-review gate's log has no entry for this file. When it lands in the repo, the gate will ask for its own `spec-reviewer` run or the owner's waiver.
-- **How the reviews ran.** A fresh agent ran the repo's `spec-reviewer` instructions on a clone, given only this file's path. It could not query production or run the repo's tests. The third was also told where P0's extracts sit on disk. Each finding was checked against the code, and for the third against the data, before it was accepted.
+- **Written 2026-12-31, outside the repo.** The spec-review gate asks for its own `spec-reviewer` run on a file that comes in this way. Review 5 is that run.
+- **How the first four reviews ran.** A fresh agent ran the repo's `spec-reviewer` instructions on a clone, given only this file's path. It could not query production or run the repo's tests. The third was also told where P0's extracts sit on disk. Each finding was checked against the code, and for the third against the data, before it was accepted.
 - **Adversarial review 1, 2026-12-31 (verdict "revise"; 2 blockers, 8 should-fix, 3 minor).** Changes:
   - **Blocker:** the `saveAnalysis` change could deploy before its migration. P2 is now four ordered steps, with the migration applied and confirmed first.
   - **Blocker:** P4's file list missed `analyze.test.ts`, whose mock of the lessons module the change breaks. P4 is split into P4a and P4b.
@@ -679,8 +701,16 @@ A change to any of these means it runs again, right before the next review.
   - **P3: four more lessons conflict with the prompt** (L22, L11, L241, L215), so the list is at thirteen and known to be incomplete. The rulings moved from "before `label`" to the P4 gate, after a second full read.
   - **P3: the owner check could pass a judge that is wrong on 40% of its `not_today` labels.** The CSV is shuffled, agreement is reported per half, and each half has the 80% floor (Open 14).
   - **P4: the block printed the stored VIX, not the one the rule ranked on.** Under a conditions rule it now prints the rule's VIX and weekday.
-- **Still open after all four:**
-  - **No review has read the changes that settle review 4.** The P1 and P2 fixes are the four small ones above. The P3 changes are larger: the `label` and `check` redesign, the fifth label and the per-half floor. When this file lands in the repo, the spec-review gate asks for its own `spec-reviewer` run, which reads them.
-  - **For the owner:** nothing is needed to build P1 and P2. Open 12, 13, 14 and 16 are P3's, each with a default. Open 6 waits until P4.
+- **Adversarial review 5, 2027-01-01, the first in the repo (verdict "revise"; 1 blocker, 2 should-fix, 6 minor).** The repo's `spec-reviewer` agent on Opus, given this file's path and the path of P0's extracts. Just before it, the five scripts beside `p0.md` ran again and gave their saved output; `checks_p0b.py` prints two citation forms in an order that varies from run to run. Production was not read again, because Neon sleeps from 18:00 CT, so P0's numbers are still that afternoon's. Each finding was checked against the code or the data. Changes:
+  - **Blocker, P3: the study days could move under a verdict.** Every `label` run rebuilt the day list, and resumed reviews add replay days. The first run now saves the list and every later step reads it. The new rule ran on the extracts ("Data rules").
+  - **P1a: the id bound on old lesson numbers misses some lessons** (owner's). It changes what P1 does, and P1 was approved as written, so P1a's text stands and Open 17 asks.
+  - **P3: `check` could not rebuild arm C without calling a model.** The days' vectors are saved with the list, and a null vector stops the first run.
+  - **P3: a failed reply on a later run could drop a day that already had labels.** Only a day with no label is dropped now, and it stays dropped.
+  - **P3: the judge could read a lesson's own VIX figure as its situation.** It is told not to.
+  - **P3: where the study runs,** and what happens to its module if the verdict is stop, were not said.
+  - "Push" left P1d out of the P1 push. The repair plan's state and the source of the old lesson numbers were brought up to date.
+  - No arm, metric, threshold or pass bar changed.
+- **Still open after all five:**
+  - **For the owner:** Open 17 before P1a is built. Nothing is needed for P2's build. Open 12, 13, 14 and 16 are P3's, each with a default. Open 6 waits until P4.
   - **Not checked by anyone:** whether a stale `training_features.vix` survives on a date outside the 13 checked; the release names against an outside calendar; whether the named tests fail as read; the judge's quality; arms C and E on real data; whether a second full read of the lessons would flag more.
   - **The repo's second reader (Astra) has not read this.** Its script runs in the repo.
