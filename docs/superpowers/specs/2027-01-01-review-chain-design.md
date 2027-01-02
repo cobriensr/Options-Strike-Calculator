@@ -87,7 +87,7 @@ The rule above ran over every stored `analyses` row on disk: the analyze repair'
 
 ## Phases
 
-Build after the analyze repair ships, because both change `getPreviousRecommendation`'s text. The repair's branch pushes as a whole, after the owner's yes on each of its owner reads (Tasks 1, 2, 5, 6 and 10), so its Task 5 reaches `main` with the rest of it.
+Build after the analyze repair ships, because both change `getPreviousRecommendation`'s text. The repair's branch pushes as a whole, after the owner's yes on each of its owner reads (Tasks 1, 2, 5, 6 and 10), so its Task 5 reaches `main` with the rest of it. **Changed by the owner (2027-01-01, "Build now, rebase later"):** it's built now on a held branch and rebased onto the shipped repair before it pushes (plan `2027-01-01-review-chain.md`, Task 4).
 
 Phase 1 is one unit of 7 files in two commits, 1a (the list) and 1b (the headings), pushed together. 1a alone would put the list under the midday's "Be consistent with this analysis".
 
