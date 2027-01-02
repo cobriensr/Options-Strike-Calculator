@@ -36,11 +36,11 @@
 // Invocation: npx tsx scripts/backfill-takeit-scores.mjs
 //   (tsx required — imports api/_lib/*.ts TypeScript source directly.)
 
-import { neon } from '@neondatabase/serverless';
 import { config as dotenvConfig } from 'dotenv';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { getDb } from '../api/_lib/db.ts';
 import {
   STRICT_CLEAN_WHERE,
   dbRowToLotteryAlertRow,
@@ -55,8 +55,8 @@ import { tickerDirKey } from '../api/_lib/takeit-features.ts';
 
 dotenvConfig({ path: '.env.local' });
 
-// Fail fast on missing env vars — both are required downstream and the
-// neon driver / bundle loader otherwise throws a less obvious error.
+// Fail fast on missing env vars, with a message that says what to do: both are
+// required downstream.
 if (!process.env.DATABASE_URL) {
   console.error('DATABASE_URL not set — source .env.local first.');
   process.exit(1);
@@ -116,7 +116,7 @@ const COFIRE_LOOKBACK_MS = COFIRE_LOOKBACK_MIN * 60_000;
 // backfilled rows. Suffix is the policy version, not the bundle version.
 const BACKFILL_TAG_SUFFIX = '+backfill-strict-v1';
 
-const sql = neon(process.env.DATABASE_URL);
+const sql = getDb();
 const runId = new Date().toISOString().replace(/[:.]/g, '-');
 const logPath = path.resolve('scripts/output', `backfill-takeit-${runId}.log`);
 fs.mkdirSync(path.dirname(logPath), { recursive: true });
