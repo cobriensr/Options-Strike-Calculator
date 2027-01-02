@@ -142,8 +142,11 @@ function fmtVolRatio(val: number): string {
 
 /**
  * A snapshot's day change as `fmtPct` prints it, or null when it has none. The
- * cross-asset labels compare this, not the raw figure (repo-wide call 6): a ZN
- * change of 0.0996 prints "+0.10%", so it is not "flat", and one of 0.1049
+ * figure (`change_day_pct`) runs from the close of the first 1-minute bar at or
+ * after 8:30 CT, not from the previous close (`changeDayPct` in
+ * `computeSnapshot`, futures-derive.ts), so the block labels it "Since 8:30 CT".
+ * The cross-asset labels compare this, not the raw figure (repo-wide call 6): a
+ * ZN change of 0.0996 prints "+0.10%", so it is not "flat", and one of 0.1049
  * prints "+0.10%", so it is not "bonds rallying". The figure is read back from
  * `fmtPct`'s own text, so the rounding is the printer's and cannot drift from
  * it. A change that prints "0.00%" (fmtPct prints a zero with no sign) reads as
@@ -208,7 +211,7 @@ const renderEs: Renderer = (bySymbol, derived) => {
   const esPrice = numOrNull(es.price);
   const lines = [
     `ES Futures (/ES):`,
-    `  Current: ${fmtPrice(esPrice)} | 1H: ${fmtPct(numOrNull(es.change_1h_pct))} | Day: ${fmtPct(numOrNull(es.change_day_pct))}`,
+    `  Current: ${fmtPrice(esPrice)} | 1H: ${fmtPct(numOrNull(es.change_1h_pct))} | Since 8:30 CT: ${fmtPct(numOrNull(es.change_day_pct))}`,
   ];
   const volRatio = numOrNull(es.volume_ratio);
   if (volRatio != null) {
@@ -226,7 +229,7 @@ const renderNq: Renderer = (bySymbol, derived) => {
 
   const lines = [
     `NQ Futures (/NQ):`,
-    `  Current: ${fmtPrice(numOrNull(nq.price))} | 1H: ${fmtPct(numOrNull(nq.change_1h_pct))} | Day: ${fmtPct(numOrNull(nq.change_day_pct))}`,
+    `  Current: ${fmtPrice(numOrNull(nq.price))} | 1H: ${fmtPct(numOrNull(nq.change_1h_pct))} | Since 8:30 CT: ${fmtPct(numOrNull(nq.change_day_pct))}`,
   ];
   if (derived.nqEsRatio != null) {
     lines.push(`  NQ/ES Ratio: ${derived.nqEsRatio.toFixed(3)}`);
@@ -283,7 +286,7 @@ const renderZn: Renderer = (bySymbol) => {
 
   const lines = [
     `10Y Treasury (/ZN):`,
-    `  Current: ${fmtPrice(numOrNull(zn.price))} | 1H: ${fmtPct(numOrNull(zn.change_1h_pct))} | Day: ${fmtPct(numOrNull(zn.change_day_pct))}`,
+    `  Current: ${fmtPrice(numOrNull(zn.price))} | 1H: ${fmtPct(numOrNull(zn.change_1h_pct))} | Since 8:30 CT: ${fmtPct(numOrNull(zn.change_day_pct))}`,
   ];
   // Flight-to-safety check, on the changes as printed
   const znDay = printedDayChange(zn);
@@ -311,7 +314,7 @@ const renderRty: Renderer = (bySymbol) => {
 
   const lines = [
     `Russell 2000 (/RTY):`,
-    `  Current: ${fmtPrice(numOrNull(rty.price))} | 1H: ${fmtPct(numOrNull(rty.change_1h_pct))} | Day: ${fmtPct(numOrNull(rty.change_day_pct))}`,
+    `  Current: ${fmtPrice(numOrNull(rty.price))} | 1H: ${fmtPct(numOrNull(rty.change_1h_pct))} | Since 8:30 CT: ${fmtPct(numOrNull(rty.change_day_pct))}`,
   ];
   const rtyDay = printedDayChange(rty);
   const esDay = printedDayChange(bySymbol.get('ES'));
@@ -331,7 +334,7 @@ const renderCl: Renderer = (bySymbol) => {
 
   const lines = [
     `Crude Oil (/CL):`,
-    `  Current: ${fmtPrice(numOrNull(cl.price))} | 1H: ${fmtPct(numOrNull(cl.change_1h_pct))} | Day: ${fmtPct(numOrNull(cl.change_day_pct))}`,
+    `  Current: ${fmtPrice(numOrNull(cl.price))} | 1H: ${fmtPct(numOrNull(cl.change_1h_pct))} | Since 8:30 CT: ${fmtPct(numOrNull(cl.change_day_pct))}`,
   ];
   const clDay = printedDayChange(cl);
   if (clDay != null) {
@@ -354,7 +357,7 @@ const renderGc: Renderer = (bySymbol) => {
 
   const lines = [
     `Gold (/GC):`,
-    `  Current: ${fmtPrice(numOrNull(gc.price))} | 1H: ${fmtPct(numOrNull(gc.change_1h_pct))} | Day: ${fmtPct(numOrNull(gc.change_day_pct))}`,
+    `  Current: ${fmtPrice(numOrNull(gc.price))} | 1H: ${fmtPct(numOrNull(gc.change_1h_pct))} | Since 8:30 CT: ${fmtPct(numOrNull(gc.change_day_pct))}`,
   ];
   const gcDay = printedDayChange(gc);
   const esDay = printedDayChange(bySymbol.get('ES'));
