@@ -4,7 +4,7 @@ A write-once run log for the research studies, kept in the private R2 bucket und
 
 Every run of a wired study puts a **start record** in R2 before the study reads anything, and a **finish record** after it. The finish names every variant the run tried, the dates it actually read, its headline metrics, the repo files it loaded and the reports it kept. Nothing can edit or delete a record afterwards: the bucket's lock rule refuses it. So a result cannot be reported without the record of what was tried to get it.
 
-The design, the owner's decisions and the phases not built yet (the gate, the audit) are in [`docs/superpowers/specs/research-integrity-safeguards-2026-12-22.md`](../../../docs/superpowers/specs/research-integrity-safeguards-2026-12-22.md). The forward test's own decisions, cited below as F1 to F18, are in [its plan](../../../docs/superpowers/plans/2026-12-31-research-ledger-forward-test.md). This README is how to use what exists.
+The design, the owner's decisions and the phases not built yet (the gate, the audit) are in [`docs/superpowers/specs/research-integrity-safeguards-2026-12-22.md`](../../../docs/superpowers/specs/research-integrity-safeguards-2026-12-22.md). The forward test's own decisions, cited below as F1 to F20, are in [its plan](../../../docs/superpowers/plans/2026-12-31-research-ledger-forward-test.md). This README is how to use what exists.
 
 ## Rules that hold everywhere
 
