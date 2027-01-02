@@ -250,23 +250,42 @@ export function pcrFeaturesAt10ct(
  * the session (`coversSession`). Unset is not cleared: the upsert keeps a
  * stored value.
  *
- * `morningReadOk` is false when a read of the 10:00 CT features failed (the
- * flow_ratio_monitor one): that group is left unset, Sentry has the error, and
- * the cron reports the date `partial` instead of `success`. The date is still
- * written with the rest of its features.
+ * `morningReadOk` is false when a read failed, the iv_monitor one or the
+ * flow_ratio_monitor one: that read's columns are left unset, Sentry has the
+ * error, and the cron reports the date `partial` instead of `success`. The
+ * other read's columns are still computed, and the date is still written with
+ * the rest of its features.
  */
 export async function engineerMonitorFeatures(
   sql: NeonQueryFunction<false, false>,
   dateStr: string,
   features: FeatureRow,
 ): Promise<{ morningReadOk: boolean }> {
+  // A failed read of either table clears this and falls through: the other
+  // group, and any group added below, still runs, and the function returns the
+  // flag once at the end.
+  let morningReadOk = true;
+
   // ── IV monitor features ────────────────────────────────
-  const ivRows = (await sql`
-    SELECT timestamp, volatility, spx_price
-    FROM iv_monitor
-    WHERE date = ${dateStr}
-    ORDER BY timestamp ASC
-  `) as IvRow[];
+  // Stays empty when the read fails. Every iv_* column set here is computed
+  // from these rows, so none is set.
+  let ivRows: IvRow[] = [];
+  try {
+    ivRows = (await sql`
+      SELECT timestamp, volatility, spx_price
+      FROM iv_monitor
+      WHERE date = ${dateStr}
+      ORDER BY timestamp ASC
+    `) as IvRow[];
+  } catch (err) {
+    reportFailedMorningRead(
+      'iv_monitor',
+      err,
+      dateStr,
+      'build-features: IV monitor read failed, the iv columns are left unset',
+    );
+    morningReadOk = false;
+  }
 
   if (ivRows.length > 0) {
     const vols = ivRows
@@ -306,10 +325,6 @@ export async function engineerMonitorFeatures(
   // Never null: a date with no 10:00 CT instant throws here, before the read,
   // and fails the date, rather than cutting at 1970.
   const cutMs = cutAt10ct(dateStr).getTime();
-
-  // A failed read clears this and falls through: a group added below this one
-  // still runs, and the function returns the flag once at the end.
-  let morningReadOk = true;
 
   // Stays empty when the read fails. Every pcr_* column is computed from these
   // rows, the end-of-day ones too, so none is set.

@@ -560,9 +560,9 @@ interface BuiltDate {
   noPick: NoPickDate | null;
   dp: DarkPoolWrite;
   /**
-   * False when a read of a 10:00 CT feature group failed. Its columns are left
-   * unset and Sentry has the error; the date is still written, and the run is
-   * `partial`.
+   * False when a read of a 10:00 CT feature group, or the monitor's iv_monitor
+   * read, failed. Its columns are left unset and Sentry has the error; the date
+   * is still written, and the run is `partial`.
    */
   morningReadOk: boolean;
 }
@@ -869,8 +869,9 @@ const wrappedCron = withCronInstrumentation(
     // in neither.
     const dpKeptDates: string[] = [];
     const dpReadFailedDates: string[] = [];
-    // Dates written with a 10:00 CT feature group unset because its read
-    // failed. As above, a date whose features write failed is not here.
+    // Dates written with a feature group unset because its read failed (the
+    // `morningReadOk` groups). As above, a date whose features write failed is
+    // not here.
     const morningReadFailedDates: string[] = [];
 
     for (const dateStr of dates) {

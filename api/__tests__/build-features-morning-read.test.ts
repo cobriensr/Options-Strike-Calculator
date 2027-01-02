@@ -8,11 +8,11 @@
  * reject (nothing set, a Sentry event) is tested with each of them.
  *
  * Each group added to the build gets its own case below: the monitor's
- * flow_ratio_monitor read, the previous day's settlements read (the realized
- * vol of the previous day), the previous day's vol_realized read and the two
- * strike_exposures reads of the ladder as of 10:00 CT (its stamps, then its
- * rows). The day's own settlements read is not one of them: its reject fails
- * the date, as it always did, because its columns count toward
+ * iv_monitor and flow_ratio_monitor reads, the previous day's settlements read
+ * (the realized vol of the previous day), the previous day's vol_realized read
+ * and the two strike_exposures reads of the ladder as of 10:00 CT (its stamps,
+ * then its rows). The day's own settlements read is not one of them: its reject
+ * fails the date, as it always did, because its columns count toward
  * feature_completeness.
  */
 
@@ -62,7 +62,10 @@ const OTHER_DATE = '2026-03-23';
  * Every query resolves to [] (no rows: nothing the date builds from, which is
  * enough to write its row), except:
  *  - `flowDates` is the flow_data date list a backfill reads;
+ *  - the monitor's iv_monitor read of each date in `ivFailures` rejects (the
+ *    vol surface's own iv_monitor read still works);
  *  - the flow_ratio_monitor read of each date in `ratioFailures` rejects;
+ *  - `reviews` answers the review analysis read the labels start from;
  *  - both settlements reads answer `settlements` (the day's own,
  *    `SELECT settlement`, and the previous day's, `SELECT date, settlement`);
  *  - the day's own settlements read of each date in `endOfDayFailures` rejects;
@@ -81,6 +84,8 @@ const OTHER_DATE = '2026-03-23';
  */
 function mockRun({
   flowDates = [],
+  ivFailures = {},
+  reviews = [],
   ratioFailures = {},
   endOfDayFailures = {},
   settlementFailures = {},
@@ -95,6 +100,8 @@ function mockRun({
   insertFailure,
 }: {
   flowDates?: string[];
+  ivFailures?: Record<string, Error>;
+  reviews?: unknown[];
   ratioFailures?: Record<string, Error>;
   endOfDayFailures?: Record<string, Error>;
   settlementFailures?: Record<string, Error>;
@@ -123,6 +130,12 @@ function mockRun({
       if (text.includes('SELECT DISTINCT date FROM flow_data')) {
         return Promise.resolve(flowDates.map((date) => ({ date })));
       }
+      // The monitor's IV read, not the vol surface's (which selects one column).
+      if (text.includes('SELECT timestamp, volatility, spx_price')) {
+        const failure = failureFor(ivFailures, values);
+        if (failure) return Promise.reject(failure);
+      }
+      if (text.includes('FROM analyses')) return Promise.resolve(reviews);
       if (text.includes('FROM flow_ratio_monitor')) {
         const failure = failureFor(ratioFailures, values);
         if (failure) return Promise.reject(failure);
@@ -327,6 +340,33 @@ describe('build-features: a failed 10:00 CT read', () => {
       failure,
       expect.objectContaining({
         fingerprint: ['build-features-10ct-read', 'pcr'],
+      }),
+    );
+  });
+
+  it('is partial, not error, when the IV read fails, and still writes the date and its labels', async () => {
+    const failure = new Error('iv_monitor read failed');
+    mockRun({
+      ivFailures: { [DATE]: failure },
+      reviews: [{ id: 7, full_response: '{"review":{"wasCorrect":true}}' }],
+    });
+
+    const res = await run({ date: DATE });
+
+    expect(res._status).toBe(200);
+    expect(res._json).toMatchObject({
+      status: 'partial',
+      featuresBuilt: 1,
+      labelsExtracted: 1,
+      errors: 0,
+      morningReadFailed: [DATE],
+    });
+    expect(featureUpserts()).toHaveLength(1);
+    expect(mockCaptureException).toHaveBeenCalledTimes(1);
+    expect(mockCaptureException).toHaveBeenCalledWith(
+      failure,
+      expect.objectContaining({
+        fingerprint: ['build-features-10ct-read', 'iv_monitor'],
       }),
     );
   });
@@ -616,6 +656,7 @@ describe('build-features: a failed 10:00 CT read', () => {
 
   it('lists a date once when several groups fail on it, and reports each group to Sentry', async () => {
     mockRun({
+      ivFailures: { [DATE]: new Error('iv_monitor read failed') },
       ratioFailures: { [DATE]: new Error('flow_ratio_monitor read failed') },
       settlementFailures: { [DATE]: new Error('outcomes read failed') },
       ivRankFailures: { [DATE]: new Error('vol_realized read failed') },
@@ -632,7 +673,13 @@ describe('build-features: a failed 10:00 CT read', () => {
     const groups = mockCaptureException.mock.calls
       .map((call) => (call[1] as { fingerprint: string[] }).fingerprint[1])
       .sort();
-    expect(groups).toEqual(['pcr', 'realized_vol', 'strike', 'vol_realized']);
+    expect(groups).toEqual([
+      'iv_monitor',
+      'pcr',
+      'realized_vol',
+      'strike',
+      'vol_realized',
+    ]);
   });
 
   it('does not lift an error to partial: a failed read, then a failed write, is error', async () => {

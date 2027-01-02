@@ -177,12 +177,19 @@ function flatRows(cutMs: number, count: number): RatioRow[] {
   );
 }
 
-/** The first query answers `iv`, the second `ratios`, or rejects with it. */
-function mockMonitorSql(iv: IvRow[], ratios: MonitorRatioRow[] | Error) {
+/**
+ * The first query answers `iv`, the second `ratios`. An Error in either place
+ * makes that query reject with it.
+ */
+function mockMonitorSql(
+  iv: IvRow[] | Error,
+  ratios: MonitorRatioRow[] | Error,
+) {
   const mockSql = vi.fn();
-  mockSql.mockResolvedValueOnce(iv);
-  if (ratios instanceof Error) mockSql.mockRejectedValueOnce(ratios);
-  else mockSql.mockResolvedValueOnce(ratios);
+  for (const answer of [iv, ratios]) {
+    if (answer instanceof Error) mockSql.mockRejectedValueOnce(answer);
+    else mockSql.mockResolvedValueOnce(answer);
+  }
   return mockSql;
 }
 
@@ -1066,6 +1073,66 @@ describe('engineerMonitorFeatures', () => {
       // The IV group of the same call is untouched.
       expect(features.iv_open).toBeCloseTo(0.22, 4);
       expect(features.iv_max).toBeCloseTo(0.26, 4);
+    });
+
+    it('leaves the iv group unset when its read rejects, still computes PCR, and says so', async () => {
+      const failure = new Error('iv_monitor read failed');
+      const mockSql = mockMonitorSql(failure, flatRows(cutMs, 30));
+
+      const features: FeatureRow = {};
+      const result = await engineerMonitorFeatures(
+        mockSql as never,
+        DATE,
+        features,
+      );
+
+      expect(Object.keys(features).filter((k) => k.startsWith('iv_'))).toEqual(
+        [],
+      );
+      // The put/call columns of the same call are computed.
+      expect(mockSql).toHaveBeenCalledTimes(2);
+      expect(features.pcr_open).toBe(1);
+      expect(features.pcr_max_10ct).toBe(1.09);
+      expect(features.pcr_max).toBe(1.09);
+      expect(mockCaptureException).toHaveBeenCalledTimes(1);
+      expect(mockCaptureException).toHaveBeenCalledWith(
+        failure,
+        expect.objectContaining({
+          fingerprint: ['build-features-10ct-read', 'iv_monitor'],
+          tags: { feature_group: 'iv_monitor' },
+        }),
+      );
+      // The flag stays false although the read after it worked.
+      expect(result).toEqual({ morningReadOk: false });
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ date: DATE, err: failure }),
+        expect.stringContaining('iv columns are left unset'),
+      );
+    });
+
+    it('reports both groups, and sets nothing, when both reads reject', async () => {
+      const ivFailure = new Error('iv_monitor read failed');
+      const ratioFailure = new Error('flow_ratio_monitor read failed');
+
+      const features: FeatureRow = {};
+      const result = await engineerMonitorFeatures(
+        mockMonitorSql(ivFailure, ratioFailure) as never,
+        DATE,
+        features,
+      );
+
+      expect(features).toEqual({});
+      expect(result).toEqual({ morningReadOk: false });
+      expect(mockCaptureException.mock.calls).toEqual([
+        [
+          ivFailure,
+          expect.objectContaining({ tags: { feature_group: 'iv_monitor' } }),
+        ],
+        [
+          ratioFailure,
+          expect.objectContaining({ tags: { feature_group: 'pcr' } }),
+        ],
+      ]);
     });
 
     it('throws, and sets no PCR key, for a date with no 10:00 CT instant', async () => {
