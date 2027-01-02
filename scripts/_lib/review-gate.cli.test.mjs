@@ -615,6 +615,7 @@ describe('review-gate CLI', () => {
     ['run with --full and a stray argument', ['run', '--full', 'extra']],
     ['--full on a subcommand that takes none', ['clear', '--full']],
     ['--full as the subcommand', ['--full']],
+    ['--github on a subcommand that takes none', ['seal', '--github']],
     ['stage with no id', ['stage']],
     ['stage with two ids', ['stage', 'vitest', 'seal']],
   ])('prints usage and exits 2 for %s', (_label, args) => {
@@ -622,8 +623,69 @@ describe('review-gate CLI', () => {
 
     expect(result.status).toBe(2);
     expect(result.stderr).toContain(
-      'usage: node scripts/review-gate.mjs <clear|seal|check|run [--full]|stage <id>>',
+      'usage: node scripts/review-gate.mjs <clear|seal|check|run [--full|--github]|stage <id>>',
     );
+  });
+});
+
+// Only the refusals: nothing here gets as far as a call to GitHub. What the
+// command does is in full-gate-github.test.mjs.
+describe('review-gate run --github', () => {
+  let repo = '';
+
+  beforeEach(() => {
+    repo = initRepo(makeTempDir('review-gate-github-'));
+    writePackage(repo, RAN_MARKER_CHAIN);
+  });
+
+  const TYPED = [
+    ['-- --github', ['--github'], {}],
+    ['--github, which npm hands on', [], { npm_config_github: 'true' }],
+  ];
+
+  // HEAD is on main here, and every full or plain run would go on and plan.
+  it.each(TYPED)(
+    'hands `npm run review %s` to the gate on GitHub, which refuses main',
+    (_label, flags, env) => {
+      const result = runCli(
+        repo,
+        { npm_lifecycle_event: 'review', ...env },
+        flags,
+      );
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toMatch(
+        /^review-gate run failed: not sent to GitHub: HEAD is on main/,
+      );
+      expect(result.stdout).toBe('');
+      expect(existsSync(path.join(repo, 'ran.txt'))).toBe(false);
+    },
+  );
+
+  it.each(TYPED)('is a usage error in CI, typed as %s', (_l, flags, env) => {
+    const result = runCli(
+      repo,
+      { npm_lifecycle_event: 'review', CI: 'true', ...env },
+      flags,
+    );
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toBe(
+      'review-gate run: --github is for a worktree on your own machine, and CI=true is set\n',
+    );
+    expect(result.stdout).toBe('');
+  });
+
+  it('is refused in a worktree where another gate runs', async () => {
+    const pipe = worktreePipe(repo);
+    await startHolder(repo, 'holder-wt', pipe);
+
+    const result = runCli(repo, { npm_lifecycle_event: 'review' }, [
+      '--github',
+    ]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('another gate holds this worktree');
   });
 });
 
@@ -1170,6 +1232,14 @@ describe('review-gate run', () => {
 
         expect(names).not.toContain('CI');
         expect(names).not.toContain('NPM_CONFIG_FULL');
+      });
+
+      it('leaves out an inherited npm_config_github, so no spawned gate sends itself to GitHub', () => {
+        vi.stubEnv('npm_config_github', 'true');
+
+        const names = Object.keys(gateEnv()).map((name) => name.toUpperCase());
+
+        expect(names).not.toContain('NPM_CONFIG_GITHUB');
       });
 
       it('leaves out an inherited VITEST_MAX_WORKERS, so a test run or shell that sets it does not cap a spawned gate', () => {

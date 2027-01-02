@@ -33,6 +33,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   FALLBACK_MS,
+  GITHUB_PIPE_PREFIX,
   HANDOVER_GRACE_MS,
   HANDSHAKE_MS,
   HOLD_CAP_MS,
@@ -48,6 +49,7 @@ import {
   WORKTREE_PIPE_PREFIX,
   acquireGateLock,
   gatePipeName,
+  githubPipeName,
   lanePipeName,
   takeWorktreeLock,
   tryGateLock,
@@ -96,8 +98,8 @@ function uniquePipe() {
 
 /**
  * A scratch repo dir with an empty `.git` (a lone checkout, where the git dir
- * and the common dir are one folder), and its three pipe names: the gate lock,
- * the small lane and the worktree pipe.
+ * and the common dir are one folder), and its four pipe names: the gate lock,
+ * the small lane, the GitHub lock and the worktree pipe.
  */
 function uniqueNames() {
   const repo = makeTempDir('gate-lock-names-');
@@ -107,6 +109,7 @@ function uniqueNames() {
     repo,
     main: gatePipeName('.git', repo),
     lane: lanePipeName('.git', repo),
+    github: githubPipeName('.git', repo),
     worktree: worktreePipeName(gitDir, repo),
   };
 }
@@ -944,6 +947,33 @@ describe('lanePipeName', { timeout: TEST_TIMEOUT }, () => {
     expect(() => laneOf(worktree, 'small')).toThrow(
       /is not the gate lock's pipe or the small lane's/,
     );
+  });
+});
+
+describe('githubPipeName', { timeout: TEST_TIMEOUT }, () => {
+  it("starts with GITHUB_PIPE_PREFIX and carries the gate lock's id, under a name of its own", () => {
+    const { main, lane, github, worktree } = uniqueNames();
+    const id = main.slice(-12);
+
+    expect(GITHUB_PIPE_PREFIX).toBe('strike-calc-review-gate-github-');
+    expect(github.endsWith(`${GITHUB_PIPE_PREFIX}${id}`)).toBe(true);
+    expect(new Set([main, lane, github, worktree]).size).toBe(4);
+  });
+
+  // A chain of a local gate must never run under it.
+  it('is neither the gate lock nor the small lane to laneOf', () => {
+    const { github } = uniqueNames();
+
+    for (const kind of ['main', 'small', 'app']) {
+      expect(() => laneOf(github, kind), kind).toThrow(
+        /is not the gate lock's pipe or the small lane's/,
+      );
+    }
+  });
+
+  it('throws when the common git dir does not exist', () => {
+    const repo = makeTempDir('gate-lock-github-missing-');
+    expect(() => githubPipeName('.git', repo)).toThrow(/ENOENT/);
   });
 });
 

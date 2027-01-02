@@ -105,14 +105,18 @@ export const CACHE_DIR = '.cache';
  * which is how `npm run review --full`, written without the `--`, arrives (npm
  * reads the flag as its own config, sets that variable and passes no argument
  * on, checked with npm 11). `ci` is `CI` being `true`, what a CI runner sets.
+ * `github`, asked for as `full` is, sends the gate to GitHub
+ * (full-gate-github.mjs), and such a gate is always full.
  *
  * @param {{ args: string[], env: NodeJS.ProcessEnv }} input
- * @returns {{ full: boolean, ci: boolean }}
+ * @returns {{ full: boolean, ci: boolean, github: boolean }}
  */
 export function planFlags({ args, env }) {
+  const github = args.includes('--github') || env.npm_config_github === 'true';
   return {
-    full: args.includes('--full') || env.npm_config_full === 'true',
+    full: github || args.includes('--full') || env.npm_config_full === 'true',
     ci: env.CI === 'true',
+    github,
   };
 }
 
@@ -236,11 +240,30 @@ export function appendJsonLine(file, oldFile, entry) {
 }
 
 /**
+ * @typedef {object} GithubFields What only a gate that ran on GitHub has. Each
+ *   is null when the gate did not get that far, and the times are ISO.
+ * @property {number | null} run The run's id.
+ * @property {string | null} lockedAt When the GitHub lock became the gate's.
+ * @property {string | null} start When its snapshot was pushed.
+ * @property {string | null} end When the wait for the run ended.
+ * @property {string | null} releasedAt When the lock's release resolved.
+ */
+/**
+ * The ledger's line of a gate that ran on GitHub (full-gate-github.mjs). Its
+ * `holds` are the lane it formatted in, and none for a gate that stopped
+ * before that. It asks nobody for the gate lock, so it has neither `moved` nor
+ * `mainHolder`.
+ *
+ * @typedef {Omit<GateRun, 'moved' | 'mainHolder'> & { github: GithubFields }}
+ *   GithubGateRun
+ */
+
+/**
  * Append one run to the ledger (appendJsonLine). The caller reports what is
  * thrown.
  *
  * @param {string} commonDir `git rev-parse --git-common-dir`'s folder.
- * @param {GateRun} entry
+ * @param {GateRun | GithubGateRun} entry
  */
 export function appendGateRun(commonDir, entry) {
   appendJsonLine(
@@ -290,7 +313,7 @@ export function jsonLinesIn(file) {
  * Every run the ledger and its older file hold, oldest first.
  *
  * @param {string} commonDir `git rev-parse --git-common-dir`'s folder.
- * @returns {GateRun[]}
+ * @returns {(GateRun | GithubGateRun)[]}
  */
 export function readGateRuns(commonDir) {
   return [OLD_GATE_RUNS_FILE, GATE_RUNS_FILE].flatMap((name) =>
@@ -760,7 +783,7 @@ export function workingTree() {
  * Throw unless npm runs this as part of the `review` script, so an agent can't
  * write the marker without running the review.
  */
-function assertRunByReview() {
+export function assertRunByReview() {
   const event = process.env.npm_lifecycle_event;
   if (event !== 'review') {
     const got = event === undefined ? 'unset' : JSON.stringify(event);

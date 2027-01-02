@@ -821,6 +821,21 @@ export const RULES = Object.freeze(
         why: 'vercel-build-file-set.test.mjs walks the build project (src/, api/, e2e/) and index.html, and reads .vercelignore, to check that none of them needs a file the build strips',
       }),
     ),
+    // full-gate-paths.repo holds the list of what may not go to a GitHub gate
+    // to the repo's files. A listed or new Python file is in the `python` area,
+    // which runs no test: only a full run checks those.
+    ...[
+      'api/**/*.ts',
+      'src/utils/auth.ts',
+      'scripts/_lib/schwab-local.mjs',
+      'scripts/_lib/backfill-cli.mjs',
+      'scripts/_lib/db-host.ts',
+      'scripts/_lib/tastytrade-probe.ts',
+    ].map((pattern) => ({
+      pattern,
+      tests: ['scripts/_lib/full-gate-paths.repo.test.mjs'],
+      why: 'full-gate-paths.repo.test.mjs reads every api/ code file for a comparison of a secret, which must be on the list, and fails when a listed file no longer exists',
+    })),
     // import-cycles builds the runtime import graph of the non-test .ts and .tsx
     // files under api/ and src/.
     ...['api/**/*.{ts,tsx}', 'src/**/*.{ts,tsx}'].map((pattern) => ({
@@ -1660,6 +1675,17 @@ function segmentFor(steps, tool) {
   if (segment === undefined)
     throw new Error(`review:steps has no ${tool} step`);
   return segment;
+}
+
+/**
+ * The Prettier step of the full chain on its own, which a full gate on GitHub
+ * runs here before it sends anything: the workflow only checks.
+ *
+ * @param {Record<string, string>} scripts package.json's `scripts`.
+ * @returns {string}
+ */
+export function formatStep(scripts) {
+  return segmentFor(reviewSteps(scripts), 'prettier');
 }
 
 /**

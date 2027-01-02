@@ -696,6 +696,9 @@ const STARTS_NO_SCRIPT = Object.freeze({
 
 /** A test whose text mentions .githooks and that runs no hook, and why. */
 const MENTIONS_NO_HOOK = Object.freeze({
+  'scripts/_lib/full-gate-paths.test.mjs':
+    'names .githooks/pre-commit and pre-push only as paths in trees it builds ' +
+    'with git plumbing; it runs no hook',
   'scripts/_lib/full-gate-push.test.mjs':
     "calls the guard's `main` itself, names .githooks/pre-commit only as a " +
     'file a scratch push changes, and imports only the commit helpers from ' +

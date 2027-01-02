@@ -44,6 +44,11 @@
  *          starts without the last run's `coverage/` folder, and `seal` reads
  *          the plan from a record `run` writes just before the chain, with,
  *          for a full plan, the working tree the chain starts from.
+ *          `--github` (`npm run review -- --github`, or `npm run review
+ *          --github`, which arrives as `npm_config_github=true`) runs a full
+ *          gate on GitHub's machines instead: under the worktree pipe it hands
+ *          over to full-gate-github.mjs, which never takes the gate lock.
+ *          Spec: 2026-12-31-github-full-gates-design.md, "The command".
  *   clear  `review:steps` runs it first: drop this worktree's marker, so a
  *          failed run leaves none.
  *   seal   `review:steps` runs it last: record the working tree the review
@@ -80,6 +85,7 @@
  */
 import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
+import { runGithubGate } from './_lib/full-gate-github.mjs';
 import { fullGateCovers } from './_lib/full-gate-push.mjs';
 import { notOnRecord, recordFullGate } from './_lib/full-gate-record.mjs';
 import { changedPaths, onBranch } from './_lib/gate-changes.mjs';
@@ -145,7 +151,7 @@ import {
 /** @typedef {import('./_lib/gate-time-limits-reporter.mjs').FailureNote} FailureNote */
 
 const USAGE =
-  'usage: node scripts/review-gate.mjs <clear|seal|check|run [--full]|stage <id>>';
+  'usage: node scripts/review-gate.mjs <clear|seal|check|run [--full|--github]|stage <id>>';
 
 /** The most time-limit failures a hold lists; it counts them all. */
 const MAX_HOLD_TIME_LIMITS = 50;
@@ -154,7 +160,7 @@ const MAX_HOLD_TIME_LIMITS = 50;
 const MAX_HOLD_FAILURES = 20;
 
 /** The flags each command takes; any other extra argument is a usage error. */
-const FLAGS = new Map([['run', ['--full']]]);
+const FLAGS = new Map([['run', ['--full', '--github']]]);
 
 /**
  * Whether `args`, what follows `command` on the command line, is a call the
@@ -913,10 +919,19 @@ async function runQueued(run) {
  * pipe follows the same rules, and this function gives it back last, however
  * the run ended.
  *
+ * With `--github` the gate runs on GitHub: nothing of steps 1 to 5 happens
+ * here, and runGithubGate (full-gate-github.mjs) has its own rules.
+ *
  * @param {string[]} flags The arguments after `run`.
  * @returns {Promise<number>}
  */
 async function runPlan(flags) {
+  const { github, ci } = planFlags({ args: flags, env: process.env });
+  if (github && ci) {
+    throw new UsageError(
+      '--github is for a worktree on your own machine, and CI=true is set',
+    );
+  }
   // Read the scripts first: a repo with no `review:steps` fails at once, not
   // after a turn in the queue.
   const scripts = readScripts();
@@ -929,6 +944,7 @@ async function runPlan(flags) {
     holder: { worktree },
   });
   try {
+    if (github) return await runGithubGate({ scripts, commonDir, worktree });
     const early = currentPlan(flags);
     if (isNothingToCheck(early.plan)) return sealWithoutChain(early);
     // Before the queue, so a branch's last gate can be stopped in time.

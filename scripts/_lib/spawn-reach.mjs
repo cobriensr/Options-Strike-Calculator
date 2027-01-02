@@ -148,8 +148,17 @@ export const DECLARED_SPAWNS = Object.freeze({
   // initRepo (review-gate.fixtures.mjs) points a scratch repo's core.hooksPath
   // at .githooks, so its commits run pre-commit.
   'scripts/_lib/format-staged.test.mjs': PRE_COMMIT,
+  // Commits in a repo from initRepo, and pushes from one.
+  'scripts/_lib/full-gate-gh.test.mjs': Object.freeze([
+    ...PRE_COMMIT,
+    ...PRE_PUSH,
+  ]),
+  // Commits in a repo from initRepo.
+  'scripts/_lib/full-gate-github.test.mjs': PRE_COMMIT,
   // Commits in a repo from initRepo.
   'scripts/_lib/full-gate-record.test.mjs': PRE_COMMIT,
+  // Commits in a repo from initRepo.
+  'scripts/_lib/full-gate-snapshot.test.mjs': PRE_COMMIT,
   // Commits in a repo from initRepo.
   'scripts/_lib/review-gate.test.mjs': PRE_COMMIT,
   // Commits in a repo from initRepo.

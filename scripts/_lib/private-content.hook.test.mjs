@@ -38,10 +38,13 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
-import ts from 'typescript';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { NODE_OPTIONS } from './clock-preload.fixtures.mjs';
 import { LOCAL_ENV_VARS } from './git-run.mjs';
+import {
+  importSpecifiers,
+  localImportClosure,
+} from './local-imports.fixtures.mjs';
 import {
   cleanEnv,
   git,
@@ -1018,16 +1021,16 @@ describe('.githooks/private-content-push.sh in this repo', () => {
   });
 
   it('lists the scan files once, and every local module the scanner imports, directly or through another, is on the list', () => {
-    const needed = [
-      `.githooks/${WRAPPER}`,
-      'scripts/_lib/private-content.mjs',
-      ...localImportClosure('scripts/_lib/private-content.mjs'),
-    ].sort();
+    const entry = 'scripts/_lib/private-content.mjs';
+    const { files, packages } = localImportClosure(ROOT, entry);
+    const needed = [`.githooks/${WRAPPER}`, entry, ...files].sort();
     // A second assignment would win in sh, whichever one this test reads.
     const assignments = readWrapper()
       .split('\n')
       .filter((line) => line.trimStart().startsWith('SCAN_FILES='));
 
+    // The scan runs in a temp folder, which has no node_modules.
+    expect(packages).toEqual([]);
     expect(assignments).toHaveLength(1);
     expect(wrapperScanFiles()).toEqual(needed);
     // What the scratch repos commit is what the wrapper lists.
@@ -2922,88 +2925,6 @@ function wrapperClearedVars() {
     .find((text) => text.startsWith('unset '));
   if (line === undefined) throw new Error(`${WRAPPER} has no unset line`);
   return line.split(/\s+/).slice(1).sort();
-}
-
-/** True for `import(...)` and `require(...)`. */
-const isModuleCall = (node) =>
-  node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-  (ts.isIdentifier(node.expression) && node.expression.text === 'require');
-
-/**
- * The module specifiers a source names, in source order, read with the
- * TypeScript parser (so a comment or a string that looks like an import is
- * not one, and a `/*` inside a string hides nothing): static imports and
- * re-exports, side-effect imports, `import('<x>')` and `require('<x>')`. It
- * fails closed: a computed argument, or `createRequire` (whose `require` this
- * cannot tell from any other call), throws, because no list of files could
- * follow it.
- */
-function importSpecifiers(file, source) {
-  const sourceFile = ts.createSourceFile(
-    file,
-    source,
-    ts.ScriptTarget.Latest,
-    false,
-    ts.ScriptKind.JS,
-  );
-  const specifiers = [];
-  const visit = (node) => {
-    if (
-      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
-      node.moduleSpecifier !== undefined
-    ) {
-      specifiers.push(node.moduleSpecifier.text);
-    } else if (ts.isCallExpression(node) && isModuleCall(node)) {
-      const [argument] = node.arguments;
-      if (argument === undefined || !ts.isStringLiteralLike(argument)) {
-        throw new Error(
-          `${file} names a module by a computed name, which no list of files could follow`,
-        );
-      }
-      specifiers.push(argument.text);
-    } else if (ts.isIdentifier(node) && node.text === 'createRequire') {
-      throw new Error(
-        `${file} uses createRequire, whose requires no list of files could follow`,
-      );
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
-  return specifiers;
-}
-
-/**
- * Every local file that `entry` (a repo-relative path) imports, directly or
- * through another module, as repo-relative paths with forward slashes. It
- * fails closed: a specifier that is neither a `node:` builtin nor a relative
- * path (a package, which a worktree with no node_modules lacks), and a
- * relative one that names no file, throw: the scan could not run there, or the
- * list could not be checked, and no file on the list would show it.
- */
-function localImportClosure(entry) {
-  const seen = new Set();
-  const queue = [entry];
-  while (queue.length > 0) {
-    const file = queue.pop();
-    const source = readFileSync(path.join(ROOT, file), 'utf8');
-    for (const specifier of importSpecifiers(file, source)) {
-      if (specifier.startsWith('node:')) continue;
-      if (!specifier.startsWith('./') && !specifier.startsWith('../')) {
-        throw new Error(
-          `${file} imports ${specifier}: neither a node: builtin nor a local file`,
-        );
-      }
-      const target = path.posix.join(path.posix.dirname(file), specifier);
-      if (!existsSync(path.join(ROOT, target))) {
-        throw new Error(`${file} imports ${specifier}: no file ${target}`);
-      }
-      if (!seen.has(target)) {
-        seen.add(target);
-        queue.push(target);
-      }
-    }
-  }
-  return [...seen];
 }
 
 /** The lines of this repo's hook. */

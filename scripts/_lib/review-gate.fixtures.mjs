@@ -49,7 +49,9 @@ export const DRIFTED =
  * `run` subcommand would read the real `review:steps` from it, not the
  * scratch repo's), CI and npm_config_full (set to "true" on a CI runner,
  * and by `npm run review --full`, where either would make every spawned `run`
- * a full one; a test that wants that passes them itself), GITHUB_ACTIONS (on
+ * a full one; a test that wants that passes them itself), npm_config_github
+ * (`npm run review --github` sets it, and a spawned `run` would be sent to
+ * GitHub), GITHUB_ACTIONS (on
  * a runner it adds a reporter to the list `run` hands its chain), and
  * VITEST_MAX_WORKERS and REVIEW_GATE_VITEST_REPORTERS (a gate's chain sets
  * them for the tests it runs, and so can a shell: a spawned gate that kept one
@@ -62,6 +64,7 @@ const DROPPED_ENV = new Set([
   'CLAUDECODE',
   'GITHUB_ACTIONS',
   'NPM_CONFIG_FULL',
+  'NPM_CONFIG_GITHUB',
   'NPM_LIFECYCLE_EVENT',
   'NPM_PACKAGE_JSON',
   'REVIEW_GATE_VITEST_REPORTERS',

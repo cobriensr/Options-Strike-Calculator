@@ -10,19 +10,23 @@
  *   runs beside a gate on the main lock and not behind it (sync-deps holds it
  *   too, with the main lock, while it replaces the shared install);
  * - a pipe per worktree (worktreePipeName, takeWorktreeLock), which a gate
- *   takes before it plans or queues for either of the other two: a second
- *   gate in that worktree is refused at once, never queued.
+ *   takes before it plans or queues for any other: a second gate in that
+ *   worktree is refused at once, never queued;
+ * - the GitHub lock (githubPipeName), which one gate that runs on GitHub
+ *   holds at a time. It holds neither the main lock nor, but for its
+ *   formatting, the lane. Spec:
+ *   docs/superpowers/specs/2026-12-31-github-full-gates-design.md.
  *
- * Spec for the last two:
+ * Spec for the lane and the worktree's pipe:
  * docs/superpowers/specs/2026-12-23-gate-small-lane-design.md, Design 2, 5
  * and 6.
  *
  * Holding a lock means listening on its pipe. The OS frees the name the
  * moment the holding process exits, however it exits, so no stale lock file
- * or heartbeat exists to go wrong. A gate that finds the main lock or the lane
- * taken connects to the holder, reads one JSON line saying who it is, and
- * waits for the holder's socket to close (acquireGateLock). One that would
- * rather go elsewhere than wait tries once, reads that line and hangs up
+ * or heartbeat exists to go wrong. A gate that finds the main lock, the lane or
+ * the GitHub lock taken connects to the holder, reads one JSON line saying who
+ * it is, and waits for the holder's socket to close (acquireGateLock). One that
+ * would rather go elsewhere than wait tries once, reads that line and hangs up
  * (tryGateLock; spec: docs/superpowers/specs/2026-12-28-app-plans-small-lane-design.md,
  * Design 2).
  *
@@ -154,6 +158,9 @@ export const MAIN_PIPE_PREFIX = 'strike-calc-review-gate-';
 /** The small lane's name starts with this (lanePipeName). */
 export const LANE_PIPE_PREFIX = 'strike-calc-review-gate-small-';
 
+/** The GitHub lock's name starts with this (githubPipeName). */
+export const GITHUB_PIPE_PREFIX = 'strike-calc-review-gate-github-';
+
 /** The worktree lock's name starts with this (worktreePipeName). */
 export const WORKTREE_PIPE_PREFIX = 'strike-calc-review-gate-wt-';
 
@@ -222,6 +229,20 @@ export function gatePipeName(rawCommonDir, cwd) {
  */
 export function lanePipeName(rawCommonDir, cwd) {
   return pipeNameFor(LANE_PIPE_PREFIX, rawCommonDir, cwd);
+}
+
+/**
+ * The GitHub lock's name: gatePipeName's, with a prefix of its own and the same
+ * id, so the repo sends one full gate to GitHub at a time, whichever worktree it
+ * is from. Throws as gatePipeName does.
+ *
+ * @param {string} rawCommonDir What `git rev-parse --git-common-dir` printed
+ *   in `cwd`.
+ * @param {string} cwd
+ * @returns {string}
+ */
+export function githubPipeName(rawCommonDir, cwd) {
+  return pipeNameFor(GITHUB_PIPE_PREFIX, rawCommonDir, cwd);
 }
 
 /**
@@ -342,7 +363,10 @@ function describeHolder(holder) {
  *
  * @param {GateHolder | null} holder
  * @param {number | null} holdCapMin
- * @returns {string}
+ * @returns {string} "Every cap" above means the main lock's and the lane's.
+ *   acquireGateLock serves a third lock by name, the GitHub lock
+ *   (githubPipeName). Its cap is left out, so the text does not fit an unknown
+ *   holder of that one.
  */
 function describeHoldCap(holder, holdCapMin) {
   const main = HOLD_CAP_MS / MINUTE_MS;
@@ -462,8 +486,10 @@ function readFirstLine(pipeName, done) {
 
 /**
  * Take the lock, waiting for it if another gate holds it, in the order the
- * gates queued. It serves the main lock and the small lane alike: the pipe
- * name says which.
+ * gates queued. It serves the main lock, the small lane and the GitHub lock
+ * alike: the pipe name says which. The give-up message leaves out the GitHub
+ * lock's cap when it names an unknown holder: "every cap" below means the main
+ * lock's and the lane's (describeHoldCap).
  *
  * Resolves to `{ release }` once this process listens on the pipe. Rejects
  * after WAIT_CAP_MS of waiting. A waiter is always in one of three states, and
@@ -713,6 +739,7 @@ export function acquireGateLock({
       // been shown since. Whoever takes the name next is unknown, and the
       // message gives every cap, since this function does not know which
       // lane its pipe serves.
+      // ("Every cap" means the main lock's and the lane's: describeHoldCap.)
       const holderNow = progressHeld ? null : known;
       const where = place === null ? '' : ` (${describePlace(place)})`;
       teardown();
@@ -1072,7 +1099,7 @@ export function takeWorktreeLock({ pipeName, holder }) {
 /**
  * Try the lock named `pipeName` once, without waiting for it: a gate that would
  * rather go elsewhere than wait asks who holds it. It serves the main lock and
- * the small lane alike, as acquireGateLock does.
+ * the small lane alike: the pipe name says which.
  *
  * Resolves to one of:
  *

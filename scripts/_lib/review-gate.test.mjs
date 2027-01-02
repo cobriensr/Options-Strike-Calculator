@@ -560,7 +560,33 @@ describe('planFlags', () => {
       { full: true, ci: true },
     ],
   ])('is decided as %s', (_label, args, env, expected) => {
-    expect(planFlags({ args, env })).toEqual(expected);
+    expect(planFlags({ args, env })).toEqual({ github: false, ...expected });
+  });
+
+  // A gate on GitHub is always the full one, whichever way the flag is typed.
+  it.each([
+    ['--github', ['--github'], {}, false],
+    [
+      'npm_config_github=true, as `npm run review --github` sets it',
+      [],
+      { npm_config_github: 'true' },
+      false,
+    ],
+    ['--github and CI=true', ['--github'], { CI: 'true' }, true],
+  ])('sends a full gate to GitHub for %s', (_label, args, env, ci) => {
+    expect(planFlags({ args, env })).toEqual({ full: true, ci, github: true });
+  });
+
+  it.each([
+    ['an argument that only starts with --github', ['--githubx'], {}],
+    ['npm_config_github empty', [], { npm_config_github: '' }],
+    ['npm_config_github=false', [], { npm_config_github: 'false' }],
+  ])('keeps the gate here for %s', (_label, args, env) => {
+    expect(planFlags({ args, env })).toEqual({
+      full: false,
+      ci: false,
+      github: false,
+    });
   });
 });
 

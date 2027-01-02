@@ -6,6 +6,7 @@ import * as prettier from 'prettier';
 import { beforeAll, describe, expect, it } from 'vitest';
 import base from '../../vite.config.ts';
 import shard from '../../vitest.shard.config.ts';
+import { GATE_JOBS, TAG_PREFIX, WORKFLOW } from './full-gate-verdict.mjs';
 import { AREA_PATTERNS, TOOLING_PATTERNS, classifyPath } from './gate-plan.mjs';
 
 /**
@@ -1505,6 +1506,27 @@ describe('.github/workflows/full-gate.yml against review:steps', () => {
     });
   });
 
+  // What `npm run review -- --github` judges the run by. A name that drifted
+  // would end every gate there with no verdict.
+  it('GATE_JOBS holds every job by its shown name, each with its review:steps steps', () => {
+    const checks = CHECK_SEGMENTS.map((segment) =>
+      segment.replace('prettier --write', 'prettier --check'),
+    );
+    const isCheck = ({ run }) =>
+      run !== undefined &&
+      checks.some((segment) => npx(run).startsWith(segment));
+    const shown = GATE_JOB_IDS.flatMap((id) => {
+      const job = gateJob(id);
+      const steps = job.steps.filter(isCheck).map((step) => step.name);
+      return (job.shards ?? ['']).map((n) => [
+        job.name.replace('${{ matrix.shard }}', n),
+        steps,
+      ]);
+    });
+    expect([...GATE_JOBS]).toEqual(shown);
+    expect(WORKFLOW).toBe('.github/workflows/full-gate.yml');
+  });
+
   // No `if:` on verdict: it runs only when all three passed. The others need
   // nothing, so one run shows every failure.
   it('verdict needs the three other jobs and no job has an if:', () => {
@@ -1567,6 +1589,7 @@ describe('.github/workflows/full-gate.yml trigger, reach and runners', () => {
       '    tags:',
       "      - 'full-gate/**'",
     ]);
+    expect(`${TAG_PREFIX}**`).toBe('full-gate/**');
   });
 
   // A job-level `permissions:` would replace the workflow's, so the top-level

@@ -38,6 +38,7 @@ import {
   chainFor,
   classifyPath,
   formatPlanLine,
+  formatStep,
   isNothingToCheck,
   isSmallPlan,
   laneKind,
@@ -55,6 +56,7 @@ import {
 } from './gate-plan.mjs';
 import { STAGES } from './gate-stages.mjs';
 import { walkImports } from './import-closure.mjs';
+import { localImportClosure } from './local-imports.fixtures.mjs';
 
 const PACKAGE_JSON = JSON.parse(
   readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
@@ -97,6 +99,7 @@ const SPAWN_CLOSURE_TEST = 'scripts/_lib/spawn-closure-guard.test.mjs';
 const XLSX_GUARD_TEST = 'scripts/_lib/eslint-xlsx-guard.test.mjs';
 const SONAR_CONFIG_TEST = 'scripts/_lib/eslint-sonar-config.test.mjs';
 const PRIVATE_HOOK_TEST = 'scripts/_lib/private-content.hook.test.mjs';
+const FULL_GATE_LIST_TEST = 'scripts/_lib/full-gate-paths.repo.test.mjs';
 // The tests the `global` rows name, beside the ones above.
 const DEPS_SYNC_ENTRY_TEST = 'scripts/_lib/deps-sync-entry.test.mjs';
 const FORMAT_STAGED_TEST = 'scripts/_lib/format-staged.test.mjs';
@@ -525,6 +528,20 @@ describe('the _lib modules the global gate scripts import', () => {
       );
     expect(offenders).toEqual([]);
   });
+
+  // .githooks/pre-commit runs the CLI in worktrees with no node_modules.
+  it("need no package for the gate's CLI to load", () => {
+    const { files, packages } = localImportClosure(
+      REPO_ROOT,
+      'scripts/review-gate.mjs',
+    );
+    expect(files).toContain('scripts/_lib/full-gate-gh.mjs');
+    // Loaded with import() inside a gate, never as the CLI loads:
+    // full-gate-record.test.mjs runs it with no node_modules.
+    expect(packages).toEqual([
+      'scripts/_lib/full-gate-record.mjs imports prettier',
+    ]);
+  });
 });
 
 /**
@@ -619,6 +636,7 @@ describe('rulesFor', () => {
         COVERAGE_THRESHOLDS_TEST,
         IMPORT_CYCLES_TEST,
         SPAWN_CLOSURE_TEST,
+        FULL_GATE_LIST_TEST,
       ]),
     ],
     [['vercel.json'], sorted(VERCEL_JSON_TESTS)],
@@ -2469,6 +2487,17 @@ describe('chainFor', () => {
       'node scripts/review-gate.mjs clear && echo eslint . && echo prettier .';
     expect(() => chainFor(scriptsPlan, { 'review:steps': steps })).toThrow(
       'review:steps has no eslint step',
+    );
+  });
+
+  // A gate on GitHub formats here first, because its workflow only checks.
+  it('gives the Prettier step of the full chain on its own', () => {
+    const step = formatStep(PACKAGE_JSON.scripts);
+
+    expect(step).toMatch(/^prettier --write /);
+    expect(REVIEW_STEPS.split(' && ')).toContain(step);
+    expect(() => formatStep({ 'review:steps': 'eslint .' })).toThrow(
+      'review:steps has no prettier step',
     );
   });
 
