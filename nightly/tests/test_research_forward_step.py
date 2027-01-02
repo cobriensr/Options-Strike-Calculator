@@ -659,6 +659,34 @@ def test_an_r2_outage_on_the_new_run_records_fails_the_step(
     captured.assert_called_once()
 
 
+def test_an_r2_outage_on_a_new_record_does_not_hold_back_a_notice(
+    ledger: LedgerStore, notices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A `due` goes once, so the read that only looks for broken records must come after it.
+    run_at = _morning_after(_session(40))
+    _plan(ledger)
+    _plan(ledger, "plan-b", study="other-study", n_sessions=99)  # nothing due
+    refused = _run_key(1, "start.json", study="other-study")
+    start = {"study": "other-study", "mode": "forward", "plan_id": "plan-b"}
+    _put(ledger, refused, start, run_at - timedelta(hours=6))
+    working = ledger.client.get_object
+
+    def refuse_that_record(**request: Any):
+        if request["Key"] == refused:
+            _refuse()
+        return working(**request)
+
+    monkeypatch.setattr(ledger.client, "get_object", refuse_that_record)
+    captured = create_autospec(sentry_sdk.capture_exception)
+    monkeypatch.setattr(sentry_sdk, "capture_exception", captured)
+
+    outcome = _run_through_the_runner(run_at)
+
+    assert (outcome.status, outcome.error) == ("failed", "LedgerUnavailable")
+    captured.assert_called_once()
+    assert _sent(notices) == [(DUE, "plan-a")]
+
+
 def test_the_notice_kinds_are_the_ones_the_rule_returns() -> None:
     # monitoring spells the kinds again; one added on one side only is a KeyError at 07:15.
     kinds = get_args(forward.Notice)

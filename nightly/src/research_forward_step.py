@@ -62,8 +62,6 @@ def run(ctx: StepContext) -> StepResult:
     # A study is live while one of its plans, an unreadable one included, is not superseded.
     live = sorted({study for study, plan_id in keys if (study, plan_id) not in superseded})
     runs = {study: _list_runs(ledger, study) for study in live}
-    for folders in runs.values():
-        _read_new_records(ledger, folders, after, through, unreadable)
     counts = dict.fromkeys(_COUNT_NAMES, 0)
     counts["plans"] = len(keys)
     for terms, locked_at in plans:
@@ -71,6 +69,9 @@ def run(ctx: StepContext) -> StepResult:
             counts["superseded"] += 1
         elif found := _check_plan(ctx, ledger, terms, locked_at, runs[terms.study], unreadable):
             counts[found] += 1
+    # After the notices: an R2 failure here must not hold one back, and a `due` goes once.
+    for folders in runs.values():
+        _read_new_records(ledger, folders, after, through, unreadable)
     counts["unreadable"] = len(unreadable)
     if any(after < written <= through for written in unreadable.values()):
         return StepResult("partial", counts, _UNREADABLE_DETAIL)
