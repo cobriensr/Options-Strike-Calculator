@@ -37,7 +37,11 @@ import {
   getMarketCloseHourET,
   priorTradingDay,
 } from '../../src/data/marketHours.js';
-import { etWallClockToUtcIso, getETToday } from '../../src/utils/timezone.js';
+import {
+  etWallClockToUtcIso,
+  getETMarketOpenUtcIso,
+  getETToday,
+} from '../../src/utils/timezone.js';
 
 /** UW's rolling history window, in trading days. */
 const UW_WINDOW_TRADING_DAYS = 30;
@@ -1145,7 +1149,8 @@ export function prevDayIvRank10ct(
  *
  * Term-structure source quirk: the UW /volatility/term-structure
  * endpoint only returns monthly+ expiries (min DTE ~15). For the 0DTE
- * end we use iv_monitor (from /interpolated-iv which includes 0DTE).
+ * end we use iv_monitor (from /interpolated-iv which includes 0DTE): its
+ * first reading from the cash open on (08:30 CT).
  * Combining the two gives the full 0DTE-to-30D slope that defines
  * contango/inversion.
  *
@@ -1168,10 +1173,13 @@ export async function addVolSurfaceFeatures(
       ORDER BY days ASC
     `;
 
-    // Get 0DTE IV from iv_monitor (first reading of the day)
+    // Get 0DTE IV from iv_monitor: the first reading from the cash open on. One
+    // stamped before it is not the day's. A date the helper cannot parse gets
+    // null, which no reading passes.
+    const openIso = getETMarketOpenUtcIso(dateStr);
     const ivMonRow = await sql`
       SELECT volatility FROM iv_monitor
-      WHERE date = ${dateStr}
+      WHERE date = ${dateStr} AND timestamp >= ${openIso}
       ORDER BY timestamp ASC
       LIMIT 1
     `;

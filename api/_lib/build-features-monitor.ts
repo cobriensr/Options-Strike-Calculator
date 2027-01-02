@@ -16,7 +16,11 @@ import {
   num,
   setFitted,
 } from './build-features-types.js';
-import { getETTime, getETDateStr } from '../../src/utils/timezone.js';
+import {
+  getETDateStr,
+  getETMarketOpenUtcIso,
+  getETTime,
+} from '../../src/utils/timezone.js';
 import {
   CASH_OPEN_MIN_ET,
   cashSessionMinutes,
@@ -245,6 +249,9 @@ export function pcrFeaturesAt10ct(
 /**
  * Sets the IV and PCR features of `dateStr` on `features`.
  *
+ * The IV features count only readings from the cash open on (08:30 CT): one
+ * stamped before it is not the day's.
+ *
  * `iv_max`, `iv_range`, `iv_crush_rate` and `iv_spike_count` speak for the
  * whole day, so they are left unset unless the readings with a volatility cover
  * the session (`coversSession`). Unset is not cleared: the upsert keeps a
@@ -267,6 +274,10 @@ export async function engineerMonitorFeatures(
   let morningReadOk = true;
 
   // ── IV monitor features ────────────────────────────────
+  // The open the read starts at. The helper reads no calendar: a date with no
+  // session still gets its 9:30 ET, and a date it cannot parse gets null, which
+  // no reading passes.
+  const openIso = getETMarketOpenUtcIso(dateStr);
   // Stays empty when the read fails. Every iv_* column set here is computed
   // from these rows, so none is set.
   let ivRows: IvRow[] = [];
@@ -274,7 +285,7 @@ export async function engineerMonitorFeatures(
     ivRows = (await sql`
       SELECT timestamp, volatility, spx_price
       FROM iv_monitor
-      WHERE date = ${dateStr}
+      WHERE date = ${dateStr} AND timestamp >= ${openIso}
       ORDER BY timestamp ASC
     `) as IvRow[];
   } catch (err) {
