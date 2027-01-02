@@ -19,9 +19,11 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-const { sentEnvelopes, heldPromises } = vi.hoisted(() => ({
+const { sentEnvelopes, heldPromises, network } = vi.hoisted(() => ({
   sentEnvelopes: [] as string[],
   heldPromises: [] as Promise<unknown>[],
+  // How long a request takes, and the bodies of the requests that finished.
+  network: { delayMs: 0, delivered: [] as string[] },
 }));
 
 // Record what a capture asks Vercel to stay alive for.
@@ -31,8 +33,9 @@ vi.mock('@vercel/functions', () => ({
   },
 }));
 
-// Mock at the module boundary: the real SDK, with only the transport
-// replaced so nothing leaves the process.
+// Mock at the module boundary: the real SDK, with only the network replaced
+// so nothing leaves the process. The transport is the SDK's own, so its
+// `flush` waits for the requests in flight.
 vi.mock('@sentry/node', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@sentry/node')>();
   return {
@@ -40,13 +43,25 @@ vi.mock('@sentry/node', async (importOriginal) => {
     init: (options: Parameters<typeof actual.init>[0]) =>
       actual.init({
         ...options,
-        transport: () => ({
-          send: async (envelope: unknown) => {
-            sentEnvelopes.push(JSON.stringify(envelope));
-            return {};
-          },
-          flush: async () => true,
-        }),
+        transport: (transportOptions) => {
+          const transport = actual.createTransport(
+            transportOptions,
+            async ({ body }) => {
+              await new Promise((resolve) => {
+                setTimeout(resolve, network.delayMs);
+              });
+              network.delivered.push(Buffer.from(body).toString('utf8'));
+              return { statusCode: 200 };
+            },
+          );
+          return {
+            send: (envelope) => {
+              sentEnvelopes.push(JSON.stringify(envelope));
+              return transport.send(envelope);
+            },
+            flush: (timeout) => transport.flush(timeout),
+          };
+        },
       }),
   };
 });
@@ -322,18 +337,23 @@ describe('Sentry scrub through the real SDK', () => {
   });
 
   // No `Sentry.flush` of the test's own: the held promise alone has to outlast
-  // the send, because that is all Vercel waits for.
+  // the send, because that is all Vercel waits for. The request takes longer
+  // than the wait before the flush, so only the flush can cover it.
   it('has sent a captured error by the time its hold settles', async () => {
-    sentEnvelopes.length = 0;
     heldPromises.length = 0;
+    network.delayMs = 300;
 
-    Sentry.captureException(new Error('hold probe'));
-    expect(heldPromises).toHaveLength(1);
-    await heldPromises[0];
+    try {
+      Sentry.captureException(new Error('hold probe'));
+      expect(heldPromises).toHaveLength(1);
+      await heldPromises[0];
 
-    expect(sentEnvelopes.filter((e) => e.includes('hold probe'))).toHaveLength(
-      1,
-    );
+      expect(
+        network.delivered.filter((body) => body.includes('hold probe')),
+      ).toHaveLength(1);
+    } finally {
+      network.delayMs = 0;
+    }
   });
 
   // A real loopback server, so the SDK's own http integration sees a real

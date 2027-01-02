@@ -5,7 +5,7 @@
  * Sentry is initialized before any other code runs.
  *
  * Capture through the `Sentry` export here, never through `@sentry/node`: its
- * two captures also keep the Vercel instance alive until the event is sent.
+ * two captures also hold the Vercel instance while the event is sent.
  */
 
 import * as SentrySdk from '@sentry/node';
@@ -384,29 +384,79 @@ SentrySdk.init({
 // DELIVERY HOLD ON CAPTURES
 // ============================================================
 
+// How long the first capture of a burst waits for the rest before the flush.
+// The capture has already started the send, so the wait does not delay it.
+const FLUSH_DELAY_MS = 50;
+
+// The same budget as `flushQuietly` gets in `cron-instrumentation.ts`.
+const FLUSH_TIMEOUT_MS = 2000;
+
+// The flush that has not started yet. It is one promise at most, emptied as
+// its flush starts, so a later capture gets a flush of its own.
+let pendingFlush: Promise<void> | null = null;
+
+/** Log a warning from the hold. A logger that throws must reach no caller. */
+function warnHold(fields: Record<string, unknown>, message: string): void {
+  try {
+    logger.warn(fields, message);
+  } catch {
+    // Swallowed: there is nowhere left to report it.
+  }
+}
+
+/** Flush, and log one that failed or ran out of time. Never rejects. */
+async function flushAndReport(): Promise<void> {
+  try {
+    // Only `false` is a timeout.
+    if ((await SentrySdk.flush(FLUSH_TIMEOUT_MS)) === false) {
+      warnHold(
+        { timeoutMs: FLUSH_TIMEOUT_MS },
+        'sentry: flush after capture timed out',
+      );
+    }
+  } catch (err) {
+    warnHold({ err }, 'sentry: flush after capture failed');
+  }
+}
+
+/** The pending flush, started `FLUSH_DELAY_MS` after its first caller. */
+function sharedFlush(): Promise<void> {
+  pendingFlush ??= new Promise<void>((resolve) => {
+    setTimeout(() => {
+      pendingFlush = null;
+      resolve(flushAndReport());
+    }, FLUSH_DELAY_MS);
+  });
+  return pendingFlush;
+}
+
 /**
  * Keep the Vercel instance alive while a just-captured event is sent.
  *
  * A capture only queues the event. Once a handler has replied, the instance
- * can be frozen with the send still in flight, and the event is lost. So the
- * flush goes to `waitUntil` in the same synchronous step as the capture:
- * handlers reply right after capturing, and a hold registered in a later turn
- * can come too late (the ordering rule is on `keepAlive` in
- * `cron-instrumentation.ts`). Outside a Vercel request `waitUntil` does
- * nothing.
+ * can be frozen with the send still in flight, and the event is lost. So each
+ * capture hands a flush to `waitUntil` in its own synchronous step: handlers
+ * reply right after capturing, and a hold registered in a later turn can come
+ * too late (the ordering rule is on `keepAlive` in `cron-instrumentation.ts`).
+ * Outside a Vercel request `waitUntil` does nothing.
  *
- * The hold never changes what the caller sees: every failure is logged and
- * dropped.
+ * Captures close together share one flush. Each flush also sends the buffered
+ * metrics as a request of its own, and the SDK's transport drops what comes
+ * past 64 requests in flight, so a flush per capture can lose a burst.
+ *
+ * The hold is bounded, so it can end before the event is sent. The SDK applies
+ * `FLUSH_TIMEOUT_MS` to its processing wait and again to the transport drain:
+ * about 4 s, plus `FLUSH_DELAY_MS`.
+ *
+ * Nothing here changes what the caller sees. A hold that fails or runs out of
+ * time is logged. A failed send is not: the SDK swallows it, and `flush` still
+ * resolves true.
  */
 function holdForDelivery(): void {
   try {
-    waitUntil(
-      SentrySdk.flush(2000).catch((err: unknown) => {
-        logger.warn({ err }, 'sentry: flush after capture failed');
-      }),
-    );
+    waitUntil(sharedFlush());
   } catch (err) {
-    logger.warn({ err }, 'sentry: could not hold the instance after capture');
+    warnHold({ err }, 'sentry: could not hold the instance after capture');
   }
 }
 

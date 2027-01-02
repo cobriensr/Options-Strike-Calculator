@@ -144,7 +144,10 @@ describe('Sentry.init', () => {
 //
 // A capture only queues the event. A handler that replies in the same step
 // lets Vercel freeze the instance with the send in flight, so each capture
-// hands `Sentry.flush` to `waitUntil` before it returns.
+// hands a flush to `waitUntil` before it returns. Captures close together
+// share one flush, which starts 50 ms after the first of them.
+
+const FLUSH_DELAY_MS = 50;
 
 /** A turn of the event loop, long enough for an unhandled rejection to show. */
 const nextTurn = (): Promise<void> =>
@@ -162,6 +165,43 @@ function resetCaptureMocks(): void {
   mockLoggerWarn.mockReset();
 }
 
+/**
+ * Fake the hold's timer only (`setImmediate` stays real, for `nextTurn`), and
+ * run it down after each test: the pending flush is module state in
+ * sentry.ts, so a test that left one waiting would hand it to the next.
+ */
+function useHoldTimers(): void {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    resetCaptureMocks();
+  });
+
+  afterEach(async () => {
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
+  });
+}
+
+const runFlushDelay = async (): Promise<void> => {
+  await vi.advanceTimersByTimeAsync(FLUSH_DELAY_MS);
+};
+
+/** The promise the `call`-th `waitUntil` (from 0) was given. */
+function heldBy(call: number): Promise<unknown> {
+  const held = mockWaitUntil.mock.calls[call]?.[0];
+  if (!held) throw new Error(`waitUntil call ${call} did not happen`);
+  return held;
+}
+
+/** Reads true once `held` has resolved. */
+function settledFlag(held: Promise<unknown>): () => boolean {
+  let settled = false;
+  void held.then(() => {
+    settled = true;
+  });
+  return () => settled;
+}
+
 describe.each([
   ['captureException', mockCaptureException, 'event-id-exception'],
   ['captureMessage', mockCaptureMessage, 'event-id-message'],
@@ -169,8 +209,9 @@ describe.each([
   const capture = Sentry[name] as (...args: unknown[]) => string;
   const unhandled = vi.fn();
 
+  useHoldTimers();
+
   beforeEach(() => {
-    resetCaptureMocks();
     unhandled.mockReset();
     process.on('unhandledRejection', unhandled);
   });
@@ -192,17 +233,25 @@ describe.each([
     ]);
   });
 
-  it('registers one hold on flush(2000) in the same step, after the capture', () => {
+  it('registers its hold in the same step, after the capture', () => {
     capture('thing');
 
     // No await between the capture and these: the hold is already registered.
-    expect(mockFlush).toHaveBeenCalledTimes(1);
-    expect(mockFlush).toHaveBeenCalledWith(2000);
     expect(mockWaitUntil).toHaveBeenCalledTimes(1);
-    expect(mockWaitUntil.mock.calls[0]?.[0]).toBeInstanceOf(Promise);
+    expect(heldBy(0)).toBeInstanceOf(Promise);
     expect(sdkCapture.mock.invocationCallOrder[0]).toBeLessThan(
-      mockFlush.mock.invocationCallOrder[0] ?? 0,
+      mockWaitUntil.mock.invocationCallOrder[0] ?? 0,
     );
+  });
+
+  it('starts one flush(2000) 50 ms after the capture', async () => {
+    capture('thing');
+
+    await vi.advanceTimersByTimeAsync(FLUSH_DELAY_MS - 1);
+    expect(mockFlush).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mockFlush.mock.calls).toEqual([[2000]]);
   });
 
   it('holds the instance until the flush settles', async () => {
@@ -214,87 +263,216 @@ describe.each([
     );
 
     capture('thing');
-    let settled = false;
-    const held = mockWaitUntil.mock.calls[0]?.[0]?.then(() => {
-      settled = true;
-    });
+    const settled = settledFlag(heldBy(0));
+    await runFlushDelay();
     await nextTurn();
-    expect(settled).toBe(false);
+    expect(settled()).toBe(false);
 
     release(true);
-    await held;
-    expect(settled).toBe(true);
-  });
-
-  it('contains a flush that rejects, and logs it', async () => {
-    const err = new Error('flush rejected');
-    mockFlush.mockImplementation(() => Promise.reject(err));
-
-    expect(capture('thing')).toBe(eventId);
-
-    await expect(mockWaitUntil.mock.calls[0]?.[0]).resolves.toBeUndefined();
     await nextTurn();
-    expect(unhandled).not.toHaveBeenCalled();
-    expect(mockLoggerWarn).toHaveBeenCalledWith(
-      { err },
-      'sentry: flush after capture failed',
-    );
+    expect(settled()).toBe(true);
   });
 
-  it('contains a flush that throws, and logs it', () => {
-    const err = new Error('flush threw');
-    mockFlush.mockImplementation(() => {
-      throw err;
-    });
+  const flushError = new Error('flush failed');
 
-    expect(capture('thing')).toBe(eventId);
+  // One row for each way a flush can go wrong.
+  it.each([
+    {
+      how: 'rejects',
+      breakFlush: () => {
+        mockFlush.mockImplementation(() => Promise.reject(flushError));
+      },
+      fields: { err: flushError },
+      message: 'sentry: flush after capture failed',
+    },
+    {
+      how: 'throws',
+      breakFlush: () => {
+        mockFlush.mockImplementation(() => {
+          throw flushError;
+        });
+      },
+      fields: { err: flushError },
+      message: 'sentry: flush after capture failed',
+    },
+    {
+      how: 'is missing from the SDK',
+      breakFlush: () => {
+        mockSdk.flush = undefined;
+      },
+      fields: { err: expect.any(TypeError) },
+      message: 'sentry: flush after capture failed',
+    },
+    {
+      how: 'runs out of time',
+      breakFlush: () => {
+        mockFlush.mockResolvedValue(false);
+      },
+      fields: { timeoutMs: 2000 },
+      message: 'sentry: flush after capture timed out',
+    },
+  ])(
+    'logs a flush that $how, and flushes again for the next capture',
+    async ({ breakFlush, fields, message }) => {
+      breakFlush();
 
-    expect(mockLoggerWarn).toHaveBeenCalledWith(
-      { err },
-      'sentry: could not hold the instance after capture',
-    );
+      expect(capture('thing')).toBe(eventId);
+      await runFlushDelay();
+      await expect(heldBy(0)).resolves.toBeUndefined();
+      await nextTurn();
+      expect(unhandled).not.toHaveBeenCalled();
+      expect(mockLoggerWarn.mock.calls).toEqual([[fields, message]]);
+
+      mockSdk.flush = mockFlush;
+      mockFlush.mockReset().mockResolvedValue(true);
+      capture('next thing');
+      await runFlushDelay();
+      expect(mockFlush).toHaveBeenCalledTimes(1);
+      expect(heldBy(1)).not.toBe(heldBy(0));
+    },
+  );
+
+  // Only `false` means the flush ran out of time.
+  it('says nothing about a flush that resolves true', async () => {
+    mockFlush.mockResolvedValue(true);
+
+    capture('thing');
+    await runFlushDelay();
+    await heldBy(0);
+
+    expect(mockLoggerWarn).not.toHaveBeenCalled();
   });
 
-  it('contains an SDK with no flush, and logs it', () => {
-    mockSdk.flush = undefined;
+  it.each([
+    {
+      what: 'a flush that rejects',
+      arrange: () => {
+        mockFlush.mockImplementation(() => Promise.reject(flushError));
+      },
+    },
+    {
+      what: 'a flush that runs out of time',
+      arrange: () => {
+        mockFlush.mockResolvedValue(false);
+      },
+    },
+    {
+      what: 'a waitUntil that throws',
+      arrange: () => {
+        mockWaitUntil.mockImplementation(() => {
+          throw new TypeError('waitUntil threw');
+        });
+      },
+    },
+  ])(
+    'keeps a logger that throws on $what from the caller',
+    async ({ arrange }) => {
+      arrange();
+      mockLoggerWarn.mockImplementation(() => {
+        throw new Error('logger threw');
+      });
 
-    expect(capture('thing')).toBe(eventId);
+      expect(capture('thing')).toBe(eventId);
+      await runFlushDelay();
+      await expect(heldBy(0)).resolves.toBeUndefined();
+      await nextTurn();
 
-    expect(mockLoggerWarn).toHaveBeenCalledWith(
-      { err: expect.any(TypeError) },
-      'sentry: could not hold the instance after capture',
-    );
-  });
+      expect(mockLoggerWarn).toHaveBeenCalled();
+      expect(unhandled).not.toHaveBeenCalled();
+    },
+  );
 
   it('contains a waitUntil that throws, with no unhandled rejection from the flush', async () => {
     const err = new TypeError('waitUntil threw');
     mockWaitUntil.mockImplementation(() => {
       throw err;
     });
-    mockFlush.mockImplementation(() =>
-      Promise.reject(new Error('flush rejected')),
-    );
+    mockFlush.mockImplementation(() => Promise.reject(flushError));
 
     expect(capture('thing')).toBe(eventId);
-
+    await runFlushDelay();
     await nextTurn();
+
     expect(unhandled).not.toHaveBeenCalled();
-    expect(mockLoggerWarn).toHaveBeenCalledWith(
-      { err },
-      'sentry: could not hold the instance after capture',
+    expect(mockLoggerWarn.mock.calls).toEqual([
+      [{ err }, 'sentry: could not hold the instance after capture'],
+      [{ err: flushError }, 'sentry: flush after capture failed'],
+    ]);
+  });
+});
+
+describe('the flush that a burst of captures shares', () => {
+  useHoldTimers();
+
+  it("is one flush, with a hold registered in each capture's own step", async () => {
+    const burst = [
+      () => Sentry.captureException(new Error('first')),
+      () => Sentry.captureMessage('second'),
+      () => Sentry.captureException(new Error('third')),
+      () => Sentry.captureMessage('fourth'),
+    ];
+
+    for (const [index, capture] of burst.entries()) {
+      capture();
+      expect(mockWaitUntil).toHaveBeenCalledTimes(index + 1);
+    }
+    await runFlushDelay();
+
+    expect(mockFlush).toHaveBeenCalledTimes(1);
+    expect(new Set(mockWaitUntil.mock.calls.map(([held]) => held)).size).toBe(
+      1,
     );
+  });
+
+  it('waits from the first capture: a later one does not put the flush off', async () => {
+    Sentry.captureMessage('first');
+    await vi.advanceTimersByTimeAsync(30);
+    Sentry.captureMessage('second');
+    await vi.advanceTimersByTimeAsync(FLUSH_DELAY_MS - 30);
+
+    expect(mockFlush).toHaveBeenCalledTimes(1);
+    await runFlushDelay();
+    expect(mockFlush).toHaveBeenCalledTimes(1);
+  });
+
+  it('flushes again for a capture made after the flush started, and holds for that one', async () => {
+    const release: ((flushed: boolean) => void)[] = [];
+    mockFlush.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          release.push(resolve);
+        }),
+    );
+
+    Sentry.captureMessage('first');
+    await runFlushDelay();
+    // The first flush has started and not ended.
+    Sentry.captureMessage('second');
+    await runFlushDelay();
+    expect(mockFlush).toHaveBeenCalledTimes(2);
+
+    const firstSettled = settledFlag(heldBy(0));
+    const secondSettled = settledFlag(heldBy(1));
+    release[0]?.(true);
+    await nextTurn();
+    expect([firstSettled(), secondSettled()]).toEqual([true, false]);
+
+    release[1]?.(true);
+    await nextTurn();
+    expect(secondSettled()).toBe(true);
   });
 });
 
 describe('the exported Sentry', () => {
-  beforeEach(resetCaptureMocks);
+  useHoldTimers();
 
-  it('holds the instance for a capture made inside sentry.ts', () => {
+  it('holds the instance for a capture made inside sentry.ts', async () => {
     metrics.uwRateLimitExhausted('/market/{id}/etf-tide', null);
 
     expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
-    expect(mockFlush).toHaveBeenCalledWith(2000);
     expect(mockWaitUntil).toHaveBeenCalledTimes(1);
+    await runFlushDelay();
+    expect(mockFlush).toHaveBeenCalledWith(2000);
   });
 
   // Callers and their tests read the export as the SDK function itself, so a
