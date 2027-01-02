@@ -79,16 +79,16 @@ OPTIONS_VOLUME_EOD_FEATURES (the SAME day's end-of-day totals, known only after 
 PCR_10CT_FEATURES (morning-safe, cut at 10:00 CT; the put/call ratio features the ML models read):
   pcr_open — The first put/call ratio reading of the day, taken by 10:00 CT.
   pcr_trend_t1_t2 — the PCR direction from checkpoint 1 to 2. A 64%/31% UP split on the first 27 days did not hold on 175 days (57% vs 52%, p = 0.65), so it carries no directional signal.
-  pcr_max_10ct, pcr_min_10ct, pcr_range_10ct, pcr_spike_count_10ct — The highest and lowest put/call ratio, their range, and the number of PCR spikes, over the readings made by 10:00 CT.
+  pcr_max_10ct, pcr_min_10ct, pcr_range_10ct, pcr_spike_count_10ct — The highest and lowest put/call ratio, their range, and a spike count, over the readings made by 10:00 CT. The spike count counts readings, not separate spikes: how many (one a minute) were 0.7 or more away, up or down, from the reading five before, about five minutes earlier. One jump that holds counts about five times, so it measures minutes of fast movement.
 
 IV_PCR_FEATURES (end-of-day figures and the retired IV monitor, so no ML model reads any of them; after-the-fact research only):
   iv_open — Implied volatility at market open. Retired (source stopped 2026-04-30).
   iv_max — Peak IV during the session.
   iv_range — IV high minus low. Wide range = volatile IV regime.
   iv_crush_rate — Rate of IV decline from peak. Fast crush = favorable for premium sellers.
-  iv_spike_count — Number of IV spikes during the session.
+  iv_spike_count — Counts readings, not separate spikes: those in the session (one a minute) with IV at least 1 vol point (0.01) above the reading five before, about five minutes earlier, unless SPX was 5 points or more from its price then. One jump that holds counts about five times.
   iv_at_t2 — IV level at checkpoint 2 (mid-morning). Retired (source stopped 2026-04-30).
-  pcr_max, pcr_min, pcr_range, pcr_spike_count — The same four put/call ratio figures over every reading of the day, known only after the close.
+  pcr_max, pcr_min, pcr_range, pcr_spike_count — The same four put/call ratio figures over every reading of the day, known only after the close. The spike count again counts readings, not separate spikes.
   Every IV column comes from the IV monitor, which has had no writer since 2026-04-30, so it has values only up to then. Apart from the two morning values, the IV figures cover the whole session.
   A plot that sets one of these against the same day's outcome compares that day's own figures with how it ended. That describes the day after the fact. It is not a signal anyone had at 10:00 CT, so do not present it as one.
 

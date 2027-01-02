@@ -114,6 +114,11 @@ export function coversSession(
  * compared to the reading ~5 minutes prior in the sorted array.
  * For IV spikes, also checks that SPX price moved less than
  * ALERT_THRESHOLDS.IV_PRICE_MAX_MOVE.
+ *
+ * Comparing by rows, not by the clock, is deliberate, not a bug (owner,
+ * 2027-01-01). By the clock no stored IV day changes, and the put/call count
+ * was less accurate on days with missing readings. Spec:
+ * docs/superpowers/specs/2027-01-01-spike-count-clock-design.md
  */
 function countIvSpikes(rows: IvRow[]): number {
   let count = 0;
@@ -143,6 +148,11 @@ function countIvSpikes(rows: IvRow[]): number {
   return count;
 }
 
+/**
+ * Comparing by rows is deliberate, not a bug (owner, 2027-01-01): comparing by
+ * the clock was measured to be less accurate on days with missing readings.
+ * docs/superpowers/specs/2027-01-01-spike-count-clock-design.md
+ */
 function countRatioSpikes(rows: RatioRow[]): number {
   if (rows.length < 6) return 0;
   let count = 0;

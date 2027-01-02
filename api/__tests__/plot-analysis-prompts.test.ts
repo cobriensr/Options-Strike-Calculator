@@ -27,6 +27,7 @@ vi.mock('../_lib/plot-analysis-calibration.js', () => ({
   } satisfies Record<MLPlotName, string>,
 }));
 
+import { ALERT_THRESHOLDS } from '../_lib/alert-thresholds.js';
 import { PLOT_ANALYSIS_SYSTEM_PROMPT } from '../_lib/plot-analysis-prompts.js';
 import {
   PUBLIC_ML_PLOT_NAMES,
@@ -1445,6 +1446,36 @@ describe('plot-analysis-prompts.ts', () => {
         const line = group.split('\n').find((l) => names(l, column));
         expect(line, column).toContain('Retired (source stopped 2026-04-30)');
       }
+    });
+
+    /** The line of `group` that describes `column`. */
+    const columnLine = (group: string, column: string) =>
+      featureGroup(group)
+        .split('\n')
+        .find((l) => names(l, column));
+
+    // The build compares each reading with the one five before it, so one jump
+    // that holds is counted about five times.
+    it.each([
+      ['PCR_10CT_FEATURES', 'pcr_spike_count_10ct'],
+      ['IV_PCR_FEATURES', 'pcr_spike_count'],
+      ['IV_PCR_FEATURES', 'iv_spike_count'],
+    ])('%s: %s counts readings, not separate spikes', (group, column) => {
+      expect(columnLine(group, column), column).toMatch(
+        /counts readings, not separate spikes/i,
+      );
+    });
+
+    it('states the spike thresholds the build counts with', () => {
+      expect(columnLine('PCR_10CT_FEATURES', 'pcr_spike_count_10ct')).toContain(
+        `${ALERT_THRESHOLDS.RATIO_DELTA_MIN} or more away, up or down`,
+      );
+
+      const iv = columnLine('IV_PCR_FEATURES', 'iv_spike_count');
+      expect(iv).toContain(`(${ALERT_THRESHOLDS.IV_JUMP_MIN}) above`);
+      expect(iv).toContain(
+        `unless SPX was ${ALERT_THRESHOLDS.IV_PRICE_MAX_MOVE} points or more`,
+      );
     });
 
     it('keeps the three morning-safe greek columns out of the end-of-day group, and says why they stay', () => {
