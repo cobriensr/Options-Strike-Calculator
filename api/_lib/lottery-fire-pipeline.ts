@@ -43,6 +43,7 @@ import {
   weekdayOf,
   type LotteryScoreInput,
 } from './lottery-score-weights-v2.js';
+import { computeLotteryScore } from './lottery-score-weights.js';
 import { PER_CHAIN_MIN_PRINTS, type ChainGroup } from './lottery-tick-scan.js';
 import type { VersionedWeights } from './lottery-weights-loader.js';
 import { Sentry } from './sentry.js';
@@ -193,8 +194,11 @@ export interface LotteryScoringContext {
     candlesAllowed: () => boolean;
   };
   /**
-   * `active` scores the feed; `takeit` is the version Take-It was trained on.
-   * Never mutate either: the loader's cache shares them.
+   * `active` scores the feed. `takeit` scores nothing: Take-It's `score` input
+   * is the V1 formula (`computeLotteryScore`), which its model was trained on,
+   * not any version in the weights store. The slot stays until Phase 3 of spec
+   * 2027-01-01-takeit-score-input-design.md removes it. Never mutate either:
+   * the loader's cache shares them.
    */
   weights: { active: VersionedWeights; takeit: VersionedWeights };
   takeitCtx: TakeitDetectContext | null;
@@ -216,10 +220,12 @@ export interface LotteryScoringContext {
 /** One fire after Pass 1. */
 export interface PreparedFire {
   rec: LotteryFireRecord;
-  /** The feed's score: the `active` weights version's. */
+  /**
+   * The feed's score: V2 by the `active` weights version, null for a fire
+   * against the ticker's flow. Not Take-It's `score` input, which
+   * scoreFireTakeit computes by the V1 formula.
+   */
   score: number | null;
-  /** Take-It's input score: the `takeit` pointer's version's. */
-  takeitScore: number | null;
   isAligned: boolean;
   cumNcpAtFire: number | null;
   cumNppAtFire: number | null;
@@ -227,16 +233,17 @@ export interface PreparedFire {
 
 /**
  * Pass 1 for one record: the flow at the fire's own trigger, its alignment,
- * and its V2 score by `active`, plus by `takeit` when the versions differ. A
- * series that fails or is past the deadline is counted, not thrown: the fire
- * gets null flow.
+ * and its V2 score by `active`. That is the feed's score only: Take-It was
+ * trained on the V1 formula, which reads the entry price, so scoreFireTakeit
+ * computes its input from the record it is given. A series that fails or is
+ * past the deadline is counted, not thrown: the fire gets null flow.
  */
 export async function scoreFireRecord(
   ctx: LotteryScoringContext,
   rec: LotteryFireRecord,
 ): Promise<PreparedFire> {
   const { counters } = ctx;
-  const { active, takeit } = ctx.weights;
+  const { active } = ctx.weights;
 
   // Snapshot the ticker cumulative net call/put premium at fire
   // time. Cached per (ticker, date) so multiple fires reuse one SQL
@@ -310,17 +317,10 @@ export async function scoreFireRecord(
     // broke its cluster bonus. The figure is due to be re-checked.
   };
   const score = scoreLotteryV2(active.weights, scoreInput);
-  // Take-It's input stays on its own pinned version: the same score
-  // when the pointers agree, else one more scoring of the same fire.
-  const takeitScore =
-    takeit.version === active.version
-      ? score
-      : scoreLotteryV2(takeit.weights, scoreInput);
 
   return {
     rec,
     score,
-    takeitScore,
     isAligned,
     cumNcpAtFire,
     cumNppAtFire,
@@ -848,7 +848,7 @@ export function scoreFireTakeit(
   prepared: PreparedFire,
   macro: MacroSnapshot,
 ): FireTakeitResult {
-  const { rec, takeitScore } = prepared;
+  const { rec } = prepared;
   const directionGated = (() => {
     const otm = macro.mkt_tide_otm_diff;
     if (otm == null) return false;
@@ -903,9 +903,18 @@ export function scoreFireTakeit(
     gex_strike_call_minus_put: macro.gex_strike_call_minus_put,
     gex_strike_call_ask_minus_bid: macro.gex_strike_call_ask_minus_bid,
     gex_strike_put_ask_minus_bid: macro.gex_strike_put_ask_minus_bid,
-    // The pinned Take-It version's score, not the feed's: the model
-    // was trained on it, so it must not drift when `active` moves.
-    score: takeitScore,
+    // The V1 formula, which the Take-It model was trained on, not the feed's V2
+    // score: that is on another scale, and null for a fire against the flow,
+    // which the model would read as a score above every threshold. Computed
+    // from the record that gives entry_price, so a caller that replaces a
+    // fire's entry after Pass 1 and scores it again gets the new price's score.
+    score: computeLotteryScore({
+      ticker: rec.underlyingSymbol,
+      mode: rec.mode,
+      entryPrice: rec.entryPrice,
+      tod: rec.tod,
+      optionType: rec.optionType,
+    }),
     direction_gated: directionGated,
   };
   const {

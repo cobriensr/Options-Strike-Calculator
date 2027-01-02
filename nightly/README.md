@@ -862,11 +862,12 @@ stretches live never covered; its docstring is the reference. It refuses weekday
 The `lottery-refit` step keeps the Lottery Finder score weights current. The weights
 live in Neon (migration #208): `lottery_score_versions` holds one row per version
 (`seed-<date>` from the migration, `refit-<trained_through>` from this step), and
-`lottery_score_pointers` names the version the live scorer uses (`active`) and the one
-Take-It's input score stays on (`takeit`). The step trains a candidate on the outcomes
-`enrich-outcomes` just wrote, holds it in shadow while sessions go by, and judges it
-against the active version. The step itself writes no pointer: only a promotion's
-transaction moves `active`, and nothing moves `takeit`. Promotion ships off
+`lottery_score_pointers` names the version the live scorer uses (`active`). Its `takeit`
+row is no longer read by a scorer: Take-It's `score` input is the V1 formula in
+`api/_lib/lottery-score-weights.ts`, which the model was trained on. The step trains a
+candidate on the outcomes `enrich-outcomes` just wrote, holds it in shadow while sessions
+go by, and judges it against the active version. The step itself writes no pointer: only
+a promotion's transaction moves `active`, and nothing moves `takeit`. Promotion ships off
 (`PROMOTION_ENABLED`), so a candidate that passes is marked `passed`, the owner is
 told, and no live score changes.
 

@@ -1,24 +1,29 @@
 /**
- * Legacy V1 lottery score helpers, plus the two things the feed still
- * imports from here: the `LotteryScoreTier` type and `gammaScoreAdjustment`.
+ * The V1 lottery score, plus the two things the feed still imports from here:
+ * the `LotteryScoreTier` type and `gammaScoreAdjustment`.
  *
- * This file does not hold the live weights. The crons score with
- * `scoreLotteryV2` (`lottery-score-weights-v2.ts`) over the `active` (feed)
- * and `takeit` pointers of the weights store, which
- * `lottery-weights-loader.ts` reads. When the store can't be read the loader
- * falls back to the frozen seed, `lottery-weights-seed.ts`. A new set of
- * weights is a new version in the store, never an edit here.
+ * FROZEN: `computeLotteryScore` and the tables it reads are the `score` input
+ * of the live Take-It lottery model, which was trained on them. Change them
+ * only together with a new model. The made-up fires in
+ * `api/__tests__/fixtures/takeit-lottery-score.json` hold every table.
+ *
+ * This file does not hold the feed's weights. The crons score the feed with
+ * `scoreLotteryV2` (`lottery-score-weights-v2.ts`) over the `active` pointer of
+ * the weights store, which `lottery-weights-loader.ts` reads. When the store
+ * can't be read the loader falls back to the frozen seed,
+ * `lottery-weights-seed.ts`. A new set of feed weights is a new version in the
+ * store, never an edit here.
  *
  * Nothing regenerates this file. It used to be synced from
  * `ml/data/lottery_score_weights.json` by a generator script during `make
  * refit`. Now `make refit` is a pair of dry runs, that script is deleted,
- * and the JSON it read no longer exists. Edit this file by hand.
+ * and the JSON it read no longer exists.
  *
- * The V1 scorer below (`computeLotteryScore`, `lotteryScoreTier` and the
- * constants they read) serves no cron or endpoint. Its callers are
- * `api/__tests__/lottery-score-weights.test.ts` and, for
- * `computeLotteryScore`, two one-off scripts: `scripts/backfill-lottery-score.ts`
- * and `scripts/replay-lottery-fires-2026-05-18.ts`.
+ * `computeLotteryScore`'s callers are `scoreFireTakeit`
+ * (`lottery-fire-pipeline.ts`), `takeit-backfill-mapper.ts`, tests, and two
+ * one-off scripts: `scripts/backfill-lottery-score.ts` and
+ * `scripts/replay-lottery-fires-2026-05-18.ts`. `lotteryScoreTier` serves no
+ * cron or endpoint.
  *
  * V1 score formula (sum of buckets, range 0-25):
  *   ticker (0/5/7/10) + mode (0/5) + price (0/3/5) + tod (0/2/3) + option_type (0/2)

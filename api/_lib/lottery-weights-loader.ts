@@ -1,8 +1,9 @@
 /**
- * Loads the two lottery score versions the crons score with: the `active`
- * pointer (the feed's version) and the `takeit` pointer (the version Take-It
- * was trained on), from the weights store (migration #208). Both come back in
- * one result, each with the version id the scorer writes into `score_version`.
+ * Loads the two lottery score versions the weights store (migration #208)
+ * points at: `active`, which the crons score the feed with and whose id the
+ * scorer writes into `score_version`, and `takeit`, which no scorer reads.
+ * Take-It was trained on the V1 formula (`computeLotteryScore`), not on a
+ * version held here. Both come back in one result, each with its version id.
  *
  * Plan: docs/superpowers/plans/2026-11-05-nightly-pipeline-phase4.md (Task 4, D9)
  *

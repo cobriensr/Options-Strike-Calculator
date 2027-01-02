@@ -484,12 +484,13 @@ export default withCronInstrumentation(
     // handler returns.
     const candleCache = new Map<string, UWStockCandle[]>();
 
-    // The two weights versions this run scores with, read once (the loader
-    // never throws: on a store failure both come back as the frozen seed, with
-    // `fallback` saying why). `active` scores the feed, its `cutoffs.t1` gates
-    // the cluster bonus and its `feed_cutoffs` tier the monitor below; `takeit`
-    // is the version Take-It was trained on, and stays pinned to it however
-    // far `active` moves. Never mutate either: the loader's cache shares them.
+    // The weights store's two pointers, read once (the loader never throws: on
+    // a store failure both come back as the frozen seed, with `fallback` saying
+    // why). `active` scores the feed, its `cutoffs.t1` gates the cluster bonus
+    // and its `feed_cutoffs` tier the monitor below. `takeit` scores nothing:
+    // Take-It's `score` input is the V1 formula its model was trained on
+    // (scoreFireTakeit, lottery-fire-pipeline.ts). Never mutate either: the
+    // loader's cache shares them.
     const {
       active,
       takeit,

@@ -298,7 +298,6 @@ describe('scoreFireRecord', () => {
       cumNppAtFire: null,
       isAligned: false,
       score: null,
-      takeitScore: null,
     });
     expect(ctx.counters.flowSeriesFailures).toBe(1);
     expect(ctx.counters.firstFlowSeriesError).toEqual({
@@ -453,38 +452,120 @@ describe('scoreFireRecord', () => {
     });
     expect(prepared.score).toEqual(expect.any(Number));
   });
+});
 
-  it('scores with the takeit weights only when their version differs', async () => {
+// The Take-It model was trained on the V1 formula (computeLotteryScore), not on
+// the feed's V2 score, which is null for a fire against the ticker's flow.
+describe('the Take-It score input', () => {
+  // Puts ahead of calls from before the first print: every call fire of the
+  // session is against the flow, so the feed gives it no score.
+  const PUTS_LEAD_FLOW = [
+    { ts: '2026-05-01T13:29:30Z', cum_ncp: '1000000', cum_npp: '5000000' },
+  ];
+
+  // record() by the V1 formula: SNDK 10 + 0DTE 5 + $0.50 entry 5 + AM_open 3
+  // + call 2.
+  const RECORD_V1_SCORE = 25;
+
+  // The `score` of the Take-It row scoreFireTakeit builds for this fire. With no
+  // Take-It context the real scorer returns before it reads the row.
+  function takeitScoreInput(fire: PreparedFire): number | null {
+    vi.mocked(scoreLottery).mockClear();
+    scoreFireTakeit(makeContext(), fire, EMPTY_MACRO);
+    return vi.mocked(scoreLottery).mock.calls[0]![1].score;
+  }
+
+  it('a call fire with more put flow than call flow has no feed score, and Take-It still gets the V1 number', async () => {
+    mockDb.mockResolvedValue(PUTS_LEAD_FLOW);
+
+    const fire = await scoreFireRecord(makeContext(), record());
+
+    expect(fire.isAligned).toBe(false);
+    expect(fire.score).toBeNull();
+    expect(takeitScoreInput(fire)).toBe(RECORD_V1_SCORE);
+  });
+
+  it('a fire with no flow value, because the series failed, gets the V1 number too', async () => {
+    mockDb.mockRejectedValue(new Error('fetch failed'));
+
+    const fire = await scoreFireRecord(makeContext(), record());
+
+    expect(fire).toMatchObject({
+      cumNcpAtFire: null,
+      cumNppAtFire: null,
+      score: null,
+    });
+    expect(takeitScoreInput(fire)).toBe(RECORD_V1_SCORE);
+  });
+
+  it('an aligned fire keeps its V2 feed score, and Take-It gets the V1 number', async () => {
     mockDb.mockResolvedValue(ALIGNED_CALL_FLOW);
-    const heavier = seedPlus3('SNDK');
 
-    const differs = await scoreFireRecord(
-      makeContext({
-        weights: {
-          active: SEED,
-          takeit: { version: 'pinned', weights: heavier },
-        },
-      }),
-      record(),
-    );
-    expect(differs.takeitScore).toBe(differs.score! + 3);
-    expect(vi.mocked(scoreLotteryV2).mock.calls.map((c) => c[0])).toEqual([
-      SEED_LOTTERY_WEIGHTS,
-      heavier,
-    ]);
+    const fire = await scoreFireRecord(makeContext(), record());
 
-    vi.mocked(scoreLotteryV2).mockClear();
-    const same = await scoreFireRecord(
-      makeContext({
-        weights: {
-          active: SEED,
-          takeit: { version: SEED.version, weights: heavier },
-        },
+    expect(fire.score).toEqual(expect.any(Number));
+    expect(fire.score).toBe(vi.mocked(scoreLotteryV2).mock.results[0]!.value);
+    expect(fire.score).not.toBe(RECORD_V1_SCORE);
+    expect(takeitScoreInput(fire)).toBe(RECORD_V1_SCORE);
+  });
+
+  it('moving the active or the takeit weights changes nothing Take-It gets, and each fire is scored once', async () => {
+    mockDb.mockResolvedValue(ALIGNED_CALL_FLOW);
+    const heavier = { version: 'heavier', weights: seedPlus3('SNDK') };
+    const feedScores: number[] = [];
+
+    for (const weights of [
+      { active: SEED, takeit: SEED },
+      { active: heavier, takeit: SEED },
+      { active: SEED, takeit: heavier },
+    ]) {
+      vi.mocked(scoreLotteryV2).mockClear();
+
+      const fire = await scoreFireRecord(makeContext({ weights }), record());
+
+      expect(takeitScoreInput(fire)).toBe(RECORD_V1_SCORE);
+      expect(scoreLotteryV2).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(scoreLotteryV2).mock.calls[0]![0]).toBe(
+        weights.active.weights,
+      );
+      feedScores.push(fire.score!);
+    }
+
+    // The weights did move: only the feed's score follows, and only `active`.
+    const [seed, heavierActive, heavierTakeit] = feedScores;
+    expect(heavierActive).toBe(seed! + 3);
+    expect(heavierTakeit).toBe(seed);
+  });
+
+  it('hands the formula the fire’s own ticker, mode, entry price, time of day and type', async () => {
+    const fire = await scoreFireRecord(
+      makeContext(),
+      record({
+        underlyingSymbol: 'TSM',
+        mode: 'B_multi_day_DTE1_3',
+        entryPrice: 0.75,
+        tod: 'MID',
+        optionType: 'P',
       }),
-      record(),
     );
-    expect(same.takeitScore).toBe(same.score);
-    expect(scoreLotteryV2).toHaveBeenCalledTimes(1);
+
+    // TSM 5 + DTE 1-3 mode 0 + $0.75 entry 3 + MID 2 + put 0.
+    expect(takeitScoreInput(fire)).toBe(10);
+  });
+
+  it('reads the entry price off the record it is given, so a replaced entry is scored anew', async () => {
+    mockDb.mockResolvedValue(ALIGNED_CALL_FLOW);
+    const fire = await scoreFireRecord(
+      makeContext(),
+      record({ entryPrice: 0.48 }),
+    );
+
+    const before = takeitScoreInput(fire);
+    fire.rec.entryPrice = 0.52;
+    const after = takeitScoreInput(fire);
+
+    // $0.48 earns 5 points and $0.52 earns 3.
+    expect([before, after]).toEqual([25, 23]);
   });
 });
 
@@ -997,7 +1078,6 @@ function prepared(over: Partial<PreparedFire> = {}): PreparedFire {
   return {
     rec: record(),
     score: 20,
-    takeitScore: 17,
     isAligned: true,
     cumNcpAtFire: 5_000_000,
     cumNppAtFire: 1_000_000,
@@ -1048,7 +1128,7 @@ describe('scoreFireTakeit', () => {
     expect(ctx.counters.takeitScoreFailures).toBe(0);
   });
 
-  it('scores the takeit-version score, the macro and the gate, and serialises the features', () => {
+  it('scores the V1 score, the macro and the gate, and serialises the features', () => {
     vi.mocked(scoreLottery).mockReturnValueOnce({
       prob: 0.71,
       version: 'bundle-v1',
@@ -1075,7 +1155,8 @@ describe('scoreFireTakeit', () => {
         fire_time: rec.triggerTimeCt,
         date: new Date(`${DATE}T00:00:00Z`),
         option_chain_id: rec.optionChainId,
-        score: 17,
+        // record() by the V1 formula, not the feed's score of 20.
+        score: 25,
         mkt_tide_otm_diff: -200_000_000,
         direction_gated: true,
       }),

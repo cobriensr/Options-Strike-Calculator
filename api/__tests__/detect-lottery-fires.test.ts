@@ -3623,10 +3623,11 @@ describe('detect-lottery-fires handler', () => {
     expect(allBinds.map((b) => b.get('cluster_bonus'))).toEqual([0, 0]);
   });
 
-  // Phase 4 (plan 2026-11-05-nightly-pipeline-phase4, D5/D8/D9): the cron
-  // loads the weights store once per run, scores the feed with the `active`
-  // version, hands Take-It its pinned version's score, and stamps the version
-  // that scored the fire into score_version.
+  // Phase 4 (plan 2026-11-05-nightly-pipeline-phase4, D5/D9): the cron loads
+  // the weights store once per run, scores the feed with the `active` version
+  // and stamps the version that scored the fire into score_version. Take-It's
+  // `score` input comes from no version: it is the V1 formula the model was
+  // trained on (spec 2027-01-01-takeit-score-input-design.md).
   describe('lottery weights versions', () => {
     const REFIT = 'refit-2026-11-12';
     // One cumulative-flow row just before the fixture's first tick, with net
@@ -3641,7 +3642,11 @@ describe('detect-lottery-fires handler', () => {
         (call) => (call[1] as { score: number | null }).score,
       );
 
-    it('scores the feed with the active version and Take-It with the pinned one', async () => {
+    // The fixture streams' fire by the V1 formula, for SNDK and for RKLB:
+    // ticker 10 + 0DTE 5 + $0.50 entry 5 + AM_open 3 + call 2.
+    const V1_SCORE = 25;
+
+    it('scores the feed with the active version and hands Take-It the V1 score', async () => {
       const active = {
         version: REFIT,
         weights: seedWeightsWith((w) => {
@@ -3664,32 +3669,43 @@ describe('detect-lottery-fires handler', () => {
       });
       // The loader is read once per run, not once per fire.
       expect(mockLoadLotteryWeights).toHaveBeenCalledTimes(1);
-      // Two versions, so two scorings: the active weights first, then the
-      // pinned Take-It ones.
-      expect(mockScoreLotteryV2.calls).toHaveLength(2);
+      // One scoring: the active weights'.
+      expect(mockScoreLotteryV2.calls).toHaveLength(1);
       expect(mockScoreLotteryV2.calls[0]!.weights).toBe(active.weights);
-      expect(mockScoreLotteryV2.calls[1]!.weights).toBe(SEED_LOTTERY_WEIGHTS);
       const binds = extractInsertBinds(mockSql, 'lottery_finder_fires');
-      const [takeitScore] = takeitScoresSeen();
-      expect(takeitScore).toEqual(expect.any(Number));
-      // SNDK's ticker weight is 3 higher in the active version: the feed's
-      // score is 3 above what Take-It was handed.
-      expect(binds.get('score')).toBe((takeitScore as number) + 3);
+      expect(takeitScoresSeen()).toEqual([V1_SCORE]);
+      expect(binds.get('score')).toBe(mockScoreLotteryV2.calls[0]!.score);
+      expect(binds.get('score')).not.toBe(V1_SCORE);
       expect(binds.get('score_version')).toBe(REFIT);
     });
 
-    it('hands Take-It a null score when only its pinned version gates the fire, and the feed keeps the active score', async () => {
-      // The pinned version has no weight for DTE 0, the fixture fire's DTE, so
-      // it scores the fire null (out of its scoring universe). The active
-      // version is the seed and still scores it.
+    it('a fire against the ticker flow has no feed score, and Take-It still gets the V1 score', async () => {
+      stageTicks(fireableSndkStream());
+      // Puts ahead of calls: the SNDK call fire is not aligned.
+      router.on('flowSeries', [
+        { ts: '2026-05-01T13:29:30Z', cum_ncp: '1000000', cum_npp: '5000000' },
+      ]);
+      router.on('insert', [{ id: 42 }]);
+
+      const res = mockResponse();
+      await handler(authorizedReq(), res);
+
+      const binds = extractInsertBinds(mockSql, 'lottery_finder_fires');
+      expect(binds.get('score')).toBeNull();
+      expect(takeitScoresSeen()).toEqual([V1_SCORE]);
+      expect(res._json).toMatchObject({
+        status: 'success',
+        inserted: 1,
+        takeitScoreFailures: 0,
+      });
+    });
+
+    it('does not score a fire with the takeit pointer version, even when it differs from active', async () => {
       const pinned = {
-        version: 'pinned-no-dte0',
+        version: 'pinned-sndk-plus-3',
         weights: seedWeightsWith((w) => {
-          delete (
-            w.features.dte_weights as Partial<
-              LotteryWeights['features']['dte_weights']
-            >
-          )['0'];
+          w.features.ticker_weights.SNDK =
+            (w.features.ticker_weights.SNDK ?? 0) + 3;
         }),
       };
       mockLoadLotteryWeights.mockResolvedValue(
@@ -3699,34 +3715,15 @@ describe('detect-lottery-fires handler', () => {
       router.on('flowSeries', ALIGNED_CALL_FLOW);
       router.on('insert', [{ id: 42 }]);
 
-      const res = mockResponse();
-      await handler(authorizedReq(), res);
+      await handler(authorizedReq(), mockResponse());
 
-      // Two versions, two scorings: active first, then the pinned one.
-      expect(mockScoreLotteryV2.calls).toHaveLength(2);
-      expect(mockScoreLotteryV2.calls[0]!.weights).toBe(SEED_LOTTERY_WEIGHTS);
-      expect(mockScoreLotteryV2.calls[1]!.weights).toBe(pinned.weights);
-      // Take-It got the pinned version's null, not the feed's integer.
-      expect(takeitScoresSeen()).toEqual([null]);
-      // The feed row carries the active version's own score, exactly (the first
-      // scoring, on the seed) and not the pinned version's null, and its version.
-      const binds = extractInsertBinds(mockSql, 'lottery_finder_fires');
-      const activeScore = mockScoreLotteryV2.calls[0]!.score;
-      expect(activeScore).toEqual(expect.any(Number));
-      expect(binds.get('score')).toBe(activeScore);
-      expect(binds.get('score_version')).toBe(SEED_LOTTERY_WEIGHTS_VERSION);
-      // A null Take-It input is not a failure: the run is as clean as one
-      // where both versions score the fire.
-      expect(res._status).toBe(200);
-      expect(res._json).toMatchObject({
-        status: 'success',
-        inserted: 1,
-        weightsFallback: null,
-        takeitScoreFailures: 0,
-      });
+      expect(mockScoreLotteryV2.calls.map((call) => call.weights)).toEqual([
+        SEED_LOTTERY_WEIGHTS,
+      ]);
+      expect(takeitScoresSeen()).toEqual([V1_SCORE]);
     });
 
-    it('scores once per fire when the active and pinned versions are the same', async () => {
+    it('scores each fire once and hands Take-It the V1 score, not the feed score', async () => {
       stageTicks([
         ...fireableSndkStream(),
         ...streamFor('RKLB', 'RKLB260501C01175000'),
@@ -3745,11 +3742,14 @@ describe('detect-lottery-fires handler', () => {
       for (const call of mockScoreLotteryV2.calls) {
         expect(call.weights).toBe(SEED_LOTTERY_WEIGHTS);
       }
-      // Take-It gets the very score the feed row carries.
+      // The feed rows carry the V2 scores, Take-It the V1 ones.
       const inserted = extractAllInsertBinds(mockSql, 'lottery_finder_fires');
       const scores = inserted.map((binds) => binds.get('score'));
-      expect(scores.every((s) => Number.isInteger(s))).toBe(true);
-      expect(takeitScoresSeen()).toEqual(scores);
+      expect(scores).toEqual(
+        mockScoreLotteryV2.calls.map((call) => call.score),
+      );
+      expect(scores).not.toContain(V1_SCORE);
+      expect(takeitScoresSeen()).toEqual([V1_SCORE, V1_SCORE]);
       for (const binds of inserted) {
         expect(binds.get('score_version')).toBe(SEED_LOTTERY_WEIGHTS_VERSION);
       }
@@ -3757,8 +3757,8 @@ describe('detect-lottery-fires handler', () => {
 
     it('hands the scorer the fire’s alignment and its session weekday', async () => {
       // 2026-05-01, the fixtures' session day, is a Friday. The active
-      // version scores a Friday fire's tod 2 above the global table; the
-      // pinned seed has no Friday override.
+      // version scores a Friday fire's tod 2 above the global table, which the
+      // seed has no override for.
       const active = {
         version: REFIT,
         weights: seedWeightsWith((w) => {
@@ -3786,8 +3786,16 @@ describe('detect-lottery-fires handler', () => {
         dayOfWeek: 'Friday',
       });
       const binds = extractInsertBinds(mockSql, 'lottery_finder_fires');
-      const [takeitScore] = takeitScoresSeen();
-      expect(binds.get('score')).toBe((takeitScore as number) + 2);
+      const v2 = await vi.importActual<
+        typeof import('../_lib/lottery-score-weights-v2.js')
+      >('../_lib/lottery-score-weights-v2.js');
+      const seedScore = v2.scoreLotteryV2(
+        SEED_LOTTERY_WEIGHTS,
+        mockScoreLotteryV2.calls[0]!.input as unknown as Parameters<
+          typeof v2.scoreLotteryV2
+        >[1],
+      );
+      expect(binds.get('score')).toBe(seedScore! + 2);
     });
 
     it.each([
