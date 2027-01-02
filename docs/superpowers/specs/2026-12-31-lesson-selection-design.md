@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-31.
 
-**Status:** P1 and P2 approved by the owner on 2027-01-01, with the defaults on Open 3, 4, 5 and 11. P3 is approved to run and is not built; P4 depends on its verdict. The repo's reviews raised four more questions. The owner answered Open 17 to 19 the same evening; Open 20 is due before P3's `label` runs. No open question holds P1, P2 or P3's build.
+**Status:** P1 and P2 approved by the owner on 2027-01-01, with the defaults on Open 3, 4, 5 and 11. P3 is approved to run and is not built; P4 depends on its verdict. The repo's reviews raised four more questions, Open 17 to 20, and the owner answered them the same evening. No open question holds P1, P2 or P3's build.
 
 - **Where it was written.** In a claude.ai chat, from a shallow clone of `main` at `8ceffbbe6`. It was re-checked against `03ecfb4` on 2027-01-01 at 18:40 CT: of the files cited here, `analyze-context.ts`, `db-analyses.ts`, three test files and two docs had changed since the last check, no statement here changed, and one build-order note was added (P2). `db7008c`, twenty minutes later, changed only `futures-context.ts` and its test. At 20:05 CT `main` was at `9a2ebf2bf`: of the files cited here only `api/cron/build-features.ts` had changed, in its comments.
 - **Production.** P0 ran that afternoon, read-only. "P0 results" has its numbers, and they replace what earlier drafts quoted from other specs. A statement still marked `unverified` was not measured.
@@ -66,6 +66,9 @@ Read in the code on 2026-12-31, and measured in production on 2027-01-01 (a quer
   - Open 17, "Go by form": the block header tells an old lesson number from an id by how it is written, not by a cutoff id. P1a changes.
   - Open 18, "Yes, fix all three": P1d also corrects "GEX zone" in the worked examples.
   - Open 19, "Add the second check": P3's pass bar gains a fit check on what would ship. The first check, the margin and the stops stay as they were.
+- **2027-01-01, 21:34 CT, two answers in a dialog,** each the recommended option. Asked after the repo's second review.
+  - Open 20, "Only days it runs": the second fit check compares over only the days the rule would run on, with the same 0.05 limit.
+  - "Merge it": this file goes to `main`. The question said that no reviewer had read the fixes that settle review 6, and that one of them changes which rule the study builds when two pass.
 
 ## Approaches
 
@@ -199,7 +202,6 @@ P3 needs nothing from P1 or P2. P0 found 35 replay days, and the owner said to r
 
 - **P3a and P3b are not built.** They wait on this file landing in the repo, where the build and its gates run. The other thing they waited on, a `spec-reviewer` run over the P3 changes made after review 4, is done (review 5).
 - **`label` and `check` read production,** so they run between 05:00 and 18:00 CT, from the main checkout, which has the `.env.local` they need. `verdict` reads only files and can run at any time.
-- **`label` waits on the owner's answer to Open 20,** because the pass bar is fixed before any label exists.
 - **`verdict` waits on the owner marking the 40 pairs.**
 - **Nothing in P3 waits on the rulings in Open 6.** They change which lessons are active, and a later change costs one more `label` run that labels only the new pairs (113 of them if all thirteen were archived; see "Data rules"). The rulings are due before P4b.
 
@@ -264,11 +266,11 @@ The procedure, fixed before any label exists:
      - A's waste minus the rule's is at least 0.10, and the interval's lower bound is above 0.
      - R's waste minus the rule's has a lower bound above 0. A rule that can't beat a random draw isn't selecting.
      - The rule's fit is no more than 0.05 below A's, which is one lesson in 20. This guard was added after review 3 (Open 14).
-     - The same holds for what would ship: the rule's blocks on the days in a bucket where it may run (below), and A's blocks on the other days. The mean fit of that mix, over all the days, is no more than 0.05 below A's (Open 19). Open 20 asks whether to compare over only the days the rule would run on.
+     - The same holds where the rule would run: over only the days in a bucket where it may run (below), its mean fit is no more than 0.05 below A's on those same days (Open 19 and 20). With no such bucket the rule doesn't pass, since it would run nowhere.
    - **The interval** is a paired bootstrap that resamples weeks and keeps each week's days together: 10,000 resamples, seed 20261231, 97.5%. The statistic is the mean over the days of the resampled weeks.
      - Weeks, because the days of one week share arm A: the 35 days hold only 10 distinct A blocks.
      - 97.5%, because two rules are tested and either one passing would ship.
-   - **Decision.** One rule passes: build it. Both pass: build the one that would ship less waste, and V on an exact tie, since it has fewer parts. What a rule would ship is the mix in the last check above: its own blocks where it may run, and A's on the other days. Waste over all the days can name the wrong one, because it counts a bucket the rule won't run in. Neither passes: stop, no P4. `api/_lib/lesson-selection.ts` then stays as the study's code, which the script still imports, with no production caller.
+   - **Decision.** One rule passes: build it. Both pass: build the one that would ship less waste, and V on an exact tie, since it has fewer parts. What a rule would ship is a mix: its own blocks on the days in a bucket where it may run, and A's on the other days. Waste over all the days can name the wrong one, because it counts a bucket the rule won't run in. Neither passes: stop, no P4. `api/_lib/lesson-selection.ts` then stays as the study's code, which the script still imports, with no production caller.
    - **Where the rule may run.** Only in a VIX bucket with at least 5 study days where the passing rule's waste is below A's. The verdict is a mean over all days, so without this a strong result in one bucket could carry the rule into another where it lost.
 8. **Report.** A "P3 results" section here, added with Edit, gives every arm's numbers and the verdict line, whatever it says.
 
@@ -513,7 +515,7 @@ The second fit check, which the owner added the same evening (Open 19), ran in `
 Two more runs after review 6, in `checks_review6.py`, beside `p0.md`:
 
 - **Which of two passing rules to build.** On made-up waste figures for 24 normal and 11 elevated days, B wastes 0.0500 over all the days and V 0.0509, but V would not run on the elevated days, so V would ship 0.0446. The old wording builds B and the new one V. On the proxy labels both rules run in both buckets, so the choice is the same either way (B 0.047, V 0.080).
-- **The fit check over only the days the rule runs on (Open 20).** On the proxy labels it gives the same loss as the check over all the days, for the same reason (B 0.017, V 0.046, both within 0.05). On three made-up cases it fails all three, and the check over all the days passes two of them. Open 20 has one.
+- **The fit check over only the days the rule runs on (Open 20), which is now the second check.** On the proxy labels it gives the same loss as the check over all the days, for the same reason (B 0.017, V 0.046, both within 0.05). On three made-up cases it fails all three, and the check over all the days passes two of them. Open 20 has one.
 
 One check on the "available" rule: on each of the 17 replay days after the curator's first run, it gives exactly the lessons whose `created_at` is on or before that day.
 
@@ -568,7 +570,7 @@ A change to any of these means it runs again, right before the next review.
   - The same input twice gives the same order.
 - **P3b, the study rules.**
   - A lesson dated in the day's own week, or later, is not available. A day with fewer than 40 available lessons, or with none dated in the 14 days before, is not a replay day. Arm A is the 20 newest available.
-  - The verdict function on hand-built label sets: VOID, STOP-INTRADAY, STOP-LOW, B passing alone, V passing alone, both passing (the one that would ship less waste wins, also when its waste over all the days is the higher one; V on a tie), a fail on the margin, a fail against R, a fail on the fit guard over all days, a fail on the fit of what would ship alone (Open 19's made-up case), and VOID taking precedence when a stop would also fire.
+  - The verdict function on hand-built label sets: VOID, STOP-INTRADAY, STOP-LOW, B passing alone, V passing alone, both passing (the one that would ship less waste wins, also when its waste over all the days is the higher one; V on a tie), a fail on the margin, a fail against R, a fail on the fit guard over all days, a fail on the fit where the rule would run alone (the made-up cases in Open 19 and in Open 20), a rule with no bucket it may run in, and VOID taking precedence when a stop would also fire.
   - The buckets a passing rule may run in: one with 5 days and lower waste than A is in; one with 4 days, and one where the rule's waste is not below A's, are out.
   - A lesson's VIX comes from the morning view, then the source review, then the stored value, with each read as a string and as NULL.
   - The bootstrap resamples weeks: the days of one week enter or leave a resample together.
@@ -603,13 +605,13 @@ A change to any of these means it runs again, right before the next review.
 | STOP-INTRADAY | `intraday` > 60% of labels | this spec |
 | STOP-LOW | A's waste < 0.10 | this spec |
 | Pass margin | 0.10 against A | this spec; fixed before review 3's proxy, and kept by the owner after seeing it (Open 14) |
-| Fit guard | the rule's fit no more than 0.05 below A's, over all the days and again for what would ship | this spec; the first was added after review 3's proxy and stands unless the owner strikes it before `label` runs (Open 14). The owner added the second on 2027-01-01 (Open 19) |
+| Fit guard | the rule's fit no more than 0.05 below A's, over all the days and again over only the days the rule would run on | this spec; the first was added after review 3's proxy and stands unless the owner strikes it before `label` runs (Open 14). The owner added the second on 2027-01-01 (Open 19) and set its days the same evening (Open 20) |
 | Bootstrap | 10,000 resamples of weeks, seed 20261231, 97.5% interval | this spec; 97.5% because two rules are tested |
 | P4 row cap | 2,000 | this spec |
 
 ## Open
 
-**For the owner. Each open item has a default except 6, and nothing waits on 6 until P4.** 20 is new, and due before `label` runs. 17, 18 and 19 were answered on 2027-01-01 at 20:36 CT. The defaults on 3, 4, 5 and 11 were accepted with P1 and P2 on 2027-01-01.
+**For the owner. Each open item has a default except 6, and nothing waits on 6 until P4.** 17, 18 and 19 were answered on 2027-01-01 at 20:36 CT, and 20 at 21:34 CT. The defaults on 3, 4, 5 and 11 were accepted with P1 and P2 on 2027-01-01.
 
 1. **Answered 2027-01-01:** reviews will resume (see "Owner decisions").
 2. **P3 costs you about 15 minutes** to mark the 40 pairs. Without it the labels rest on a model's reading alone. *Default: do it.*
@@ -655,7 +657,7 @@ A change to any of these means it runs again, right before the next review.
     - *Default: go by form instead. The header says to cite a lesson as `L245`, always with the L, and that a bare "Lesson N" anywhere in the prompt comes from an older numbering and is never an id. It stays true after ship day, and `LAST_POSITION_NUMBERED_LESSON_ID`, the production read and the ship-day timing all go. P1d still goes out with it. The other choice was P1a as first approved, which is wrong about the lessons above.* P1a now says this.
 18. **Answered 2027-01-01, 20:36 CT: yes, all three.** Should P1d also correct "GEX zone" in the worked examples? P1 renames the VIX zone in four places (Open 3). The second readers found that the cached worked examples still use the old name: "GEX stop zone" twice in the entry example (`ENTRY_RAW` and the written steps in `CALIBRATION_ENTRY`) and "GEX caution" once in the review example (`REVIEW_RAW`). Left alone, an entry call would get a win-rate line that says `VIX zone: stop` next to a model answer that calls the same value a GEX zone. *Default: yes. P1d changes the three to "VIX zone", in the two files it already touches, and its test checks that no mode's example matches `/GEX (stop|go|caution|danger)\b/`. The other choice is to leave them to the prompt rework.*
 19. **Answered 2027-01-01, 20:36 CT: add the second check.** Should the fit guard also hold for what would ship? The first guard compares the rule's fit with A's over all the days. P4 then runs the rule only in the buckets where it wasted less than A, so a gain in fit in a bucket it won't run in can hide a loss in the one it will. Made-up case: 10 normal and 10 elevated days; the rule cuts waste by 0.25 on normal days and ties on elevated ones; its fit is 0.15 lower on normal days and 0.15 higher on elevated ones. Overall the fit is level and the guard passes, but what ships loses 0.075, over the 0.05 limit. On review 3's proxy labels both buckets qualify, so there it makes no difference. The answer keeps the overall check and adds a second one, on the rule in the buckets where it may run with A elsewhere. It can only make a pass harder.
-20. **Should that second fit check look at only the days the rule would run on?** As written it averages over all the days, and a day that shows A's block counts as no loss. So the fewer days the rule runs on, the more fit it may lose there: 0.073 a day if it runs only on the 24 normal days, and 0.159 if only on the 11 elevated ones. Made-up case: the rule runs only on the 11 elevated days, where its fit is 0.15 against A's 0.30. Over all 35 days that is a loss of 0.047, so it passes and ships, with half the fitting lessons A shows on every day it runs. On review 3's proxy labels it makes no difference. *Default: yes. The second check compares the rule's fit with A's over only the days in the buckets where it may run, with the same 0.05 limit. The first check stays. It can only make a pass harder than the second check as written. The other choice is to keep the average over all the days.*
+20. **Answered 2027-01-01, 21:34 CT: only the days it runs on.** Should that second fit check look at only the days the rule would run on? As first added it averaged over all the days, and a day that shows A's block counts as no loss. So the fewer days the rule runs on, the more fit it may lose there: 0.073 a day if it runs only on the 24 normal days, and 0.159 if only on the 11 elevated ones. Made-up case: the rule runs only on the 11 elevated days, where its fit is 0.15 against A's 0.30. Over all 35 days that is a loss of 0.047, so it passes and ships, with half the fitting lessons A shows on every day it runs. On review 3's proxy labels it makes no difference. *Default: yes. The second check compares the rule's fit with A's over only the days in the buckets where it may run, with the same 0.05 limit. The first check stays. It can only make a pass harder than the second check as written. The other choice is to keep the average over all the days.*
 
 **For the builder:** the block header's wording (P1a) and the judge prompt's wording (P3), inside the facts fixed above.
 
@@ -753,7 +755,7 @@ A change to any of these means it runs again, right before the next review.
   - **"Why" said twelve flagged lessons stay out of the block until P4.** That is true of live calls only. A replay can show them once P1a ships.
   - **Open 17 named a Friday review that the weekly curator never files.** The example is corrected, and the curator's gap is under "Not in scope".
 - **Adversarial review 6, 2027-01-01, the second in the repo, at the owner's request (verdict "ready"; no blocker, 3 should-fix, 6 minor).** The same agent on Opus, given the same two paths, on the version that records the answers to Open 17 to 19. Just before it, all eight scripts that have a saved output gave it again. Each finding was checked against the code or the data, and the numbers used here are in `checks_review6.py`, beside `p0.md`. P1 and P2 held. Changes:
-  - **P3: the second fit check gets weaker the fewer days the rule runs on** (owner's, Open 20). The bar is unchanged.
+  - **P3: the second fit check gets weaker the fewer days the rule runs on** (owner's, Open 20). The owner's answer the same evening limits it to the days the rule would run on.
   - **P3: a VOID had no next step.** It ends the run, and a changed judge prompt is a new study on the owner's yes. Open 14 now gives the odds that a good judge is thrown out.
   - **P2: the build-order note missed two specs.** The save-once spec and the review-chain spec are named, with the order, and with the test file P2b gains if the save-once change lands first.
   - **P3: of two passing rules, the one built is now the one that would ship less waste,** not the one with less waste over all the days. This changes which rule is chosen, not whether one passes.
@@ -762,6 +764,6 @@ A change to any of these means it runs again, right before the next review.
   - **Four of the 18 lessons said to cite lesson numbers only open with one.** The count is 14 lessons and 21 numbers, and the match is listed in "Data rules". The examples also cite positions 10, 12 and 16.
   - **The curator's gap is about to be fixed,** so the places that describe it say so.
 - **Still open:**
-  - **For the owner:** nothing holds P1, P2 or P3's build. Open 20 is due before `label` runs. Open 12, 13, 14 and 16 are P3's too, each with a default. Open 6 waits until P4.
-  - **No review has read the fixes that settle review 6.**
+  - **For the owner:** nothing holds P1, P2 or P3's build. Open 12, 13, 14 and 16 are P3's, each with a default. Open 6 waits until P4.
+  - **No review has read the fixes that settle review 6, or the text that records the answer to Open 20.** The owner chose to merge without a third review in the repo.
   - **Not checked by anyone:** whether a stale `training_features.vix` survives on a date outside the 13 checked; the release names against an outside calendar; whether the named tests fail as read; the judge's quality; arms C and E on real data; whether a second full read of the lessons would flag more.
