@@ -67,7 +67,9 @@ The loop's `catch` then sets `analysisId` back to `null`, after the third attemp
 
 The Sentry message changes from `analyze DB save exhausted all retries` (the repair branch's) to `analyze DB save not confirmed`. Level and tag stay. `extra` keeps `lastError` and `attempts` and gains `analysisId` (or `null`) and `check`: `'no row'`, `'failed'` or `'no id'`. The `error` log line uses the same new message. The branch's own `waitUntil(Sentry.flush(2000)…)` stays as it is. The capture fix makes it a second flush, which does no harm, and its tests' call counts are settled when those two meet, before this build.
 
-**What can still be wrong.** If the database is still slow when the check runs, the check times out after its one 10-second attempt; and an INSERT can commit after the check. Either way a stored analysis gets the "wasn't saved" line and a Sentry issue, which is why the message says "not confirmed". The issue carries the id, so the row can be looked up. The check isn't retried, because the owner has already waited minutes for the reply.
+**6. The embedding goes to this row only.** `saveAnalysisEmbedding(id, embedding)` updates `WHERE id = ${id}`. Today it takes the date, entry time and mode, and fills every row with those values whose embedding is missing. So when a first run has no embedding, a re-run of the same date, time and mode writes its own onto both, and `findSimilarAnalyses` then ranks the first run by another answer. That can happen today, after any failed embedding. Point 5 leaves rows without one on purpose, so it is fixed here. Tried in the in-memory Postgres with two such runs: today's statement gave both rows the second run's embedding, and this one changed only the second row.
+
+**What can still be wrong.** If the database is still slow or unreachable when the check runs, its one attempt fails, after 10 seconds at most; and an INSERT can commit after the check. Either way a stored analysis gets the "wasn't saved" line and a Sentry issue, which is why the message says "not confirmed". The issue carries the id, so the row can be looked up. The check isn't retried, because the owner is waiting for the reply.
 
 **The rules, run.** The statements above ran in an in-memory Postgres:
 
@@ -86,7 +88,7 @@ The Sentry message changes from `analyze DB save exhausted all retries` (the rep
 
 When every attempt failed but the row is there, the two steps that follow a save in the loop don't run. That is on purpose: the database has just failed to answer for minutes, `saveAnalysisEmbedding` has no time limit, and the owner is waiting for the reply.
 
-- **The embedding.** `enrichAnalysisEmbeddings` (`api/cron/fetch-outcomes.ts`) writes it for every row of the current day when that cron runs after the close. A row made after the cron's last run, or for a past day, stays without one until someone runs `scripts/backfill-analysis-embeddings.mjs`, which fills the rows that have none (`entry` mode unless told otherwise).
+- **The embedding.** `enrichAnalysisEmbeddings` (`api/cron/fetch-outcomes.ts`) writes it for the rows of the current day when that cron runs after the close. The row stays without one, and so out of `findSimilarAnalyses`, if it is for a past day, was made after the cron's last run, or the cron skipped or failed that day. The `warn` log names the row. Don't fill it with a plain run of `scripts/backfill-analysis-embeddings.mjs`: that also refills the 10 rows cleared on purpose (`futures-contract-mix-repair-2026-11-06.md`).
 - **The dark-pool snapshot** is not stored. Nothing reads `dark_pool_snapshots`: `git grep` over `api`, `ml/src`, `scripts` and `src` finds only its migration and its writer.
 
 ## Time
@@ -97,12 +99,12 @@ This adds at most 73 seconds, for 272.5 in all: 33 for the reservation, 10 for e
 
 ## Files
 
-One phase, one commit. It goes past the five-file rule on purpose: the new argument, its only caller and their tests can't ship apart.
+One phase, one commit. It goes past the five-file rule on purpose: the id, the one caller that passes it on and their tests can't ship apart.
 
 - `api/_lib/db-analyses.ts`: `reserveAnalysisId`, `isAnalysisSaved`, `AnalysisIdTakenError`, `saveAnalysis`. `api/_lib/db.ts` re-exports the module with `export *`; only its header comment lists names.
 - `api/analyze.ts`: the save loop, the `!saved` block, and what decides `notSaved`.
-- `api/_lib/embeddings.ts`: a comment only. `saveAnalysisEmbedding` says it looks the row up by date, entry time and mode because "analyses don't return their ID", which stops being the reason.
-- Tests: `api/__tests__/db-analyses.test.ts`, `db-analyses-pglite.test.ts`, `db.test.ts`, `analyze.test.ts`, and the `db.js` mock in `lessons-integration.test.ts`.
+- `api/_lib/embeddings.ts`: `saveAnalysisEmbedding` and its comment, which says analyses don't return their id. Its one caller is `api/analyze.ts`.
+- Tests: `api/__tests__/db-analyses.test.ts`, `db-analyses-pglite.test.ts`, `db.test.ts`, `embeddings.test.ts`, `analyze.test.ts`, and the `db.js` mock in `lessons-integration.test.ts`.
 - `docs/superpowers/plans/2027-01-01-analyze-response-repair.md`: its "After the last task" check names the old Sentry message. Point it at the new one.
 
 No migration, env var or dependency. `saveAnalysis` has one caller, `api/analyze.ts` (`git grep` over `api`, `src`, `scripts`). A skipped id does no harm: the only code that orders `analyses` by `id` is the weekly backup (`exportTable` in `api/cron/backup-tables.ts`), which pages through the rows and doesn't need the ids to be unbroken.
@@ -123,9 +125,11 @@ No migration, env var or dependency. `saveAnalysis` has one caller, `api/analyze
 - `reserveAnalysisId` returns the number 42 for a row whose id is the string `'42'`, as the Neon driver sends it, and throws for `null`.
 - The INSERT returns no row and the check then rejects: `saveAnalysis` rejects with that error, not with `AnalysisIdTakenError`, so the loop keeps the id.
 
+**Embedding (`embeddings.test.ts`).** `saveAnalysisEmbedding` binds the vector and the id, and nothing else. The SQL is mocked, because the installed pglite has no `vector` type.
+
 **Handler (`analyze.test.ts`).** Each test checks status 200, the analysis, and whether `notSaved` is there:
 
-- Two failed saves, then a good one: one reservation, the same id in all three `saveAnalysis` calls, no `notSaved`.
+- Two failed saves, then a good one: one reservation, the same id in all three `saveAnalysis` calls and in `saveAnalysisEmbedding`, no `notSaved`.
 - A failed reservation, then a good one: saved on the second attempt, no `notSaved`.
 - `AnalysisIdTakenError`, then a good save: two reservations, and the second call carries the second id.
 - `AnalysisIdTakenError` on the third attempt: no check runs, and the issue has `analysisId: null` and `check: 'no id'`.
@@ -147,7 +151,6 @@ The design rests on `analyses.id` owning a sequence in production, which this do
 
 ## Not in this change
 
-- **`saveAnalysisEmbedding` still finds its row by date, entry time and mode.** With the id at hand it could use that. It works today, and changing it isn't part of this fix.
 - **Other tables with a plain INSERT and retries.** `tracker_contract_ticks` can store a copy, but its readers take only the newest row.
 - **Aborting a slow request instead of abandoning it.** That changes every `withDbRetry` caller, and a reply lost after the commit would still make a copy.
 
