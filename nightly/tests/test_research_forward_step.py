@@ -31,7 +31,7 @@ import monitoring
 import research_forward_step
 from config import load_settings
 from constants import FORWARD_CHECK_BUDGET_SECONDS, FORWARD_CHECK_STEP_NAME
-from steps import Step, StepContext, StepResult, run_steps
+from steps import Step, StepContext, StepOutcome, StepResult, run_steps
 
 STUDY = "example-study"
 PLAN_KEY = f"{ledger_constants.PLANS_PREFIX}{STUDY}/plan-a.json"
@@ -107,8 +107,8 @@ def _plan(
     _put(ledger, key, record, at)
 
 
-def _run_key(run: int, name: str) -> str:
-    return f"{ledger_constants.RUNS_PREFIX}{STUDY}/20270301T071500000Z-{run:08x}/{name}"
+def _run_key(run: int, name: str, *, study: str = STUDY) -> str:
+    return f"{ledger_constants.RUNS_PREFIX}{study}/20270301T071500000Z-{run:08x}/{name}"
 
 
 def _run(
@@ -152,6 +152,20 @@ def _check(at: datetime) -> StepResult:
             tape=(),
         )
     )
+
+
+def _run_through_the_runner(at: datetime) -> StepOutcome:
+    """Run the step through `run_steps`, which is what turns a raised step into `failed`."""
+    (outcome,) = run_steps(
+        [Step(FORWARD_CHECK_STEP_NAME, research_forward_step.run, FORWARD_CHECK_BUDGET_SECONDS)],
+        settings=load_settings(),
+        now_utc=at,
+        last_session=calendar_nyse.last_completed_session(at),
+        run_deadline=monotonic() + FORWARD_CHECK_BUDGET_SECONDS + 1,
+        tape=(),
+        on_outcome=lambda _outcome: None,
+    )
+    return outcome
 
 
 def _counts(**found: int) -> dict[str, int]:
@@ -398,9 +412,9 @@ def test_an_object_with_no_checksum_is_unreadable(ledger: LedgerStore, notices) 
         pytest.param(datetime(2027, 3, 15, 12, 0), 16, "partial", id="monday-for-tuesday"),
         # Wednesday's run: Tuesday 07:15 UTC has already seen Monday's object.
         pytest.param(datetime(2027, 3, 15, 12, 0), 17, "ok", id="monday-for-wednesday"),
+        pytest.param(datetime(2027, 3, 16, 7, 15), 16, "partial", id="at-tuesdays-slot"),
         # Written after Tuesday's 07:15, while that run is still going: Wednesday's run flags
         # it, so Tuesday's does not.
-        pytest.param(datetime(2027, 3, 16, 7, 15), 16, "partial", id="at-tuesdays-slot"),
         pytest.param(datetime(2027, 3, 16, 8, 0), 16, "ok", id="during-tuesdays-run"),
         pytest.param(datetime(2027, 3, 16, 8, 0), 17, "partial", id="tuesday-for-wednesday"),
     ],
@@ -456,6 +470,139 @@ def test_an_unreadable_run_record_is_partial_and_silences_nothing(
     assert _sent(notices) == [(DUE, "plan-a")]
 
 
+# --- new run records on any night (F16) -------------------------------------------------------
+
+WEDNESDAY_10 = datetime(2027, 1, 13, 10, 0, tzinfo=UTC)
+THURSDAY = datetime(2027, 1, 14, 7, 15, 30, tzinfo=UTC)  # six sessions in: no notice is due
+FRIDAY = THURSDAY + timedelta(days=1)
+NEW_UNREADABLE = "a new ledger record is unreadable"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b"{", id="not-json"),
+        pytest.param(b'{"status": "incomplete", "forward": "soon"}', id="forward-not-an-object"),
+    ],
+)
+def test_a_broken_run_record_on_a_quiet_night_is_partial_once(
+    ledger: LedgerStore, notices, body: bytes
+) -> None:
+    _plan(ledger)
+    _put(ledger, _run_key(1, "finish.json"), body, WEDNESDAY_10)
+
+    assert _check(THURSDAY) == StepResult("partial", _counts(plans=1, unreadable=1), NEW_UNREADABLE)
+    # Old by Friday, and no notice makes Friday's run read it again.
+    assert _check(FRIDAY) == StepResult("ok", _counts(plans=1))
+    assert _sent(notices) == []
+
+
+def test_a_run_record_written_during_a_quiet_night_waits_for_the_next_one(
+    ledger: LedgerStore, notices
+) -> None:
+    _plan(ledger)
+    _put(ledger, _run_key(1, "start.json"), b"{", THURSDAY.replace(hour=8))
+
+    assert _check(THURSDAY) == StepResult("ok", _counts(plans=1))
+    assert _check(FRIDAY) == StepResult("partial", _counts(plans=1, unreadable=1), NEW_UNREADABLE)
+
+
+def test_a_run_record_written_during_the_due_night_is_flagged_the_next_night(
+    ledger: LedgerStore, notices
+) -> None:
+    _plan(ledger)
+    due_night, next_night = _morning_after(_session(40)), _morning_after(_session(41))
+    assert next_night - due_night == timedelta(days=1)
+    written = due_night.replace(hour=8, minute=0, second=0)
+    _put(ledger, _run_key(1, "start.json"), b"{", written)
+
+    assert _check(due_night) == StepResult("ok", _counts(plans=1, due=1, unreadable=1))
+    assert _check(next_night) == StepResult(
+        "partial", _counts(plans=1, unreadable=1), NEW_UNREADABLE
+    )
+    assert _sent(notices) == [(DUE, "plan-a")]
+
+
+def test_a_record_read_by_both_paths_counts_once(ledger: LedgerStore, notices) -> None:
+    # Two due plans of one study: the night's own read and each plan's read meet the record.
+    _plan(ledger)
+    _plan(ledger, "plan-b")
+    run_at = _morning_after(_session(40))
+    _put(ledger, _run_key(1, "start.json"), b"{", run_at - timedelta(hours=6))
+
+    assert _check(run_at) == StepResult(
+        "partial", _counts(plans=2, due=2, unreadable=1), NEW_UNREADABLE
+    )
+    assert sorted(_sent(notices)) == [(DUE, "plan-a"), (DUE, "plan-b")]
+
+
+@pytest.mark.parametrize(
+    ("supersedes", "study"),
+    [
+        # A plan that names itself: how a study with a readable plan can have none left.
+        pytest.param("plan-a", STUDY, id="its-only-plan-is-superseded"),
+        pytest.param(None, "other-study", id="it-has-no-plan"),
+    ],
+)
+def test_runs_of_a_study_with_no_live_plan_are_not_read(
+    ledger: LedgerStore, notices, supersedes: str | None, study: str
+) -> None:
+    _plan(ledger, supersedes=supersedes)
+    _put(ledger, _run_key(1, "start.json", study=study), b"{", WEDNESDAY_10)
+
+    superseded = int(supersedes is not None)
+    assert _check(THURSDAY) == StepResult("ok", _counts(plans=1, superseded=superseded))
+
+
+def test_a_study_whose_only_plan_is_unreadable_has_its_runs_read(
+    ledger: LedgerStore, notices
+) -> None:
+    # No plan supersedes it, so the study is live.
+    _put(ledger, BROKEN_KEY, b"{", LOCKED_AT)
+    _put(ledger, _run_key(1, "start.json"), b"{", WEDNESDAY_10)
+
+    assert _check(THURSDAY) == StepResult("partial", _counts(plans=1, unreadable=2), NEW_UNREADABLE)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param(_run_key(1, "files/daily.parquet"), id="an-attachment-of-a-run"),
+        pytest.param(f"{ledger_constants.RUNS_PREFIX}{STUDY}/a-copy/start.json", id="no-run"),
+    ],
+)
+def test_only_a_runs_own_records_are_read(ledger: LedgerStore, notices, key: str) -> None:
+    _plan(ledger)
+    _put(ledger, key, b"PAR1 not json", WEDNESDAY_10)
+
+    assert _check(THURSDAY) == StepResult("ok", _counts(plans=1))
+
+
+def test_each_live_study_is_listed_once(
+    ledger: LedgerStore, notices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A due night, when the plans read the runs too: three live plans of two studies.
+    _plan(ledger)
+    _plan(ledger, "plan-b")
+    _plan(ledger, "plan-c", study="other-study")
+    listed: list[str] = []
+    listing = ledger.list
+
+    def recording(prefix: str):
+        listed.append(prefix)
+        return listing(prefix)
+
+    monkeypatch.setattr(ledger, "list", recording)
+
+    assert _check(_morning_after(_session(40))).counts == _counts(plans=3, due=3)
+    runs = ledger_constants.RUNS_PREFIX
+    assert sorted(listed) == [
+        ledger_constants.PLANS_PREFIX,
+        f"{runs}{STUDY}/",
+        f"{runs}other-study/",
+    ]
+
+
 # --- R2 failures and the schedule ------------------------------------------------------------
 
 
@@ -480,21 +627,36 @@ def test_an_r2_outage_fails_the_step(
         monkeypatch.setattr(ledger.client, failing, _refuse)
     captured = create_autospec(sentry_sdk.capture_exception)
     monkeypatch.setattr(sentry_sdk, "capture_exception", captured)
-    run_at = _morning_after(_session(40))
-
-    (outcome,) = run_steps(
-        [Step(FORWARD_CHECK_STEP_NAME, research_forward_step.run, FORWARD_CHECK_BUDGET_SECONDS)],
-        settings=load_settings(),
-        now_utc=run_at,
-        last_session=calendar_nyse.last_completed_session(run_at),
-        run_deadline=monotonic() + FORWARD_CHECK_BUDGET_SECONDS + 1,
-        tape=(),
-        on_outcome=lambda _outcome: None,
-    )
+    outcome = _run_through_the_runner(_morning_after(_session(40)))
 
     assert (outcome.status, outcome.error) == ("failed", "LedgerUnavailable")
     captured.assert_called_once()
     assert _sent(notices) == []
+
+
+@pytest.mark.parametrize("failing", ["list_objects_v2", "get_object"])
+def test_an_r2_outage_on_the_new_run_records_fails_the_step(
+    ledger: LedgerStore, notices, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    # A quiet night, so only the read of the new records touches the runs.
+    _plan(ledger)
+    start = {"study": STUDY, "mode": "forward", "plan_id": "plan-a"}
+    _put(ledger, _run_key(1, "start.json"), start, WEDNESDAY_10)
+    working = getattr(ledger.client, failing)
+
+    def refuse_the_runs(**request: Any):
+        if request.get("Prefix", request.get("Key")).startswith(ledger_constants.RUNS_PREFIX):
+            _refuse()
+        return working(**request)
+
+    monkeypatch.setattr(ledger.client, failing, refuse_the_runs)
+    captured = create_autospec(sentry_sdk.capture_exception)
+    monkeypatch.setattr(sentry_sdk, "capture_exception", captured)
+
+    outcome = _run_through_the_runner(THURSDAY)
+
+    assert (outcome.status, outcome.error) == ("failed", "LedgerUnavailable")
+    captured.assert_called_once()
 
 
 def test_the_notice_kinds_are_the_ones_the_rule_returns() -> None:

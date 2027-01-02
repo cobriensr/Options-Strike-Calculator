@@ -12,9 +12,11 @@ the ledger's own forward runs and report use.
 - A forward run of the plan that ended `ok` ends both. Only a run started after the lock
   counts, and no signature is read here: the report verifies them.
 
-A plan or run record that cannot be read makes the step `partial` while it is new to the
-run: written after the 07:15 of the scheduled run before, and not after this run's own.
-Any other run only counts it. An R2 failure propagates, so the step is `failed`.
+A new unreadable plan object, or run record of a live study (one with a plan that no other
+plan supersedes), makes the step `partial` on the first run after it appears: the run whose
+07:15 is the first at or after the write. After that it is only counted, a run record only
+when a notice's read meets it again. So each live study's new run records are read every
+night, notice or not. An R2 failure propagates, so the step is `failed`.
 
 Of `research_ledger`, the image carries what this imports and no more: never import its
 `records`, `plan`, `family` or `cli` here.
@@ -47,22 +49,29 @@ _UNREADABLE = (store.LedgerIntegrityError, forward.ForwardTermsInvalid, ValueErr
 _COUNT_NAMES = ("plans", "due", "overdue", "quiet", "done", "superseded", "unreadable")
 
 Found = Literal["due", "overdue", "quiet", "done"]
+# A study's run folders, from one listing: run id -> file name -> the listed object.
+Folders = dict[str, dict[str, store.ObjectInfo]]
 
 
 def run(ctx: StepContext) -> StepResult:
     ledger = store.open_store()
     unreadable: dict[str, datetime] = {}  # key -> LastModified, one entry an object
-    total, plans = _read_plans(ledger, unreadable)
+    keys, plans = _read_plans(ledger, unreadable)
     superseded = {(terms.study, terms.supersedes) for terms, _ in plans}
+    after, through = _new_window(ctx.now_utc)
+    # A study is live while one of its plans, an unreadable one included, is not superseded.
+    live = sorted({study for study, plan_id in keys if (study, plan_id) not in superseded})
+    runs = {study: _list_runs(ledger, study) for study in live}
+    for folders in runs.values():
+        _read_new_records(ledger, folders, after, through, unreadable)
     counts = dict.fromkeys(_COUNT_NAMES, 0)
-    counts["plans"] = total
+    counts["plans"] = len(keys)
     for terms, locked_at in plans:
         if (terms.study, terms.plan_id) in superseded:
             counts["superseded"] += 1
-        elif found := _check_plan(ctx, ledger, terms, locked_at, unreadable):
+        elif found := _check_plan(ctx, ledger, terms, locked_at, runs[terms.study], unreadable):
             counts[found] += 1
     counts["unreadable"] = len(unreadable)
-    after, through = _new_window(ctx.now_utc)
     if any(after < written <= through for written in unreadable.values()):
         return StepResult("partial", counts, _UNREADABLE_DETAIL)
     return StepResult("ok", counts)
@@ -80,15 +89,15 @@ def _new_window(now_utc: datetime) -> tuple[datetime, datetime]:
 
 def _read_plans(
     ledger: store.LedgerStore, unreadable: dict[str, datetime]
-) -> tuple[int, list[tuple[forward.ForwardTerms, datetime]]]:
-    """How many plan objects there are, and each readable one's terms and lock time."""
-    total = 0
+) -> tuple[list[tuple[str, str]], list[tuple[forward.ForwardTerms, datetime]]]:
+    """(study, plan id) of every plan object, and each readable one's terms and lock time."""
+    keys = []
     plans = []
     for info in ledger.list(ledger_constants.PLANS_PREFIX):
         parts = _plan_parts(info.key)
         if parts is None:
             continue
-        total += 1
+        keys.append(parts)
         study, plan_id = parts
         try:
             record = _record(ledger, info.key)
@@ -97,7 +106,7 @@ def _read_plans(
             _note(unreadable, info, error)
         else:
             plans.append((terms, info.last_modified))
-    return total, plans
+    return keys, plans
 
 
 def _plan_parts(key: str) -> tuple[str, str] | None:
@@ -114,11 +123,43 @@ def _plan_parts(key: str) -> tuple[str, str] | None:
     return study, plan_id
 
 
+def _list_runs(ledger: store.LedgerStore, study: str) -> Folders:
+    """The study's run folders. A key under no run id is not a run's."""
+    prefix = f"{ledger_constants.RUNS_PREFIX}{study}/"
+    folders: Folders = {}
+    for info in ledger.list(prefix):
+        run_id, _, name = info.key.removeprefix(prefix).partition("/")
+        if ledger_constants.RUN_ID_RE.fullmatch(run_id):
+            folders.setdefault(run_id, {})[name] = info
+    return folders
+
+
+def _read_new_records(
+    ledger: store.LedgerStore,
+    folders: Folders,
+    after: datetime,
+    through: datetime,
+    unreadable: dict[str, datetime],
+) -> None:
+    """Read the run records that are new to this run, so that a broken one is found now,
+    with or without a notice to weigh (F16). One written later is the next run's."""
+    for folder in folders.values():
+        for name, read in (("start.json", _record), ("finish.json", _read_finish)):
+            info = folder.get(name)
+            if info is None or not after < info.last_modified <= through:
+                continue
+            try:
+                read(ledger, info.key)
+            except _UNREADABLE as error:
+                _note(unreadable, info, error)
+
+
 def _check_plan(
     ctx: StepContext,
     ledger: store.LedgerStore,
     terms: forward.ForwardTerms,
     locked_at: datetime,
+    folders: Folders,
     unreadable: dict[str, datetime],
 ) -> Found | None:
     """What tonight's run finds for one plan, sending its notice when there is one."""
@@ -130,7 +171,7 @@ def _check_plan(
     # which has already sent this `due`.
     if kind is None or (kind == "due" and ctx.last_session != today - timedelta(days=1)):
         return None
-    runs = _forward_runs(ledger, terms, locked_at, unreadable)
+    runs = _forward_runs(ledger, terms, locked_at, folders, unreadable)
     if any(status == "ok" for status, _ in runs):
         return "done"
     if kind == "overdue":
@@ -160,17 +201,11 @@ def _forward_runs(
     ledger: store.LedgerStore,
     terms: forward.ForwardTerms,
     locked_at: datetime,
+    folders: Folders,
     unreadable: dict[str, datetime],
 ) -> list[tuple[object, date | None]]:
     """(status, eligible_through) of each finished forward run of the plan that started
-    after its lock. `eligible_through` is read from an `incomplete` run only: an `ok` one
-    ends the notices anyway, and an `error` one holds nothing off."""
-    prefix = f"{ledger_constants.RUNS_PREFIX}{terms.study}/"
-    folders: dict[str, dict[str, store.ObjectInfo]] = {}
-    for info in ledger.list(prefix):
-        run_id, _, name = info.key.removeprefix(prefix).partition("/")
-        if ledger_constants.RUN_ID_RE.fullmatch(run_id):
-            folders.setdefault(run_id, {})[name] = info
+    after its lock."""
     found = []
     for folder in folders.values():
         start, finish = folder.get("start.json"), folder.get("finish.json")
@@ -184,14 +219,21 @@ def _forward_runs(
             if finish is None:
                 continue
             reading = finish
-            record = _record(ledger, finish.key)
-            status = record.get("status")
-            through = _eligible_through(record) if status == "incomplete" else None
+            status, through = _read_finish(ledger, finish.key)
         except _UNREADABLE as error:
             _note(unreadable, reading, error)
         else:
             found.append((status, through))
     return found
+
+
+def _read_finish(ledger: store.LedgerStore, key: str) -> tuple[object, date | None]:
+    """(status, eligible_through) of the finish record at `key`. `eligible_through` is read
+    from an `incomplete` run only: an `ok` one ends the notices anyway, and an `error` one
+    holds nothing off."""
+    record = _record(ledger, key)
+    status = record.get("status")
+    return status, _eligible_through(record) if status == "incomplete" else None
 
 
 def _eligible_through(finish: dict[str, Any]) -> date | None:
