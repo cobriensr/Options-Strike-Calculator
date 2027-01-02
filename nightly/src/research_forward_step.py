@@ -12,9 +12,9 @@ the ledger's own forward runs and report use.
 - A forward run of the plan that ended `ok` ends both. Only a run started after the lock
   counts, and no signature is read here: the report verifies them.
 
-A plan or run record that cannot be read makes the step `partial` while it is new, which
-means written since the scheduled run before this one; after that it is only counted. An
-R2 failure propagates, so the step is `failed`.
+A plan or run record that cannot be read makes the step `partial` while it is new to the
+run: written after the 07:15 of the scheduled run before, and not after this run's own.
+Any other run only counts it. An R2 failure propagates, so the step is `failed`.
 
 Of `research_ledger`, the image carries what this imports and no more: never import its
 `records`, `plan`, `family` or `cli` here.
@@ -62,19 +62,20 @@ def run(ctx: StepContext) -> StepResult:
         elif found := _check_plan(ctx, ledger, terms, locked_at, unreadable):
             counts[found] += 1
     counts["unreadable"] = len(unreadable)
-    since = _previous_run(ctx.now_utc)
-    if any(written > since for written in unreadable.values()):
+    after, through = _new_window(ctx.now_utc)
+    if any(after < written <= through for written in unreadable.values()):
         return StepResult("partial", counts, _UNREADABLE_DETAIL)
     return StepResult("ok", counts)
 
 
-def _previous_run(now_utc: datetime) -> datetime:
-    """The scheduled run before this one: the cron slot before the latest one at or before
-    `now_utc`, which is this run's own."""
+def _new_window(now_utc: datetime) -> tuple[datetime, datetime]:
+    """The cron slots of the run before this one and of this one, the last two at or before
+    `now_utc`. An object written between them is new to this run and to no other: one written
+    while this run is going belongs to the next."""
     today = now_utc.astimezone(UTC).date()
     slots = (datetime.combine(today - timedelta(days=back), _RUN_AT) for back in range(8))
     passed = [slot for slot in slots if slot.weekday() in _RUN_WEEKDAYS and slot <= now_utc]
-    return passed[1]
+    return passed[1], passed[0]
 
 
 def _read_plans(
@@ -101,6 +102,7 @@ def _read_plans(
 
 def _plan_parts(key: str) -> tuple[str, str] | None:
     """(study, plan id) of `plans/{study}/{plan_id}.json`; None for any other key."""
+    # A copy of `research_ledger.records._plan_parts` (the image has no `records`): change both.
     study, _, name = key.removeprefix(ledger_constants.PLANS_PREFIX).partition("/")
     plan_id = name.removesuffix(".json")
     if (

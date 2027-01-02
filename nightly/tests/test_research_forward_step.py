@@ -12,8 +12,9 @@ import json
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, time, timedelta
 from time import monotonic
-from typing import Any
+from typing import Any, get_args
 from unittest.mock import create_autospec, patch
+from uuid import uuid4
 
 import boto3
 import pytest
@@ -21,16 +22,17 @@ import sentry_sdk
 from botocore.exceptions import ClientError
 from moto import mock_aws
 from research_ledger import constants as ledger_constants
+from research_ledger import forward
 from research_ledger.store import LedgerStore, LedgerUnavailable
 
 import calendar_nyse
 import main
+import monitoring
 import research_forward_step
 from config import load_settings
 from constants import FORWARD_CHECK_BUDGET_SECONDS, FORWARD_CHECK_STEP_NAME
 from steps import Step, StepContext, StepResult, run_steps
 
-BUCKET = "ledger-test"
 STUDY = "example-study"
 PLAN_KEY = f"{ledger_constants.PLANS_PREFIX}{STUDY}/plan-a.json"
 LOCKED_AT = datetime(2027, 1, 5, 23, 0, tzinfo=UTC)  # a Tuesday, 18:00 in New York
@@ -42,24 +44,25 @@ OVERDUE = "research forward test overdue"
 # --- the rig ---------------------------------------------------------------------------------
 
 
-@pytest.fixture(autouse=True)
-def _isolated_home(
-    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """boto3 reads ~/.aws and may cache under the home dir; keep it off the real one."""
-    home = tmp_path_factory.mktemp("home")
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
+@pytest.fixture(scope="module")
+def s3(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Any]:
+    """One moto and one client for the file: building them for each test was most of its run
+    time. boto3 reads ~/.aws and may cache under the home dir; keep it off the real one."""
+    home = str(tmp_path_factory.mktemp("home"))
+    with pytest.MonkeyPatch.context() as patched, mock_aws():
+        patched.setenv("HOME", home)
+        patched.setenv("USERPROFILE", home)
+        yield boto3.client("s3", region_name="us-east-1")
 
 
 @pytest.fixture
-def ledger(monkeypatch: pytest.MonkeyPatch) -> Iterator[LedgerStore]:
-    with mock_aws():
-        client = boto3.client("s3", region_name="us-east-1")
-        client.create_bucket(Bucket=BUCKET)
-        opened = LedgerStore(client, BUCKET)
-        monkeypatch.setattr("research_ledger.store.open_store", lambda: opened)
-        yield opened
+def ledger(s3: Any, monkeypatch: pytest.MonkeyPatch) -> LedgerStore:
+    """A store on a bucket no other test has written to."""
+    bucket = f"ledger-test-{uuid4().hex}"
+    s3.create_bucket(Bucket=bucket)
+    opened = LedgerStore(s3, bucket)
+    monkeypatch.setattr("research_ledger.store.open_store", lambda: opened)
+    return opened
 
 
 @pytest.fixture
@@ -258,10 +261,11 @@ def test_overdue_is_quiet_while_a_recent_forward_run_covers_the_plan(
 
 
 def test_only_runs_started_after_the_lock_are_read(ledger: LedgerStore, notices) -> None:
+    # The record is broken, so a step that read it would count it as unreadable.
     _plan(ledger)
-    _run(ledger, at=LOCKED_AT - timedelta(hours=1))
+    _put(ledger, _run_key(1, "start.json"), b"{", LOCKED_AT - timedelta(hours=1))
 
-    assert _check(_morning_after(_session(40))).counts == _counts(plans=1, due=1)
+    assert _check(_morning_after(_session(40))) == StepResult("ok", _counts(plans=1, due=1))
     assert _sent(notices) == [(DUE, "plan-a")]
 
 
@@ -379,7 +383,7 @@ def test_a_new_malformed_plan_object_is_partial_and_the_rest_still_checked(
 def test_an_object_with_no_checksum_is_unreadable(ledger: LedgerStore, notices) -> None:
     run_at = _morning_after(_session(40))
     with _as_of(run_at - timedelta(hours=6)):
-        ledger.client.put_object(Bucket=BUCKET, Key=BROKEN_KEY, Body=b"{}")
+        ledger.client.put_object(Bucket=ledger.bucket, Key=BROKEN_KEY, Body=b"{}")
 
     assert _check(run_at).counts == _counts(plans=1, unreadable=1)
 
@@ -389,13 +393,19 @@ def test_an_object_with_no_checksum_is_unreadable(ledger: LedgerStore, notices) 
     [
         # Tuesday's run: the one before it was Saturday 03-13 07:15 UTC.
         pytest.param(datetime(2027, 3, 13, 6, 0), 16, "ok", id="before-saturdays-run"),
+        pytest.param(datetime(2027, 3, 13, 7, 15), 16, "ok", id="at-saturdays-slot"),
         pytest.param(datetime(2027, 3, 13, 8, 0), 16, "partial", id="after-saturdays-run"),
         pytest.param(datetime(2027, 3, 15, 12, 0), 16, "partial", id="monday-for-tuesday"),
         # Wednesday's run: Tuesday 07:15 UTC has already seen Monday's object.
         pytest.param(datetime(2027, 3, 15, 12, 0), 17, "ok", id="monday-for-wednesday"),
+        # Written after Tuesday's 07:15, while that run is still going: Wednesday's run flags
+        # it, so Tuesday's does not.
+        pytest.param(datetime(2027, 3, 16, 7, 15), 16, "partial", id="at-tuesdays-slot"),
+        pytest.param(datetime(2027, 3, 16, 8, 0), 16, "ok", id="during-tuesdays-run"),
+        pytest.param(datetime(2027, 3, 16, 8, 0), 17, "partial", id="tuesday-for-wednesday"),
     ],
 )
-def test_an_old_malformed_object_is_only_counted(
+def test_a_malformed_object_is_partial_on_one_run_only(
     ledger: LedgerStore, notices, written: datetime, run_day: int, status: str
 ) -> None:
     _put(ledger, BROKEN_KEY, b"{", written.replace(tzinfo=UTC))
@@ -468,9 +478,8 @@ def test_an_r2_outage_fails_the_step(
         monkeypatch.setattr("research_ledger.store.open_store", _no_store)
     else:
         monkeypatch.setattr(ledger.client, failing, _refuse)
-    monkeypatch.setattr(
-        sentry_sdk, "capture_exception", create_autospec(sentry_sdk.capture_exception)
-    )
+    captured = create_autospec(sentry_sdk.capture_exception)
+    monkeypatch.setattr(sentry_sdk, "capture_exception", captured)
     run_at = _morning_after(_session(40))
 
     (outcome,) = run_steps(
@@ -484,7 +493,14 @@ def test_an_r2_outage_fails_the_step(
     )
 
     assert (outcome.status, outcome.error) == ("failed", "LedgerUnavailable")
+    captured.assert_called_once()
     assert _sent(notices) == []
+
+
+def test_the_notice_kinds_are_the_ones_the_rule_returns() -> None:
+    # monitoring spells the kinds again; one added on one side only is a KeyError at 07:15.
+    kinds = get_args(forward.Notice)
+    assert get_args(monitoring.ForwardNotice) == kinds == tuple(monitoring._FORWARD_NOTICES)
 
 
 def test_the_previous_run_is_read_from_the_same_schedule_as_the_cron() -> None:
