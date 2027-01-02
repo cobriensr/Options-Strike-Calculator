@@ -139,7 +139,7 @@ For each strike or note not reported before, and once for the revert, it:
 - `## Steps`:
   1. Confirm the two counted gates from their ledger lines against "The rule", labels included. Confirm that `done/` holds no `*-app-lane-first-week.md`: once that check has decided, whatever it decided (keep, lower the lane or revert), the owner's go here has ended. If either fails, tell the owner and stop.
   2. `git fetch origin`, then run the revert check that the file gives as a ready-to-paste loop. For each commit in turn, run `git merge-tree --write-tree --name-only --merge-base=<c> <tip> <c>^` with git's default strategy, building each `<tip>` with `git commit-tree`. This is the same way this spec's numbers were made. Nothing outside the parent spec and `scripts/README.md` may conflict. Keep the conflicted versions of those two files that the loop writes (`git show <tree>:<path>`): step 5 needs them.
-  3. If that holds, in a new worktree off `origin/main`, run `git revert -X ours --no-edit 9ad20c61a 870ea1a29 239fcacac` and push it as one push. If step 2 found another path, or git stops with "nothing to commit", do a plain `git revert --no-edit` of the three instead. Resolve the conflicts by hand, run `npm run review -- --full`, then push.
+  3. If that holds, in a new worktree off `origin/main`, run `git revert -X ours --no-edit 9ad20c61a 870ea1a29 239fcacac` and push it as one push. If git stops partway ("nothing to commit", or a conflict), run `git revert --abort` first: the reverts before it are already committed, and the abort puts the branch back at `origin/main`. Then, or at once when step 2 found another path, do a plain `git revert --no-edit` of the three. Resolve the conflicts by hand, run `npm run review -- --full`, then push.
   4. Tell the owner: what was reverted, when, and the two counted gates.
   5. Fix the docs `-X ours` kept. The conflict markers kept in step 2 show exactly the hunks where `-X ours` kept `main`'s text: take the revert side of each by hand. Don't go by a diff against `239fcacac^`, which also shows later edits and the alert's own text. Run a plain `npm run review` (`scripts/README.md` is `guarded`), commit, then push.
   6. Tell the owner that worktrees branched before the revert keep the lane until they rebase onto it (parent decision 2). Strikes from them still reach the owner as strike files, but never a second revert.
@@ -173,7 +173,7 @@ A clean merge isn't enough: after a revert the alert must still load and work. T
 
 1. The revert check from the revert file's step 2 shows no conflict outside the parent spec and `scripts/README.md`.
 2. The `-X ours` chain reverts all three commits with no conflict.
-3. The `-X ours` result's `scripts/` is exported with `git archive` into a fresh scratch folder (no worktree). There, `scripts/_lib/review-gate-strikes.mjs` loads in `node`, `node --check scripts/review-gate.mjs` passes, and the module's own test file passes when run against that folder.
+3. The `-X ours` result's `scripts/` is exported with `git archive` into a fresh scratch folder (no worktree). There, `node scripts/review-gate.mjs` with no arguments exits 2 with its usage line, which proves the CLI and every module it imports load, and the module's own test file passes when run against that folder. (`node --check` would not do: it parses a file without loading its imports.)
 
 ## Data-rule run
 
