@@ -2,12 +2,9 @@
 
 **Goal:** a slow database can no longer store one analysis as several rows, and an analysis that was saved is rarely reported as not saved.
 
-**Status:** the owner approved the fix on 2027-01-01 ("Build both"): this one second, after the Sentry capture fix. The build waits for two things to be on `main`:
+**Status:** the owner approved the fix on 2027-01-01 ("Build both"): this one second, after the Sentry capture fix. The capture fix has been on `main` since 2027-01-01 (`2caff37a0`, the owner's go to land it before the repair). The build now waits for one thing: **the whole analyze repair branch** (`fix/analyze-response-repair`) on `main`, because it changes the same save loop.
 
-- **The analyze repair branch** (`fix/analyze-response-repair`), all of it, because it changes the same save loop.
-- **The Sentry capture fix** (`fix/sentry-capture-hold`), by the owner's order.
-
-`2027-01-01-review-chain-design.md` waits for the repair branch too, and also edits `db-analyses.ts` and its tests, in other functions. By default this one goes first, because it is smaller. Whichever lands second rebases before its owner read, so nothing is read twice.
+The review chain (`2027-01-01-review-chain-design.md`) is being built now and also edits `db-analyses.ts` and its tests, in other functions. This one rebases onto it before its owner read, so nothing is read twice.
 
 What this doc says about that branch's Task 10 comes from its plan, because Task 10 isn't built yet: re-read the landed save code before building.
 
