@@ -129,7 +129,8 @@ Files:
   section is rewritten. The check that `tod` is a known value stays; `mode` gets the same check,
   because an unknown mode would silently score 0.
 - `scripts/backfill-takeit-scores.mjs`: drops `loadTakeitWeightsOrAbort` and the argument it passed
-  on. The script stays unused (owner, 2026-12-20).
+  on, and gets its database client from `getDb`. It is run by hand only, for fires with no Take-It value,
+  and now scores them with the same formula as the live cron.
 - Comments with the same false belief: the weights block in `api/cron/detect-lottery-fires.ts`, the
   header of `api/_lib/lottery-weights-loader.ts`, and the "Refit" section of `nightly/README.md` (not
   a watch path). They say the `takeit` pointer is no longer read by a scorer.
