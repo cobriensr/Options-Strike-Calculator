@@ -644,6 +644,7 @@ def forward_candidates(ledger_store, locked: LockedPlan, locked_at: datetime) ->
      - An older unreadable object is only counted in `unreadable`. Objects are write-once, so it would otherwise mail a warning every night for good.
      - `ok` otherwise;
      - `LedgerUnavailable` is raised, so the runner marks the step `failed`.
+     - As built (2027-01-01, the owner's decision after the final review): the F16 check reads each night's new run records for every study with a live plan, whether or not a notice is due.
   8. No signature is verified here (F11): a notice is advisory, and the report checks signatures.
 - **`monitoring.report_forward(kind, *, study, plan_id, eligible, n_sessions)`** follows `report_refit`'s closed-title pattern:
   - **titles:** `"research forward test due"` (warning) and `"research forward test overdue"` (error);
