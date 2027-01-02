@@ -920,10 +920,10 @@ const wrappedCron = withCronInstrumentation(
     if (liveNoPick.length > 0) reportNoPickDates(liveNoPick, mode);
     if (rebuiltNoPick.length > 0) reportNoPickDates(rebuiltNoPick, 'date');
 
-    // The run's summary is a warning when a dark-pool read, a 10:00 CT read or
-    // the check of the earlier days failed (the status is then `partial`); the
-    // failure itself is logged, and captured unless it is a Neon blip, as it
-    // happens.
+    // The run's summary is a warning when a dark-pool read, a read behind
+    // `morningReadOk` (a 10:00 CT group, or the IV monitor's) or the check of
+    // the earlier days failed (the status is then `partial`); the failure
+    // itself is logged, and captured unless it is a Neon blip, as it happens.
     const readFailed =
       dpReadFailedDates.length > 0 ||
       morningReadFailedDates.length > 0 ||
@@ -946,12 +946,12 @@ const wrappedCron = withCronInstrumentation(
 
     // Every date failing is 'error' (red Sentry monitor), not 'partial'; no
     // dates to process is 'success'. A no-pick date is a data state, not a
-    // failure, so it never moves the status. A dark-pool read or a 10:00 CT
-    // read that failed does, and so does a failed check of the earlier days
-    // (today was still built): the row was written, so it is not an `errors`
-    // count (one date of one would read as a failed write, and `error`), and
-    // it is set here, by hand, to lower a success to 'partial' and never to
-    // lift an 'error'.
+    // failure, so it never moves the status. A dark-pool read or a read behind
+    // `morningReadOk` (a 10:00 CT group, or the IV monitor's) that failed does,
+    // and so does a failed check of the earlier days (today was still built):
+    // the row was written, so it is not an `errors` count (one date of one
+    // would read as a failed write, and `error`), and it is set here, by hand,
+    // to lower a success to 'partial' and never to lift an 'error'.
     //
     // A daily run exists for today: when its build failed, the run is 'error'
     // even if the earlier days it also rebuilt succeeded. Counted over every
@@ -985,7 +985,7 @@ const wrappedCron = withCronInstrumentation(
         // The dates whose dark-pool read, or check of the day, failed; why the
         // status is 'partial' with no errors.
         dpReadFailed: dpReadFailedDates,
-        // The dates written with a 10:00 CT feature group unset because its
+        // The dates written with a `morningReadOk` group unset because its
         // read failed; another reason the status is 'partial' with no
         // errors. Inside `meta` in Axiom, like dpKept.
         morningReadFailed: morningReadFailedDates,

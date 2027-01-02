@@ -435,7 +435,7 @@ describe('engineerMonitorFeatures', () => {
       expect(features.iv_spike_count).toBe(0);
     });
 
-    it('counts iv spikes where vol jumped >= IV_JUMP_MIN with SPX < 5 pts', async () => {
+    it('counts iv spikes where vol jumped >= IV_JUMP_MIN and the stored price moved under 5', async () => {
       // Spike at index 5: vol[5] - vol[0] >= IV_JUMP_MIN (0.01)
       const ivRows = withReadings(minutes(570, 959), [
         makeIvRow(570, 0.2, 6600),
@@ -443,7 +443,7 @@ describe('engineerMonitorFeatures', () => {
         makeIvRow(572, 0.2, 6600),
         makeIvRow(573, 0.2, 6601),
         makeIvRow(574, 0.2, 6601),
-        makeIvRow(575, 0.24, 6602), // +0.04 vol, +2 pts SPX → spike
+        makeIvRow(575, 0.24, 6602), // +0.04 vol, price +2 → spike
         makeIvRow(576, 0.25, 6602), // +0.05 from [1], +2 → spike
       ]);
       const mockSql = vi.fn();
@@ -456,10 +456,10 @@ describe('engineerMonitorFeatures', () => {
       expect(features.iv_spike_count).toBe(2);
     });
 
-    it('excludes vol jump when SPX moved >= 5 pts', async () => {
-      // Vol jumps but SPX also moves >= 5 pts → not a spike
+    it('excludes vol jump when the stored price moved 5 or more', async () => {
+      // Vol jumps but the stored price moved 5 or more → not a spike
       const ivRows = withReadings(minutes(570, 959), [
-        makeIvRow(575, 0.24, 6606), // +0.04 vol, +6 pts SPX → excluded
+        makeIvRow(575, 0.24, 6606), // +0.04 vol, price +6 → excluded
       ]);
       const mockSql = vi.fn();
       mockSql.mockResolvedValueOnce(ivRows);
@@ -487,7 +487,7 @@ describe('engineerMonitorFeatures', () => {
       expect(features.iv_spike_count).toBeUndefined();
     });
 
-    /** Six rows: five flat at 0.2, then index 5 jumps to 0.24 (SPX +2). */
+    /** Six rows: five flat at 0.2, then index 5 jumps to 0.24 (price +2). */
     function spikeRows(): IvRow[] {
       return [
         makeIvRow(570, 0.2, 6600),
@@ -1170,7 +1170,7 @@ describe('engineerMonitorFeatures', () => {
       const ivRows = withReadings(minutes(570, 959, 0.22, 6601), [
         makeIvRow(570, 0.22, 6600), // open
         makeIvRow(590, 0.22, 6602),
-        makeIvRow(595, 0.26, 6603), // +0.04 vol, +1 SPX → spike
+        makeIvRow(595, 0.26, 6603), // +0.04 vol, price +1 → spike
         makeIvRow(630, 0.24, 6605), // T2 reading
         makeIvRow(870, 0.2, 6610), // crush start
         makeIvRow(960, 0.14, 6615), // last (close)
@@ -1207,7 +1207,7 @@ describe('engineerMonitorFeatures', () => {
       // Spikes detected with IV_JUMP_MIN=0.01 (lowered 2026-04-07):
       //   595 against 590: vol 0.26-0.22=0.04 ≥ 0.01, price 6603-6602=1 < 5 ✓
       //   630 against 625: vol 0.24-0.22=0.02 ≥ 0.01, price 6605-6601=4 < 5 ✓
-      // 875 climbs back 0.02 from the 870 dip, but SPX moved 9 points.
+      // 875 climbs back 0.02 from the 870 dip, but the price moved 9.
       expect(features.iv_spike_count).toBe(2);
 
       // PCR features
