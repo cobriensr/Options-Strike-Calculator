@@ -662,7 +662,7 @@ Measures: premium, contracts, prints, and Σ size × delta × 100. Every tide in
 - **Logged fires (headline where they exist).** These are the `market_alerts` rows of types `ratio_roc` and `ratio_surge`, read once in daytime by `alerts.py pull-logged` (read-only) into a local, gitignored parquet. They are what the owner actually saw. The live reading differs from a rebuild on final data in four ways:
   - `fetchLatestFlowTick` takes the newest non-null tick, which can be the minute still forming;
   - the cron runs after `cronJitter`;
-  - `detectRatioROC` compares with the last stored row older than `NOW()` − 30 s, and `detectRatioSurge` with the row at `NOW()` − 5 minutes, both by wall clock;
+  - `detectRatioROC` compares with the last stored row older than `NOW()` − 30 s, and `detectRatioSurge` with the row at `NOW()` − 5 minutes, both by wall clock, and from 2027-01-01 within the age limits under "Rule versions";
   - `/net-flow/expiry` is on the `unusual-whales-api` skill's "suspect, restates" list.
 - **Rebuilt fires.** Rebuild `ratio_roc` and `ratio_surge` minute by minute from REST `net-flow/expiry`, the alerts' own input, with the tape's better 0DTE index variant as a cross-check. The rebuild covers the months before logging began, and it gives the alternatives below a like-for-like baseline. The port:
   - **Thresholds:** those in `api/_lib/alert-thresholds.ts`: `RATIO_ROC_MIN_DELTA` 2.0, `RATIO_ROC_PREMIUM_MIN` $500k, `RATIO_LOOKBACK_MINUTES` 5, `RATIO_DELTA_MIN` 0.7 and `RATIO_PREMIUM_MIN` $1M.
