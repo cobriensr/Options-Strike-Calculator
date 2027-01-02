@@ -584,6 +584,9 @@ V1_TICKER_WEIGHTS: Final = {
     "DELL": 5,
     "SLV": 5,
 }
+# ($ entry price <= threshold, points). The first step that holds wins, and a
+# price above the last one adds 0.
+V1_PRICE_THRESHOLDS: Final = ((0.5, 5), (1.0, 3))
 _V1_MODE_WEIGHTS: Final = {
     "A_intraday_0DTE": 5,
     "B_multi_day_DTE1_3": 0,
@@ -613,7 +616,11 @@ def _lottery_v1_score(rows: pd.DataFrame) -> pd.Series:
     score = (
         rows["underlying_symbol"].map(V1_TICKER_WEIGHTS).fillna(0)
         + _v1_points(rows["mode"], _V1_MODE_WEIGHTS)
-        + np.select([price <= 0.5, price <= 1.0], [5, 3], default=0)
+        + np.select(
+            [price <= threshold for threshold, _ in V1_PRICE_THRESHOLDS],
+            [points for _, points in V1_PRICE_THRESHOLDS],
+            default=0,
+        )
         + _v1_points(rows["tod"], _V1_TOD_WEIGHTS)
         + _v1_points(rows["option_type"], _V1_OPTION_TYPE_WEIGHTS)
     )

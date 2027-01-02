@@ -175,7 +175,8 @@ Tests, by behavior:
 A miss means revert. There is no second check of predicted against won: once the live input equals the
 formula, the live score is the one measured above, and one session is too few to say more.
 
-**Roll back:** `git revert`, the Phase 2 commit first (its test reads Phase 1's fixture), then Phase 1's.
+**Roll back:** `git revert` this change's code commits newest first: the review follow-ups, then Phase 2's,
+then Phase 1's. The follow-ups edit lines the first two added, and Python's test reads Phase 1's fixture.
 Fires scored between the deploy and the revert keep their values. The panel uses them for that day only,
 and the drift report for 30 days.
 

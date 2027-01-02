@@ -9,7 +9,9 @@ For each alert type:
 3. Walk-forward CV (5 time-ordered folds) → honest OOF AUC + Brier.
 4. Final model = XGBoost trained on the first 80% of time-sorted data;
    isotonic regression calibrator fit on the last 20%.
-5. Compare OOF AUC to the existing heuristic `score` column's OOF AUC.
+5. Compare OOF AUC to the existing heuristic `score` column's OOF AUC. For
+   lottery that column is the V1 formula the builder computes, not the score the
+   feed shows.
 6. Emit reliability curve, ROC curve, feature-importance plot, and metrics JSON
    to ml/findings/takeit-v1-{today}/.
 
@@ -361,7 +363,8 @@ def train_one_alert_type(
     )
 
     # Walk-forward CV for honest OOF metrics on the full feature set (including
-    # the existing heuristic `score` column).
+    # the existing heuristic `score` column, which for lottery is the V1 formula,
+    # not the score the feed shows).
     oof_preds, oof_mask, fold_metrics = walk_forward_cv(X, y)
     oof_auc = float(roc_auc_score(y[oof_mask], oof_preds[oof_mask]))
     oof_brier = float(brier_score_loss(y[oof_mask], oof_preds[oof_mask]))
@@ -372,6 +375,8 @@ def train_one_alert_type(
     # Walk-forward CV WITHOUT the `score` column — honest comparison of new
     # Phase 1 features vs the existing heuristic. If `oof_auc_no_score` matches
     # `heuristic_oof_auc` closely, the new features add nothing on their own.
+    # For lottery the heuristic is the V1 formula, so a lift over it is not a
+    # lift over the score the feed shows.
     if "score" in X.columns:
         X_no_score = X.drop(columns=["score"])
         oof_preds_no_score, oof_mask_no_score, _ = walk_forward_cv(X_no_score, y)

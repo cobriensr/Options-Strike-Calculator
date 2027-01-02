@@ -1517,6 +1517,11 @@ def test_takeit_ticker_table_is_the_one_the_fixture_was_written_from() -> None:
     ), MODEL_DEPENDS_ON_IT
 
 
+def test_takeit_price_steps_are_the_ones_the_fixture_was_written_from() -> None:
+    steps = [list(step) for step in build_training_set.V1_PRICE_THRESHOLDS]
+    assert steps == TAKEIT_SCORE_FIXTURE["price_thresholds"], MODEL_DEPENDS_ON_IT
+
+
 def test_lottery_training_score_matches_every_fixture_case() -> None:
     cases = TAKEIT_SCORE_FIXTURE["cases"]
     got = _lottery_scores(cases)
