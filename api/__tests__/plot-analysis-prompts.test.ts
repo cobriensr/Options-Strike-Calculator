@@ -1475,9 +1475,11 @@ describe('plot-analysis-prompts.ts', () => {
       expect(iv).toContain(
         `at least ${ALERT_THRESHOLDS.IV_JUMP_MIN * 100} vol point (${ALERT_THRESHOLDS.IV_JUMP_MIN}) above`,
       );
+      // The stored price is SPY's, so the test never reached its size in SPX.
       expect(iv).toContain(
-        `unless SPX was ${ALERT_THRESHOLDS.IV_PRICE_MAX_MOVE} points or more`,
+        `left out if the price had moved ${ALERT_THRESHOLDS.IV_PRICE_MAX_MOVE} or more, but the stored price is SPY's`,
       );
+      expect(iv).toContain('about 50 SPX points and it left out none');
     });
 
     // Missing readings take comparisons away, so the put/call counts of a day

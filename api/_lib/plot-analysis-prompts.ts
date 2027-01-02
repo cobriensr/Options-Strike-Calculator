@@ -86,7 +86,7 @@ IV_PCR_FEATURES (end-of-day figures and the retired IV monitor, so no ML model r
   iv_max — Peak IV during the session.
   iv_range — IV high minus low. Wide range = volatile IV regime.
   iv_crush_rate — Rate of IV decline from peak. Fast crush = favorable for premium sellers.
-  iv_spike_count — Counts readings, not separate spikes: the day's readings (about one a minute) with IV at least 1 vol point (0.01) above the one five readings earlier, about five minutes when none is missing, unless SPX was 5 points or more from its price then. One jump that holds counts about five times.
+  iv_spike_count — Counts readings, not separate spikes: the day's readings (about one a minute) with IV at least 1 vol point (0.01) above the one five readings earlier, about five minutes when none is missing. A reading was to be left out if the price had moved 5 or more, but the stored price is SPY's, so that is about 50 SPX points and it left out none. One jump that holds counts about five times.
   iv_at_t2 — IV level at checkpoint 2 (mid-morning). Retired (source stopped 2026-04-30).
   pcr_max, pcr_min, pcr_range, pcr_spike_count — The same four put/call ratio figures over every reading of the day, known only after the close. The spike count again counts readings, not separate spikes. A day with long gaps in its readings usually counts low here too, so a low count does not show a calm day.
   Every IV column comes from the IV monitor, which has had no writer since 2026-04-30, so it has values only up to then. Apart from the two morning values, the IV figures cover the whole session.

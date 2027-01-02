@@ -61,6 +61,7 @@ interface RatioReading {
   absNpp: number;
   absNcp: number;
   ratio: number | null;
+  /** UW's `underlying_price`. Despite the name, UW sends SPY's price here. */
   spxPrice: number;
 }
 

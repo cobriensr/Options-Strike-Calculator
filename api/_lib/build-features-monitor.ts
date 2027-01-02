@@ -116,8 +116,9 @@ export function coversSession(
 /**
  * Count the readings whose IV rose by ALERT_THRESHOLDS.IV_JUMP_MIN or more
  * from the reading five rows before (about five minutes when none is missing),
- * unless SPX moved IV_PRICE_MAX_MOVE points or more. One jump that holds counts
- * about five times.
+ * unless the stored price moved IV_PRICE_MAX_MOVE or more. The price stored in
+ * `spx_price` is SPY's, not SPX's, so that is about ten times as many SPX
+ * points. One jump that holds counts about five times.
  *
  * Comparing by rows, not by the clock, is deliberate, not a bug (owner,
  * 2027-01-01). By the clock no stored IV day changes, and the put/call count
@@ -135,7 +136,8 @@ function countIvSpikes(rows: IvRow[]): number {
     const ivDelta = current - prev;
     if (ivDelta < ALERT_THRESHOLDS.IV_JUMP_MIN) continue;
 
-    // Check SPX didn't move much (informed positioning, not reaction)
+    // Check the price didn't move much (informed positioning, not reaction).
+    // `spx_price` holds SPY's price, so this is SPY dollars, not SPX points.
     const curPrice = num(rows[i]!.spx_price);
     const prevPrice = num(rows[i - 5]!.spx_price);
     if (

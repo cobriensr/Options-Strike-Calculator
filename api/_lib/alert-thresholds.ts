@@ -14,7 +14,9 @@ export const ALERT_THRESHOLDS = {
    *  point floor (0.03) only fired during shock events (SVB-type)
    *  and was silent on normally volatile 0DTE days. */
   IV_JUMP_MIN: 0.01,
-  /** Max SPX price change (points) for IV spike to qualify */
+  /** Max price change for IV spike to qualify. Meant as SPX points; the stored
+   *  rows it is applied to (`iv_monitor.spx_price`) hold SPY dollars, so 5 is
+   *  about 50 SPX points. */
   IV_PRICE_MAX_MOVE: 5,
   /** Lookback window for IV comparison (minutes) */
   IV_LOOKBACK_MINUTES: 5,
