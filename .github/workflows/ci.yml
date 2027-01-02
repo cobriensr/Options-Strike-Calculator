@@ -180,6 +180,10 @@ jobs:
               - 'api/__tests__/fixtures/lottery-score-parity-alt.json'
               - 'api/_lib/lottery-inversion-bonus.ts'
               - 'api/lottery-finder.ts'
+              # ml/tests/test_takeit_build_training_set.py holds the training
+              # set's lottery `score` formula to this fixture, which the api
+              # tests hold the live Take-It input to.
+              - 'api/__tests__/fixtures/takeit-lottery-score.json'
               # scripts/test_streaming_parity_fixture.py reads this fixture.
               - 'api/__tests__/fixtures/lottery-streaming-parity.json'
               # scripts/test_enrich_lottery_outcomes.py (the Scripts tests step)

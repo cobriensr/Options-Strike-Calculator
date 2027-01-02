@@ -34,6 +34,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Final, Literal
 
+import numpy as np
 import pandas as pd
 import psycopg2
 
@@ -560,6 +561,65 @@ def add_label(df: pd.DataFrame, threshold_pct: float) -> pd.DataFrame:
     return out
 
 
+# ── The lottery model's `score` input ────────────────────────────────────────
+
+# The V1 lottery score, which the live Take-It lottery model was trained on. It
+# mirrors computeLotteryScore in api/_lib/lottery-score-weights.ts, and
+# api/__tests__/fixtures/takeit-lottery-score.json holds the two together.
+# FROZEN: change it only with a retrain.
+V1_TICKER_WEIGHTS: Final = {
+    "RKLB": 10,
+    "SNDK": 10,
+    "CVNA": 10,
+    "AAOI": 10,
+    "USAR": 10,
+    "BA": 7,
+    "RDDT": 7,
+    "XOM": 7,
+    "APP": 7,
+    "WMT": 7,
+    "SNOW": 5,
+    "TSM": 5,
+    "SOUN": 5,
+    "DELL": 5,
+    "SLV": 5,
+}
+_V1_MODE_WEIGHTS: Final = {
+    "A_intraday_0DTE": 5,
+    "B_multi_day_DTE1_3": 0,
+    "OUT_OF_UNIVERSE": 0,
+}
+_V1_TOD_WEIGHTS: Final = {"AM_open": 3, "MID": 2, "LUNCH": 0, "PM": 0}
+_V1_OPTION_TYPE_WEIGHTS: Final = {"C": 2, "P": 0}
+
+
+def _v1_points(values: pd.Series, weights: dict[str, int]) -> pd.Series:
+    points = values.map(weights)
+    if points.isna().any():
+        unknown = sorted({str(value) for value in values[points.isna()]})
+        raise ValueError(f"unknown {values.name} on a lottery row: {unknown}")
+    return points
+
+
+def _lottery_v1_score(rows: pd.DataFrame) -> pd.Series:
+    """The `score` of each lottery row, computed from its other columns.
+
+    Never the stored `score`: since May 2026 that column has held the feed's V2
+    score, which is null for a fire against the ticker's flow or past 3 DTE.
+    """
+    price = pd.to_numeric(rows["entry_price"])
+    if price.isna().any():
+        raise ValueError("entry_price is missing on a lottery row")
+    score = (
+        rows["underlying_symbol"].map(V1_TICKER_WEIGHTS).fillna(0)
+        + _v1_points(rows["mode"], _V1_MODE_WEIGHTS)
+        + np.select([price <= 0.5, price <= 1.0], [5, 3], default=0)
+        + _v1_points(rows["tod"], _V1_TOD_WEIGHTS)
+        + _v1_points(rows["option_type"], _V1_OPTION_TYPE_WEIGHTS)
+    )
+    return score.astype("int64")
+
+
 # ── Top-level pipelines ──────────────────────────────────────────────────────
 
 
@@ -631,10 +691,12 @@ def build_lottery_from_raw(
     """Public pipeline: lottery raw frame + silentboom raw frame -> labeled features.
 
     Both inputs must already have `fire_time` set (load_lottery/load_silentboom rename).
+    The `score` of the output replaces the input's (see _lottery_v1_score).
     """
     feat = derive_common_features(
         lot_raw, spot_col="spot_at_first", ask_pct_col="trigger_ask_pct"
     )
+    feat["score"] = _lottery_v1_score(feat)
     feat = add_burst_storm(feat)
     feat = add_cofire_flag(feat, sb_raw, "silent_boom_cofire_within_5min")
     feat = add_cofire_diff_chain_flag(

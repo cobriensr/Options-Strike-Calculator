@@ -5,7 +5,9 @@ Spec: docs/superpowers/specs/alert-takeit-score-2026-05-16.md
 
 from __future__ import annotations
 
+import json
 from datetime import date as date_type
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -1454,3 +1456,130 @@ def test_no_realized_columns_leak_into_feature_set() -> None:
             assert forbidden not in df.columns, (
                 f"leaked outcome column {forbidden}; only peak_ceiling_pct (label) is allowed"
             )
+
+
+# ── The Take-It lottery score input ──────────────────────────────────────────
+
+# Made-up fires with the score of each, written out by hand. The TypeScript
+# tests score the same file, so the two languages hold each other.
+TAKEIT_SCORE_FIXTURE = json.loads(
+    (
+        Path(__file__).resolve().parents[2]
+        / "api/__tests__/fixtures/takeit-lottery-score.json"
+    ).read_text(encoding="utf-8")
+)
+MODEL_DEPENDS_ON_IT = (
+    "The live Take-It lottery model was trained on this formula. "
+    "Change it only with a retrain."
+)
+# TSM + intraday 0DTE + $0.40 + AM_open + call = 5 + 5 + 5 + 3 + 2.
+TSM_CALL = ["TSM", "A_intraday_0DTE", 0.4, "AM_open", "C", 20]
+
+
+def _lottery_scores(cases: list[list], stored: int | None = None) -> list[int]:
+    """Build the training rows of `cases` and return their `score`, in case order.
+
+    `stored` is what the database's own `score` column holds on every row.
+    """
+    rows = []
+    for i, (ticker, mode, entry_price, tod, option_type, _score) in enumerate(cases):
+        row = _lot_row(
+            id_=i,
+            fire_time="2026-04-01 14:30:00+00:00",
+            chain=f"CHAIN_{i}",
+            underlying=ticker,
+            option_type=option_type,
+            strike=100,
+            spot=100,
+        )
+        row.update(mode=mode, entry_price=entry_price, tod=tod, score=stored)
+        rows.append(row)
+    sb_raw = pd.DataFrame(
+        [
+            _sb_row(
+                id_=1,
+                fire_time="2026-04-01 14:30:00+00:00",
+                chain="OTHER",
+                underlying="OTHER",
+                option_type="C",
+                strike=100,
+                spot=100,
+            )
+        ]
+    )
+    out = build_lottery_from_raw(pd.DataFrame(rows), sb_raw, WIN_LABEL_THRESHOLD_PCT)
+    return out.set_index("id")["score"].loc[list(range(len(cases)))].tolist()
+
+
+def test_takeit_ticker_table_is_the_one_the_fixture_was_written_from() -> None:
+    assert (
+        build_training_set.V1_TICKER_WEIGHTS == TAKEIT_SCORE_FIXTURE["ticker_weights"]
+    ), MODEL_DEPENDS_ON_IT
+
+
+def test_lottery_training_score_matches_every_fixture_case() -> None:
+    cases = TAKEIT_SCORE_FIXTURE["cases"]
+    got = _lottery_scores(cases)
+    wrong = [
+        (case, score)
+        for case, score in zip(cases, got, strict=True)
+        if score != case[-1]
+    ]
+    assert wrong == [], MODEL_DEPENDS_ON_IT
+
+
+@pytest.mark.parametrize("stored", [None, 99])
+def test_lottery_training_score_is_not_the_stored_column(stored: int | None) -> None:
+    # The stored column holds the feed's V2 score, which is null for a fire
+    # against the ticker's flow.
+    assert _lottery_scores([TSM_CALL], stored=stored) == [20]
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("mode", "legacy_mode"),
+        ("mode", None),
+        ("tod", "NIGHT"),
+        ("option_type", "X"),
+        ("entry_price", None),
+    ],
+)
+def test_lottery_training_score_raises_on_a_value_it_does_not_know(
+    column: str, value: str | None
+) -> None:
+    case = dict(zip(TAKEIT_SCORE_FIXTURE["columns"], TSM_CALL, strict=True))
+    case[column] = value
+    with pytest.raises(ValueError, match=column):
+        _lottery_scores([list(case.values())])
+
+
+def test_silentboom_training_score_stays_the_stored_column() -> None:
+    sb_raw = pd.DataFrame(
+        [
+            _sb_row(
+                id_=10,
+                fire_time="2026-04-01 14:30:00+00:00",
+                chain="Y",
+                underlying="SPY",
+                option_type="C",
+                strike=500,
+                spot=500,
+            )
+        ]
+    )
+    lot_raw = pd.DataFrame(
+        [
+            _lot_row(
+                id_=1,
+                fire_time="2026-04-01 14:30:00+00:00",
+                chain="X",
+                underlying="SPY",
+                option_type="C",
+                strike=500,
+                spot=500,
+            )
+        ]
+    )
+    out = build_silentboom_from_raw(sb_raw, lot_raw, WIN_LABEL_THRESHOLD_PCT)
+    assert out["score"].tolist() == [6]
