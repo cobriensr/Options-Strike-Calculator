@@ -95,9 +95,8 @@ export function lotteryScoreTier(score: number | null): LotteryScoreTier {
 }
 
 /**
- * Compute the integer score for a fire. Returns `null` when any input
- * needed to score deterministically is missing (caller should treat
- * null as Tier 3 in the UI but still surface the fire).
+ * Compute the integer score for a fire. It always returns a number: a ticker,
+ * mode or tod with no weight adds 0, as does a price above the last step.
  */
 export function computeLotteryScore(args: {
   ticker: string;

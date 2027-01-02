@@ -6,6 +6,7 @@ import { describe, it, expect } from 'vitest';
 import type { LotteryMode, TimeOfDay } from '../_lib/lottery-finder.js';
 import {
   computeLotteryScore,
+  LOTTERY_PRICE_THRESHOLDS,
   LOTTERY_TICKER_WEIGHTS,
 } from '../_lib/lottery-score-weights.js';
 import { TimeOfDaySchema } from '../_lib/lottery-weights-schema.js';
@@ -282,7 +283,11 @@ describe('the Take-It input score: the formula the model was trained on', () => 
       new URL('./fixtures/takeit-lottery-score.json', import.meta.url),
       'utf8',
     ),
-  ) as { ticker_weights: Record<string, number>; cases: FixtureCase[] };
+  ) as {
+    ticker_weights: Record<string, number>;
+    price_thresholds: [threshold: number, points: number][];
+    cases: FixtureCase[];
+  };
 
   const MODEL_DEPENDS_ON_IT =
     'The live Take-It lottery model was trained on this formula: change it only together with a new model.';
@@ -298,6 +303,12 @@ describe('the Take-It input score: the formula the model was trained on', () => 
   it('keeps the ticker table the fixture was written from', () => {
     expect(LOTTERY_TICKER_WEIGHTS, MODEL_DEPENDS_ON_IT).toEqual(
       fixture.ticker_weights,
+    );
+  });
+
+  it('keeps the price steps the fixture was written from', () => {
+    expect(LOTTERY_PRICE_THRESHOLDS, MODEL_DEPENDS_ON_IT).toEqual(
+      fixture.price_thresholds,
     );
   });
 
@@ -324,6 +335,12 @@ describe('the Take-It input score: the formula the model was trained on', () => 
       }
     }
     expect(missing).toEqual([]);
+
+    // The cheapest and the dearest fire sit far outside the two steps, so a
+    // step added at either end of the price range moves one of their scores.
+    const prices = fixture.cases.map(([, , price]) => price);
+    expect(Math.min(...prices)).toBeLessThanOrEqual(0.01);
+    expect(Math.max(...prices)).toBeGreaterThanOrEqual(50);
 
     const tickers = new Set(fixture.cases.map(([ticker]) => ticker));
     const inTable = Object.keys(fixture.ticker_weights);

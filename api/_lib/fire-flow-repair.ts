@@ -285,10 +285,13 @@ export interface FlowRepairCounts {
   /** Planned rows still NULL after the write (a guard held them back). */
   notWritten: number;
   /**
-   * Lottery rows that went from score NULL to a score. Take-It
-   * (`takeit_prob`, `takeit_features`, `takeit_model_version`) and a co-firing
-   * neighbour's `cluster_bonus` were computed when this row's score was NULL and
-   * are left as they were: this count is exactly the rows they are stale for.
+   * Lottery rows that went from score NULL to a score. A co-firing neighbour's
+   * `cluster_bonus` was computed when this row's score was NULL and is left as
+   * it was: this count is exactly the rows it is stale for. Take-It
+   * (`takeit_prob`, `takeit_features`, `takeit_model_version`) is left as it
+   * was too, and is stale only for a row scored before its `score` input became
+   * the V1 formula (spec 2027-01-01-takeit-score-input-design.md): until then
+   * that input was the V2 score, NULL like this row's.
    */
   scored: number;
   /** Lottery rows given score NULL (not aligned) and the active tag. */

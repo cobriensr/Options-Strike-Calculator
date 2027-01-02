@@ -17,6 +17,10 @@
     "DELL": 5,
     "SLV": 5
   },
+  "price_thresholds": [
+    [0.5, 5],
+    [1.0, 3]
+  ],
   "columns": ["ticker", "mode", "entry_price", "tod", "option_type", "score"],
   "cases": [
     ["ZZZZ", "A_intraday_0DTE", 0.49, "AM_open", "C", 15],
@@ -178,6 +182,8 @@
     ["SOUN", "A_intraday_0DTE", 0.4, "AM_open", "C", 20],
     ["DELL", "A_intraday_0DTE", 0.4, "AM_open", "C", 20],
     ["SLV", "A_intraday_0DTE", 0.4, "AM_open", "C", 20],
-    ["QQQQ", "A_intraday_0DTE", 0.4, "AM_open", "C", 15]
+    ["QQQQ", "A_intraday_0DTE", 0.4, "AM_open", "C", 15],
+    ["ZZZZ", "A_intraday_0DTE", 0.01, "AM_open", "C", 15],
+    ["ZZZZ", "A_intraday_0DTE", 50.0, "AM_open", "C", 10]
   ]
 }

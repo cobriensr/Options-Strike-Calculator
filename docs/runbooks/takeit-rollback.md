@@ -93,10 +93,12 @@ normally the model you are rolling back (the cached one, or the recorded one),
 so the bad scores go on. The crons report `error`, and the log line above names
 the version still scoring. Pick another target.
 
-Lottery only: a model doesn't record which lottery weights it was trained on. If
-the retrain you're undoing also moved the `takeit` weights pointer (the `takeit`
-row of `lottery_score_pointers`), move it back with the model, or the older
-model is fed the newer weights' score. No code moves that pointer today.
+Lottery only: a model doesn't record which formula made its `score` input. That
+input is `computeLotteryScore` (`api/_lib/lottery-score-weights.ts`, and its
+copy in `ml/src/takeit/build_training_set.py`), not a version in the weights
+store, so moving a weights pointer changes nothing a model is fed. If the retrain
+you're undoing changed that formula, revert the code along with the model, or the
+older model is fed the newer formula's score.
 
 The SHAP sidecar needs no flip of its own. It explains each row with the model
 of the version that row names, loaded from

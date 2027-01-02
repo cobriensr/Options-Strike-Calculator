@@ -1,20 +1,13 @@
 /**
- * Empirical score bonuses for lottery fires — separate from the
- * ML-trained `lottery-score-weights.ts` so the refit pipeline doesn't
- * wipe these hand-derived adjustments.
+ * Empirical score bonuses for lottery fires: small additive components from
+ * the `docs/tmp/lottery-silentboom-eda-findings-2026-05-15.md` cross-section
+ * EDA.
  *
- * Each bonus is a small additive component derived from the
- * `docs/tmp/lottery-silentboom-eda-findings-2026-05-15.md` cross-section
- * EDA: features with statistically powered lift on win50/win100 that
- * the ML weights file does NOT already capture.
- *
- * Applied AFTER `computeLotteryScore()` in `detect-lottery-fires.ts`:
- *
- *   const baseScore = computeLotteryScore({ ... });
- *   const score = applyEmpiricalBonuses({ baseScore, ... });
- *
- * The resulting score can exceed the 0-25 range documented in
- * lottery-score-weights.ts. Tier boundaries (≥18 / ≥12) still apply.
+ * No cron applies them. `applyEmpiricalBonuses` has one caller outside its
+ * test, the dated one-off `scripts/replay-lottery-fires-2026-05-18.ts`. The
+ * feed's V2 weights already score vol/OI (`scoreFireRecord` in
+ * `lottery-fire-pipeline.ts`), and Take-It's `score` input takes no bonus: its
+ * model was trained on `computeLotteryScore` alone.
  */
 
 /**
