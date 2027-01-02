@@ -27,7 +27,7 @@ Checked on 2026-12-28 against `origin/main` 59b7d63de and `fix/uw-stream-tier2b`
 The owner took both defaults below and said to start the build.
 
 1. **When does the day's first 0DTE reading start?** The 12-12 decision says "the first in-window row", and the write window opens at 08:00 CT, half an hour before the market. April's cron could write from 08:25 CT. **Decided: the first reading at or after 08:30 CT**, a true opening value and within five minutes of April's. Storage still starts at 08:00.
-2. **What happens to the 28 one-reading days?** `scripts/backfill-iv-monitor.mjs` wrote one UW snapshot per date, stamped 08:31 CT, but nothing shows what time of day it was taken. After Task 11 those values would sit in the same columns as real 08:30 readings. And one more run of the script would replace a full live day with a single number, because `iv_monitor` wins on dates where it has rows. **Decided: treat them as unusable.** Clear every IV feature on those days after a backup, have the reader skip an `iv_monitor` date with one reading, and delete the script. The table and its rows stay. This narrows the 12-12 decision ("use `iv_monitor` on dates where it has rows") to dates with two or more.
+2. **What happens to the 28 one-reading days?** `scripts/backfill-iv-monitor.mjs` wrote one UW snapshot per date, stamped 08:31 CT (07:31 CT on the 10 winter dates, 02-23 to 03-06), but nothing shows what time of day it was taken. After Task 11 those values would sit in the same columns as real 08:30 readings. And one more run of the script would replace a full live day with a single number, because `iv_monitor` wins on dates where it has rows. **Decided: treat them as unusable.** Clear every IV feature on those days after a backup, have the reader skip an `iv_monitor` date with one reading, and delete the script. The table and its rows stay. This narrows the 12-12 decision ("use `iv_monitor` on dates where it has rows") to dates with two or more.
 
 ## Global Constraints
 
@@ -366,16 +366,29 @@ It is one SQL statement, so the builder's query count and the mocks in `build-fe
 
 One SQL statement, so each builder still makes one query here:
 
-- **A date with two or more `iv_monitor` rows** returns those rows as stored, with `carried` false. They are never filled, so April's values can't change on a rebuild.
+- **A date with two or more `iv_monitor` rows from 08:30 CT on** returns those rows as stored, with `carried` false, and never fills them. Rows from before the open are left out, as both readers have done since 2027-01-01 (`getETMarketOpenUtcIso`). So a rebuild changes none of April's 19 full days: measured on the exported rows, each one's opening value, high, low and spike count are the same with and without its five rows from before the open.
 - **Any other date** returns one row per session minute, from `ws_interpolated_iv` with `ticker = 'SPX'` and `days = 1`. Each minute takes the latest value from 08:30 CT on that is at most 5 minutes old, and `carried` is true when that value is from an earlier minute. A minute with nothing that recent has no row, and a value from before the open is never carried in. `spx_price` is `index_price_at('SPX', date, minute)` for the minute itself, carried or not.
 
 `coversSession` and the `iv_crush_rate` end point look only at readings with `carried` false.
+
+**`countIvSpikes` counts carried readings too** (settled 2027-01-01). It compares a reading with the one five rows before, on purpose, so a minute with no row would stretch that to more than five minutes. Measured on April's 19 days and, as a stand-in with many more spikes, on 178 days of put/call readings, by taking readings away and counting again: with carried readings in, the count was as close to the true one or closer in every pattern tried.
+
+| Readings taken away         | IV count, off by (in / out) | Put/call count, off by (in / out) |
+| --------------------------- | --------------------------- | --------------------------------- |
+| 30% at random               | 0.25 / 0.43                 | 2.34 / 12.30                      |
+| 50% at random               | 0.35 / 0.76                 | 4.06 / 21.79                      |
+| All but one every 5 minutes | 0.21 / 1.79                 | 4.01 / 36.94                      |
+| All that repeat the last    | 0.00 / 0.37                 | 0.00 / 0.19                       |
+| Four 10-minute holes        | 0.21 / 0.23                 | 3.03 / 4.23                       |
+
+**Its price test changes meaning, by the owner's decision (2027-01-01).** `iv_monitor.spx_price` holds SPY's price, so for April the limit of 5 (`IV_PRICE_MAX_MOVE`) is about 50 SPX points and left out none of the 30 rises. The live feed's price is the real SPX, so new days get the limit as it was meant: 5 SPX points. April's rows and counts stay as they are, and nothing converts them. The two periods' `iv_spike_count` can't be compared, and Task 12's text says so. For scale: 2026-04-17 stores 27, and a real 5-point limit would give roughly 14 to 19.
 
 - [ ] **Step 1: Write the failing tests**
   - pglite: `returns iv_monitor rows unfilled on a date with two or more, even when the live table has the date`, `skips an iv_monitor date with one reading`, `starts at 08:30 CT and ends at 14:59 CT`, `never carries a pre-open value`: rows at 08:28 and 08:32 only give a first reading at 08:32, `uses the early close on a half day`, `carries a value 5 minutes and no further`, `gives a carried minute its own SPX price`: a value from 10:00 at 5000 carried to 10:04 has the 10:04 price, 5005.8. Also `ignores other tickers and horizons`
   - `openingIv`: a first reading at 08:35 CT returns its value, one at 08:36 returns null, and so does an empty list
   - phase 2: `sets iv_ts_spread from the first live reading when iv_monitor has no rows`, and `leaves the iv_ts columns unset when the feed starts at 10:00 CT`
-  - monitor: `does not count carried readings as coverage`, and `takes the last real reading, not a carried one, for iv_crush_rate`
+  - monitor: `does not count carried readings as coverage`, `takes the last real reading, not a carried one, for iv_crush_rate`, `counts a carried reading in iv_spike_count`, and `leaves out a rise when SPX moved 5 points, on a live day`
+  - pglite: `leaves out iv_monitor rows from before 08:30 CT`, and `skips an iv_monitor date with one reading from 08:30 CT on`. The one-reading cases in `build-features-iv-open-pglite.test.ts` need a second reading after this task, because such a date is now skipped
 - [ ] **Step 2: Run them and see them fail.**
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run the gate and commit** as `feat(features): Read the day's 0DTE IV from the live feed`. The commit body names the source change: these columns come back after eight months of NULL, from a new table.
@@ -389,6 +402,8 @@ One SQL statement, so each builder still makes one query here:
 - Test: `ml/tests/test_eda.py`, `api/__tests__/plot-analysis-prompts.test.ts`, and the visualize test that pins the title, if there is one
 
 The new wording everywhere: no data from 2026-04-30 to 2027-01-03, then a new live source from 2027-01-04. Labels that say only "retired" change too: `(retired)` becomes `(source gap)` in `visualize.py` and `plot-analysis-prompts.ts`, and `IV MONITOR RETIRED` in `eda.py` becomes `IV MONITOR: SOURCE GAP`. `RETIRED_COLUMNS` keeps its name and its members, so no model starts reading them. `plot-analysis-prompts.ts` is the plot-analysis prompt, not the analyze prompt the owner is reworking.
+
+`iv_spike_count` needs one more sentence, in `plot-analysis-prompts.ts`, `eda.py`'s printed note and the comment on `countIvSpikes`: the April 2026 counts used SPY's price, so the limit left nothing out; from 2027-01-04 it is 5 real SPX points, which leaves out more, and the two periods can't be compared.
 
 - [ ] **Step 1: Change the pinned wording in the tests and see them fail.**
 - [ ] **Step 2: Change the text.** Then search `ml/src`, `api/_lib` and `docs/*.md` for `2026-04-30`, `iv_monitor` and `retired` (any case): nothing left may say the IV source is dead.
