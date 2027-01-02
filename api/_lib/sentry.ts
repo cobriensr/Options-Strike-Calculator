@@ -3,11 +3,16 @@
  *
  * Import this module at the top of every API handler to ensure
  * Sentry is initialized before any other code runs.
+ *
+ * Capture through the `Sentry` export here, never through `@sentry/node`: its
+ * two captures also keep the Vercel instance alive until the event is sent.
  */
 
-import * as Sentry from '@sentry/node';
+import * as SentrySdk from '@sentry/node';
 import type { Event } from '@sentry/node';
+import { waitUntil } from '@vercel/functions';
 import { optionalEnv } from './env.js';
+import logger from './logger.js';
 import { PARSE_BODY_WITHHELD, redactErrorText } from './redact-error.js';
 import { uw429Kind } from './uw-429-kind.js';
 
@@ -307,7 +312,7 @@ function scrubEvent(event: Event): void {
   redactStrings(event, 0);
 }
 
-Sentry.init({
+SentrySdk.init({
   dsn: optionalEnv('SENTRY_DSN'),
   environment: process.env.VERCEL_ENV ?? 'development',
   serverName: 'api',
@@ -317,7 +322,7 @@ Sentry.init({
   // capture incoming bodies at all. scrubEvent still filters `request.data`
   // and the span body attribute in case another path attaches one.
   integrations: [
-    Sentry.httpIntegration({ maxIncomingRequestBodySize: 'none' }),
+    SentrySdk.httpIntegration({ maxIncomingRequestBodySize: 'none' }),
   ],
   // The SDK runs beforeSendSpan on the root span and on every child span,
   // then beforeSendTransaction on the whole transaction. Scrub in all three
@@ -374,6 +379,60 @@ Sentry.init({
     return event;
   },
 });
+
+// ============================================================
+// DELIVERY HOLD ON CAPTURES
+// ============================================================
+
+/**
+ * Keep the Vercel instance alive while a just-captured event is sent.
+ *
+ * A capture only queues the event. Once a handler has replied, the instance
+ * can be frozen with the send still in flight, and the event is lost. So the
+ * flush goes to `waitUntil` in the same synchronous step as the capture:
+ * handlers reply right after capturing, and a hold registered in a later turn
+ * can come too late (the ordering rule is on `keepAlive` in
+ * `cron-instrumentation.ts`). Outside a Vercel request `waitUntil` does
+ * nothing.
+ *
+ * The hold never changes what the caller sees: every failure is logged and
+ * dropped.
+ */
+function holdForDelivery(): void {
+  try {
+    waitUntil(
+      SentrySdk.flush(2000).catch((err: unknown) => {
+        logger.warn({ err }, 'sentry: flush after capture failed');
+      }),
+    );
+  } catch (err) {
+    logger.warn({ err }, 'sentry: could not hold the instance after capture');
+  }
+}
+
+/**
+ * `capture`, with the hold above on every call. It is wrapped, not replaced:
+ * a proxy keeps the SDK function's name and properties, and passes the
+ * arguments and the event id through untouched.
+ */
+function withDeliveryHold<Capture extends (...args: never[]) => string>(
+  capture: Capture,
+): Capture {
+  return new Proxy(capture, {
+    apply(target, thisArg, args) {
+      const eventId: unknown = Reflect.apply(target, thisArg, args);
+      holdForDelivery();
+      return eventId;
+    },
+  });
+}
+
+/** `@sentry/node`, with the two captures holding the instance. */
+export const Sentry = {
+  ...SentrySdk,
+  captureException: withDeliveryHold(SentrySdk.captureException),
+  captureMessage: withDeliveryHold(SentrySdk.captureMessage),
+};
 
 // ============================================================
 // METRICS HELPERS
@@ -655,5 +714,3 @@ export const metrics = {
   secretMismatch,
   increment,
 };
-
-export { Sentry }; // NOSONAR: can't use re-export, Sentry.init() must run first

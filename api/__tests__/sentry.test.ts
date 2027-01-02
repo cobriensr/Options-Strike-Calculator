@@ -1,11 +1,13 @@
 // @vitest-environment node
 
 /**
- * Tests for sentry.ts metrics helpers.
+ * Tests for sentry.ts: the metrics helpers, the scrubbing hooks, and the
+ * delivery hold on captures.
  *
  * The file exports a `metrics` object with helper functions that wrap
- * Sentry.metrics calls. We mock @sentry/node to verify the correct
- * metrics are emitted with the right attributes.
+ * Sentry.metrics calls, and a `Sentry` object whose captures keep the Vercel
+ * instance alive while the event is sent. We mock @sentry/node to verify the
+ * correct calls are made.
  */
 
 import { Redis } from '@upstash/redis';
@@ -21,37 +23,62 @@ const {
   mockInit,
   mockMetrics,
   mockHttpIntegration,
+  mockCaptureException,
   mockCaptureMessage,
+  mockFlush,
+  mockSdk,
+  mockWaitUntil,
+  mockLoggerWarn,
   mockScope,
-} = vi.hoisted(() => ({
-  mockInit: vi.fn(),
-  mockMetrics: {
-    count: vi.fn(),
-    distribution: vi.fn(),
-    gauge: vi.fn(),
-  },
-  mockHttpIntegration: vi.fn((options: unknown) => ({
-    name: 'Http',
-    options,
-  })),
-  mockCaptureMessage: vi.fn(),
-  mockScope: {
-    setLevel: vi.fn(),
-    setFingerprint: vi.fn(),
-    setTag: vi.fn(),
-    setExtra: vi.fn(),
-  },
-}));
+} = vi.hoisted(() => {
+  const flush = vi.fn<(timeout?: number) => Promise<boolean>>();
+  return {
+    mockInit: vi.fn(),
+    mockMetrics: {
+      count: vi.fn(),
+      distribution: vi.fn(),
+      gauge: vi.fn(),
+    },
+    mockHttpIntegration: vi.fn((options: unknown) => ({
+      name: 'Http',
+      options,
+    })),
+    mockCaptureException: vi.fn<(...args: unknown[]) => string>(),
+    mockCaptureMessage: vi.fn<(...args: unknown[]) => string>(),
+    mockFlush: flush,
+    // What the SDK mock's `flush` export reads as. A test sets it to
+    // undefined to stand in for an SDK with no flush.
+    mockSdk: { flush: flush as typeof flush | undefined },
+    mockWaitUntil: vi.fn<(held: Promise<unknown>) => void>(),
+    mockLoggerWarn: vi.fn(),
+    mockScope: {
+      setLevel: vi.fn(),
+      setFingerprint: vi.fn(),
+      setTag: vi.fn(),
+      setExtra: vi.fn(),
+    },
+  };
+});
 
 vi.mock('@sentry/node', () => ({
   init: mockInit,
   metrics: mockMetrics,
   httpIntegration: mockHttpIntegration,
+  captureException: mockCaptureException,
   captureMessage: mockCaptureMessage,
+  get flush() {
+    return mockSdk.flush;
+  },
   withScope: (cb: (scope: typeof mockScope) => void) => cb(mockScope),
 }));
 
-import { metrics } from '../_lib/sentry.js';
+vi.mock('@vercel/functions', () => ({ waitUntil: mockWaitUntil }));
+
+vi.mock('../_lib/logger.js', () => ({
+  default: { info: vi.fn(), warn: mockLoggerWarn, error: vi.fn() },
+}));
+
+import { Sentry, metrics } from '../_lib/sentry.js';
 
 type Obj = Record<string, unknown>;
 
@@ -108,6 +135,188 @@ describe('Sentry.init', () => {
         expect.objectContaining({ tracesSampleRate: 0.25 }),
       );
     });
+  });
+});
+
+// =============================================================
+// The delivery hold on captures
+// =============================================================
+//
+// A capture only queues the event. A handler that replies in the same step
+// lets Vercel freeze the instance with the send in flight, so each capture
+// hands `Sentry.flush` to `waitUntil` before it returns.
+
+/** A turn of the event loop, long enough for an unhandled rejection to show. */
+const nextTurn = (): Promise<void> =>
+  new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+
+/** Reset the mocks a capture touches to a flush that resolves. */
+function resetCaptureMocks(): void {
+  mockCaptureException.mockReset().mockReturnValue('event-id-exception');
+  mockCaptureMessage.mockReset().mockReturnValue('event-id-message');
+  mockFlush.mockReset().mockResolvedValue(true);
+  mockSdk.flush = mockFlush;
+  mockWaitUntil.mockReset();
+  mockLoggerWarn.mockReset();
+}
+
+describe.each([
+  ['captureException', mockCaptureException, 'event-id-exception'],
+  ['captureMessage', mockCaptureMessage, 'event-id-message'],
+] as const)('Sentry.%s delivery hold', (name, sdkCapture, eventId) => {
+  const capture = Sentry[name] as (...args: unknown[]) => string;
+  const unhandled = vi.fn();
+
+  beforeEach(() => {
+    resetCaptureMocks();
+    unhandled.mockReset();
+    process.on('unhandledRejection', unhandled);
+  });
+
+  afterEach(() => {
+    process.off('unhandledRejection', unhandled);
+  });
+
+  it('calls the SDK with the same arguments and returns its event id', () => {
+    const hint = { level: 'warning' };
+
+    expect(capture('thing', hint)).toBe(eventId);
+    expect(capture('thing alone')).toBe(eventId);
+
+    // Strict: a missing argument must not arrive as an explicit undefined.
+    expect(sdkCapture.mock.calls).toStrictEqual([
+      ['thing', hint],
+      ['thing alone'],
+    ]);
+  });
+
+  it('registers one hold on flush(2000) in the same step, after the capture', () => {
+    capture('thing');
+
+    // No await between the capture and these: the hold is already registered.
+    expect(mockFlush).toHaveBeenCalledTimes(1);
+    expect(mockFlush).toHaveBeenCalledWith(2000);
+    expect(mockWaitUntil).toHaveBeenCalledTimes(1);
+    expect(mockWaitUntil.mock.calls[0]?.[0]).toBeInstanceOf(Promise);
+    expect(sdkCapture.mock.invocationCallOrder[0]).toBeLessThan(
+      mockFlush.mock.invocationCallOrder[0] ?? 0,
+    );
+  });
+
+  it('holds the instance until the flush settles', async () => {
+    let release: (flushed: boolean) => void = () => {};
+    mockFlush.mockReturnValue(
+      new Promise<boolean>((resolve) => {
+        release = resolve;
+      }),
+    );
+
+    capture('thing');
+    let settled = false;
+    const held = mockWaitUntil.mock.calls[0]?.[0]?.then(() => {
+      settled = true;
+    });
+    await nextTurn();
+    expect(settled).toBe(false);
+
+    release(true);
+    await held;
+    expect(settled).toBe(true);
+  });
+
+  it('contains a flush that rejects, and logs it', async () => {
+    const err = new Error('flush rejected');
+    mockFlush.mockImplementation(() => Promise.reject(err));
+
+    expect(capture('thing')).toBe(eventId);
+
+    await expect(mockWaitUntil.mock.calls[0]?.[0]).resolves.toBeUndefined();
+    await nextTurn();
+    expect(unhandled).not.toHaveBeenCalled();
+    expect(mockLoggerWarn).toHaveBeenCalledWith(
+      { err },
+      'sentry: flush after capture failed',
+    );
+  });
+
+  it('contains a flush that throws, and logs it', () => {
+    const err = new Error('flush threw');
+    mockFlush.mockImplementation(() => {
+      throw err;
+    });
+
+    expect(capture('thing')).toBe(eventId);
+
+    expect(mockLoggerWarn).toHaveBeenCalledWith(
+      { err },
+      'sentry: could not hold the instance after capture',
+    );
+  });
+
+  it('contains an SDK with no flush, and logs it', () => {
+    mockSdk.flush = undefined;
+
+    expect(capture('thing')).toBe(eventId);
+
+    expect(mockLoggerWarn).toHaveBeenCalledWith(
+      { err: expect.any(TypeError) },
+      'sentry: could not hold the instance after capture',
+    );
+  });
+
+  it('contains a waitUntil that throws, with no unhandled rejection from the flush', async () => {
+    const err = new TypeError('waitUntil threw');
+    mockWaitUntil.mockImplementation(() => {
+      throw err;
+    });
+    mockFlush.mockImplementation(() =>
+      Promise.reject(new Error('flush rejected')),
+    );
+
+    expect(capture('thing')).toBe(eventId);
+
+    await nextTurn();
+    expect(unhandled).not.toHaveBeenCalled();
+    expect(mockLoggerWarn).toHaveBeenCalledWith(
+      { err },
+      'sentry: could not hold the instance after capture',
+    );
+  });
+});
+
+describe('the exported Sentry', () => {
+  beforeEach(resetCaptureMocks);
+
+  it('holds the instance for a capture made inside sentry.ts', () => {
+    metrics.uwRateLimitExhausted('/market/{id}/etf-tide', null);
+
+    expect(mockCaptureMessage).toHaveBeenCalledTimes(1);
+    expect(mockFlush).toHaveBeenCalledWith(2000);
+    expect(mockWaitUntil).toHaveBeenCalledTimes(1);
+  });
+
+  // Callers and their tests read the export as the SDK function itself, so a
+  // capture may add the hold to a call and change nothing else about it.
+  it.each(['captureException', 'captureMessage'] as const)(
+    'keeps %s readable as the SDK function',
+    (name) => {
+      (Sentry[name] as (...args: unknown[]) => string)('thing');
+
+      expect(Sentry[name]).toHaveBeenCalledWith('thing');
+    },
+  );
+
+  it('has every other member exactly as the SDK exports it', async () => {
+    const sdk = (await import('@sentry/node')) as unknown as Obj;
+    const exported = Sentry as unknown as Obj;
+
+    expect(Object.keys(exported).sort()).toEqual(Object.keys(sdk).sort());
+    for (const key of Object.keys(sdk)) {
+      if (key === 'captureException' || key === 'captureMessage') continue;
+      expect(exported[key], key).toBe(sdk[key]);
+    }
   });
 });
 

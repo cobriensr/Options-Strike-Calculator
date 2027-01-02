@@ -19,8 +19,16 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-const { sentEnvelopes } = vi.hoisted(() => ({
+const { sentEnvelopes, heldPromises } = vi.hoisted(() => ({
   sentEnvelopes: [] as string[],
+  heldPromises: [] as Promise<unknown>[],
+}));
+
+// Record what a capture asks Vercel to stay alive for.
+vi.mock('@vercel/functions', () => ({
+  waitUntil: (held: Promise<unknown>) => {
+    heldPromises.push(held);
+  },
 }));
 
 // Mock at the module boundary: the real SDK, with only the transport
@@ -311,6 +319,21 @@ describe('Sentry scrub through the real SDK', () => {
     expect(errors[0]).toContain(READABLE_PARAM);
     expect(errors[0]).toContain(READABLE_ACCOUNT_PATH);
     expect(errors[0]).toContain('view=compact');
+  });
+
+  // No `Sentry.flush` of the test's own: the held promise alone has to outlast
+  // the send, because that is all Vercel waits for.
+  it('has sent a captured error by the time its hold settles', async () => {
+    sentEnvelopes.length = 0;
+    heldPromises.length = 0;
+
+    Sentry.captureException(new Error('hold probe'));
+    expect(heldPromises).toHaveLength(1);
+    await heldPromises[0];
+
+    expect(sentEnvelopes.filter((e) => e.includes('hold probe'))).toHaveLength(
+      1,
+    );
   });
 
   // A real loopback server, so the SDK's own http integration sees a real

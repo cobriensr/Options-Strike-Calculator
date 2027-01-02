@@ -315,10 +315,11 @@ export function isCronAuthenticated(req: VercelRequest): boolean {
  * `res.end()`.
  *
  * `captureMessage`, `captureException` and the metrics are fire-and-forget
- * at the SDK level; without this flush they never reach Sentry's wire
- * before the instance freezes. (`Sentry.withMonitor()` does NOT flush
- * internally either, verified against `@sentry/core/build/cjs/exports.js`:
- * under the hood it's two fire-and-forget `captureCheckIn` calls.)
+ * at the SDK level, so they can be lost when the instance freezes before
+ * they are sent. The two captures also get a hold of their own (`sentry.ts`);
+ * the metrics do not. (`Sentry.withMonitor()` does NOT flush internally
+ * either, verified against `@sentry/core/build/cjs/exports.js`: under the
+ * hood it's two fire-and-forget `captureCheckIn` calls.)
  *
  * 2s (the callers' budget) matches the Sentry-docs default for serverless
  * graceful shutdown. No-op when `Sentry.flush` is unavailable (per-test
