@@ -24,7 +24,8 @@ The app lane went live 2027-01-01 00:58 CT (`239fcacac`; docs `870ea1a29`; fix `
 - **A ledger line** (`GateRun`): `worktree`, `queuedAt`, `holds[]`, `end`, `full`, `branch` (present only when true), `areas`, `head`, `code`, `moved`, `mainHolder`. Each hold (`Hold` typedef): `pipe` (`main` or `lane`), `kind` (`main`, `small` or `app`), `lockedAt`, `releasedAt` (absent if the gate never released it), `cap`, `timeLimits` (`TimeLimit[] | null`), `failures`. Lines written before time limits were recorded (28 holds, all on 2026-12-30) have no `timeLimits` key at all.
 - **A time limit** (`TimeLimit`, `scripts/_lib/gate-time-limits-reporter.mjs`): `kind` (`test`, `hook`, `rpc`, `fixture`), `project`, `file`, `test` (the full test name; null for a module's own error, an unhandled one and every `rpc`), `ms`, `message`, `at`. `at` is when the reporter saw the failure, never when the wait began:
   - A test's own time-out, or its `beforeEach` or `afterEach` (`onTestCaseResult`), is stamped at the end of that test.
-  - A `beforeAll` or `afterAll` time-out, or a module's own error (`onTestModuleEnd`), is stamped when the whole module ends. That can be minutes after the wait; its `test` is the suite's full name, or null for the module. The entry's `kind` is `hook` either way, so a test-level hook and a suite-level one can't be told apart.
+  - A `beforeAll` or `afterAll` time-out, or a module's own error (`onTestModuleEnd`), is stamped when the whole module ends. That can be minutes after the wait; its `test` is the suite's full name, or null for the module.
+  - `kind` comes from the message alone (`limitOf`). Vitest's "Hook timed out" gives `hook`. A repo limit ("child process timed out after", "git … timed out after", "gave up after", `FIXTURE_LIMITS`) gives `fixture`, even inside a `beforeAll`: `scratch-git.fixtures.mjs` throws the git one from `beforeAll` blocks in `prune-worktrees.test.mjs`, a `scripts-spawn` file. The reporter knows whether an error came from a test or a suite (the third argument of its `#add`), but doesn't store it. So today a suite-level entry can't be told from a test's.
   - An `rpc` entry reaches the reporter only at the run's end.
   - One test can give two entries: a body that times out and an `afterEach` that times out are two errors with two messages.
 - **Spawn projects:** `spawn` (app, `vite.config.ts`) and `scripts-spawn` (`SCRIPTS_SPAWN_TEST_FILES` in `vitest.scripts.config.ts`). `review-gate.plan.cli.test.mjs` is in `scripts-spawn`.
@@ -70,19 +71,22 @@ Evaluated over every line `readGateRuns(commonDir)` returns. A hold whose `timeL
   - its `project` is `spawn` or `scripts-spawn`;
   - its `at` falls inside an app lane hold (the owner's definition: "the failure's own time falls inside the app gate's hold");
   - its `at` is before the end of the watch (below).
-- **One failure is one strike.** Entries with the same line (`worktree` and `queuedAt`), `file` and `test` are one strike, even with two messages.
+- **One failure is one strike.** Entries with the same line (`worktree` and `queuedAt`), `file` and `test` are one strike, even with two messages (a body's and an `afterEach`'s). Such entries share `where` too: a suite entry's `test` is the suite's name, never a test's, so suite and test entries never merge. The strike is inside a lane hold if any of its entries is. Its printed time is the earliest such entry's. Its label comes from the fields its entries share.
 - **A lone time-out** is any time limit, in any hold of any line and any project, whose span touches no app lane hold. The span, not `at`, decides here: a time-out the lane caused can end just after the lane gate lets go, and judged by `at` it would excuse its test for the week.
 - **Every strike gets exactly one label.** The first that fits, in this order:
-  1. **Hook:** its `kind` is `hook`. A suite-level hook's `at` is the module's end, not its wait, so neither the strike test nor the span is reliable. Goes to the owner.
+  1. **Suite:** its `where` (a new field, Phase 1) isn't `test`. That covers a `beforeAll`, an `afterAll` or the module's own error, whatever its `kind`, and any entry with no `where`, written before Phase 1 or by an out-of-date worktree. Its `at` is the module's end, not its wait, so neither the strike test nor the span is reliable. Goes to the owner. A test-level `beforeEach` or `afterEach` time-out (`where: 'test'`, `kind: 'hook'`) is judged like the test's own.
   2. **Unmatched:** its `file` or `test` is null. Goes to the owner.
   3. **Named:** its `file` and `test` are one of the two tests of owner decision 6. Goes to the owner.
-  4. **Own test:** its gate's branch changed its `file` (owner decision 4; "Changed files" below). Goes to the owner.
+  4. **Own test:** its line's `changed` list holds its `file`, or the line has no `changed` list (owner decision 4; "Changed files" below). Goes to the owner.
   5. **Excused:** a lone time-out has the same `file` and `test` (exact match on both). Its report lists their times. Goes to the owner.
   6. **Counted:** none of the above.
 - **Counted gates.** A line with at least one counted strike is one counted gate (owner decision 5). Two counted gates mean revert at once.
-- **Changed files.** For each line that has a strike, the files its branch changed: `git diff --name-only <merge-base of origin/main and the line's head> <head>`. The CLI looks them up and hands them to the module as data. The module runs no git.
-  - If git can't resolve `head` (gone after a rebase, or pruned), or the line has no `head`, the strike counts as own test and goes to the owner.
-  - A strike judged after its branch was pushed finds an empty diff and may count. It is judged within minutes of the two gates ending, before most pushes. This risk is accepted.
+- **Changed files.** Each ledger line gets a new field, `changed`: the paths the gate itself planned from, recorded when it ends.
+  - The paths come from `changedPaths()` in `scripts/_lib/gate-changes.mjs`: staged, unstaged and untracked files against the merge base with `origin/main`. So a gate that ran before its commit still lists the test it edited.
+  - The list is fixed when the line is written. A later push or rebase can't change what a strike is judged by.
+  - A list over 500 paths is stored as `null`, which keeps the line small.
+  - If `changed` is `null` or absent (a line written before Phase 2, or by an out-of-date worktree), the strike is own test.
+  - Nothing runs git to judge a strike. A `head` is never diffed: the gate runs on the working tree before its commit, so `head` would miss the edits the gate tested.
 - **Notes** go to the owner and never count:
   - a near miss: a spawn time limit in a full or branch gate's main hold whose `at` is outside every app lane hold but whose span touches one;
   - a time limit with a null `project` (an `rpc` entry, say) in a full or branch gate's main hold that overlapped an app lane hold in time. Its `at` is the run's end, so only the hold can place it.
@@ -93,11 +97,11 @@ Evaluated over every line `readGateRuns(commonDir)` returns. A hold whose `timeL
 
 It runs inside `recordGateRun`, after `appendGateRun`, for every gate, not only full and branch gates. The two lines a strike needs (the full or branch gate's, and the app gate's) land at different times, and only the second one can see the overlap. It lives in `scripts/_lib/review-gate-strikes.mjs`, a `global` gate file. That module imports only `node:` built-ins (`node:fs`, `node:path`, `node:crypto`), never `./review-gate.mjs` or anything the three lane commits added. So its test stays in `scripts-main`, and the module still loads after a revert.
 
-- **It is handed data.** The ledger's lines, the changed files per strike line, the follow-up folder's path and the time all come in as arguments.
-- **The CLI does the reading.** In `scripts/review-gate.mjs`, one call added inside `recordGateRun` does the rest:
-  - it resolves `commonDir` to an absolute path, since the main checkout gets the relative `.git`;
+- **It is handed data.** The ledger's lines, the follow-up folder's path and the time all come in as arguments.
+- **The CLI does the rest**, inside `recordGateRun` in `scripts/review-gate.mjs`:
+  - before `appendGateRun`, it adds `changed` to the line (`changedPaths()?.paths`; `null` over 500 paths or when git fails);
+  - after it, it resolves `commonDir` to an absolute path, since the main checkout gets the relative `.git`;
   - it reads `readGateRuns(commonDir)`;
-  - it looks up the changed files with git, only for lines that have a strike;
   - it calls the module and prints the lines the module returns.
 
 Nothing it does changes the gate's exit code. Any error becomes one `review-gate: could not check for app lane strikes: <message>` line on stderr, as for the ledger.
@@ -119,7 +123,7 @@ For each strike or note not reported before, and once for the revert, it:
 
 - `review-gate: app lane strike (counted, gate 1 of 2): scripts/_lib/x.test.mjs > a case timed out at 14:23:05 CT in <worktree>'s full gate while <worktree>'s app gate held the lane. Main session: tell the owner now. A subagent: put this line first in your report. F:\dev\strike-calculator\docs\tmp\follow-ups\2027-01-01-app-lane-strike-3fa91c0e.md`
 - Every other label uses the same shape, with a reason in place of the count:
-  - `(hook: a hook's time-out can't be placed in time)`;
+  - `(suite: a beforeAll, afterAll or module time-out can't be placed in time)`;
   - `(unmatched: no test name)`;
   - `(named: a known flaky test)`;
   - `(own test: this gate's branch changed the test file)`;
@@ -133,7 +137,7 @@ For each strike or note not reported before, and once for the revert, it:
 
 - `## If it fails` quotes decisions 2–6 of this spec, with their dates, as the owner's go: on two counted gates, revert these three commits at once without asking. Its limits: only these three commits, and only while the 2027-01-08 check hasn't decided.
 - `## Steps`:
-  1. Confirm the two counted gates from their ledger lines against "The rule", labels included. Confirm `done/` holds no `*-app-lane-first-week.md`, or that the one there didn't decide to keep the lane. If either fails, tell the owner and stop.
+  1. Confirm the two counted gates from their ledger lines against "The rule", labels included. Confirm that `done/` holds no `*-app-lane-first-week.md`: once that check has decided, whatever it decided (keep, lower the lane or revert), the owner's go here has ended. If either fails, tell the owner and stop.
   2. `git fetch origin`, then run the revert check that the file gives as a ready-to-paste loop. For each commit in turn, run `git merge-tree --write-tree --name-only --merge-base=<c> <tip> <c>^` with git's default strategy, building each `<tip>` with `git commit-tree`. This is the same way this spec's numbers were made. Nothing outside the parent spec and `scripts/README.md` may conflict. Keep the conflicted versions of those two files that the loop writes (`git show <tree>:<path>`): step 5 needs them.
   3. If that holds, in a new worktree off `origin/main`, run `git revert -X ours --no-edit 9ad20c61a 870ea1a29 239fcacac` and push it as one push. If step 2 found another path, or git stops with "nothing to commit", do a plain `git revert --no-edit` of the three instead. Resolve the conflicts by hand, run `npm run review -- --full`, then push.
   4. Tell the owner: what was reverted, when, and the two counted gates.
@@ -153,6 +157,8 @@ The three ids live in one constant in `review-gate-strikes.mjs`.
 **The alert must not break the revert.** `recordGateRun`'s lines all come from `bacaa979e` (`git blame`), before the lane. The nearest lane hunk (`239fcacac`'s `QueuedRun` typedef) begins three lines after its closing brace. The reviewer checked that a call inside its body leaves the revert of `scripts/review-gate.mjs` clean. Everything else the alert adds also stays out of the lane commits' hunks:
 
 - the new module;
+- the reporter's new `where` field (`gate-time-limits-reporter.mjs` and its test, in none of the three commits);
+- the `changed` property in the `GateRun` typedef (`scripts/_lib/review-gate.mjs`), placed away from the lines `239fcacac` and `9ad20c61a` changed there;
 - its `scripts/README.md` text, in its own subsection outside "The small lane";
 - the agent lines, away from the lines `870ea1a29` changed;
 - the wiring test's case, in `review-gate.cli.test.mjs`, which none of the three commits touch, if its fixtures can run a gate to the ledger; otherwise in `review-gate.plan.cli.test.mjs`, placed away from `239fcacac`'s hunks. A new spawn file would need the config and a `DECLARED_SPAWNS` entry (`spawn-reach.mjs`), so it is the last choice.
@@ -163,7 +169,7 @@ A clean merge isn't enough: after a revert the alert must still load and work. T
 - the CLI's call passes it only what `recordGateRun` already has, plus what it reads itself;
 - the CLI's new import line sits after the `./_lib/review-gate.mjs` import block, where the second review's test revert stayed clean.
 
-**Acceptance,** run on the tip that will be pushed, with Phase 2's files included:
+**Acceptance,** run on the tip that will be pushed, with Phase 3's files included:
 
 1. The revert check from the revert file's step 2 shows no conflict outside the parent spec and `scripts/README.md`.
 2. The `-X ours` chain reverts all three commits with no conflict.
@@ -171,14 +177,15 @@ A clean merge isn't enough: after a revert the alert must still load and work. T
 
 ## Data-rule run
 
-The rule above, in its final text (labels, one strike per gate, named tests, changed files), was run on 2027-01-01 ~18:25 CT against `F:\dev\strike-calculator\.git\gate-runs.jsonl`. The script was read-only: it imports `readGateRuns` and would run git `merge-base`/`diff` only for strike lines, of which there were none. There is no `gate-runs.1.jsonl` yet. Earlier runs at ~17:40 and ~18:00 CT, on 215 and 217 lines, found the same.
+The rule above, in its final text (labels from `where` and the line's `changed`, merged strikes, one strike per gate, named tests), was run on 2027-01-01 ~18:40 CT against `F:\dev\strike-calculator\.git\gate-runs.jsonl`. The script was read-only: it imports `readGateRuns` and runs no git. There is no `gate-runs.1.jsonl` yet. Earlier runs at ~17:40, ~18:00 and ~18:25 CT, on 215, 217 and 224 lines and with the earlier label rules, found the same.
 
-- 224 lines, 2026-12-30T01:12Z to 2027-01-02T00:22Z; 103 full or branch lines; 28 holds with no `timeLimits` key, read as none.
+- 227 lines, 2026-12-30T01:12Z to 2027-01-02T00:33Z; 103 full or branch lines; 28 holds with no `timeLimits` key, read as none.
+- No line has a `changed` field and no entry has a `where` field yet, since Phases 1 and 2 add them. Until a line carries both, any strike on it would be labelled suite. That is by design: the label goes to the owner.
 - 4 app lane holds, all on 2027-01-01 (2 from `net-flow-rest-holes`, 2 from `prev-rec-time-bound`). 5 full or branch gates' main holds overlapped one of them in time.
 - 3 time limits in the whole ledger, none from a spawn project, none with a span that touches a lane hold:
   - 1 in `scripts-main`, a `test` kind at 15,000 ms: `scripts/_lib/spawn-closure-guard.test.mjs > what a spawn test shows it runs > follows a declared hook: …`, in a full gate at 2027-01-01T02:05Z;
   - 2 `rpc` entries with null project, file and test, 2 ms apart, in a full gate at 2027-01-01T02:33Z, whose hold overlapped no lane hold.
-- Took: 0 strikes, so no label (hook, unmatched, named, own test, excused, counted) was used; 0 counted gates; 0 near misses; 0 null-project notes. Neither named test appears anywhere in the ledger. Missed: none found, since no spawn time-out exists to miss. Chance matches: none.
+- Took: 0 strikes, so no label (suite, unmatched, named, own test, excused, counted) was used; 0 counted gates; 0 near misses; 0 null-project notes. Neither named test appears anywhere in the ledger. Missed: none found, since no spawn time-out exists to miss. Chance matches: none.
 - The rule has no real positive case yet. Its tests build ledgers that have each one.
 - **What the ledger doesn't hold.** The two old `review-gate.plan.cli.test.mjs` cases that reached their 60 s fixture limit under load ('waits for the lane behind another lane gate' and 'records a moved gate's two holds…') failed in a single-file run on 2026-12-31 ~19:44 CT, outside any gate. So the ledger has no lone time-out for either, and the same-test check alone would count a lane-overlapped time-out of either one. Owner decision 6 names both instead.
 
@@ -194,10 +201,11 @@ The rule above, in its final text (labels, one strike per gate, named tests, cha
   - a moved gate's lane hold counts as an app lane hold;
   - two entries for one test in one line (body and `afterEach`) are one strike.
 - **How it is judged** (one case per label, and the label order):
-  - a `kind: 'hook'` strike is labelled hook, even when its test also has a lone time-out;
+  - a strike with `where: 'suite'` is labelled suite, whatever its `kind` (a `fixture` entry from a `beforeAll` included), even when its test also has a lone time-out; one with no `where` is labelled suite too;
+  - a test-level hook entry (`where: 'test'`, `kind: 'hook'`) is judged like a test's own; a body and an `afterEach` entry of one test in one line are one strike with one label, counted when nothing else applies;
   - null `test` or null `file`: unmatched;
   - each of the two tests of owner decision 6, by its exact file and name: named; a test with the same name in another file isn't;
-  - a strike whose line's changed files include its `file`: own test; a line whose `head` has no changed-file entry (git couldn't resolve it): own test;
+  - a strike whose line's `changed` holds its `file`: own test; a line whose `changed` is `null` or absent: own test; a line whose `changed` doesn't hold it, judged again after a later line lands: still not own test;
   - a lone time-out of the same file and test excuses the strike, including one from a later line; a lone time-out of the same test name in another file doesn't;
   - a time-out whose `at` falls just after a lane hold but whose span touches it is not lone, and in a full gate's main hold it is a near-miss note;
   - null `ms` uses a 60 s span;
@@ -221,18 +229,24 @@ The rule above, in its final text (labels, one strike per gate, named tests, cha
 **The wiring,** in the spawn file "The alert must not break the revert" names:
 
 - a gate run through the CLI with a seeded ledger, holding a lane hold and a full gate's spawn time-out inside it, writes one strike file and prints its line;
+- the gate's own ledger line carries `changed`, listing an uncommitted edit in the fixture repo;
 - the same run from a main checkout, where `commonDir` is the relative `.git`, writes into that checkout's folder;
 - an unreadable ledger, and a malformed line (skipped, the rest judged), each give the stderr line and leave the gate's exit code alone;
 - a check that throws leaves the gate's exit code alone.
 
 ## Phases
 
-1. **The alert.** `scripts/_lib/review-gate-strikes.mjs` and its test, the call in `recordGateRun` (`scripts/review-gate.mjs`), and the wiring case: four files.
+1. **The reporter's `where`.** `gate-time-limits-reporter.mjs` stores its `#add` source on each entry as `where`: `'test'` from `onTestCaseResult`, `'suite'` from `onTestModuleEnd` (a module's own error included). Also add the field to `TimeLimit`, and a test in the reporter's test file for each source. Two files, independently shippable. After it, no entry can be mistaken for a test's when it came from a suite.
+2. **The alert.** Five files:
+   - `scripts/_lib/review-gate-strikes.mjs` and its test;
+   - `recordGateRun`'s two additions (`changed`, then the call) in `scripts/review-gate.mjs`;
+   - `changed` in the `GateRun` typedef (`scripts/_lib/review-gate.mjs`);
+   - the wiring case.
    - The branch changes gate files, so the last commit before the push runs `npm run review -- --full` (CLAUDE.md, "Commit gate").
-   - The acceptance check runs on the tip that will be pushed, after Phase 2 if it ships in the same push.
+   - The acceptance check runs on the tip that will be pushed, after Phase 3 if it ships in the same push.
    - No push window applies: no Railway or nightly watch path.
-2. **Its docs.** The `scripts/README.md` subsection and the four agent lines, then `claim-gate.test.mjs` by hand; five files. Tier None, apart from the README's guarded tests in the plain gate. It can ship in the same push as Phase 1.
-3. **Bookkeeping** (Edit only, no review):
+3. **Its docs.** The `scripts/README.md` subsection and the four agent lines, then `claim-gate.test.mjs` by hand; five files. Tier None, apart from the README's guarded tests in the plain gate. It can ship in the same push as Phase 2.
+4. **Bookkeeping** (Edit only, no review):
    - the parent spec's As built names the alert's commits;
    - the 2027-01-08 follow-up tells its verifier to read every `app-lane-strike`, `app-lane-note` and `app-lane-revert` file in the folder, `running/` and `done/`;
    - the 2027-01-08 follow-up gains a step for every outcome (keep, lower the lane, or revert): delete the alert. That means the module, its test, the call and import in `scripts/review-gate.mjs`, the wiring case, the README subsection and the four agent lines, in one commit with its own gate;
